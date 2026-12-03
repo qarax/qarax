@@ -84,6 +84,11 @@ pub enum Commands {
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    // The console's WebSocket uses rustls's process-wide crypto provider. Built
+    // with the rest of the workspace, rustls has both aws-lc-rs and ring (qarax
+    // and qarax-node enable ring) and cannot pick one, so pick reqwest's.
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+
     let cli = Cli::parse();
 
     if let Commands::Configure(args) = cli.command {

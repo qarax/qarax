@@ -345,13 +345,7 @@ impl VmManager {
                 return false;
             }
         };
-        let Some(pid) = ping.pid else {
-            warn!(
-                "Cloud Hypervisor at {} did not report its PID",
-                socket_path.display()
-            );
-            return false;
-        };
+        let pid = ping.pid;
         match tokio::fs::read(format!("/proc/{pid}/cmdline")).await {
             Ok(cmdline) => cmdline
                 .split(|b| *b == 0)

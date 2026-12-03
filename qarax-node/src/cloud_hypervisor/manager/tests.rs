@@ -422,7 +422,7 @@ async fn a_vmm_that_does_not_answer_holds_up_only_its_own_vm() {
 }
 
 fn vm_info(state: models::VmState) -> String {
-    serde_json::to_string(&models::VmInfo::new(VmConfig::default(), state)).unwrap()
+    serde_json::to_string(&models::VmInfo::new(VmConfig::default(), state, 0)).unwrap()
 }
 
 /// A status query to a VMM that doesn't answer is given up, and the VM is
@@ -589,14 +589,17 @@ async fn stop_vm_lets_the_guest_power_off_before_forcing_it() {
         let served_puts = puts.clone();
         serve_fake_cloud_hypervisor(
             tokio::net::UnixListener::bind(&socket).unwrap(),
-            move |method, endpoint, _| match (method, endpoint) {
+            move |method, endpoint, _| {
+                match (method, endpoint) {
                 ("GET", "vm.info") => serde_json::to_string(&models::VmInfo::new(
                     VmConfig::default(),
                     *state.lock().unwrap(),
+                    0,
                 ))
                 .unwrap(),
                 ("GET", "vmm.ping") => {
-                    serde_json::json!({"version": "v54.0", "pid": vmm_pid}).to_string()
+                    serde_json::json!({"build_version": "v55.0", "version": "v55.0", "pid": vmm_pid, "features": []})
+                        .to_string()
                 }
                 ("PUT", "vm.power-button" | "vm.shutdown") => {
                     served_puts.lock().unwrap().push(endpoint.to_string());
@@ -607,6 +610,7 @@ async fn stop_vm_lets_the_guest_power_off_before_forcing_it() {
                     String::new()
                 }
                 _ => panic!("unexpected request: {method} {endpoint}"),
+            }
             },
         );
         add_running_vm(&manager, &vm_id).await;
@@ -773,7 +777,10 @@ async fn send_migration_waits_for_the_migration_to_end() {
         let server = serve_fake_cloud_hypervisor(
             tokio::net::UnixListener::bind(&socket).unwrap(),
             move |method, endpoint, _| match (method, endpoint) {
-                ("GET", "vmm.ping") => r#"{"version":"v54.0","pid":1}"#.to_string(),
+                ("GET", "vmm.ping") => {
+                    r#"{"build_version":"v55.0","version":"v55.0","pid":1,"features":[]}"#
+                        .to_string()
+                }
                 ("PUT", "vm.send-migration") => {
                     if !sent_events.is_empty() {
                         let mut events = std::fs::OpenOptions::new()
@@ -859,7 +866,9 @@ async fn send_migration_passes_tls_and_settings_to_cloud_hypervisor() {
     serve_fake_cloud_hypervisor(
         tokio::net::UnixListener::bind(&socket).unwrap(),
         move |method, endpoint, body| match (method, endpoint) {
-            ("GET", "vmm.ping") => r#"{"version":"v54.0","pid":1}"#.to_string(),
+            ("GET", "vmm.ping") => {
+                r#"{"build_version":"v55.0","version":"v55.0","pid":1,"features":[]}"#.to_string()
+            }
             ("PUT", "vm.send-migration") => {
                 *sent_body.lock().unwrap() = Some(body.to_string());
                 let finished = serde_json::json!({"source": "vm", "event": "migration-starting"})
@@ -956,6 +965,7 @@ async fn remove_disk_device_waits_for_the_guest_to_eject_it() {
                 let mut info = serde_json::to_value(models::VmInfo::new(
                     VmConfig::default(),
                     models::VmState::Running,
+                    0,
                 ))
                 .unwrap();
                 if served.fetch_sub(1, std::sync::atomic::Ordering::SeqCst) != 0 {
@@ -1011,6 +1021,57 @@ fn pci_segment_must_fit_in_i16() {
     };
     assert_matches!(
         VmManager::proto_disk_to_sdk(&disk),
+        Err(VmManagerError::InvalidConfig(_))
+    );
+}
+
+#[test]
+fn num_queues_must_fit_in_u16() {
+    assert_eq!(VmManager::num_queues_to_sdk(Some(4)).unwrap(), Some(4));
+
+    let net = ProtoNetConfig {
+        id: "net0".into(),
+        num_queues: Some(i32::from(u16::MAX) + 1),
+        ..Default::default()
+    };
+    assert_matches!(
+        VmManager::proto_net_to_sdk(&net),
+        Err(VmManagerError::InvalidConfig(_))
+    );
+}
+
+/// Cloud Hypervisor takes a topology only with all four counts.
+#[test]
+fn cpu_topology_needs_every_count() {
+    let topology = ProtoCpuTopology {
+        threads_per_core: Some(2),
+        cores_per_die: Some(2),
+        dies_per_package: Some(1),
+        packages: Some(1),
+    };
+    let cpus = ProtoCpusConfig {
+        boot_vcpus: 4,
+        max_vcpus: 4,
+        topology: Some(topology),
+        ..Default::default()
+    };
+    assert_eq!(
+        *VmManager::proto_cpus_to_sdk(&cpus)
+            .unwrap()
+            .topology
+            .unwrap(),
+        models::CpuTopology::new(2, 2, 1, 1)
+    );
+
+    let partial = ProtoCpusConfig {
+        topology: Some(ProtoCpuTopology {
+            packages: None,
+            ..topology
+        }),
+        ..cpus
+    };
+    assert_matches!(
+        VmManager::proto_cpus_to_sdk(&partial),
         Err(VmManagerError::InvalidConfig(_))
     );
 }

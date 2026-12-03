@@ -2,7 +2,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use common::architecture::current_architecture;
-use secrecy::{ExposeSecret, Secret};
+use secrecy::{ExposeSecret, SecretString};
 use sqlx::postgres::{PgConnectOptions, PgSslMode};
 
 #[derive(serde::Deserialize, Debug)]
@@ -239,7 +239,7 @@ pub struct Settings {
 #[derive(serde::Deserialize, Debug, Clone)]
 pub struct DatabaseSettings {
     pub username: String,
-    pub password: Secret<String>,
+    pub password: SecretString,
     pub port: u16,
     pub host: String,
 
