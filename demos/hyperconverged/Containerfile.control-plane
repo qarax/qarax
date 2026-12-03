@@ -28,7 +28,7 @@
 # declared right before the step that uses it, since every RUN after an ARG
 # sees it in its environment and is rebuilt when it changes.
 
-FROM fedora:43
+FROM fedora:45
 
 # Install PostgreSQL, qarax-node runtime dependencies, and minimal tools
 RUN dnf install -y \
@@ -51,6 +51,9 @@ RUN dnf install -y \
     libnl3 \
     openssh-server \
     openssl \
+    # overlaybd-tcmu comes from an Azure Linux 3.0 RPM built against OpenSSL 3,
+    # and Fedora 45's openssl-libs is OpenSSL 4 (libssl.so.4).
+    openssl3-libs \
     kernel-core \
     kernel-modules \
     && dnf clean all
