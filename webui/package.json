@@ -34,5 +34,5 @@
 		"@xterm/xterm": "^6.0.0",
 		"openapi-fetch": "^0.17.0"
 	},
-	"packageManager": "pnpm@12.21.0"
+	"packageManager": "pnpm@12.24.0"
 }
