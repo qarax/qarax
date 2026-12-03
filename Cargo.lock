@@ -611,6 +611,7 @@ dependencies = [
  "dirs",
  "futures-util",
  "reqwest",
+ "rustls",
  "serde",
  "serde_json",
  "serde_with",
