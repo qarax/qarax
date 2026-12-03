@@ -170,40 +170,6 @@ impl VmManager {
         })
     }
 
-    /// Get the PTY path for a VM's serial or console device.
-    /// Returns (serial_pty_path, console_pty_path) if available.
-    pub async fn get_pty_paths(
-        &self,
-        vm_id: &str,
-    ) -> Result<(Option<String>, Option<String>), VmManagerError> {
-        let instance = self.lock_vm(vm_id).await?;
-        let config = instance.config();
-
-        let serial_pty = if config
-            .serial
-            .as_ref()
-            .map(|s| s.mode == ProtoConsoleMode::Pty as i32)
-            .unwrap_or(false)
-        {
-            instance.serial_pty_path.clone()
-        } else {
-            None
-        };
-
-        let console_pty = if config
-            .console
-            .as_ref()
-            .map(|c| c.mode == ProtoConsoleMode::Pty as i32)
-            .unwrap_or(false)
-        {
-            instance.console_pty_path.clone()
-        } else {
-            None
-        };
-
-        Ok((serial_pty, console_pty))
-    }
-
     /// Get the serial console PTY path if available.
     ///
     /// If the path was not discovered at create/start time (e.g. for recovered

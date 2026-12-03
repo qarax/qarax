@@ -278,22 +278,6 @@ pub async fn detach_host(
     Ok(())
 }
 
-pub async fn host_has_network(
-    pool: &PgPool,
-    host_id: Uuid,
-    network_id: Uuid,
-) -> Result<bool, sqlx::Error> {
-    let row = sqlx::query_scalar!(
-        "SELECT COUNT(*) AS \"count!\" FROM host_networks WHERE host_id = $1 AND network_id = $2",
-        host_id,
-        network_id
-    )
-    .fetch_one(pool)
-    .await?;
-
-    Ok(row > 0)
-}
-
 /// Hosts the network is attached to, by host name.
 pub async fn list_hosts(pool: &PgPool, network_id: Uuid) -> Result<Vec<NetworkHost>, sqlx::Error> {
     sqlx::query_as!(
@@ -450,22 +434,6 @@ ORDER BY h.id, n.name
         .collect())
 }
 
-pub async fn list_vpc_host_ids(pool: &PgPool) -> Result<Vec<Uuid>, sqlx::Error> {
-    let rows = sqlx::query_scalar!(
-        r#"
-SELECT DISTINCT hn.host_id
-FROM host_networks hn
-JOIN networks n ON n.id = hn.network_id
-WHERE n.vpc_name IS NOT NULL
-ORDER BY hn.host_id
-        "#
-    )
-    .fetch_all(pool)
-    .await?;
-
-    Ok(rows)
-}
-
 // IPAM
 
 /// Allocate an IP on a network to a VM: `requested` when it's free, otherwise
@@ -554,25 +522,6 @@ RETURNING id, network_id, ip_address::text AS "ip_address!", vm_id, allocated_at
     Ok(row.map(Into::into))
 }
 
-pub async fn list_allocations_by_vm(
-    pool: &PgPool,
-    vm_id: Uuid,
-) -> Result<Vec<IpAllocation>, sqlx::Error> {
-    let rows = sqlx::query_as!(
-        IpAllocationRow,
-        r#"
-SELECT id, network_id, ip_address::text AS "ip_address!", vm_id, allocated_at
-FROM ip_allocations
-WHERE vm_id = $1
-        "#,
-        vm_id
-    )
-    .fetch_all(pool)
-    .await?;
-
-    Ok(rows.into_iter().map(|r| r.into()).collect())
-}
-
 pub async fn get_allocation(
     pool: &PgPool,
     network_id: Uuid,
@@ -592,14 +541,6 @@ WHERE network_id = $1 AND ip_address = $2::text::inet
     .await?;
 
     Ok(row.map(Into::into))
-}
-
-pub async fn release_ip(pool: &PgPool, allocation_id: Uuid) -> Result<(), sqlx::Error> {
-    sqlx::query!("DELETE FROM ip_allocations WHERE id = $1", allocation_id)
-        .execute(pool)
-        .await?;
-
-    Ok(())
 }
 
 pub async fn release_ip_by_network_and_address(
