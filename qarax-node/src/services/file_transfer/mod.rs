@@ -359,8 +359,7 @@ async fn do_create_blank(path: &str, size_bytes: i64, preallocate: bool) -> anyh
     tokio::task::spawn_blocking(move || -> anyhow::Result<i64> {
         if preallocate {
             use nix::fcntl::{FallocateFlags, fallocate};
-            use std::os::unix::io::AsRawFd;
-            match fallocate(std_file.as_raw_fd(), FallocateFlags::empty(), 0, size_bytes) {
+            match fallocate(&std_file, FallocateFlags::empty(), 0, size_bytes) {
                 Ok(()) => return Ok(size_bytes),
                 Err(e) => warn!(path = %path_owned, error = %e, "fallocate failed, falling back to sparse"),
             }

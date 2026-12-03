@@ -88,12 +88,7 @@ pub fn read_ahead(file: &File, ranges: &[Range<u64>]) -> io::Result<()> {
     for range in ranges {
         let offset = i64::try_from(range.start).map_err(io::Error::other)?;
         let len = i64::try_from(range.end - range.start).map_err(io::Error::other)?;
-        posix_fadvise(
-            file.as_raw_fd(),
-            offset,
-            len,
-            PosixFadviseAdvice::POSIX_FADV_WILLNEED,
-        )?;
+        posix_fadvise(file, offset, len, PosixFadviseAdvice::POSIX_FADV_WILLNEED)?;
     }
     Ok(())
 }
