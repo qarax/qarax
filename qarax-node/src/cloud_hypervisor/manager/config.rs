@@ -24,7 +24,7 @@ impl VmManager {
 
         // CPU config
         if let Some(cpus) = &config.cpus {
-            sdk_config.cpus = Some(Box::new(Self::proto_cpus_to_sdk(cpus)));
+            sdk_config.cpus = Some(Box::new(Self::proto_cpus_to_sdk(cpus)?));
         }
 
         // Memory config
@@ -208,26 +208,44 @@ impl VmManager {
         }
     }
 
-    pub(super) fn proto_cpus_to_sdk(cpus: &ProtoCpusConfig) -> CpusConfig {
-        CpusConfig {
+    pub(super) fn proto_cpus_to_sdk(cpus: &ProtoCpusConfig) -> Result<CpusConfig, VmManagerError> {
+        Ok(CpusConfig {
             boot_vcpus: cpus.boot_vcpus,
             max_vcpus: cpus.max_vcpus,
             topology: cpus
                 .topology
                 .as_ref()
-                .map(|t| Box::new(Self::proto_topology_to_sdk(t))),
+                .map(|t| Self::proto_topology_to_sdk(t).map(Box::new))
+                .transpose()?,
             kvm_hyperv: cpus.kvm_hyperv,
             max_phys_bits: cpus.max_phys_bits,
             ..Default::default()
-        }
+        })
     }
 
-    fn proto_topology_to_sdk(topology: &ProtoCpuTopology) -> models::CpuTopology {
-        models::CpuTopology {
-            threads_per_core: topology.threads_per_core,
-            cores_per_die: topology.cores_per_die,
-            dies_per_package: topology.dies_per_package,
-            packages: topology.packages,
+    /// Cloud Hypervisor needs all four counts of a topology; the API lets a
+    /// caller leave any of them out.
+    fn proto_topology_to_sdk(
+        topology: &ProtoCpuTopology,
+    ) -> Result<models::CpuTopology, VmManagerError> {
+        match (
+            topology.threads_per_core,
+            topology.cores_per_die,
+            topology.dies_per_package,
+            topology.packages,
+        ) {
+            (Some(threads_per_core), Some(cores_per_die), Some(dies_per_package), Some(packages)) => {
+                Ok(models::CpuTopology {
+                    threads_per_core,
+                    cores_per_die,
+                    dies_per_package,
+                    packages,
+                })
+            }
+            _ => Err(VmManagerError::InvalidConfig(
+                "a CPU topology needs threads_per_core, cores_per_die, dies_per_package and packages"
+                    .into(),
+            )),
         }
     }
 
@@ -277,7 +295,7 @@ impl VmManager {
             path: disk.path.clone(),
             readonly: disk.readonly,
             direct: disk.direct,
-            num_queues: disk.num_queues,
+            num_queues: Self::num_queues_to_sdk(disk.num_queues)?,
             queue_size: disk.queue_size,
             vhost_user: disk.vhost_user,
             vhost_socket: disk.vhost_socket.clone(),
@@ -308,15 +326,15 @@ impl VmManager {
             host_mac: net.host_mac.clone(),
             mtu: net.mtu,
             iommu: Self::iommu_to_sdk(net.iommu),
-            num_queues: net.num_queues,
+            num_queues: Self::num_queues_to_sdk(net.num_queues)?,
             queue_size: net.queue_size,
             vhost_user: net.vhost_user,
             vhost_socket: net.vhost_socket.clone(),
             vhost_mode: net.vhost_mode.map(|m| {
                 if m == ProtoVhostMode::Server as i32 {
-                    "Server".to_string()
+                    models::net_config::VhostMode::Server
                 } else {
-                    "Client".to_string()
+                    models::net_config::VhostMode::Client
                 }
             }),
             id: Some(net.id.clone()),
@@ -367,6 +385,7 @@ impl VmManager {
         models::SerialConfig {
             file: serial.file.clone(),
             socket: serial.socket.clone(),
+            tcp: None,
             mode: Self::proto_console_mode_to_sdk(serial.mode),
         }
     }
@@ -419,6 +438,16 @@ impl VmManager {
 
     /// The API carries PCI segments as i32, Cloud Hypervisor as i16. Reject
     /// values that don't fit instead of wrapping them onto another segment.
+    pub(super) fn num_queues_to_sdk(queues: Option<i32>) -> Result<Option<u16>, VmManagerError> {
+        queues
+            .map(|q| {
+                u16::try_from(q).map_err(|_| {
+                    VmManagerError::InvalidConfig(format!("num_queues {q} is out of range"))
+                })
+            })
+            .transpose()
+    }
+
     pub(super) fn pci_segment_to_sdk(segment: Option<i32>) -> Result<Option<i16>, VmManagerError> {
         segment
             .map(|s| {
@@ -449,6 +478,7 @@ impl VmManager {
             size: bucket.size,
             refill_time: bucket.refill_time,
             one_time_burst: bucket.one_time_burst,
+            ..Default::default()
         }
     }
 }
