@@ -39,7 +39,7 @@ jobs:
     env:
       # The workspace's sqlx (Cargo.lock); Renovate updates both together.
       # renovate: datasource=crate depName=sqlx-cli versioning=semver
-      SQLX_CLI_VERSION: 0.8.6
+      SQLX_CLI_VERSION: 0.9.1
       # Enough for a backtrace's file and line; full debug info is most of
       # what the linker has to write for each test binary.
       CARGO_PROFILE_DEV_DEBUG: line-tables-only
