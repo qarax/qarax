@@ -131,7 +131,7 @@ jobs:
             QARAX_VERSION=${{ steps.vars.outputs.image_tag }}
 
       - name: Install cosign
-        uses: sigstore/cosign-installer@v3.7.0
+        uses: sigstore/cosign-installer@v3.10.1
 
       - name: Sign published image (keyless)
         env:
