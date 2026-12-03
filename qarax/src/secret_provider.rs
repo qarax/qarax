@@ -54,7 +54,7 @@ impl SecretProvider for ExternalSecretProvider {
         if value.is_empty() {
             return Err(SecretProviderError::EmptySecret);
         }
-        Ok(SecretString::new(value))
+        Ok(SecretString::from(value))
     }
 }
 
