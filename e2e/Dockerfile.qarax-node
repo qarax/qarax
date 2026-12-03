@@ -63,6 +63,9 @@ RUN dnf install -y \
     dropbear \
     # For e2e/gen-migration-tls.sh and scripts/gen-node-tls.sh
     openssl \
+    # overlaybd-tcmu comes from an Azure Linux 3.0 RPM built against OpenSSL 3,
+    # and Fedora 45's openssl-libs is OpenSSL 4 (libssl.so.4).
+    openssl3-libs \
     && dnf clean all
 
 # Install Cloud Hypervisor (static binary)
