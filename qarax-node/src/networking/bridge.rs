@@ -4,7 +4,7 @@ use netlink_packet_route::{
     AddressFamily, address::AddressAttribute, link::LinkAttribute, route::RouteAddress,
     route::RouteAttribute,
 };
-use rtnetlink::{Handle, IpVersion};
+use rtnetlink::{Handle, LinkBridge, LinkUnspec, RouteMessageBuilder};
 use std::net::{IpAddr, Ipv4Addr};
 use tracing::{debug, info};
 
@@ -69,7 +69,10 @@ async fn ipv4_addrs(handle: &Handle, link_idx: u32) -> Result<Vec<(Ipv4Addr, u8)
 
 /// Find the default IPv4 gateway going out via `via_idx`.
 async fn default_gateway_via(handle: &Handle, via_idx: u32) -> Result<Option<Ipv4Addr>> {
-    let mut stream = handle.route().get(IpVersion::V4).execute();
+    let mut stream = handle
+        .route()
+        .get(RouteMessageBuilder::<Ipv4Addr>::new().build())
+        .execute();
     while let Some(route) = stream.try_next().await? {
         if route.header.destination_prefix_length != 0 {
             continue;
@@ -155,8 +158,7 @@ pub async fn create_bridge(name: &str) -> Result<()> {
 
     handle
         .link()
-        .add()
-        .bridge(name.to_string())
+        .add(LinkBridge::new(name).build())
         .execute()
         .await
         .with_context(|| format!("Failed to create bridge {name}"))?;
@@ -164,8 +166,7 @@ pub async fn create_bridge(name: &str) -> Result<()> {
     let idx = link_index(&handle, name).await?;
     handle
         .link()
-        .set(idx)
-        .up()
+        .set(LinkUnspec::new_with_index(idx).up().build())
         .execute()
         .await
         .with_context(|| format!("Failed to bring up bridge {name}"))?;
@@ -278,8 +279,11 @@ pub async fn attach_to_bridge(tap_name: &str, bridge_name: &str) -> Result<()> {
 
     handle
         .link()
-        .set(tap_idx)
-        .controller(bridge_idx)
+        .set(
+            LinkUnspec::new_with_index(tap_idx)
+                .controller(bridge_idx)
+                .build(),
+        )
         .execute()
         .await
         .with_context(|| format!("Failed to attach {tap_name} to bridge {bridge_name}"))?;
@@ -338,8 +342,7 @@ pub async fn bridge_interface(bridge_name: &str, parent_iface: &str) -> Result<(
     // Create bridge with parent's MAC
     handle
         .link()
-        .add()
-        .bridge(bridge_name.to_string())
+        .add(LinkBridge::new(bridge_name).build())
         .execute()
         .await
         .with_context(|| format!("Failed to create bridge {bridge_name}"))?;
@@ -348,9 +351,12 @@ pub async fn bridge_interface(bridge_name: &str, parent_iface: &str) -> Result<(
 
     handle
         .link()
-        .set(bridge_idx)
-        .address(parent_mac)
-        .up()
+        .set(
+            LinkUnspec::new_with_index(bridge_idx)
+                .address(parent_mac)
+                .up()
+                .build(),
+        )
         .execute()
         .await
         .with_context(|| format!("Failed to set MAC and bring up bridge {bridge_name}"))?;
@@ -367,8 +373,11 @@ pub async fn bridge_interface(bridge_name: &str, parent_iface: &str) -> Result<(
 
     handle
         .link()
-        .set(parent_idx)
-        .controller(bridge_idx)
+        .set(
+            LinkUnspec::new_with_index(parent_idx)
+                .controller(bridge_idx)
+                .build(),
+        )
         .execute()
         .await
         .with_context(|| format!("Failed to add {parent_iface} to bridge {bridge_name}"))?;
@@ -383,10 +392,12 @@ pub async fn bridge_interface(bridge_name: &str, parent_iface: &str) -> Result<(
         // whether or not the old route was auto-removed when parent was enslaved.
         handle
             .route()
-            .add()
-            .v4()
-            .gateway(gw)
-            .output_interface(bridge_idx)
+            .add(
+                RouteMessageBuilder::<Ipv4Addr>::new()
+                    .gateway(gw)
+                    .output_interface(bridge_idx)
+                    .build(),
+            )
             .replace()
             .execute()
             .await
@@ -457,8 +468,11 @@ pub async fn unbridge_interface(bridge_name: &str) -> Result<()> {
         // Remove parent from bridge (IFLA_MASTER = 0 means no master)
         handle
             .link()
-            .set(parent_idx)
-            .controller(0)
+            .set(
+                LinkUnspec::new_with_index(parent_idx)
+                    .nocontroller()
+                    .build(),
+            )
             .execute()
             .await
             .ok();
@@ -480,10 +494,12 @@ pub async fn unbridge_interface(bridge_name: &str) -> Result<()> {
         if let Some(gw) = default_gw {
             handle
                 .route()
-                .add()
-                .v4()
-                .gateway(gw)
-                .output_interface(parent_idx)
+                .add(
+                    RouteMessageBuilder::<Ipv4Addr>::new()
+                        .gateway(gw)
+                        .output_interface(parent_idx)
+                        .build(),
+                )
                 .execute()
                 .await
                 .ok();

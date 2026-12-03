@@ -33,7 +33,7 @@ async-trait = "0.1"
 uuid = { version = "1.6.1", features = ["v4"] }
 
 # Cloud Hypervisor SDK
-cloud-hypervisor-sdk = { git = "https://github.com/qarax/cloud-hypervisor-sdk.git", tag = "v54.1.0" }
+cloud-hypervisor-sdk = { git = "https://github.com/qarax/cloud-hypervisor-sdk.git", tag = "v55.0.0" }
 nbdwire = { git = "https://github.com/qarax/nbdwire.git", tag = "v0.1.0" }
 
 # Firecracker SDK
@@ -54,13 +54,13 @@ serde_json = "1.0"
 thiserror = "1.0"
 reqwest = { version = "0.13", default-features = false, features = ["rustls", "stream"] }
 oci-client = { version = "0.18", default-features = false, features = ["rustls-tls"] }
-sha2 = "0.10"
-nix = { version = "0.29", features = ["term", "fs"] }
+sha2 = "0.11"
+nix = { version = "0.32", features = ["term", "fs"] }
 fatfs = "0.3"
 edge-dhcp = { version = "0.8", default-features = false, features = ["log"] }
 socket2 = "0.6"
-rtnetlink = "0.14"
-netlink-packet-route = "0.19"
+rtnetlink = "0.24"
+netlink-packet-route = "0.34"
 num_cpus = "1"
 
 # OpenTelemetry (behind "otel" feature)

@@ -37,15 +37,15 @@ tower = { version = "0.5.0", features = ["util"] }
 strum = "0.25.0"
 strum_macros = "0.25.3"
 uuid = { version = "1.6.1", features = ["serde", "v4", "v5"] }
-validator = { version = "0.16.1", features = ["derive"] }
+validator = { version = "0.21.0", features = ["derive"] }
 serde_with = "3.4.0"
-secrecy = { version = "0.8.0", features = ["serde"] }
+secrecy = { version = "0.10.0", features = ["serde"] }
 hyper = { version = "1.0.1", features = ["full"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
 config = "0.15.0"
 reqwest = { version = "0.13", default-features = false, features = ["blocking", "json", "rustls"] }
-hmac = "0.12"
-sha2 = "0.10"
+hmac = "0.13"
+sha2 = "0.11"
 hex = "0.4"
 tonic = { version = "0.12.3", features = ["tls"] }
 # tonic builds its TLS configs from rustls' process-wide crypto provider (see

@@ -14,10 +14,10 @@ pub type PgTransaction<'a> = Transaction<'a, Postgres>;
 #[derive(Serialize, Deserialize, Debug, Clone, ToSchema, Validate)]
 pub struct RateLimiterConfig {
     /// Bytes per refill period.
-    #[validate]
+    #[validate(nested)]
     pub bandwidth: Option<TokenBucket>,
     /// Operations per refill period: disk requests, or NIC packets.
-    #[validate]
+    #[validate(nested)]
     pub ops: Option<TokenBucket>,
 }
 
