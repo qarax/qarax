@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::ffi::CString;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::Ipv4Addr;
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::os::fd::{AsRawFd, OwnedFd, RawFd};
 use std::os::unix::process::CommandExt;
 use std::process::{Command, Stdio};
 use std::sync::{
@@ -821,7 +821,7 @@ fn spawn_exec_server(exit_registry: ExitRegistry) {
         ));
 
         loop {
-            let accepted = match accept4(listener_fd.as_raw_fd(), SockFlag::SOCK_CLOEXEC) {
+            let fd = match accept4(&listener_fd, SockFlag::SOCK_CLOEXEC) {
                 Ok(fd) => fd,
                 Err(e) => {
                     log(format!("sandbox exec accept failed: {e}"));
@@ -829,7 +829,6 @@ fn spawn_exec_server(exit_registry: ExitRegistry) {
                 }
             };
 
-            let fd = unsafe { OwnedFd::from_raw_fd(accepted) };
             let registry = Arc::clone(&exit_registry);
             thread::spawn(move || serve_exec_connection(fd, registry));
         }

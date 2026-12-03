@@ -231,11 +231,9 @@ impl VmManager {
             Self::query_vm_state(&socket_path).await,
             Ok(models::VmState::Running | models::VmState::Paused)
         ) {
-            let body = serde_json::to_string(&models::VmResizeDisk {
-                id: Some(disk_id.to_string()),
-                desired_size: Some(new_size),
-            })
-            .map_err(|e| VmManagerError::InvalidConfig(e.to_string()))?;
+            let body =
+                serde_json::to_string(&models::VmResizeDisk::new(disk_id.to_string(), new_size))
+                    .map_err(|e| VmManagerError::InvalidConfig(e.to_string()))?;
             Self::send_api_request(&socket_path, "PUT", "/api/v1/vm.resize-disk", Some(&body))
                 .await?;
             return Ok(());

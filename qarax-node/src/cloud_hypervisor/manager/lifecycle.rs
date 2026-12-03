@@ -692,7 +692,7 @@ impl VmManager {
         let mut memory_actual_size = None;
         if let Ok(info) = Self::query_vm_info(&instance.socket_path).await {
             instance.set_status(vm_status_from_sdk(info.state));
-            memory_actual_size = info.memory_actual_size;
+            memory_actual_size = Some(info.memory_actual_size);
         }
 
         Ok(VmState {

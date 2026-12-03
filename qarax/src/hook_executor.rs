@@ -92,7 +92,7 @@ async fn deliver_hook(pool: &PgPool, client: &reqwest::Client, execution: HookEx
 
     // HMAC-SHA256 signing if secret is set
     if let Some(ref secret) = hook.secret {
-        use hmac::{Hmac, Mac};
+        use hmac::{Hmac, KeyInit, Mac};
         use sha2::Sha256;
 
         type HmacSha256 = Hmac<Sha256>;
