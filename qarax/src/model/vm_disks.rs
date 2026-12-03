@@ -409,25 +409,6 @@ pub async fn delete(pool: &PgPool, disk_id: Uuid) -> Result<(), sqlx::Error> {
     Ok(())
 }
 
-/// Replace the storage object and upper layer references on a disk record.
-/// Used by vm commit to swap the OCI image disk for a raw disk.
-pub async fn update_storage_object(
-    pool: &PgPool,
-    disk_id: Uuid,
-    storage_object_id: Uuid,
-    upper_storage_object_id: Option<Uuid>,
-) -> Result<(), sqlx::Error> {
-    sqlx::query!(
-        "UPDATE vm_disks SET storage_object_id = $1, upper_storage_object_id = $2 WHERE id = $3",
-        storage_object_id,
-        upper_storage_object_id,
-        disk_id
-    )
-    .execute(pool)
-    .await?;
-    Ok(())
-}
-
 /// Row type for the OCI disk join query (find_oci_disk_for_vm).
 pub struct OciDiskRow {
     pub disk_id: Uuid,
