@@ -176,14 +176,6 @@ pub struct VmServiceImpl {
 }
 
 impl VmServiceImpl {
-    /// Create a VmServiceImpl with only Cloud Hypervisor support.
-    pub fn from_manager(ch_manager: Arc<VmManager>) -> Self {
-        Self {
-            ch_manager,
-            fc_manager: None,
-        }
-    }
-
     /// Create a VmServiceImpl with both CH and FC support.
     pub fn new(ch_manager: Arc<VmManager>, fc_manager: Option<Arc<FirecrackerManager>>) -> Self {
         Self {

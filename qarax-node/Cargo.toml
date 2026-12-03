@@ -33,7 +33,7 @@ async-trait = "0.1"
 uuid = { version = "1.6.1", features = ["v4"] }
 
 # Cloud Hypervisor SDK
-cloud-hypervisor-sdk = { git = "https://github.com/qarax/cloud-hypervisor-sdk.git", tag = "v54.0.0" }
+cloud-hypervisor-sdk = { git = "https://github.com/qarax/cloud-hypervisor-sdk.git", tag = "v54.1.0" }
 nbdwire = { git = "https://github.com/qarax/nbdwire.git", tag = "v0.1.0" }
 
 # Firecracker SDK
@@ -41,7 +41,7 @@ nbdwire = { git = "https://github.com/qarax/nbdwire.git", tag = "v0.1.0" }
 # longer waits 100 ms). The SDK's tags are Firecracker's releases, so go back
 # to `tag = "..."` with the next one.
 firecracker-rust-sdk = { git = "https://github.com/qarax/firecracker-rust-sdk.git", rev = "cbc55f9bbb2120d059b07dba0092418d3a5707e2" }
-gethostname = "0.4"
+gethostname = "0.5"
 
 # HTTP client dependencies (same as SDK uses)
 bytes = "1.5.0"
@@ -52,21 +52,21 @@ hyper = { version = "1.2.0", features = ["client", "http1"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 thiserror = "1.0"
-reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "stream"] }
-oci-client = { version = "0.16", default-features = false, features = ["rustls-tls"] }
+reqwest = { version = "0.13", default-features = false, features = ["rustls", "stream"] }
+oci-client = { version = "0.18", default-features = false, features = ["rustls-tls"] }
 sha2 = "0.10"
 nix = { version = "0.29", features = ["term", "fs"] }
 fatfs = "0.3"
-edge-dhcp = { version = "0.7", default-features = false, features = ["log"] }
-socket2 = "0.5"
+edge-dhcp = { version = "0.8", default-features = false, features = ["log"] }
+socket2 = "0.6"
 rtnetlink = "0.14"
 netlink-packet-route = "0.19"
 num_cpus = "1"
 
 # OpenTelemetry (behind "otel" feature)
-opentelemetry = { version = "0.31", optional = true }
-tracing-opentelemetry = { version = "0.32", optional = true }
-tower = { version = "0.4", optional = true }
+opentelemetry = { version = "0.33", optional = true }
+tracing-opentelemetry = { version = "0.34", optional = true }
+tower = { version = "0.5", optional = true }
 http = { version = "1", optional = true }
 
 # Heap profiling (behind "dhat-heap" feature — never enable in production builds)
