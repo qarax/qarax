@@ -305,8 +305,8 @@ async def test_vm_boots_an_oci_image_from_erofs(client, bootable_oci_image_ref, 
                 )
             except AssertionError as e:
                 raise AssertionError(f"{e}\n{vm_diagnostics(vm_id)}") from e
-            assert root.exit_code == 0, root.stderr
-            assert root.stdout.split() == ["overlay"], root.stdout
+            assert root.exit_code == 0, root.output.text
+            assert root.output.text.split() == ["overlay"], root.output.text
 
             # qarax-init mounted /dev/pmem0 before it switched to the overlay,
             # so that mount is outside the guest's root and /proc/mounts leaves
@@ -318,16 +318,16 @@ async def test_vm_boots_an_oci_image_from_erofs(client, bootable_oci_image_ref, 
                 "mkdir -p /tmp/image && mount -t erofs -o ro /dev/pmem0 /tmp/image "
                 "&& awk '$1 == \"/dev/pmem0\" { print $3, $4 }' /proc/mounts",
             )
-            assert image.exit_code == 0, image.stderr
-            fstype, options = image.stdout.split()
-            assert fstype == "erofs", image.stdout
-            assert "dax=always" in options.split(","), image.stdout
+            assert image.exit_code == 0, image.output.text
+            fstype, options = image.output.text.split()
+            assert fstype == "erofs", image.output.text
+            assert "dax=always" in options.split(","), image.output.text
 
             written = await exec_when_ready(
                 c, vm_id, "echo written > /etc/e2e-erofs && cat /etc/e2e-erofs"
             )
-            assert written.exit_code == 0, written.stderr
-            assert written.stdout.strip() == "written", written.stdout
+            assert written.exit_code == 0, written.output.text
+            assert written.output.text.strip() == "written", written.output.text
         finally:
             await _cleanup(c, vm_id, [], [])
 
