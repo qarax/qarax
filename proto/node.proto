@@ -68,6 +68,26 @@ message VmConfig {
 
   // Hypervisor type (default CLOUD_HV for backward compatibility)
   HypervisorType hypervisor = 16;
+
+  // Files the guest maps read-only through virtio-pmem, /dev/pmem0 first.
+  // The node adds the one `image` boots from.
+  repeated PmemConfig pmem = 17;
+
+  // Boot this OCI image from its EROFS image on this node (ImportErofsImage
+  // makes it): the node maps it as /dev/pmem0 and boots an initramfs of the
+  // VM's own, holding qarax-init and the image's config, which mounts it under
+  // an overlay. The cmdline, which names the root, is the control plane's.
+  optional ImageBoot image = 18;
+}
+
+// A file mapped into the guest read-only, through virtio-pmem.
+message PmemConfig {
+  string id = 1;
+  string path = 2;
+}
+
+message ImageBoot {
+  string image_ref = 1;   // pinned to its manifest digest, as ImportErofsImage answers
 }
 
 message VsockConfig {
@@ -382,6 +402,9 @@ message NodeInfo {
   bool migration_tls = 15;
   // The memory each of the node's VMs holds of its own.
   repeated VmMemory vm_memory = 16;
+  // Whether the node boots OCI images from EROFS (VmConfig.image): it has
+  // mkfs.erofs from erofs-utils 1.9.4 or later, and qarax-init.
+  bool erofs_image_boot = 17;
 }
 
 // The memory a VM's hypervisor process holds of its own: its anonymous,
@@ -615,6 +638,9 @@ service VmService {
 
   // OverlayBD image import (convert OCI image for lazy block loading)
   rpc ImportOverlayBdImage(ImportOverlayBdRequest) returns (ImportOverlayBdResponse) {}
+  // Flatten an OCI image into an EROFS image on this node, which a VM boots
+  // through VmConfig.image.
+  rpc ImportErofsImage(ImportErofsImageRequest) returns (ImportErofsImageResponse) {}
 
   // Storage pool lifecycle (mount NFS, verify OverlayBD registry, create local dir, etc.)
   rpc AttachStoragePool(AttachStoragePoolRequest) returns (AttachStoragePoolResponse) {}
@@ -770,6 +796,16 @@ message ImportOverlayBdResponse {
   string digest    = 2;   // sha256:...
   bool available   = 3;
   int64 size_bytes = 4;   // virtual block device size in bytes
+}
+
+message ImportErofsImageRequest {
+  string image_ref = 1;   // e.g. "docker.io/library/python:3.13-slim"
+}
+
+message ImportErofsImageResponse {
+  string image_ref = 1;   // image_ref pinned to its manifest digest (repo@sha256:...)
+  string digest    = 2;   // the manifest digest, sha256:...
+  int64 size_bytes = 3;   // size of the EROFS image
 }
 
 // ============================================================================

@@ -142,12 +142,17 @@ pub struct OverlayBdManager {
     device_discovery: Mutex<()>,
     /// A lock per image being imported, by the conversion it makes.
     imports: Mutex<HashMap<String, Arc<Mutex<()>>>>,
-    /// Registry clients for imports, by the hosts they speak plain HTTP to.
-    clients: Mutex<HashMap<Vec<String>, Client>>,
+    clients: RegistryClients,
 }
 
 impl OverlayBdManager {
-    pub fn new(convertor_binary: impl Into<PathBuf>, cache_dir: impl Into<PathBuf>) -> Self {
+    /// `insecure_registries` are the registries to pull images from over
+    /// plain HTTP besides those on localhost or 127.0.0.1.
+    pub fn new(
+        convertor_binary: impl Into<PathBuf>,
+        cache_dir: impl Into<PathBuf>,
+        insecure_registries: Vec<String>,
+    ) -> Self {
         let convertor_binary = convertor_binary.into();
         let cache_dir = cache_dir.into();
         info!(
@@ -161,7 +166,7 @@ impl OverlayBdManager {
             mounts: Arc::new(Mutex::new(HashMap::new())),
             device_discovery: Mutex::new(()),
             imports: Mutex::default(),
-            clients: Mutex::default(),
+            clients: RegistryClients::new(insecure_registries),
         }
     }
 
@@ -183,12 +188,10 @@ impl OverlayBdManager {
             .map_err(|e| OverlayBdError::InvalidImageRef(e.to_string()))?;
         let mirror_ref = build_target_ref(image_ref, registry_url)?;
 
-        let mut excepts = vec![registry_host(registry_url)];
-        let source_host = source.registry().to_string();
-        if source_host.starts_with("localhost") || source_host.starts_with("127.0.0.1") {
-            excepts.push(source_host);
-        }
-        let client = self.registry_client(excepts).await;
+        let client = self
+            .clients
+            .get(&source, vec![registry_host(registry_url)])
+            .await;
 
         let (manifest, digest) =
             rate_limited(|| client.pull_image_manifest(&source, &RegistryAuth::Anonymous))
@@ -239,24 +242,6 @@ impl OverlayBdManager {
             imported.image_ref, imported.size_bytes
         );
         Ok(imported)
-    }
-
-    /// The registry client for imports that speak plain HTTP to `plain_http`.
-    /// It is kept for the next import, which then reuses its connections and
-    /// registry tokens: a new client's TLS handshake and token request take
-    /// about 0.6 s of an import from public.ecr.aws.
-    async fn registry_client(&self, plain_http: Vec<String>) -> Client {
-        self.clients
-            .lock()
-            .await
-            .entry(plain_http)
-            .or_insert_with_key(|hosts| {
-                Client::new(ClientConfig {
-                    protocol: ClientProtocol::HttpsExcept(hosts.clone()),
-                    ..Default::default()
-                })
-            })
-            .clone()
     }
 
     /// Copy the image `manifest` describes from `source`'s registry to
@@ -1053,17 +1038,8 @@ impl OverlayBdManager {
         let oci_config = self.fetch_oci_config(image_ref, registry_url).await?;
 
         // Write /.qarax-config.json
-        let init_config = serde_json::json!({
-            "entrypoint": oci_config.entrypoint.unwrap_or_default(),
-            "cmd": oci_config.cmd.unwrap_or_default(),
-            "env": oci_config.env.unwrap_or_default(),
-            // The image's working directory: its entrypoint's, and the
-            // default of the commands the guest agent runs. An empty one is
-            // the OCI way of leaving it unset.
-            "working_dir": oci_config.working_dir.filter(|dir| !dir.is_empty()),
-        });
         let config_path = mount_dir.join(".qarax-config.json");
-        tokio::fs::write(&config_path, init_config.to_string())
+        tokio::fs::write(&config_path, oci_config.qarax_init_config().to_string())
             .await
             .map_err(|e| OverlayBdError::MountFailed(format!("write .qarax-config.json: {}", e)))?;
 
@@ -1545,7 +1521,54 @@ async fn manifest_digest_and_size(
     Ok((digest, manifest.layers.iter().map(|l| l.size).sum()))
 }
 
-async fn pull_blob(
+/// Registry clients for imports, by the hosts they speak plain HTTP to. A
+/// client is kept for the next import, which then reuses its connections and
+/// registry tokens: a new client's TLS handshake and token request take about
+/// 0.6 s of an import from public.ecr.aws. A client resolves a multi-platform
+/// image to the image for this node's platform.
+pub(crate) struct RegistryClients {
+    /// The registries imports speak plain HTTP to besides those on localhost
+    /// or 127.0.0.1: the node's `--insecure-registry`.
+    insecure: Vec<String>,
+    clients: Mutex<HashMap<Vec<String>, Client>>,
+}
+
+impl RegistryClients {
+    pub(crate) fn new(insecure: Vec<String>) -> Self {
+        Self {
+            insecure,
+            clients: Mutex::default(),
+        }
+    }
+
+    /// The client for an import from `source` that also speaks plain HTTP to
+    /// `plain_http`.
+    pub(crate) async fn get(&self, source: &Reference, mut plain_http: Vec<String>) -> Client {
+        plain_http.extend(self.plain_http(source));
+        self.clients
+            .lock()
+            .await
+            .entry(plain_http)
+            .or_insert_with_key(|hosts| {
+                Client::new(ClientConfig {
+                    protocol: ClientProtocol::HttpsExcept(hosts.clone()),
+                    ..Default::default()
+                })
+            })
+            .clone()
+    }
+
+    /// The registry of `source` if imports speak plain HTTP to it.
+    fn plain_http(&self, source: &Reference) -> Option<String> {
+        let host = source.registry();
+        (host.starts_with("localhost")
+            || host.starts_with("127.0.0.1")
+            || self.insecure.iter().any(|insecure| insecure == host))
+        .then(|| host.to_string())
+    }
+}
+
+pub(crate) async fn pull_blob(
     client: &Client,
     image: &Reference,
     descriptor: &OciDescriptor,
@@ -1558,7 +1581,7 @@ async fn pull_blob(
 /// Make `request` to a registry, again after a pause while the registry
 /// refuses it for its rate limit, for up to [`RATE_LIMIT_WAIT`]; any other
 /// answer is the result.
-async fn rate_limited<T, F, Fut>(request: F) -> Result<T, OciDistributionError>
+pub(crate) async fn rate_limited<T, F, Fut>(request: F) -> Result<T, OciDistributionError>
 where
     F: Fn() -> Fut,
     Fut: Future<Output = Result<T, OciDistributionError>>,
@@ -1683,9 +1706,28 @@ mod tests {
     use oci_client::errors::OciDistributionError;
 
     use super::{
-        Conversion, OverlayBdManager, Reference, looks_like_device_path, rate_limited,
-        repo_blob_url,
+        Conversion, OverlayBdManager, Reference, RegistryClients, looks_like_device_path,
+        rate_limited, repo_blob_url,
     };
+
+    #[test]
+    fn imports_speak_plain_http_to_local_and_insecure_registries() {
+        let clients = RegistryClients::new(vec!["registry:5000".to_string()]);
+        for (image, plain_http) in [
+            ("registry:5000/test/alpine:latest", Some("registry:5000")),
+            ("localhost:5000/img:1", Some("localhost:5000")),
+            ("127.0.0.1:5001/img:1", Some("127.0.0.1:5001")),
+            ("registry:5001/img:1", None),
+            ("docker.io/library/alpine:latest", None),
+        ] {
+            let source = Reference::try_from(image).unwrap();
+            assert_eq!(
+                clients.plain_http(&source).as_deref(),
+                plain_http,
+                "{image}"
+            );
+        }
+    }
 
     /// A cache dir where `vm` has an OverlayBD disk with the upper `upper_dir`
     /// (its own config dir when `None`).
@@ -1715,7 +1757,10 @@ mod tests {
         tokio::fs::write(config_dir.join("config.json"), config.to_string())
             .await
             .unwrap();
-        (OverlayBdManager::new("unused-convertor", &cache), cache)
+        (
+            OverlayBdManager::new("unused-convertor", &cache, Vec::new()),
+            cache,
+        )
     }
 
     #[tokio::test]
@@ -1766,7 +1811,7 @@ mod tests {
         // The node stopped with it, a seed's say, still there.
         std::mem::forget(frozen);
 
-        let restarted = OverlayBdManager::new("unused-convertor", &cache);
+        let restarted = OverlayBdManager::new("unused-convertor", &cache, Vec::new());
         restarted.recover().await;
         assert!(!frozen_dir.exists());
         // The VM's own config dir stays.

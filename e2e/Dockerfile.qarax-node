@@ -66,6 +66,9 @@ RUN dnf install -y \
     # overlaybd-tcmu comes from an Azure Linux 3.0 RPM built against OpenSSL 3,
     # and Fedora 45's openssl-libs is OpenSSL 4 (libssl.so.4).
     openssl3-libs \
+    # mkfs.erofs, for booting OCI images from EROFS over virtio-pmem; its
+    # layer merge needs 1.9.4 (Fedora 45 has it).
+    erofs-utils \
     && dnf clean all
 
 # Install Cloud Hypervisor (static binary)
@@ -138,7 +141,7 @@ RUN mkdir -p /var/lib/qarax/vms \
 RUN --mount=type=bind,source=versions/node-artifacts.env,target=/tmp/node-artifacts.env \
     . /tmp/node-artifacts.env && \
     curl ${CURL_RETRY_ARGS} \
-    "https://github.com/cloud-hypervisor/linux/releases/download/${CH_KERNEL_TAG}/vmlinux-x86_64" \
+    "https://github.com/${CH_KERNEL_REPO}/releases/download/${CH_KERNEL_TAG}/vmlinux-x86_64" \
     -o /var/lib/qarax/images/vmlinux && \
     chmod 644 /var/lib/qarax/images/vmlinux && \
     ls -la /var/lib/qarax/images/

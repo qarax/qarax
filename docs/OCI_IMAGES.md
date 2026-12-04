@@ -1,7 +1,9 @@
 # OCI Images in Qarax
 
 Qarax can boot VMs directly from OCI container images using OverlayBD, a lazy-loading
-block device format. This document explains how it works end-to-end.
+block device format. This document explains how it works end-to-end. A VM can also boot
+its image from a flattened, read-only EROFS image instead; see
+[Booting from EROFS](#booting-from-erofs).
 
 ## Architecture Overview
 
@@ -225,6 +227,57 @@ The pool is marked `shared = true` and `supports_live_migration = true` in the d
 meaning the same pool can be attached to multiple hosts and VMs can be live-migrated
 between hosts (the registry is reachable from all hosts; the upper layer must be on a
 shared pool like NFS for live migration to work).
+
+---
+
+## Booting from EROFS
+
+A VM created with `image_boot: erofs` boots its image without OverlayBD:
+
+```bash
+qarax vm create --name web --image-ref docker.io/library/nginx:alpine --image-boot erofs \
+  --vcpus 1 --memory 512MiB --guest-agent
+```
+
+(`"image_boot": "erofs"` beside `image_ref` in `POST /v1/vms`; it defaults to
+`overlaybd`, and works with an `image_ref` from the VM's template too.)
+
+- **Create**: the VM's image-pull job asks its host to import the image
+  (`ImportErofsImage`). The node pulls it from the image's own registry (over HTTPS, or
+  plain HTTP for one in its `--insecure-registry`), so no OverlayBD pool or local
+  registry is involved, flattens its layers into one EROFS image, and
+  answers the image's reference pinned to its manifest digest, which the VM records as
+  `image_resolved_ref` and boots from then on. The VM gets no storage object or disk for
+  the image: the node keeps one EROFS image per image digest, shared by every VM of it on
+  that node. If the import fails, the job fails and the VM is left `unknown`; starting it
+  is refused (422). Delete it and create it again.
+- **Start**: the node maps the EROFS image into the guest read-only through virtio-pmem
+  (`/dev/pmem0`) and boots the VM's kernel with an initramfs it makes for the VM, holding
+  qarax-init and the image's config. The kernel command line is
+  `root=/dev/pmem0 rootfstype=erofs rootflags=dax=always` (with `console=ttyS0`, the
+  interface naming and `ip=` parameters OverlayBD VMs get): qarax-init mounts the image
+  with DAX, so the guest reads its pages from the host's page cache instead of copying
+  them, under an overlay whose writable layer is a tmpfs, and switches to it.
+- **Writes**: everything the VM writes to its root lives in guest memory and is gone
+  when the VM stops. For data to keep, attach a disk.
+
+What it needs:
+
+- On the node: `mkfs.erofs` from erofs-utils 1.9.4 or later, for its layer merge, and
+  qarax-init. A node reports whether it has them (`erofs_image_boot` on the host), and
+  the scheduler places EROFS VMs only on hosts that do; with none up, create is refused
+  (422).
+- In the guest kernel: `CONFIG_EROFS_FS`, virtio-pmem (`CONFIG_VIRTIO_PMEM`,
+  `CONFIG_LIBNVDIMM`) and DAX (`CONFIG_FS_DAX`, `CONFIG_DAX`). The kernel the node images
+  ship has them: until Cloud Hypervisor's kernel releases enable EROFS, it is a build of
+  our fork, `qarax/linux` (`CH_KERNEL_REPO` in `versions/node-artifacts.env`). The
+  appliance builds erofs-utils too, since CentOS Stream 10's is older.
+- Boot mode `kernel` (the default): a firmware boot is refused (422).
+
+Not available for EROFS VMs yet (422): a persistent upper layer
+(`persistent_upper_pool_id`), committing the VM to a disk, and live migration (the
+destination would need the EROFS image first). Sandboxes and sandbox pools boot their
+template's image through OverlayBD, since templates don't record how to boot it.
 
 ---
 

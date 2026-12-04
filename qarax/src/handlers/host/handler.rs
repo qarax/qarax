@@ -121,7 +121,7 @@ pub(crate) async fn evacuation_scheduling_request(
         architecture: persisted_vm_architecture(vm),
         storage_pool_id: None,
         required_network_ids,
-        requires_overlaybd: vm.image_ref.is_some(),
+        image_boot: vm.image_boot,
         gpu,
         placement_policy: persisted_vm_placement_policy(vm),
         excluded_host_ids: vec![source_host_id],
@@ -690,13 +690,14 @@ pub async fn init(
         "Node info retrieved"
     );
 
-    hosts::update_versions(
+    hosts::update_software(
         env.pool(),
         host_id,
         &node_info.cloud_hypervisor_version,
         node_info.firecracker_version.as_deref(),
         &node_info.kernel_version,
         &node_info.node_version,
+        node_info.erofs_image_boot,
     )
     .await?;
 

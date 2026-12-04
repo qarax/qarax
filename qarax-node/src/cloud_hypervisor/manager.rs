@@ -27,6 +27,7 @@ use tokio::net::UnixStream;
 
 use prost::Message;
 
+use crate::image_boot::ImageBoot;
 use crate::overlaybd::OverlayBdManager;
 use crate::rpc::node::StoragePoolKind;
 use crate::rpc::node::{
@@ -235,6 +236,9 @@ pub struct VmManager {
     graceful_stop_timeout: Duration,
     /// Certificates for migrating VMs in and out over TLS; plain TCP without.
     migration_tls: Option<MigrationTlsDir>,
+    /// Boots OCI images from EROFS; `None` on a node without mkfs.erofs or
+    /// qarax-init.
+    image_boot: Option<Arc<ImageBoot>>,
 }
 
 impl VmManager {
@@ -266,7 +270,18 @@ impl VmManager {
             qarax_init_binary,
             graceful_stop_timeout,
             migration_tls,
+            image_boot: None,
         }
+    }
+
+    /// Boot the OCI images of VMs that ask for EROFS through `image_boot`.
+    pub fn with_image_boot(mut self, image_boot: Option<Arc<ImageBoot>>) -> Self {
+        self.image_boot = image_boot;
+        self
+    }
+
+    pub fn image_boot(&self) -> Option<&Arc<ImageBoot>> {
+        self.image_boot.as_ref()
     }
 
     /// Whether migrations in and out of this node use TLS.

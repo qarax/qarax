@@ -11,7 +11,9 @@ use tracing::{error, info};
 static ALLOC: dhat::Alloc = dhat::Alloc;
 
 use qarax_node::cloud_hypervisor::{MigrationTlsDir, VmManager};
+use qarax_node::erofs::{ErofsImages, check_mkfs_erofs};
 use qarax_node::firecracker::FirecrackerManager;
+use qarax_node::image_boot::ImageBoot;
 use qarax_node::overlaybd::OverlayBdManager;
 use qarax_node::rpc::node::StoragePoolKind;
 use qarax_node::rpc::node::file_transfer_service_server::FileTransferServiceServer;
@@ -55,9 +57,28 @@ pub struct Args {
     #[clap(long, default_value = "/opt/overlaybd/snapshotter/convertor")]
     convertor_binary: PathBuf,
 
+    /// A registry (host or host:port) to pull images from over plain HTTP,
+    /// such as a local test registry; repeat it for more. Registries on
+    /// localhost or 127.0.0.1 always are.
+    #[clap(
+        long = "insecure-registry",
+        env = "INSECURE_REGISTRIES",
+        value_delimiter = ','
+    )]
+    insecure_registries: Vec<String>,
+
     /// Directory for OverlayBD cache and per-VM config files
     #[clap(long, default_value = "/var/lib/qarax/overlaybd")]
     overlaybd_cache_dir: PathBuf,
+
+    /// Path to mkfs.erofs (erofs-utils), which flattens OCI images for VMs
+    /// that boot them from EROFS (enables that when present, with qarax-init)
+    #[clap(long, default_value = "/usr/bin/mkfs.erofs")]
+    mkfs_erofs_binary: PathBuf,
+
+    /// Directory for the EROFS images of OCI images
+    #[clap(long, default_value = "/var/lib/qarax/erofs")]
+    erofs_image_dir: PathBuf,
 
     /// Path to firecracker binary (enables Firecracker backend when present)
     #[clap(long, default_value = "/usr/local/bin/firecracker")]
@@ -172,6 +193,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         let mgr = Arc::new(OverlayBdManager::new(
             &args.convertor_binary,
             &args.overlaybd_cache_dir,
+            args.insecure_registries.clone(),
         ));
         mgr.recover().await;
         Some(mgr)
@@ -194,6 +216,38 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         None
     };
 
+    // Booting OCI images from EROFS takes mkfs.erofs, to make the images, and
+    // qarax-init, for the VMs' initramfs.
+    let image_boot = match (
+        &qarax_init_binary,
+        check_mkfs_erofs(&args.mkfs_erofs_binary).await,
+    ) {
+        (Some(qarax_init), Ok(())) => {
+            tokio::fs::create_dir_all(&args.erofs_image_dir).await?;
+            info!(
+                "EROFS image boot enabled with {}, images in {}",
+                args.mkfs_erofs_binary.display(),
+                args.erofs_image_dir.display()
+            );
+            Some(Arc::new(ImageBoot::new(
+                Arc::new(ErofsImages::new(
+                    args.erofs_image_dir.clone(),
+                    args.mkfs_erofs_binary.clone(),
+                    args.insecure_registries.clone(),
+                )),
+                qarax_init.clone(),
+            )))
+        }
+        (None, _) => {
+            info!("EROFS image boot disabled: it needs qarax-init");
+            None
+        }
+        (_, Err(e)) => {
+            info!("EROFS image boot disabled: {e}");
+            None
+        }
+    };
+
     let mut storage_backends = StorageBackendRegistry::new();
     storage_backends.register(StoragePoolKind::Local, Arc::new(LocalBackend));
     storage_backends.register(StoragePoolKind::Nfs, Arc::new(NfsBackend));
@@ -214,15 +268,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .map(MigrationTlsDir::new)
         .transpose()?;
     let overlaybd_manager_for_transfer = overlaybd_manager.clone();
-    let vm_manager = Arc::new(VmManager::with_storage(
-        &args.runtime_dir,
-        &args.cloud_hypervisor_binary,
-        storage_backends,
-        overlaybd_manager,
-        qarax_init_binary,
-        std::time::Duration::from_secs(args.graceful_stop_timeout_secs),
-        migration_tls,
-    ));
+    let vm_manager = Arc::new(
+        VmManager::with_storage(
+            &args.runtime_dir,
+            &args.cloud_hypervisor_binary,
+            storage_backends,
+            overlaybd_manager,
+            qarax_init_binary,
+            std::time::Duration::from_secs(args.graceful_stop_timeout_secs),
+            migration_tls,
+        )
+        .with_image_boot(image_boot.clone()),
+    );
     vm_manager.recover_vms().await;
 
     // Build Firecracker manager if the binary is available
@@ -236,6 +293,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             &args.firecracker_binary,
             std::time::Duration::from_secs(args.graceful_stop_timeout_secs),
             overlaybd_backend,
+            image_boot,
         ));
         mgr.recover_vms().await;
         Some(mgr)

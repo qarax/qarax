@@ -9,6 +9,7 @@ from attrs import field as _attrs_field
 
 from ..models.boot_mode import BootMode
 from ..models.hypervisor import Hypervisor
+from ..models.image_boot import ImageBoot
 from ..models.vm_status import VmStatus
 from ..types import UNSET, Unset
 
@@ -50,7 +51,11 @@ class Vm:
         description (None | str | Unset):
         disk_rate_limiter (None | RateLimiterConfig | Unset):
         host_id (None | Unset | UUID):
+        image_boot (ImageBoot | None | Unset):
         image_ref (None | str | Unset):
+        image_resolved_ref (None | str | Unset): The image an EROFS-booted VM boots: `image_ref` pinned to its
+            manifest digest by the import on the VM's host, once that has
+            finished.
         memory_hotplug_size (int | None | Unset):
         memory_hugepage_size (int | None | Unset):
         placement_policy (None | PlacementPolicy | Unset):
@@ -82,7 +87,9 @@ class Vm:
     description: None | str | Unset = UNSET
     disk_rate_limiter: None | RateLimiterConfig | Unset = UNSET
     host_id: None | Unset | UUID = UNSET
+    image_boot: ImageBoot | None | Unset = UNSET
     image_ref: None | str | Unset = UNSET
+    image_resolved_ref: None | str | Unset = UNSET
     memory_hotplug_size: int | None | Unset = UNSET
     memory_hugepage_size: int | None | Unset = UNSET
     placement_policy: None | PlacementPolicy | Unset = UNSET
@@ -178,11 +185,25 @@ class Vm:
         else:
             host_id = self.host_id
 
+        image_boot: None | str | Unset
+        if isinstance(self.image_boot, Unset):
+            image_boot = UNSET
+        elif isinstance(self.image_boot, ImageBoot):
+            image_boot = self.image_boot.value
+        else:
+            image_boot = self.image_boot
+
         image_ref: None | str | Unset
         if isinstance(self.image_ref, Unset):
             image_ref = UNSET
         else:
             image_ref = self.image_ref
+
+        image_resolved_ref: None | str | Unset
+        if isinstance(self.image_resolved_ref, Unset):
+            image_resolved_ref = UNSET
+        else:
+            image_resolved_ref = self.image_resolved_ref
 
         memory_hotplug_size: int | None | Unset
         if isinstance(self.memory_hotplug_size, Unset):
@@ -244,8 +265,12 @@ class Vm:
             field_dict["disk_rate_limiter"] = disk_rate_limiter
         if host_id is not UNSET:
             field_dict["host_id"] = host_id
+        if image_boot is not UNSET:
+            field_dict["image_boot"] = image_boot
         if image_ref is not UNSET:
             field_dict["image_ref"] = image_ref
+        if image_resolved_ref is not UNSET:
+            field_dict["image_resolved_ref"] = image_resolved_ref
         if memory_hotplug_size is not UNSET:
             field_dict["memory_hotplug_size"] = memory_hotplug_size
         if memory_hugepage_size is not UNSET:
@@ -386,6 +411,23 @@ class Vm:
 
         host_id = _parse_host_id(d.pop("host_id", UNSET))
 
+        def _parse_image_boot(data: object) -> ImageBoot | None | Unset:
+            if data is None:
+                return data
+            if isinstance(data, Unset):
+                return data
+            try:
+                if not isinstance(data, str):
+                    raise TypeError()
+                image_boot_type_0 = ImageBoot(data)
+
+                return image_boot_type_0
+            except (TypeError, ValueError, AttributeError, KeyError):
+                pass
+            return cast(ImageBoot | None | Unset, data)
+
+        image_boot = _parse_image_boot(d.pop("image_boot", UNSET))
+
         def _parse_image_ref(data: object) -> None | str | Unset:
             if data is None:
                 return data
@@ -394,6 +436,15 @@ class Vm:
             return cast(None | str | Unset, data)
 
         image_ref = _parse_image_ref(d.pop("image_ref", UNSET))
+
+        def _parse_image_resolved_ref(data: object) -> None | str | Unset:
+            if data is None:
+                return data
+            if isinstance(data, Unset):
+                return data
+            return cast(None | str | Unset, data)
+
+        image_resolved_ref = _parse_image_resolved_ref(d.pop("image_resolved_ref", UNSET))
 
         def _parse_memory_hotplug_size(data: object) -> int | None | Unset:
             if data is None:
@@ -457,7 +508,9 @@ class Vm:
             description=description,
             disk_rate_limiter=disk_rate_limiter,
             host_id=host_id,
+            image_boot=image_boot,
             image_ref=image_ref,
+            image_resolved_ref=image_resolved_ref,
             memory_hotplug_size=memory_hotplug_size,
             memory_hugepage_size=memory_hugepage_size,
             placement_policy=placement_policy,

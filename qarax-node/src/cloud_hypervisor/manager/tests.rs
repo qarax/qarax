@@ -201,7 +201,11 @@ async fn recovered_vm_deletion_cleans_overlaybd_state_and_preserves_external_upp
                 .await
                 .unwrap();
         }
-        let overlaybd = Arc::new(OverlayBdManager::new("unused-convertor", &cache));
+        let overlaybd = Arc::new(OverlayBdManager::new(
+            "unused-convertor",
+            &cache,
+            Vec::new(),
+        ));
         overlaybd.recover().await;
         assert_eq!(overlaybd.has_mapping(&vm_id).await, result.is_some());
         let mut backends = StorageBackendRegistry::new();

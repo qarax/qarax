@@ -28,6 +28,7 @@ struct HostRow {
     firecracker_version: Option<String>,
     kernel_version: Option<String>,
     node_version: Option<String>,
+    erofs_image_boot: bool,
     last_deployed_image: Option<String>,
     reservation_class: Option<String>,
     placement_labels: Json<BTreeMap<String, String>>,
@@ -60,6 +61,7 @@ impl From<HostRow> for Host {
             firecracker_version: r.firecracker_version,
             kernel_version: r.kernel_version,
             node_version: r.node_version,
+            erofs_image_boot: r.erofs_image_boot,
             last_deployed_image: r.last_deployed_image,
             update_available,
             reservation_class: r.reservation_class,
@@ -95,6 +97,10 @@ pub struct Host {
     pub kernel_version: Option<String>,
     /// Version of the qarax-node agent running on this host.
     pub node_version: Option<String>,
+    /// Whether the host's node boots OCI images from EROFS (`image_boot:
+    /// erofs`): it has mkfs.erofs from erofs-utils 1.9.4 or later, and
+    /// qarax-init. Only such hosts get EROFS VMs.
+    pub erofs_image_boot: bool,
     /// Last bootc image deployed to this host via the `/deploy` endpoint.
     pub last_deployed_image: Option<String>,
     /// True when `node_version` differs from the control-plane version.
@@ -318,10 +324,12 @@ pub struct SchedulingRequest {
     pub architecture: Option<String>,
     pub storage_pool_id: Option<Uuid>,
     pub required_network_ids: Vec<Uuid>,
-    /// The VM boots an OCI image: only hosts with an active OverlayBD pool
-    /// (and so an overlaybd-tcmu daemon) can run it.
+    /// How the VM boots its OCI image, which only some hosts can: through
+    /// OverlayBD, hosts with an active OverlayBD pool (and so an
+    /// overlaybd-tcmu daemon); from EROFS, hosts whose node makes EROFS
+    /// images.
     #[serde(default)]
-    pub requires_overlaybd: bool,
+    pub image_boot: Option<crate::model::vms::ImageBoot>,
     pub gpu: Option<GpuRequest>,
     pub placement_policy: Option<crate::model::vms::PlacementPolicy>,
     #[serde(default)]
@@ -429,7 +437,7 @@ pub async fn list(
         HostRow,
         r#"
 SELECT id, name, address, port, host_user, credential_ref, status AS "status: _",
-       cloud_hypervisor_version, firecracker_version, kernel_version, node_version,
+       cloud_hypervisor_version, firecracker_version, kernel_version, node_version, erofs_image_boot,
        last_deployed_image, reservation_class, placement_labels AS "placement_labels: _",
        architecture, total_cpus, total_memory_bytes, available_memory_bytes, load_average,
        disk_total_bytes, disk_available_bytes, resources_updated_at, installation_error
@@ -588,7 +596,7 @@ pub async fn get_by_id<'e>(
         HostRow,
         r#"
 SELECT id, name, address, port, host_user, credential_ref, status AS "status: _",
-       cloud_hypervisor_version, firecracker_version, kernel_version, node_version,
+       cloud_hypervisor_version, firecracker_version, kernel_version, node_version, erofs_image_boot,
        last_deployed_image, reservation_class, placement_labels AS "placement_labels: _",
        architecture, total_cpus, total_memory_bytes, available_memory_bytes, load_average,
        disk_total_bytes, disk_available_bytes, resources_updated_at, installation_error
@@ -638,7 +646,7 @@ async fn pick_unlocked_host(
         r#"
 SELECT h.id, h.name, h.address, h.port, h.host_user, h.credential_ref,
         h.status, h.cloud_hypervisor_version, h.firecracker_version, h.kernel_version,
-       h.node_version, h.last_deployed_image, h.reservation_class, h.placement_labels,
+       h.node_version, h.erofs_image_boot, h.last_deployed_image, h.reservation_class, h.placement_labels,
        h.architecture,
        h.total_cpus, h.total_memory_bytes, h.available_memory_bytes,
        h.load_average, h.disk_total_bytes, h.disk_available_bytes,
@@ -744,13 +752,19 @@ LEFT JOIN (
         qb.push(") ");
     }
 
-    if request.requires_overlaybd {
-        qb.push(
-            "AND EXISTS (SELECT 1 FROM host_storage_pools obd_hsp \
-             JOIN storage_pools obd_sp ON obd_sp.id = obd_hsp.storage_pool_id \
-             WHERE obd_hsp.host_id = h.id AND obd_sp.pool_type = 'OVERLAYBD' \
-             AND obd_sp.status = 'ACTIVE') ",
-        );
+    match request.image_boot {
+        Some(crate::model::vms::ImageBoot::Overlaybd) => {
+            qb.push(
+                "AND EXISTS (SELECT 1 FROM host_storage_pools obd_hsp \
+                 JOIN storage_pools obd_sp ON obd_sp.id = obd_hsp.storage_pool_id \
+                 WHERE obd_hsp.host_id = h.id AND obd_sp.pool_type = 'OVERLAYBD' \
+                 AND obd_sp.status = 'ACTIVE') ",
+            );
+        }
+        Some(crate::model::vms::ImageBoot::Erofs) => {
+            qb.push("AND h.erofs_image_boot ");
+        }
+        None => {}
     }
 
     if let Some(architecture) = request.architecture.as_deref() {
@@ -837,7 +851,7 @@ pub async fn list_up(pool: &PgPool) -> Result<Vec<Host>, sqlx::Error> {
         HostRow,
         r#"
 SELECT id, name, address, port, host_user, credential_ref, status AS "status: _",
-       cloud_hypervisor_version, firecracker_version, kernel_version, node_version,
+       cloud_hypervisor_version, firecracker_version, kernel_version, node_version, erofs_image_boot,
        last_deployed_image, reservation_class, placement_labels AS "placement_labels: _",
        architecture, total_cpus, total_memory_bytes, available_memory_bytes, load_average,
        disk_total_bytes, disk_available_bytes, resources_updated_at, installation_error
@@ -857,7 +871,7 @@ pub async fn list_down(pool: &PgPool) -> Result<Vec<Host>, sqlx::Error> {
         HostRow,
         r#"
 SELECT id, name, address, port, host_user, credential_ref, status AS "status: _",
-       cloud_hypervisor_version, firecracker_version, kernel_version, node_version,
+       cloud_hypervisor_version, firecracker_version, kernel_version, node_version, erofs_image_boot,
        last_deployed_image, reservation_class, placement_labels AS "placement_labels: _",
        architecture, total_cpus, total_memory_bytes, available_memory_bytes, load_average,
        disk_total_bytes, disk_available_bytes, resources_updated_at, installation_error
@@ -877,7 +891,7 @@ pub async fn list_probeable(pool: &PgPool) -> Result<Vec<Host>, sqlx::Error> {
         HostRow,
         r#"
 SELECT id, name, address, port, host_user, credential_ref, status AS "status: _",
-       cloud_hypervisor_version, firecracker_version, kernel_version, node_version,
+       cloud_hypervisor_version, firecracker_version, kernel_version, node_version, erofs_image_boot,
        last_deployed_image, reservation_class, placement_labels AS "placement_labels: _",
        architecture, total_cpus, total_memory_bytes, available_memory_bytes, load_average,
        disk_total_bytes, disk_available_bytes, resources_updated_at, installation_error
@@ -891,21 +905,24 @@ WHERE status IN ('UP', 'MAINTENANCE')
     Ok(rows.into_iter().map(Host::from).collect())
 }
 
-/// Update version information for a host (called after GetNodeInfo).
-pub async fn update_versions(
+/// Record what a host's node runs, as GetNodeInfo reports it: its versions,
+/// and whether it boots OCI images from EROFS.
+pub async fn update_software(
     pool: &PgPool,
     id: Uuid,
     ch_version: &str,
     fc_version: Option<&str>,
     kernel_version: &str,
     node_version: &str,
+    erofs_image_boot: bool,
 ) -> Result<(), sqlx::Error> {
     sqlx::query!(
-        "UPDATE hosts SET cloud_hypervisor_version = $1, firecracker_version = $2, kernel_version = $3, node_version = $4 WHERE id = $5",
+        "UPDATE hosts SET cloud_hypervisor_version = $1, firecracker_version = $2, kernel_version = $3, node_version = $4, erofs_image_boot = $5 WHERE id = $6",
         ch_version,
         fc_version,
         kernel_version,
         node_version,
+        erofs_image_boot,
         id,
     )
     .execute(pool)
@@ -975,7 +992,7 @@ pub async fn by_name(pool: &PgPool, name: &str) -> Result<Option<Host>, sqlx::Er
         HostRow,
         r#"
 SELECT id, name, address, port, host_user, credential_ref, status AS "status: _",
-       cloud_hypervisor_version, firecracker_version, kernel_version, node_version,
+       cloud_hypervisor_version, firecracker_version, kernel_version, node_version, erofs_image_boot,
        last_deployed_image, reservation_class, placement_labels AS "placement_labels: _",
        architecture, total_cpus, total_memory_bytes, available_memory_bytes, load_average,
        disk_total_bytes, disk_available_bytes, resources_updated_at, installation_error
@@ -1200,7 +1217,7 @@ mod tests {
                 architecture: Some("aarch64".to_string()),
                 storage_pool_id: None,
                 required_network_ids: vec![],
-                requires_overlaybd: false,
+                image_boot: None,
                 gpu: None,
                 placement_policy: None,
                 excluded_host_ids: vec![],
@@ -1236,7 +1253,7 @@ mod tests {
                 architecture: Some("x86_64".to_string()),
                 storage_pool_id: None,
                 required_network_ids: vec![],
-                requires_overlaybd: false,
+                image_boot: None,
                 gpu: None,
                 placement_policy: None,
                 excluded_host_ids: vec![],
@@ -1265,7 +1282,7 @@ mod tests {
             architecture: Some("x86_64".to_string()),
             storage_pool_id: None,
             required_network_ids: vec![],
-            requires_overlaybd: false,
+            image_boot: None,
             gpu: None,
             placement_policy: None,
             excluded_host_ids: vec![],
@@ -1353,7 +1370,7 @@ mod tests {
             architecture: None,
             storage_pool_id: None,
             required_network_ids: vec![],
-            requires_overlaybd: false,
+            image_boot: None,
             gpu: None,
             placement_policy: None,
             excluded_host_ids: vec![],
@@ -1429,7 +1446,7 @@ mod tests {
             architecture: None,
             storage_pool_id: None,
             required_network_ids: vec![],
-            requires_overlaybd: false,
+            image_boot: None,
             gpu: None,
             placement_policy: None,
             excluded_host_ids: vec![],
@@ -1472,7 +1489,7 @@ mod tests {
             architecture: None,
             storage_pool_id: None,
             required_network_ids: vec![],
-            requires_overlaybd: false,
+            image_boot: None,
             gpu: None,
             placement_policy: None,
             excluded_host_ids: vec![],
@@ -1559,7 +1576,7 @@ mod tests {
                     architecture: None,
                     storage_pool_id: None,
                     required_network_ids: vec![],
-                    requires_overlaybd: false,
+                    image_boot: None,
                     gpu: None,
                     placement_policy: None,
                     excluded_host_ids: vec![],
@@ -1642,7 +1659,7 @@ mod tests {
                 architecture: Some("x86_64".to_string()),
                 storage_pool_id: None,
                 required_network_ids: vec![network_id],
-                requires_overlaybd: false,
+                image_boot: None,
                 gpu: None,
                 placement_policy: None,
                 excluded_host_ids: vec![],
@@ -1659,13 +1676,16 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn pick_host_requires_an_overlaybd_pool_for_image_vms() {
+    async fn pick_host_places_image_vms_on_hosts_that_can_boot_them() {
         let db = TestDatabase::new().await;
         let with_pool = db
             .insert_up_host("obd-host", Some("x86_64"), 8, 16 * 1024, 10_000, 1.0)
             .await;
+        let with_erofs = db
+            .insert_up_host("erofs-host", Some("x86_64"), 8, 16 * 1024, 10_000, 1.0)
+            .await;
         // Less loaded, so the scheduler would prefer it without the constraint.
-        let without_pool = db
+        let plain = db
             .insert_up_host("plain-host", Some("x86_64"), 8, 16 * 1024, 10_000, 0.1)
             .await;
         let pool_id = crate::model::storage_pools::create(
@@ -1682,28 +1702,34 @@ mod tests {
         crate::model::storage_pools::attach_host(&db.pool, pool_id, with_pool)
             .await
             .expect("attach pool");
+        super::update_software(&db.pool, with_erofs, "48.0", None, "6.16.9", "0.1.0", true)
+            .await
+            .expect("record the node's software");
 
-        let request = |requires_overlaybd| SchedulingRequest {
+        let request = |image_boot| SchedulingRequest {
             memory_bytes: 1024,
             vcpus: 1,
             disk_bytes: 100,
             architecture: Some("x86_64".to_string()),
             storage_pool_id: None,
             required_network_ids: vec![],
-            requires_overlaybd,
+            image_boot,
             gpu: None,
             placement_policy: None,
             excluded_host_ids: vec![],
             required_host_id: None,
         };
-        for (requires_overlaybd, expected) in [(true, with_pool), (false, without_pool)] {
+        for (image_boot, expected) in [
+            (Some(crate::model::vms::ImageBoot::Overlaybd), with_pool),
+            (Some(crate::model::vms::ImageBoot::Erofs), with_erofs),
+            (None, plain),
+        ] {
             let mut tx = db.pool.begin().await.expect("begin tx");
-            let host =
-                super::pick_host_tx(&mut tx, &request(requires_overlaybd), &scheduling_config())
-                    .await
-                    .expect("pick host")
-                    .expect("expected host");
-            assert_eq!(host.id, expected, "requires_overlaybd={requires_overlaybd}");
+            let host = super::pick_host_tx(&mut tx, &request(image_boot), &scheduling_config())
+                .await
+                .expect("pick host")
+                .expect("expected host");
+            assert_eq!(host.id, expected, "image_boot={image_boot:?}");
         }
     }
 
@@ -1727,7 +1753,7 @@ mod tests {
                 architecture: Some("x86_64".to_string()),
                 storage_pool_id: None,
                 required_network_ids: vec![],
-                requires_overlaybd: false,
+                image_boot: None,
                 gpu: None,
                 placement_policy: None,
                 excluded_host_ids: vec![excluded_host_id],
@@ -1767,7 +1793,7 @@ mod tests {
                 architecture: Some("x86_64".to_string()),
                 storage_pool_id: None,
                 required_network_ids: vec![],
-                requires_overlaybd: false,
+                image_boot: None,
                 gpu: None,
                 placement_policy: Some(PlacementPolicy {
                     reservation_class: Some("batch".to_string()),
@@ -1818,7 +1844,7 @@ mod tests {
                 architecture: Some("x86_64".to_string()),
                 storage_pool_id: None,
                 required_network_ids: vec![],
-                requires_overlaybd: false,
+                image_boot: None,
                 gpu: None,
                 placement_policy: Some(PlacementPolicy {
                     reservation_class: None,
@@ -1869,7 +1895,7 @@ mod tests {
                 architecture: Some("x86_64".to_string()),
                 storage_pool_id: None,
                 required_network_ids: vec![],
-                requires_overlaybd: false,
+                image_boot: None,
                 gpu: None,
                 placement_policy: Some(PlacementPolicy {
                     reservation_class: None,
@@ -1920,7 +1946,7 @@ mod tests {
                 architecture: Some("x86_64".to_string()),
                 storage_pool_id: None,
                 required_network_ids: vec![],
-                requires_overlaybd: false,
+                image_boot: None,
                 gpu: None,
                 placement_policy: Some(PlacementPolicy {
                     reservation_class: None,
@@ -1973,7 +1999,7 @@ mod tests {
                 architecture: Some("x86_64".to_string()),
                 storage_pool_id: None,
                 required_network_ids: vec![],
-                requires_overlaybd: false,
+                image_boot: None,
                 gpu: None,
                 placement_policy: Some(PlacementPolicy {
                     reservation_class: None,
@@ -2032,7 +2058,7 @@ mod tests {
                         architecture: None,
                         storage_pool_id: None,
                         required_network_ids: vec![],
-                        requires_overlaybd: false,
+                        image_boot: None,
                         gpu: Some(gpu),
                         placement_policy: None,
                         excluded_host_ids: vec![],

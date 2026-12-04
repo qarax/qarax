@@ -190,16 +190,25 @@
     },
     {
       "customType": "regex",
-      "description": "The guest kernel: Cloud Hypervisor tags its builds ch-release-v<kernel>-<date>",
+      "description": "The guest kernel: a release of CH_KERNEL_REPO, tagged ch-release-v<kernel>-<date> (Cloud Hypervisor's kernel) or with a suffix naming what our fork adds (-erofs); only releases with the same suffix are compared",
       "managerFilePatterns": [
         "/^versions/node-artifacts\\.env$/"
       ],
       "matchStrings": [
-        "CH_KERNEL_TAG=(?<currentValue>\\S+)"
+        "CH_KERNEL_REPO=(?<depName>\\S+)\\nCH_KERNEL_TAG=(?<currentValue>\\S+)"
       ],
-      "depNameTemplate": "cloud-hypervisor/linux",
       "datasourceTemplate": "github-releases",
-      "versioningTemplate": "regex:^ch-release-v(?<major>\\d+)\\.(?<minor>\\d+)\\.(?<patch>\\d+)-(?<build>\\d+)$"
+      "versioningTemplate": "regex:^ch-release-v(?<major>\\d+)\\.(?<minor>\\d+)\\.(?<patch>\\d+)-(?<build>\\d+)(-(?<compatibility>[a-z]+))?$"
+    },
+    {
+      "customType": "regex",
+      "description": "What the node images build from source: the version under each '# renovate:' comment",
+      "managerFilePatterns": [
+        "/^versions/node-artifacts\\.env$/"
+      ],
+      "matchStrings": [
+        "# renovate: datasource=(?<datasource>\\S+) depName=(?<depName>\\S+) packageName=(?<packageName>\\S+) extractVersion=(?<extractVersion>\\S+)\\n\\w+_VERSION=(?<currentValue>\\S+)"
+      ]
     }
   ],
   "customDatasources": {

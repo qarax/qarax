@@ -307,6 +307,14 @@ pub async fn run(args: HostArgs, client: &Client, output: OutputFormat) -> anyho
                 if let Some(fc) = &h.firecracker_version {
                     println!("FC:      {fc}");
                 }
+                println!(
+                    "EROFS:   {}",
+                    if h.erofs_image_boot {
+                        "boots images"
+                    } else {
+                        "no image boot"
+                    }
+                );
                 if let Some(nv) = &h.node_version {
                     if h.update_available {
                         println!("Node:    {nv} [outdated - run 'host upgrade' to update]");
@@ -391,6 +399,10 @@ pub async fn run(args: HostArgs, client: &Client, output: OutputFormat) -> anyho
                 if let Some(fc) = &host.firecracker_version {
                     println!("  Firecracker:      {fc}");
                 }
+                println!(
+                    "  EROFS boot:       {}",
+                    if host.erofs_image_boot { "yes" } else { "no" }
+                );
                 if let Some(k) = &host.kernel_version {
                     println!("  Kernel:           {k}");
                 }

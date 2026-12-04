@@ -83,6 +83,26 @@ jobs:
         with:
           enable-cache: true
           cache-dependency-glob: python-sdk/uv.lock
+      # mkfs.erofs for the EROFS image builder's tests (qarax-node/src/erofs.rs),
+      # whose layer merge needs 1.9.4 (Ubuntu 24.04 has 1.7.1, 26.04 has 1.9.1):
+      # the version the appliance builds.
+      - run: grep '^EROFS_UTILS_VERSION=' versions/node-artifacts.env >> "$GITHUB_ENV"
+      - uses: actions/cache@v6
+        id: erofs-utils
+        with:
+          path: ~/.local/erofs-utils
+          key: erofs-utils-${{ env.EROFS_UTILS_VERSION }}-${{ runner.os }}-${{ runner.arch }}
+      - name: Build erofs-utils
+        if: steps.erofs-utils.outputs.cache-hit != 'true'
+        working-directory: ${{ runner.temp }}
+        run: |
+          sudo apt-get update && sudo apt-get install -y liblz4-dev liblzma-dev uuid-dev zlib1g-dev
+          git clone --depth 1 --branch "v$EROFS_UTILS_VERSION" https://git.kernel.org/pub/scm/linux/kernel/git/xiang/erofs-utils.git
+          cd erofs-utils
+          ./autogen.sh
+          ./configure --prefix="$HOME/.local/erofs-utils"
+          make -j"$(nproc)" install
+      - run: echo "$HOME/.local/erofs-utils/bin" >> "$GITHUB_PATH"
       - run: make check-test
       - run: make check-openapi
       - run: make check-sdk

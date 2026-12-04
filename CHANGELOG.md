@@ -37,7 +37,15 @@ The first release.
   `mode`; a symlink at the path is followed.
 - Images: OCI images booted lazily through OverlayBD (on Cloud Hypervisor and
   Firecracker), cloud and disk images, kernel boot sources, instance types and
-  VM templates.
+  VM templates. A VM can instead boot its OCI image from a read-only EROFS
+  image its host makes from it, with no OverlayBD pool or local registry
+  (`image_boot: erofs`, `qarax vm create --image-boot erofs`): the guest maps
+  it through virtio-pmem with DAX under an overlay whose writes stay in guest
+  memory. It needs erofs-utils 1.9.4 or later on the node and a guest kernel
+  with EROFS, virtio-pmem and DAX, which the node images ship, and only
+  hosts whose node has them get such VMs; they can't have a persistent upper
+  layer, be committed or be live-migrated yet
+  ([docs/OCI_IMAGES.md](docs/OCI_IMAGES.md#booting-from-erofs)).
 - Storage pools: local, NFS, OverlayBD and iSCSI block, with capacity
   accounting and durable cleanup of the files qarax provisions. A storage
   object a VM makes for itself, such as the image object of a VM booted from

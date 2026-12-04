@@ -25,7 +25,7 @@ use std::time::Duration;
 
 use firecracker_rust_sdk::machine::{Machine, MicroVm};
 use firecracker_rust_sdk::models::{
-    BootSource, Drive, MachineConfiguration, MemoryBackend, NetworkInterface, RateLimiter,
+    BootSource, Drive, MachineConfiguration, MemoryBackend, NetworkInterface, Pmem, RateLimiter,
     SnapshotCreateParams, SnapshotLoadParams, TokenBucket, Vm, Vsock,
     instance_info::State as FcInstanceState, memory_backend::BackendType, vm::State as FcVmState,
 };
@@ -34,6 +34,7 @@ use tokio::process::{Child, Command};
 use tokio::sync::{Mutex, OwnedMappedMutexGuard, OwnedMutexGuard, watch};
 use tracing::{debug, info, warn};
 
+use crate::image_boot::ImageBoot;
 use crate::rpc::node::{
     Fork, NetConfig as ProtoNetConfig, RateLimiterConfig as ProtoRateLimiterConfig,
     TokenBucket as ProtoTokenBucket, VmConfig as ProtoVmConfig, VmState, VmStatus,
@@ -232,6 +233,9 @@ pub struct FirecrackerManager {
     /// Presents OCI image disks as block devices; `None` on a node without
     /// OverlayBD.
     overlaybd: Option<Arc<OverlayBdBackend>>,
+    /// Boots OCI images from EROFS; `None` on a node without mkfs.erofs or
+    /// qarax-init.
+    image_boot: Option<Arc<ImageBoot>>,
 }
 
 impl FirecrackerManager {
@@ -240,6 +244,7 @@ impl FirecrackerManager {
         fc_binary: impl Into<PathBuf>,
         graceful_stop_timeout: Duration,
         overlaybd: Option<Arc<OverlayBdBackend>>,
+        image_boot: Option<Arc<ImageBoot>>,
     ) -> Self {
         let runtime_dir = runtime_dir.into();
         let fc_binary = fc_binary.into();
@@ -254,6 +259,7 @@ impl FirecrackerManager {
             vms: Vms::default(),
             graceful_stop_timeout,
             overlaybd,
+            image_boot,
         }
     }
 
@@ -403,6 +409,21 @@ impl FirecrackerManager {
                 machine.put_drive(&disk.id, &drive).await.map_err(sdk_err)?;
                 debug!("FC drive {} configured (root={})", disk.id, is_root);
             }
+        }
+
+        // Read-only: Firecracker maps the file read-only, so a guest can't
+        // change it under the other VMs that map it.
+        for pmem in &config.pmem {
+            let mut device = Pmem::new(pmem.id.clone(), pmem.path.clone());
+            device.read_only = Some(true);
+            Self::api_request(
+                api_socket_path,
+                "PUT",
+                &format!("/pmem/{}", pmem.id),
+                &device,
+            )
+            .await?;
+            debug!("FC pmem {} configured ({})", pmem.id, pmem.path);
         }
 
         for net in &config.networks {
@@ -598,6 +619,19 @@ impl VmmManager for FirecrackerManager {
                 ..Default::default()
             });
             info!("FC: cloud-init seed disk attached for VM {}", vm_id);
+        }
+
+        if let Err(e) = crate::image_boot::prepare(
+            self.image_boot.as_deref(),
+            &mut config,
+            &self.initramfs_path(&vm_id),
+        )
+        .await
+        {
+            for tap in &tap_devices {
+                Self::delete_tap_device(tap).await;
+            }
+            return Err(VmmError::StorageError(e.to_string()));
         }
 
         let config_path = self.config_path(&vm_id);
@@ -817,6 +851,7 @@ impl VmmManager for FirecrackerManager {
         if tokio::fs::try_exists(&seed_path).await.unwrap_or(false) {
             let _ = tokio::fs::remove_file(&seed_path).await;
         }
+        let _ = tokio::fs::remove_file(self.initramfs_path(vm_id)).await;
 
         if let Some(vsock_socket_path) =
             Self::vsock_socket_path_from_config(&instance.proto_config.vsock)

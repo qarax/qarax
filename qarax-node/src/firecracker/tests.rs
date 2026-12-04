@@ -120,7 +120,13 @@ fn instance_info(state: FcInstanceState) -> String {
 }
 
 fn test_manager(directory: &TempDir) -> FirecrackerManager {
-    FirecrackerManager::new(directory.path(), "/bin/true", Duration::from_secs(1), None)
+    FirecrackerManager::new(
+        directory.path(),
+        "/bin/true",
+        Duration::from_secs(1),
+        None,
+        None,
+    )
 }
 
 /// A status query to a Firecracker that doesn't answer is given up, and the

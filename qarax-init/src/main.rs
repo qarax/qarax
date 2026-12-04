@@ -154,6 +154,62 @@ fn parse_root_fstype() -> String {
     parse_cmdline_param("rootfstype=").unwrap_or_else(|| "ext4".to_string())
 }
 
+/// The config the node put in the VM's initramfs, read where the workload
+/// will find it once the root is switched.
+const CONFIG_PATH: &str = "/.qarax-config.json";
+
+/// Mount `root_dev`, an EROFS image, as the root: read-only at /lower, under
+/// an overlay whose upper is a tmpfs, so the workload can write (into guest
+/// memory). The node maps the image through virtio-pmem and asks for
+/// `rootflags=dax=always`, so its pages are read from the host's page cache
+/// instead of being copied into the guest's.
+///
+/// The initramfs, which holds the workload's config, is out of reach after
+/// the switch, so the config is copied into the overlay first.
+fn mount_overlay_root(root_dev: &str, root_flags: Option<&str>) -> Result<(), String> {
+    for dir in ["/lower", "/upper"] {
+        std::fs::create_dir_all(dir).map_err(|e| format!("mkdir {dir}: {e}"))?;
+    }
+    mount(
+        Some(root_dev),
+        "/lower",
+        Some("erofs"),
+        MsFlags::MS_RDONLY,
+        root_flags,
+    )
+    .map_err(|e| format!("mount {root_dev} (erofs) on /lower: {e}"))?;
+    mount(
+        Some("tmpfs"),
+        "/upper",
+        Some("tmpfs"),
+        MsFlags::empty(),
+        Some("mode=0755"),
+    )
+    .map_err(|e| format!("mount tmpfs on /upper: {e}"))?;
+    for dir in ["/upper/data", "/upper/work"] {
+        std::fs::create_dir_all(dir).map_err(|e| format!("mkdir {dir}: {e}"))?;
+    }
+    mount(
+        Some("overlay"),
+        "/newroot",
+        Some("overlay"),
+        MsFlags::empty(),
+        Some("lowerdir=/lower,upperdir=/upper/data,workdir=/upper/work"),
+    )
+    .map_err(|e| format!("mount overlay on /newroot: {e}"))?;
+
+    // An image need not have the mount points the switch moves /dev, /proc
+    // and /sys onto; the overlay can take them.
+    for dir in ["/newroot/dev", "/newroot/proc", "/newroot/sys"] {
+        std::fs::create_dir_all(dir).map_err(|e| format!("mkdir {dir}: {e}"))?;
+    }
+    if std::path::Path::new(CONFIG_PATH).exists() {
+        std::fs::copy(CONFIG_PATH, format!("/newroot{CONFIG_PATH}"))
+            .map_err(|e| format!("copy {CONFIG_PATH} into the overlay: {e}"))?;
+    }
+    Ok(())
+}
+
 fn maybe_switch_root() -> bool {
     if std::path::Path::new("/.qarax-init").exists() {
         return false;
@@ -167,20 +223,26 @@ fn maybe_switch_root() -> bool {
         }
     };
     let root_fstype = parse_root_fstype();
+    let root_flags = parse_cmdline_param("rootflags=");
 
     log(format!("switching root to {root_dev} ({root_fstype})"));
 
     let _ = std::fs::create_dir_all("/newroot");
-    if let Err(e) = mount(
-        Some(root_dev.as_str()),
-        "/newroot",
-        Some(root_fstype.as_str()),
-        MsFlags::empty(),
-        None::<&str>,
-    ) {
-        log(format!(
-            "failed to mount {root_dev} ({root_fstype}) on /newroot: {e}"
-        ));
+    // EROFS is read-only, so it gets a writable overlay on top.
+    let mounted = if root_fstype == "erofs" {
+        mount_overlay_root(&root_dev, root_flags.as_deref())
+    } else {
+        mount(
+            Some(root_dev.as_str()),
+            "/newroot",
+            Some(root_fstype.as_str()),
+            MsFlags::empty(),
+            root_flags.as_deref(),
+        )
+        .map_err(|e| format!("failed to mount {root_dev} ({root_fstype}) on /newroot: {e}"))
+    };
+    if let Err(e) = mounted {
+        log(e);
         return false;
     }
 
@@ -631,7 +693,7 @@ fn main() {
     setup_loopback();
     raise_pid_max();
 
-    let config: Config = std::fs::read_to_string("/.qarax-config.json")
+    let config: Config = std::fs::read_to_string(CONFIG_PATH)
         .ok()
         .and_then(|s| serde_json::from_str(&s).ok())
         .unwrap_or_default();

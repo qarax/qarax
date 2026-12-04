@@ -114,7 +114,7 @@ RUN --mount=type=bind,source=versions/node-artifacts.env,target=/tmp/node-artifa
     -o /usr/share/cloud-hypervisor/CLOUDHV.fd && \
     chmod 644 /usr/share/cloud-hypervisor/CLOUDHV.fd && \
     curl -fsSL \
-    "https://github.com/cloud-hypervisor/linux/releases/download/${CH_KERNEL_TAG}/vmlinux-x86_64" \
+    "https://github.com/${CH_KERNEL_REPO}/releases/download/${CH_KERNEL_TAG}/vmlinux-x86_64" \
     -o /var/lib/qarax/images/vmlinux && \
     chmod 644 /var/lib/qarax/images/vmlinux
 

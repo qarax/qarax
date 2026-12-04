@@ -9,6 +9,7 @@ from attrs import field as _attrs_field
 
 from ..models.boot_mode import BootMode
 from ..models.hypervisor import Hypervisor
+from ..models.image_boot import ImageBoot
 from ..types import UNSET, Unset
 
 if TYPE_CHECKING:
@@ -49,6 +50,7 @@ class NewVm:
             automatically restarted on another eligible host. Requires all disks
             to live on shared storage pools.
         hypervisor (Hypervisor | None | Unset):
+        image_boot (ImageBoot | None | Unset):
         image_ref (None | str | Unset): OCI image reference to use as root filesystem (e.g.
             "docker.io/library/ubuntu:22.04").
             When set, the handler will check whether the selected host has an OverlayBD storage pool
@@ -74,7 +76,7 @@ class NewVm:
             (upper.data +
             upper.index) is stored as a persistent `OverlaybdUpper` StorageObject on
             this pool instead of being ephemeral. The pool must be Local or NFS and
-            must be attached to the host running the VM.
+            must be attached to the host running the VM. OverlayBD only.
         placement_policy (None | PlacementPolicy | Unset):
         root_disk_object_id (None | Unset | UUID):
         security_group_ids (list[str] | None | Unset): Security groups to bind to the VM. Rules apply to managed routed
@@ -100,6 +102,7 @@ class NewVm:
     guest_agent: bool | None | Unset = UNSET
     ha_enabled: bool | None | Unset = UNSET
     hypervisor: Hypervisor | None | Unset = UNSET
+    image_boot: ImageBoot | None | Unset = UNSET
     image_ref: None | str | Unset = UNSET
     instance_type_id: None | Unset | UUID = UNSET
     kvm_hyperv: bool | None | Unset = UNSET
@@ -214,6 +217,14 @@ class NewVm:
             hypervisor = self.hypervisor.value
         else:
             hypervisor = self.hypervisor
+
+        image_boot: None | str | Unset
+        if isinstance(self.image_boot, Unset):
+            image_boot = UNSET
+        elif isinstance(self.image_boot, ImageBoot):
+            image_boot = self.image_boot.value
+        else:
+            image_boot = self.image_boot
 
         image_ref: None | str | Unset
         if isinstance(self.image_ref, Unset):
@@ -398,6 +409,8 @@ class NewVm:
             field_dict["ha_enabled"] = ha_enabled
         if hypervisor is not UNSET:
             field_dict["hypervisor"] = hypervisor
+        if image_boot is not UNSET:
+            field_dict["image_boot"] = image_boot
         if image_ref is not UNSET:
             field_dict["image_ref"] = image_ref
         if instance_type_id is not UNSET:
@@ -597,6 +610,23 @@ class NewVm:
             return cast(Hypervisor | None | Unset, data)
 
         hypervisor = _parse_hypervisor(d.pop("hypervisor", UNSET))
+
+        def _parse_image_boot(data: object) -> ImageBoot | None | Unset:
+            if data is None:
+                return data
+            if isinstance(data, Unset):
+                return data
+            try:
+                if not isinstance(data, str):
+                    raise TypeError()
+                image_boot_type_0 = ImageBoot(data)
+
+                return image_boot_type_0
+            except (TypeError, ValueError, AttributeError, KeyError):
+                pass
+            return cast(ImageBoot | None | Unset, data)
+
+        image_boot = _parse_image_boot(d.pop("image_boot", UNSET))
 
         def _parse_image_ref(data: object) -> None | str | Unset:
             if data is None:
@@ -874,6 +904,7 @@ class NewVm:
             guest_agent=guest_agent,
             ha_enabled=ha_enabled,
             hypervisor=hypervisor,
+            image_boot=image_boot,
             image_ref=image_ref,
             instance_type_id=instance_type_id,
             kvm_hyperv=kvm_hyperv,

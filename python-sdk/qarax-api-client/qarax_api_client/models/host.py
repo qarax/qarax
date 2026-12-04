@@ -23,6 +23,9 @@ class Host:
     """
     Attributes:
         address (str):
+        erofs_image_boot (bool): Whether the host's node boots OCI images from EROFS (`image_boot:
+            erofs`): it has mkfs.erofs from erofs-utils 1.9.4 or later, and
+            qarax-init. Only such hosts get EROFS VMs.
         host_user (str):
         id (UUID):
         name (str):
@@ -49,6 +52,7 @@ class Host:
     """
 
     address: str
+    erofs_image_boot: bool
     host_user: str
     id: UUID
     name: str
@@ -75,6 +79,8 @@ class Host:
 
     def to_dict(self) -> dict[str, Any]:
         address = self.address
+
+        erofs_image_boot = self.erofs_image_boot
 
         host_user = self.host_user
 
@@ -189,6 +195,7 @@ class Host:
         field_dict.update(
             {
                 "address": address,
+                "erofs_image_boot": erofs_image_boot,
                 "host_user": host_user,
                 "id": id,
                 "name": name,
@@ -238,6 +245,8 @@ class Host:
 
         d = dict(src_dict)
         address = d.pop("address")
+
+        erofs_image_boot = d.pop("erofs_image_boot")
 
         host_user = d.pop("host_user")
 
@@ -403,6 +412,7 @@ class Host:
 
         host = cls(
             address=address,
+            erofs_image_boot=erofs_image_boot,
             host_user=host_user,
             id=id,
             name=name,

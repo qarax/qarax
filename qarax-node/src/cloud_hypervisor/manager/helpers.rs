@@ -13,6 +13,11 @@ impl VmManager {
         self.runtime_dir.join(format!("{}-cidata.img", vm_id))
     }
 
+    /// The initramfs of a VM that boots an image from EROFS.
+    pub(super) fn initramfs_path(&self, vm_id: &str) -> PathBuf {
+        self.runtime_dir.join(format!("{vm_id}-initramfs.cpio"))
+    }
+
     pub(super) fn vsock_socket_path(&self, vm_id: &str) -> PathBuf {
         self.runtime_dir.join(format!("{}.vsock", vm_id))
     }
