@@ -286,6 +286,16 @@ pub async fn set_total_memory(app: &TestApp, host_id: Uuid, bytes: i64) {
         .unwrap();
 }
 
+/// Makes a host one whose node boots images from EROFS, as its node would
+/// report it.
+pub async fn set_erofs_image_boot(app: &TestApp, host_id: Uuid) {
+    sqlx::query("UPDATE hosts SET erofs_image_boot = TRUE WHERE id = $1")
+        .bind(host_id)
+        .execute(&app.pool)
+        .await
+        .unwrap();
+}
+
 /// Forces a VM's status in the database, for guards that need a state only a
 /// real node could reach.
 pub async fn set_vm_status(pool: &PgPool, vm_id: Uuid, status: &str) {

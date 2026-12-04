@@ -14,3 +14,7 @@ ALTER TABLE vms ADD CONSTRAINT vms_image_boot_with_image_ref
 ALTER TABLE vms ADD COLUMN image_resolved_ref TEXT;
 ALTER TABLE vms ADD CONSTRAINT vms_image_resolved_ref_is_erofs
     CHECK (image_resolved_ref IS NULL OR image_boot = 'EROFS');
+
+-- Whether the host's node boots OCI images from EROFS, as it reports it. The
+-- scheduler places EROFS VMs only on hosts that do.
+ALTER TABLE hosts ADD COLUMN erofs_image_boot BOOLEAN NOT NULL DEFAULT FALSE;

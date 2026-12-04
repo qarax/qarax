@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "\nSELECT id, name, address, port, host_user, credential_ref, status AS \"status: _\",\n       cloud_hypervisor_version, firecracker_version, kernel_version, node_version,\n       last_deployed_image, reservation_class, placement_labels AS \"placement_labels: _\",\n       architecture, total_cpus, total_memory_bytes, available_memory_bytes, load_average,\n       disk_total_bytes, disk_available_bytes, resources_updated_at, installation_error\nFROM hosts\nWHERE id = $1\n        ",
+  "query": "\nSELECT id, name, address, port, host_user, credential_ref, status AS \"status: _\",\n       cloud_hypervisor_version, firecracker_version, kernel_version, node_version, erofs_image_boot,\n       last_deployed_image, reservation_class, placement_labels AS \"placement_labels: _\",\n       architecture, total_cpus, total_memory_bytes, available_memory_bytes, load_average,\n       disk_total_bytes, disk_available_bytes, resources_updated_at, installation_error\nFROM hosts\nWHERE ($1::text IS NULL OR name = $1) AND ($2::text IS NULL OR architecture = $2)\n  AND ($3::text IS NULL OR (name, id) > ($3, $4::uuid))\nORDER BY name, id\nLIMIT $5\n        ",
   "describe": {
     "columns": [
       {
@@ -75,68 +75,77 @@
       },
       {
         "ordinal": 11,
+        "name": "erofs_image_boot",
+        "type_info": "Bool"
+      },
+      {
+        "ordinal": 12,
         "name": "last_deployed_image",
         "type_info": "Text"
       },
       {
-        "ordinal": 12,
+        "ordinal": 13,
         "name": "reservation_class",
         "type_info": "Text"
       },
       {
-        "ordinal": 13,
+        "ordinal": 14,
         "name": "placement_labels: _",
         "type_info": "Jsonb"
       },
       {
-        "ordinal": 14,
+        "ordinal": 15,
         "name": "architecture",
         "type_info": "Varchar"
       },
       {
-        "ordinal": 15,
+        "ordinal": 16,
         "name": "total_cpus",
         "type_info": "Int4"
       },
       {
-        "ordinal": 16,
+        "ordinal": 17,
         "name": "total_memory_bytes",
         "type_info": "Int8"
       },
       {
-        "ordinal": 17,
+        "ordinal": 18,
         "name": "available_memory_bytes",
         "type_info": "Int8"
       },
       {
-        "ordinal": 18,
+        "ordinal": 19,
         "name": "load_average",
         "type_info": "Float8"
       },
       {
-        "ordinal": 19,
+        "ordinal": 20,
         "name": "disk_total_bytes",
         "type_info": "Int8"
       },
       {
-        "ordinal": 20,
+        "ordinal": 21,
         "name": "disk_available_bytes",
         "type_info": "Int8"
       },
       {
-        "ordinal": 21,
+        "ordinal": 22,
         "name": "resources_updated_at",
         "type_info": "Timestamptz"
       },
       {
-        "ordinal": 22,
+        "ordinal": 23,
         "name": "installation_error",
         "type_info": "Text"
       }
     ],
     "parameters": {
       "Left": [
-        "Uuid"
+        "Text",
+        "Text",
+        "Text",
+        "Uuid",
+        "Int8"
       ]
     },
     "nullable": [
@@ -151,6 +160,7 @@
       true,
       true,
       true,
+      false,
       true,
       true,
       false,
@@ -165,5 +175,5 @@
       true
     ]
   },
-  "hash": "7aa34d22adb2196aa2b994f1e8e70fae65108278764be353807814fea20da5d6"
+  "hash": "339b79377e67a14d6c99adda4c7b0237c9b3f2c1e3da3429335620fbc965d767"
 }

@@ -390,6 +390,9 @@ message NodeInfo {
   bool migration_tls = 15;
   // The memory each of the node's VMs holds of its own.
   repeated VmMemory vm_memory = 16;
+  // Whether the node boots OCI images from EROFS (VmConfig.image): it has
+  // mkfs.erofs from erofs-utils 1.9.4 or later, and qarax-init.
+  bool erofs_image_boot = 17;
 }
 
 // The memory a VM's hypervisor process holds of its own: its anonymous,

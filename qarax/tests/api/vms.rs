@@ -3,7 +3,7 @@ use std::time::Duration;
 use crate::support::{
     add_host, add_up_host, create_vm,
     fake_node::{EROFS_PINNED_REF, add_forking_node},
-    set_vm_status, spawn_app, spawn_app_on_one_connection,
+    set_erofs_image_boot, set_vm_status, spawn_app, spawn_app_on_one_connection,
 };
 use qarax::model::{
     networks as network_model, storage_pools, vm_disks,
@@ -1635,7 +1635,7 @@ async fn test_create_refuses_what_an_erofs_boot_cannot_do() {
 async fn test_erofs_vm_boots_the_image_its_host_pinned() {
     let app = spawn_app().await;
     let client = reqwest::Client::new();
-    let (_, node) = add_forking_node(&app, "erofs-node").await;
+    let (host_id, node) = add_forking_node(&app, "erofs-node").await;
     let image = json!({"image_ref": "registry.invalid/img:latest"});
 
     // By default the image boots through OverlayBD, which needs a pool the
@@ -1648,12 +1648,23 @@ async fn test_erofs_vm_boots_the_image_its_host_pinned() {
         .unwrap();
     assert_unprocessable(res, "no hosts in UP state").await;
 
+    // From EROFS it needs a host whose node makes EROFS images.
+    let erofs = with(
+        vm_body("vm-erofs"),
+        with(image, json!({"image_boot": "erofs"})),
+    );
     let res = client
         .post(format!("{}/vms", app.address))
-        .json(&with(
-            vm_body("vm-erofs"),
-            with(image, json!({"image_boot": "erofs"})),
-        ))
+        .json(&erofs)
+        .send()
+        .await
+        .unwrap();
+    assert_unprocessable(res, "no hosts in UP state").await;
+
+    set_erofs_image_boot(&app, host_id).await;
+    let res = client
+        .post(format!("{}/vms", app.address))
+        .json(&erofs)
         .send()
         .await
         .unwrap();

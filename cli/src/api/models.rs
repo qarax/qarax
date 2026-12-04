@@ -306,6 +306,8 @@ pub struct Host {
     pub firecracker_version: Option<String>,
     pub kernel_version: Option<String>,
     pub node_version: Option<String>,
+    #[serde(default)]
+    pub erofs_image_boot: bool,
     pub last_deployed_image: Option<String>,
     pub update_available: bool,
     pub reservation_class: Option<String>,

@@ -336,7 +336,7 @@ pub(crate) async fn create_forks_tx(
             architecture: None,
             storage_pool_id: None,
             required_network_ids: vec![],
-            requires_overlaybd: false,
+            image_boot: None,
             gpu: None,
             placement_policy: None,
             excluded_host_ids: vec![],

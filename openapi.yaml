@@ -4005,6 +4005,7 @@ components:
       - port
       - status
       - host_user
+      - erofs_image_boot
       - update_available
       properties:
         address:
@@ -4032,6 +4033,12 @@ components:
           - integer
           - 'null'
           format: int64
+        erofs_image_boot:
+          type: boolean
+          description: |-
+            Whether the host's node boots OCI images from EROFS (`image_boot:
+            erofs`): it has mkfs.erofs from erofs-utils 1.9.4 or later, and
+            qarax-init. Only such hosts get EROFS VMs.
         firecracker_version:
           type:
           - string

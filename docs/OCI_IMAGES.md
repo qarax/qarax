@@ -262,8 +262,10 @@ qarax vm create --name web --image-ref docker.io/library/nginx:alpine --image-bo
 
 What it needs:
 
-- On the node: `mkfs.erofs` from erofs-utils 1.9 or later, for its layer merge, and
-  qarax-init. A node without them refuses the import.
+- On the node: `mkfs.erofs` from erofs-utils 1.9.4 or later, for its layer merge, and
+  qarax-init. A node reports whether it has them (`erofs_image_boot` on the host), and
+  the scheduler places EROFS VMs only on hosts that do; with none up, create is refused
+  (422).
 - In the guest kernel: `CONFIG_EROFS_FS`, virtio-pmem (`CONFIG_VIRTIO_PMEM`,
   `CONFIG_LIBNVDIMM`) and DAX (`CONFIG_FS_DAX`, `CONFIG_DAX`).
 - Boot mode `kernel` (the default): a firmware boot is refused (422).

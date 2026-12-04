@@ -16,13 +16,14 @@ use crate::{
 async fn handle_probe_result(env: &App, host: &Host, node_info: Result<NodeInfo>) {
     match node_info {
         Ok(info) => {
-            if let Err(e) = hosts::update_versions(
+            if let Err(e) = hosts::update_software(
                 env.pool(),
                 host.id,
                 &info.cloud_hypervisor_version,
                 info.firecracker_version.as_deref(),
                 &info.kernel_version,
                 &info.node_version,
+                info.erofs_image_boot,
             )
             .await
             {
@@ -263,6 +264,7 @@ mod tests {
                 cloud_hypervisor_version: "44.0".to_string(),
                 firecracker_version: Some("Firecracker v1.11.0".to_string()),
                 migration_tls: false,
+                erofs_image_boot: true,
                 kernel_version: "6.12.0".to_string(),
                 node_version: "0.1.0".to_string(),
                 total_cpus: 8,
@@ -296,6 +298,7 @@ mod tests {
             updated.firecracker_version.as_deref(),
             Some("Firecracker v1.11.0")
         );
+        assert!(updated.erofs_image_boot);
         // Only a fork's memory is recorded, since only a fork is charged by
         // it, and only what its own host's node measured.
         let memory: Vec<(String, Option<i64>)> = sqlx::query_as(

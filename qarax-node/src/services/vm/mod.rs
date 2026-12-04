@@ -1135,6 +1135,7 @@ impl VmService for VmServiceImpl {
             architecture,
             firecracker_version,
             migration_tls: self.ch_manager.has_migration_tls(),
+            erofs_image_boot: self.ch_manager.image_boot().is_some(),
             vm_memory: self.node_vms().memory().await,
         }))
     }
