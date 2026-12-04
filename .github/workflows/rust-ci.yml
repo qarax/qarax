@@ -40,10 +40,6 @@ jobs:
       # The workspace's sqlx (Cargo.lock); Renovate updates both together.
       # renovate: datasource=crate depName=sqlx-cli versioning=semver
       SQLX_CLI_VERSION: 0.8.6
-      # mkfs.erofs for the EROFS image builder's tests (qarax-node/src/erofs.rs),
-      # whose layer merge needs 1.9.4: Ubuntu 24.04 has 1.7.1, 26.04 has 1.9.1.
-      # renovate: datasource=git-tags depName=erofs-utils packageName=https://git.kernel.org/pub/scm/linux/kernel/git/xiang/erofs-utils.git extractVersion=^v(?<version>.+)$
-      EROFS_UTILS_VERSION: 1.9.4
       # Enough for a backtrace's file and line; full debug info is most of
       # what the linker has to write for each test binary.
       CARGO_PROFILE_DEV_DEBUG: line-tables-only
@@ -87,6 +83,10 @@ jobs:
         with:
           enable-cache: true
           cache-dependency-glob: python-sdk/uv.lock
+      # mkfs.erofs for the EROFS image builder's tests (qarax-node/src/erofs.rs),
+      # whose layer merge needs 1.9.4 (Ubuntu 24.04 has 1.7.1, 26.04 has 1.9.1):
+      # the version the appliance builds.
+      - run: grep '^EROFS_UTILS_VERSION=' versions/node-artifacts.env >> "$GITHUB_ENV"
       - uses: actions/cache@v6
         id: erofs-utils
         with:

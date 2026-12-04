@@ -22,7 +22,8 @@ The first release.
   (`image_boot: erofs`, `qarax vm create --image-boot erofs`): the guest maps
   it through virtio-pmem with DAX under an overlay whose writes stay in guest
   memory. It needs erofs-utils 1.9.4 or later on the node and a guest kernel
-  with EROFS, virtio-pmem and DAX; such VMs can't have a persistent upper
+  with EROFS, virtio-pmem and DAX, which the node images ship, and only
+  hosts whose node has them get such VMs; they can't have a persistent upper
   layer, be committed or be live-migrated yet
   ([docs/OCI_IMAGES.md](docs/OCI_IMAGES.md#booting-from-erofs)).
 - Storage pools: local, NFS, OverlayBD and iSCSI block, with capacity

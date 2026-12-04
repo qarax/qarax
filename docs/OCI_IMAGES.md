@@ -267,7 +267,10 @@ What it needs:
   the scheduler places EROFS VMs only on hosts that do; with none up, create is refused
   (422).
 - In the guest kernel: `CONFIG_EROFS_FS`, virtio-pmem (`CONFIG_VIRTIO_PMEM`,
-  `CONFIG_LIBNVDIMM`) and DAX (`CONFIG_FS_DAX`, `CONFIG_DAX`).
+  `CONFIG_LIBNVDIMM`) and DAX (`CONFIG_FS_DAX`, `CONFIG_DAX`). The kernel the node images
+  ship has them: until Cloud Hypervisor's kernel releases enable EROFS, it is a build of
+  our fork, `qarax/linux` (`CH_KERNEL_REPO` in `versions/node-artifacts.env`). The
+  appliance builds erofs-utils too, since CentOS Stream 10's is older.
 - Boot mode `kernel` (the default): a firmware boot is refused (422).
 
 Not available for EROFS VMs yet (422): a persistent upper layer

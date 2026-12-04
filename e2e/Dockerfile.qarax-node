@@ -141,7 +141,7 @@ RUN mkdir -p /var/lib/qarax/vms \
 RUN --mount=type=bind,source=versions/node-artifacts.env,target=/tmp/node-artifacts.env \
     . /tmp/node-artifacts.env && \
     curl ${CURL_RETRY_ARGS} \
-    "https://github.com/cloud-hypervisor/linux/releases/download/${CH_KERNEL_TAG}/vmlinux-x86_64" \
+    "https://github.com/${CH_KERNEL_REPO}/releases/download/${CH_KERNEL_TAG}/vmlinux-x86_64" \
     -o /var/lib/qarax/images/vmlinux && \
     chmod 644 /var/lib/qarax/images/vmlinux && \
     ls -la /var/lib/qarax/images/

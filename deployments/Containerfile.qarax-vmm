@@ -10,6 +10,22 @@
 # Deploy to host:
 #   ssh root@vmm-host "bootc switch quay.io/yourorg/qarax-vmm-host:latest && systemctl reboot"
 
+# mkfs.erofs, for VMs that boot their OCI image from EROFS (qarax-node
+# --mkfs-erofs-binary). Its layer merge needs erofs-utils 1.9.4 or later and
+# CentOS Stream 10 has 1.8.10, so it's built from source, on the same release
+# as the image. The version is EROFS_UTILS_VERSION in versions/node-artifacts.env;
+# NODE_ARTIFACTS_SHA is explained below.
+FROM quay.io/centos/centos:stream10 AS erofs-utils
+ARG NODE_ARTIFACTS_SHA
+RUN --mount=type=bind,source=versions/node-artifacts.env,target=/tmp/node-artifacts.env \
+    . /tmp/node-artifacts.env && \
+    dnf install -y autoconf automake gcc git-core libtool make pkgconf-pkg-config \
+    libuuid-devel lz4-devel xz-devel zlib-devel && \
+    git clone --depth 1 --branch "v${EROFS_UTILS_VERSION:?set EROFS_UTILS_VERSION}" \
+    https://git.kernel.org/pub/scm/linux/kernel/git/xiang/erofs-utils.git /src && \
+    cd /src && ./autogen.sh && ./configure --prefix=/usr/local && \
+    make -j"$(nproc)" && make install DESTDIR=/out
+
 FROM quay.io/centos-bootc/centos-bootc:stream10
 
 # Build arguments for version pinning
@@ -101,12 +117,15 @@ RUN --mount=type=bind,source=versions/node-artifacts.env,target=/tmp/node-artifa
     . /tmp/node-artifacts.env && \
     mkdir -p /usr/lib/qarax/images /usr/share/cloud-hypervisor && \
     curl -fsSL \
-    "https://github.com/cloud-hypervisor/linux/releases/download/${CH_KERNEL_TAG}/vmlinux-x86_64" \
+    "https://github.com/${CH_KERNEL_REPO}/releases/download/${CH_KERNEL_TAG}/vmlinux-x86_64" \
     -o /usr/lib/qarax/images/vmlinux && \
     curl -fsSL \
     "https://github.com/cloud-hypervisor/edk2/releases/download/${CLOUDHV_FW_TAG}/CLOUDHV.fd" \
     -o /usr/share/cloud-hypervisor/CLOUDHV.fd && \
     chmod 644 /usr/lib/qarax/images/vmlinux /usr/share/cloud-hypervisor/CLOUDHV.fd
+
+COPY --from=erofs-utils /out/usr/local/bin/mkfs.erofs /usr/local/bin/mkfs.erofs
+RUN mkfs.erofs --version
 
 # Copy qarax-node and qarax-init binaries (must be built before image build)
 # Build with: cargo build --release -p qarax-node && cargo build --release -p qarax-init
