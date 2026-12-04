@@ -45,17 +45,22 @@ This triggers an async background job that:
    (`registry_url` from pool config). If that tag exists, the image was converted already
    and the next two steps are skipped: importing an image again, as each VM created from it
    does, costs a manifest lookup, and a tag that moved upstream gets a conversion of its own.
-2. Copies the source image to the local registry as `sha256-<hex>` via `oci-client`.
+2. Copies the source image to the local registry as `sha256-<hex>` via `oci-client`. A request
+   the source registry refuses for its rate limit (HTTP 429, as public.ecr.aws answers more
+   than a few anonymous pulls a second) is made again after a pause, for up to 30 s.
 3. Converts it to OverlayBD format using the `convertor` binary
    (from [accelerated-container-image](https://github.com/containerd/accelerated-container-image)),
    which writes the lazy-loadable OverlayBD layers to `sha256-<hex>_overlaybd`. Concurrent
    imports of one image on a node convert it once.
-4. Stores a `StorageObject` of type `OciImage` in the database:
+4. Stores a `StorageObject` of type `OciImage` in the database. Its `image_ref` names the
+   conversion by its tag and by the digest of its manifest, which a pull resolves instead of
+   the tag, so a VM's disk reads the layers it was created with, whatever is pushed under the
+   tag later (another node's conversion of the same image, say):
    ```json
    {
-     "image_ref": "registry:5000/docker/library/alpine:sha256-<hex>_overlaybd",
+     "image_ref": "registry:5000/docker/library/alpine:sha256-<hex>_overlaybd@sha256:<manifest digest>",
      "registry_url": "http://registry:5000",
-     "digest": "sha256:..."
+     "digest": "sha256:<manifest digest>"
    }
    ```
 
@@ -82,6 +87,10 @@ When you create a VM and attach an OCI image as a disk, another async job runs:
 3. If no `persistent_upper_pool_id` is given, `upper_storage_object_id` is `NULL` —
    the VM is ephemeral (all writes lost on stop).
 
+If the import fails, the job fails and the VM is left `unknown` with no disk of its image.
+Starting it is refused (422), as it is for a VM whose image disk was removed: without the
+disk it would boot the default kernel and initramfs. Delete it and create it again.
+
 ### 3. Start
 
 When the VM starts, the control plane builds a `CreateVmRequest` proto with `DiskConfig`:
@@ -89,7 +98,7 @@ When the VM starts, the control plane builds a `CreateVmRequest` proto with `Dis
 ```protobuf
 DiskConfig {
   id: "vda"
-  oci_image_ref: "registry:5000/docker/library/alpine:latest"
+  oci_image_ref: "registry:5000/docker/library/alpine:sha256-<hex>_overlaybd@sha256:<manifest digest>"
   registry_url: "http://registry:5000"
   upper_data_path: "/pools/nfs-pool/uuid.upper.data"   // null if ephemeral
   upper_index_path: "/pools/nfs-pool/uuid.upper.index"  // null if ephemeral

@@ -1422,9 +1422,12 @@ pub async fn announce_transition(pool: &PgPool, vm_id: Uuid, previous: VmStatus,
     }
 }
 
-pub async fn clear_image_ref(pool: &PgPool, vm_id: Uuid) -> Result<(), sqlx::Error> {
+pub async fn clear_image_ref<'e>(
+    executor: impl sqlx::PgExecutor<'e>,
+    vm_id: Uuid,
+) -> Result<(), sqlx::Error> {
     sqlx::query!("UPDATE vms SET image_ref = NULL WHERE id = $1", vm_id)
-        .execute(pool)
+        .execute(executor)
         .await?;
     Ok(())
 }

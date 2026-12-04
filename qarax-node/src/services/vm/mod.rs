@@ -998,16 +998,16 @@ impl VmService for VmServiceImpl {
             .import_image(&req.image_ref, &req.registry_url)
             .await
         {
-            Ok((target_ref, size_bytes)) => {
+            Ok(imported) => {
                 info!(
                     "OverlayBD image imported: {} ({} bytes)",
-                    target_ref, size_bytes
+                    imported.image_ref, imported.size_bytes
                 );
                 Ok(Response::new(ImportOverlayBdResponse {
-                    image_ref: target_ref,
-                    digest: String::new(), // digest resolved by node at mount time
+                    image_ref: imported.image_ref,
+                    digest: imported.digest,
                     available: true,
-                    size_bytes,
+                    size_bytes: imported.size_bytes,
                 }))
             }
             Err(e) => {

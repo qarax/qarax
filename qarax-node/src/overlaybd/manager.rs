@@ -18,7 +18,7 @@ use nix::fcntl::OFlag;
 use oci_client::Reference;
 use oci_client::client::{Client, ClientConfig, ClientProtocol, Config, ImageLayer};
 use oci_client::errors::{OciDistributionError, OciErrorCode};
-use oci_client::manifest::OciImageManifest;
+use oci_client::manifest::{OciDescriptor, OciImageManifest};
 use oci_client::secrets::RegistryAuth;
 use thiserror::Error;
 use tokio::sync::Mutex;
@@ -45,6 +45,12 @@ const DISK_SIZE_BYTES: u64 = DISK_SIZE_GB * 1024 * 1024 * 1024;
 /// Each takes some milliseconds.
 const MOUNT_WAIT: Duration = Duration::from_secs(10);
 const MOUNT_POLL_INTERVAL: Duration = Duration::from_millis(5);
+
+/// How long an import waits out a source registry's rate limit, and its first
+/// pause, which doubles each time the registry refuses again. Anonymous pulls
+/// from public.ecr.aws are refused after a few a second.
+const RATE_LIMIT_WAIT: Duration = Duration::from_secs(30);
+const RATE_LIMIT_FIRST_PAUSE: Duration = Duration::from_millis(500);
 
 #[derive(Debug, Error)]
 pub enum OverlayBdError {
@@ -166,14 +172,13 @@ impl OverlayBdManager {
     /// already has a conversion of is neither copied nor converted again, and
     /// a tag that moved upstream gets a conversion of its own.
     ///
-    /// Returns `(target_ref, converted_size_bytes)` where `converted_size_bytes`
-    /// is the sum of the converted layer sizes stored in the local registry —
-    /// i.e. the actual disk space consumed by this image on the OverlayBD pool.
+    /// A request the source registry refuses for its rate limit is made
+    /// again after a pause (see [`rate_limited`]).
     pub async fn import_image(
         &self,
         image_ref: &str,
         registry_url: &str,
-    ) -> Result<(String, i64), OverlayBdError> {
+    ) -> Result<ImportedImage, OverlayBdError> {
         let source = Reference::try_from(image_ref)
             .map_err(|e| OverlayBdError::InvalidImageRef(e.to_string()))?;
         let mirror_ref = build_target_ref(image_ref, registry_url)?;
@@ -185,10 +190,10 @@ impl OverlayBdManager {
         }
         let client = self.registry_client(excepts).await;
 
-        let (manifest, digest) = client
-            .pull_image_manifest(&source, &RegistryAuth::Anonymous)
-            .await
-            .map_err(|e| OverlayBdError::OciError(e.to_string()))?;
+        let (manifest, digest) =
+            rate_limited(|| client.pull_image_manifest(&source, &RegistryAuth::Anonymous))
+                .await
+                .map_err(|e| OverlayBdError::OciError(e.to_string()))?;
         let conversion = Conversion::of(&mirror_ref, &digest)?;
         let target_ref = conversion.output_ref();
 
@@ -223,22 +228,17 @@ impl OverlayBdManager {
             self.convert_to_overlaybd(&conversion).await?;
         }
 
-        let size_bytes = self
-            .fetch_image_size(&target_ref, registry_url)
-            .await
-            .unwrap_or_else(|e| {
-                warn!(
-                    "Could not determine converted image size for {}: {}",
-                    target_ref, e
-                );
-                0
-            });
-
+        let (converted_digest, size_bytes) = manifest_digest_and_size(&client, &target_ref).await?;
+        let imported = ImportedImage {
+            image_ref: conversion.pinned_ref(&converted_digest),
+            digest: converted_digest,
+            size_bytes,
+        };
         info!(
             "OverlayBD image ready: {} ({} bytes)",
-            target_ref, size_bytes
+            imported.image_ref, imported.size_bytes
         );
-        Ok((target_ref, size_bytes))
+        Ok(imported)
     }
 
     /// The registry client for imports that speak plain HTTP to `plain_http`.
@@ -259,32 +259,6 @@ impl OverlayBdManager {
             .clone()
     }
 
-    /// Fetch the total compressed layer size of an image in the local registry.
-    ///
-    /// Pulls the manifest and sums the `size` field of each layer descriptor.
-    /// This is the actual bytes stored on disk in the registry for this image.
-    async fn fetch_image_size(
-        &self,
-        image_ref: &str,
-        registry_url: &str,
-    ) -> Result<i64, OverlayBdError> {
-        let reference = Reference::try_from(image_ref)
-            .map_err(|e| OverlayBdError::InvalidImageRef(e.to_string()))?;
-
-        let client = Client::new(ClientConfig {
-            protocol: ClientProtocol::HttpsExcept(vec![registry_host(registry_url)]),
-            ..Default::default()
-        });
-
-        let (manifest, _digest) = client
-            .pull_image_manifest(&reference, &RegistryAuth::Anonymous)
-            .await
-            .map_err(|e| OverlayBdError::OciError(e.to_string()))?;
-
-        let total: i64 = manifest.layers.iter().map(|l| l.size).sum();
-        Ok(total)
-    }
-
     /// Copy the image `manifest` describes from `source`'s registry to
     /// `target`, pulling its layers concurrently.
     async fn copy_image(
@@ -296,9 +270,7 @@ impl OverlayBdManager {
         let target_ref = Reference::try_from(target)
             .map_err(|e| OverlayBdError::InvalidImageRef(e.to_string()))?;
 
-        let mut config_data: Vec<u8> = Vec::new();
-        client
-            .pull_blob(source, &manifest.config, &mut config_data)
+        let config_data = rate_limited(|| pull_blob(client, source, &manifest.config))
             .await
             .map_err(|e| OverlayBdError::OciError(e.to_string()))?;
 
@@ -310,9 +282,7 @@ impl OverlayBdManager {
 
         let image_layers =
             futures::future::try_join_all(manifest.layers.iter().map(|layer_desc| async move {
-                let mut buf: Vec<u8> = Vec::new();
-                client
-                    .pull_blob(source, layer_desc, &mut buf)
+                let buf = rate_limited(|| pull_blob(client, source, layer_desc))
                     .await
                     .map_err(|e| OverlayBdError::OciError(e.to_string()))?;
                 info!(
@@ -404,13 +374,7 @@ impl OverlayBdManager {
             .map(PathBuf::from)
             .unwrap_or_else(|| config_dir.join("upper.data"));
 
-        // Build the registry blob URL used by overlaybd to fetch image data lazily.
-        let (repo_name, _tag) = parse_image_ref(image_ref)?;
-        let repo_blob_url = format!(
-            "{}/v2/{}/blobs/",
-            registry_url.trim_end_matches('/'),
-            repo_name
-        );
+        let repo_blob_url = repo_blob_url(image_ref, registry_url)?;
 
         // 1. Create the writable upper layer (idempotent: skip if already exists).
         if !upper_data.exists() {
@@ -747,12 +711,13 @@ impl OverlayBdManager {
     ) -> Result<(String, Vec<PreflightCheckResult>), OverlayBdError> {
         let mut checks = vec![boot_mode_check(boot_mode)];
 
-        let (imported_ref, size_bytes) = self.import_image(image_ref, registry_url).await?;
+        let imported = self.import_image(image_ref, registry_url).await?;
+        let imported_ref = imported.image_ref;
         checks.push(PreflightCheckResult::ok(
             "overlaybd_import",
             format!(
                 "imported image into local registry as {} ({} bytes)",
-                imported_ref, size_bytes
+                imported_ref, imported.size_bytes
             ),
         ));
 
@@ -1138,19 +1103,11 @@ impl OverlayBdManager {
         image_ref: &str,
         registry_url: &str,
     ) -> Result<OciImageConfig, OverlayBdError> {
-        let host = registry_host(registry_url);
-
-        let full_ref_str = if image_ref.starts_with(&host) {
-            image_ref.to_string()
-        } else {
-            format!("{}/{}", host, image_ref)
-        };
-
-        let local_ref = Reference::try_from(full_ref_str.as_str())
-            .map_err(|e| OverlayBdError::InvalidImageRef(e.to_string()))?;
+        let local_ref = local_reference(image_ref, registry_url)?;
+        let full_ref_str = local_ref.whole();
 
         let client = Client::new(ClientConfig {
-            protocol: ClientProtocol::HttpsExcept(vec![host]),
+            protocol: ClientProtocol::HttpsExcept(vec![registry_host(registry_url)]),
             ..Default::default()
         });
 
@@ -1182,20 +1139,11 @@ impl OverlayBdManager {
         image_ref: &str,
         registry_url: &str,
     ) -> Result<Vec<serde_json::Value>, OverlayBdError> {
-        let host = registry_host(registry_url);
-
-        // image_ref already includes the registry host (e.g. "registry:5000/docker/library/alpine:latest")
-        let full_ref_str = if image_ref.starts_with(&host) {
-            image_ref.to_string()
-        } else {
-            format!("{}/{}", host, image_ref)
-        };
-
-        let local_ref = Reference::try_from(full_ref_str.as_str())
-            .map_err(|e| OverlayBdError::InvalidImageRef(e.to_string()))?;
+        let local_ref = local_reference(image_ref, registry_url)?;
+        let full_ref_str = local_ref.whole();
 
         let client = Client::new(ClientConfig {
-            protocol: ClientProtocol::HttpsExcept(vec![host]),
+            protocol: ClientProtocol::HttpsExcept(vec![registry_host(registry_url)]),
             ..Default::default()
         });
 
@@ -1555,6 +1503,87 @@ impl Conversion {
     fn output_ref(&self) -> String {
         format!("{}:{}", self.repository, self.output_tag)
     }
+
+    /// The conversion's reference with the digest of its manifest, which
+    /// a pull of it resolves instead of the tag.
+    fn pinned_ref(&self, manifest_digest: &str) -> String {
+        format!("{}@{manifest_digest}", self.output_ref())
+    }
+}
+
+/// An image imported into the local registry in OverlayBD format.
+#[derive(Debug)]
+pub struct ImportedImage {
+    /// The conversion, pinned to its manifest by digest
+    /// (`<repository>:<tag>@<digest>`): a disk made from it reads these
+    /// layers, whatever is pushed under the tag later, such as another node's
+    /// conversion of the same image.
+    pub image_ref: String,
+    /// The digest of the conversion's manifest.
+    pub digest: String,
+    /// The sum of the conversion's layer sizes: the space the image takes in
+    /// the registry.
+    pub size_bytes: i64,
+}
+
+/// The digest of the manifest `reference` names, and the sum of its layers'
+/// sizes.
+async fn manifest_digest_and_size(
+    client: &Client,
+    reference: &str,
+) -> Result<(String, i64), OverlayBdError> {
+    let parsed = Reference::try_from(reference)
+        .map_err(|e| OverlayBdError::InvalidImageRef(e.to_string()))?;
+    let (manifest, digest) = client
+        .pull_image_manifest(&parsed, &RegistryAuth::Anonymous)
+        .await
+        .map_err(|e| OverlayBdError::OciError(format!("fetch manifest of {reference}: {e}")))?;
+    Ok((digest, manifest.layers.iter().map(|l| l.size).sum()))
+}
+
+async fn pull_blob(
+    client: &Client,
+    image: &Reference,
+    descriptor: &OciDescriptor,
+) -> Result<Vec<u8>, OciDistributionError> {
+    let mut data = Vec::new();
+    client.pull_blob(image, descriptor, &mut data).await?;
+    Ok(data)
+}
+
+/// Make `request` to a registry, again after a pause while the registry
+/// refuses it for its rate limit, for up to [`RATE_LIMIT_WAIT`]; any other
+/// answer is the result.
+async fn rate_limited<T, F, Fut>(request: F) -> Result<T, OciDistributionError>
+where
+    F: Fn() -> Fut,
+    Fut: Future<Output = Result<T, OciDistributionError>>,
+{
+    let deadline = Instant::now() + RATE_LIMIT_WAIT;
+    let mut pause = RATE_LIMIT_FIRST_PAUSE;
+    loop {
+        match request().await {
+            Err(e) if is_rate_limit(&e) && Instant::now() + pause <= deadline => {
+                warn!("Registry rate limit, trying again in {pause:?}: {e}");
+                tokio::time::sleep(pause).await;
+                pause *= 2;
+            }
+            result => return result,
+        }
+    }
+}
+
+/// Whether a registry refused a request for its rate limit: 429, with the
+/// distribution spec's error code or none.
+fn is_rate_limit(error: &OciDistributionError) -> bool {
+    match error {
+        OciDistributionError::RegistryError { envelope, .. } => envelope
+            .errors
+            .iter()
+            .any(|e| e.code == OciErrorCode::Toomanyrequests),
+        OciDistributionError::ServerError { code, .. } => *code == 429,
+        _ => false,
+    }
 }
 
 /// Whether `reference` names a manifest in its registry.
@@ -1616,32 +1645,27 @@ fn build_target_ref(image_ref: &str, registry_url: &str) -> Result<String, Overl
     Ok(format!("{}/{}", host, bare))
 }
 
-/// Parse an image reference into (repo_name, tag).
-fn parse_image_ref(image_ref: &str) -> Result<(String, String), OverlayBdError> {
-    let without_registry = if image_ref.contains('/') {
-        let parts: Vec<&str> = image_ref.splitn(2, '/').collect();
-        if parts[0].contains('.') || parts[0].contains(':') {
-            parts[1]
-        } else {
-            image_ref
-        }
+/// `image_ref` in the local registry at `registry_url`, whose host it may
+/// leave out.
+fn local_reference(image_ref: &str, registry_url: &str) -> Result<Reference, OverlayBdError> {
+    let host = registry_host(registry_url);
+    let full_ref = if image_ref.starts_with(&host) {
+        image_ref.to_string()
     } else {
-        image_ref
+        format!("{host}/{image_ref}")
     };
+    Reference::try_from(full_ref.as_str())
+        .map_err(|e| OverlayBdError::InvalidImageRef(e.to_string()))
+}
 
-    let (repo, tag) = match without_registry.rsplit_once(':') {
-        Some((r, t)) => (r.to_string(), t.to_string()),
-        None => (without_registry.to_string(), "latest".to_string()),
-    };
-
-    if repo.is_empty() {
-        return Err(OverlayBdError::InvalidImageRef(format!(
-            "Empty repository in: {}",
-            image_ref
-        )));
-    }
-
-    Ok((repo, tag))
+/// Where overlaybd-tcmu fetches the blobs of `image_ref`: its TCMU config's
+/// `repoBlobUrl`.
+fn repo_blob_url(image_ref: &str, registry_url: &str) -> Result<String, OverlayBdError> {
+    Ok(format!(
+        "{}/v2/{}/blobs/",
+        registry_url.trim_end_matches('/'),
+        local_reference(image_ref, registry_url)?.repository()
+    ))
 }
 
 fn looks_like_device_path(path: &str) -> bool {
@@ -1650,7 +1674,14 @@ fn looks_like_device_path(path: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{Conversion, OverlayBdManager, Reference, looks_like_device_path};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use oci_client::errors::OciDistributionError;
+
+    use super::{
+        Conversion, OverlayBdManager, Reference, looks_like_device_path, rate_limited,
+        repo_blob_url,
+    };
 
     /// A cache dir where `vm` has an OverlayBD disk with the upper `upper_dir`
     /// (its own config dir when `None`).
@@ -1769,6 +1800,63 @@ mod tests {
             Conversion::of("registry:5000/test/alpine", &digest).unwrap(),
             conversion
         );
+    }
+
+    #[test]
+    fn a_pinned_conversion_is_pulled_by_its_manifest_digest() {
+        let conversion = Conversion::of(
+            "registry:5000/test/alpine:3.20",
+            &format!("sha256:{}", "ab".repeat(32)),
+        )
+        .unwrap();
+        let manifest_digest = format!("sha256:{}", "cd".repeat(32));
+
+        let pinned = Reference::try_from(conversion.pinned_ref(&manifest_digest)).unwrap();
+
+        let output = Reference::try_from(conversion.output_ref()).unwrap();
+        assert_eq!(pinned.registry(), output.registry());
+        assert_eq!(pinned.repository(), output.repository());
+        assert_eq!(pinned.digest(), Some(manifest_digest.as_str()));
+        // overlaybd-tcmu fetches its blobs from the repository's.
+        assert_eq!(
+            repo_blob_url(
+                &conversion.pinned_ref(&manifest_digest),
+                "http://registry:5000/"
+            )
+            .unwrap(),
+            "http://registry:5000/v2/test/alpine/blobs/"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_rate_limited_request_is_made_again() {
+        let attempts = AtomicUsize::new(0);
+        let result = rate_limited(|| async {
+            match attempts.fetch_add(1, Ordering::SeqCst) {
+                0 => Err(OciDistributionError::ServerError {
+                    code: 429,
+                    url: "https://registry.invalid/v2/".into(),
+                    message: "Rate exceeded".into(),
+                }),
+                _ => Ok("manifest"),
+            }
+        })
+        .await;
+        assert_eq!(result.unwrap(), "manifest");
+        assert_eq!(attempts.load(Ordering::SeqCst), 2);
+
+        let attempts = AtomicUsize::new(0);
+        let result: Result<(), _> = rate_limited(|| async {
+            attempts.fetch_add(1, Ordering::SeqCst);
+            Err(OciDistributionError::ServerError {
+                code: 500,
+                url: "https://registry.invalid/v2/".into(),
+                message: "internal error".into(),
+            })
+        })
+        .await;
+        assert!(result.is_err());
+        assert_eq!(attempts.load(Ordering::SeqCst), 1);
     }
 
     #[test]
