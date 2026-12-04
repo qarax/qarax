@@ -673,6 +673,7 @@ mod tests {
         Some(Arc::new(OverlayBdManager::new(
             "unused-convertor",
             dir.path().join("overlaybd"),
+            Vec::new(),
         )))
     }
 

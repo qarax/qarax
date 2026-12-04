@@ -243,8 +243,9 @@ qarax vm create --name web --image-ref docker.io/library/nginx:alpine --image-bo
 `overlaybd`, and works with an `image_ref` from the VM's template too.)
 
 - **Create**: the VM's image-pull job asks its host to import the image
-  (`ImportErofsImage`). The node pulls it from the image's own registry, so no OverlayBD
-  pool or local registry is involved, flattens its layers into one EROFS image, and
+  (`ImportErofsImage`). The node pulls it from the image's own registry (over HTTPS, or
+  plain HTTP for one in its `--insecure-registry`), so no OverlayBD pool or local
+  registry is involved, flattens its layers into one EROFS image, and
   answers the image's reference pinned to its manifest digest, which the VM records as
   `image_resolved_ref` and boots from then on. The VM gets no storage object or disk for
   the image: the node keeps one EROFS image per image digest, shared by every VM of it on

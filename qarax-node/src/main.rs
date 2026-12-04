@@ -57,6 +57,16 @@ pub struct Args {
     #[clap(long, default_value = "/opt/overlaybd/snapshotter/convertor")]
     convertor_binary: PathBuf,
 
+    /// A registry (host or host:port) to pull images from over plain HTTP,
+    /// such as a local test registry; repeat it for more. Registries on
+    /// localhost or 127.0.0.1 always are.
+    #[clap(
+        long = "insecure-registry",
+        env = "INSECURE_REGISTRIES",
+        value_delimiter = ','
+    )]
+    insecure_registries: Vec<String>,
+
     /// Directory for OverlayBD cache and per-VM config files
     #[clap(long, default_value = "/var/lib/qarax/overlaybd")]
     overlaybd_cache_dir: PathBuf,
@@ -183,6 +193,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         let mgr = Arc::new(OverlayBdManager::new(
             &args.convertor_binary,
             &args.overlaybd_cache_dir,
+            args.insecure_registries.clone(),
         ));
         mgr.recover().await;
         Some(mgr)
@@ -222,6 +233,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 Arc::new(ErofsImages::new(
                     args.erofs_image_dir.clone(),
                     args.mkfs_erofs_binary.clone(),
+                    args.insecure_registries.clone(),
                 )),
                 qarax_init.clone(),
             )))

@@ -37,7 +37,7 @@ use tracing::{info, warn};
 use uuid::Uuid;
 
 use crate::oci_config::{OciImageConfig, OciImageConfigDetails};
-use crate::overlaybd::manager::{RegistryClients, plain_http_source, pull_blob, rate_limited};
+use crate::overlaybd::manager::{RegistryClients, pull_blob, rate_limited};
 
 /// What an image's size is a multiple of: virtio-pmem maps a device in 2 MiB
 /// sections.
@@ -101,12 +101,14 @@ pub struct ErofsImages {
 }
 
 impl ErofsImages {
-    pub fn new(dir: PathBuf, mkfs_erofs: PathBuf) -> Self {
+    /// `insecure_registries` are the registries to pull images from over
+    /// plain HTTP besides those on localhost or 127.0.0.1.
+    pub fn new(dir: PathBuf, mkfs_erofs: PathBuf, insecure_registries: Vec<String>) -> Self {
         Self {
             dir,
             mkfs_erofs,
             builds: Mutex::default(),
-            clients: RegistryClients::default(),
+            clients: RegistryClients::new(insecure_registries),
         }
     }
 
@@ -126,10 +128,7 @@ impl ErofsImages {
             return Ok(image);
         }
 
-        let client = self
-            .clients
-            .get(plain_http_source(&source).into_iter().collect())
-            .await;
+        let client = self.clients.get(&source, Vec::new()).await;
         let (manifest, digest) =
             rate_limited(|| client.pull_image_manifest(&source, &RegistryAuth::Anonymous))
                 .await
@@ -615,7 +614,7 @@ mod tests {
             vec![0; PMEM_ALIGN as usize],
         )
         .unwrap();
-        let images = ErofsImages::new(dir.path().to_path_buf(), MKFS_EROFS.into());
+        let images = ErofsImages::new(dir.path().to_path_buf(), MKFS_EROFS.into(), Vec::new());
 
         let image = images
             .import(&format!("registry.invalid/app@sha256:{hex}"))
