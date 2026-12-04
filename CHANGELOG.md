@@ -100,11 +100,15 @@ These need action if you ran a build from before them:
   Run `scripts/gen-node-tls.sh` again on your certificate directory with the
   same nodes: it adds their client certificates and leaves the rest alone.
   Then copy each node's two new files to its TLS directory.
-- An OverlayBD import writes the converted image to `<tag>_overlaybd` and
-  leaves the mirrored image as it was; earlier builds converted the mirror in
-  place, so importing it again gave an empty disk. An image you pushed to the
-  local registry that an earlier build imported holds OverlayBD layers under
-  its own tag now: push it again before importing it.
+- An OverlayBD import names the converted image by the manifest digest the
+  image's tag resolves to (`sha256-<hex>_overlaybd`, beside its mirror
+  `sha256-<hex>`) and skips the copy and conversion when the local registry
+  has that conversion already: creating a VM from an image imported before
+  costs a manifest lookup, not a pull and a conversion (about 5 s for
+  `python:3.13-slim`). Earlier builds converted the mirror in place, so
+  importing it again gave an empty disk. An image you pushed to the local
+  registry that an earlier build imported holds OverlayBD layers under its
+  own tag now: push it again before importing it.
 - The control plane's database pool follows `database.max_connections` (50
   in `production.yaml`) and `database_name`. It was 10 connections whatever
   the setting said, on the database named after the user. Postgres's own
