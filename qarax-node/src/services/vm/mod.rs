@@ -1944,9 +1944,10 @@ fn preflight_response(
 }
 
 /// Pass a guest call's bytes between its caller and the guest agent, until
-/// the agent closes the connection, sends nothing for `idle` or the caller
-/// goes away. The caller's end of its input is not the end of the call: the
-/// agent's answer follows the request.
+/// the agent closes the connection, no bytes pass either way for `idle`, or
+/// the caller goes away. Bytes from the caller count, so that a long upload
+/// keeps its call. The caller's end of its input is not the end of the call:
+/// the agent's answer follows the request.
 async fn tunnel(
     vm_id: String,
     mut input: impl Stream<Item = Result<GuestCallInput, Status>> + Unpin,
@@ -1980,12 +1981,18 @@ async fn tunnel(
                 Some(Ok(GuestCallInput {
                     input: Some(guest_call_input::Input::Data(data)),
                 })) => {
-                    if let Err(e) = agent.write_all(&data).await {
-                        let _ = tx
-                            .send(Err(Status::unavailable(format!(
-                                "writing to the guest agent of VM {vm_id}: {e}"
-                            ))))
-                            .await;
+                    let failed = match tokio::time::timeout(idle, agent.write_all(&data)).await {
+                        Ok(Ok(())) => None,
+                        Ok(Err(e)) => Some(Status::unavailable(format!(
+                            "writing to the guest agent of VM {vm_id}: {e}"
+                        ))),
+                        Err(_) => Some(Status::deadline_exceeded(format!(
+                            "the guest agent of VM {vm_id} read nothing for {}s",
+                            idle.as_secs()
+                        ))),
+                    };
+                    if let Some(status) = failed {
+                        let _ = tx.send(Err(status)).await;
                         break;
                     }
                 }
@@ -1998,6 +2005,8 @@ async fn tunnel(
                 }
                 Some(Err(_)) => break,
             },
+            // The caller went away while the agent was quiet.
+            () = tx.closed() => break,
         }
     }
 }
@@ -2045,6 +2054,92 @@ mod tests {
             answer.extend(output.unwrap().data);
         }
         assert_eq!(answer, b"the answer");
+        call.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_guest_call_stays_open_while_its_caller_sends() {
+        let (agent, mut guest) = UnixStream::pair().unwrap();
+        let (caller, input) = mpsc::channel(4);
+        let (tx, mut rx) = mpsc::channel(8);
+        let call = tokio::spawn(tunnel(
+            "vm".into(),
+            ReceiverStream::new(input),
+            agent,
+            Duration::from_millis(200),
+            tx,
+        ));
+
+        // An upload that lasts three times the idle time, while the agent
+        // only reads.
+        for _ in 0..6 {
+            caller.send(Ok(data(b"chunk"))).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        drop(caller);
+        let mut upload = [0u8; 30];
+        guest.read_exact(&mut upload).await.unwrap();
+        guest.write_all(b"stored").await.unwrap();
+        drop(guest);
+
+        let mut answer = Vec::new();
+        while let Some(output) = rx.recv().await {
+            answer.extend(output.unwrap().data);
+        }
+        assert_eq!(answer, b"stored");
+        call.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_guest_call_ends_when_its_caller_goes_away() {
+        let (agent, mut guest) = UnixStream::pair().unwrap();
+        let (caller, input) = mpsc::channel(1);
+        let (tx, rx) = mpsc::channel(8);
+        let call = tokio::spawn(tunnel(
+            "vm".into(),
+            ReceiverStream::new(input),
+            agent,
+            Duration::from_secs(30),
+            tx,
+        ));
+        drop(caller);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        drop(rx);
+
+        tokio::time::timeout(Duration::from_secs(2), call)
+            .await
+            .expect("the call outlived its caller")
+            .unwrap();
+        // The agent sees its connection close.
+        assert_eq!(guest.read(&mut [0u8; 1]).await.unwrap(), 0);
+    }
+
+    #[tokio::test]
+    async fn a_guest_call_ends_when_the_agent_stops_reading() {
+        let (agent, _guest) = UnixStream::pair().unwrap();
+        let (caller, input) = mpsc::channel(64);
+        let (tx, mut rx) = mpsc::channel(8);
+        let call = tokio::spawn(tunnel(
+            "vm".into(),
+            ReceiverStream::new(input),
+            agent,
+            Duration::from_millis(200),
+            tx,
+        ));
+        // Far more than the socket holds, which the agent never reads.
+        let chunk = vec![0u8; 64 * 1024];
+        for _ in 0..64 {
+            if caller.send(Ok(data(&chunk))).await.is_err() {
+                break;
+            }
+        }
+
+        let status = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+            .await
+            .expect("the call outlived its idle time")
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(status.code(), tonic::Code::DeadlineExceeded);
         call.await.unwrap();
     }
 

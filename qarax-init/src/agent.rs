@@ -19,6 +19,7 @@ use nix::sys::socket::{
 };
 use serde::{Deserialize, Serialize};
 
+use crate::files;
 use crate::processes::{LogRead, LogWindow, Processes};
 use crate::{Ending, log, readdress, resume_as_fork, shut_down};
 
@@ -139,16 +140,21 @@ pub(crate) fn spawn_server(processes: Arc<Processes>) {
 }
 
 fn serve(fd: OwnedFd, processes: &Processes, calls: &AtomicUsize) {
-    let mut stream = UnixStream::from(fd);
+    let stream = UnixStream::from(fd);
     let _ = stream.set_read_timeout(Some(REQUEST_TIMEOUT));
+    // For the whole call: reading the request line may read on into the
+    // bytes of a file that follow it.
+    let mut input = BufReader::new(&stream);
+    let mut out = &stream;
     let mut line = String::new();
-    let read =
-        BufReader::new((&stream).take(proto::MAX_REQUEST_BYTES as u64 + 1)).read_line(&mut line);
+    let read = (&mut input)
+        .take(proto::MAX_REQUEST_BYTES as u64 + 1)
+        .read_line(&mut line);
     match read {
         Ok(0) => return,
         Ok(_) if !line.ends_with('\n') => {
             let _ = proto::write_error(
-                &mut stream,
+                &mut out,
                 Kind::Invalid,
                 &format!(
                     "the request is over {} bytes or has no newline",
@@ -168,12 +174,12 @@ fn serve(fd: OwnedFd, processes: &Processes, calls: &AtomicUsize) {
     let request: serde_json::Value = match serde_json::from_str(&line) {
         Ok(request) => request,
         Err(e) => {
-            let _ = proto::write_error(&mut stream, Kind::Invalid, &format!("{e}"));
+            let _ = proto::write_error(&mut out, Kind::Invalid, &format!("{e}"));
             return;
         }
     };
     if request.get("v").is_none() {
-        control(stream, request);
+        control(&stream, request);
         return;
     }
 
@@ -181,7 +187,7 @@ fn serve(fd: OwnedFd, processes: &Processes, calls: &AtomicUsize) {
         Some(call) => call,
         None => {
             let _ = proto::write_error(
-                &mut stream,
+                &mut out,
                 Kind::Busy,
                 &format!("{MAX_CALLS} calls are in progress already"),
             );
@@ -189,11 +195,11 @@ fn serve(fd: OwnedFd, processes: &Processes, calls: &AtomicUsize) {
         }
     };
     let result = match parse(request) {
-        Ok(op) => call(&mut stream, processes, op),
+        Ok(op) => call(&mut out, &mut input, processes, op),
         Err(e) => Err(e),
     };
     if let Err(e) = result {
-        let _ = proto::write_error(&mut stream, e.kind, &e.message);
+        let _ = proto::write_error(&mut out, e.kind, &e.message);
     }
 }
 
@@ -252,7 +258,12 @@ fn parse(request: serde_json::Value) -> Result<Op, ErrorReply> {
         .map_err(|e| invalid(format!("{op}: {e}")))
 }
 
-fn call(stream: &mut UnixStream, processes: &Processes, op: Op) -> Result<(), ErrorReply> {
+fn call(
+    stream: &mut impl Write,
+    input: &mut impl Read,
+    processes: &Processes,
+    op: Op,
+) -> Result<(), ErrorReply> {
     let wrote = |result: std::io::Result<()>| {
         // The caller went away: nothing to tell it.
         let _ = result;
@@ -295,13 +306,19 @@ fn call(stream: &mut UnixStream, processes: &Processes, op: Op) -> Result<(), Er
             let start = processes.log_window(read.id)?;
             stream_output(stream, processes, &read, start)
         }
+        Op::Stat(file) => wrote(proto::write_reply(stream, &files::stat(&file.path)?)),
+        Op::ReadFile(file) => files::read(&file.path, stream),
+        Op::WriteFile(write) => {
+            files::write(&write, input, stream);
+            Ok(())
+        }
     }
 }
 
 /// Send process `read.id`'s output as `read` asks, from what its log holds at
 /// `start`.
 fn stream_output(
-    stream: &mut UnixStream,
+    stream: &mut impl Write,
     processes: &Processes,
     read: &proto::ReadOutput,
     start: LogWindow,
@@ -363,7 +380,7 @@ fn stream_output(
     Ok(())
 }
 
-fn control(mut stream: UnixStream, request: serde_json::Value) {
+fn control(mut stream: &UnixStream, request: serde_json::Value) {
     let request = match serde_json::from_value::<ControlRequest>(request) {
         Ok(request) => request,
         Err(e) => {
@@ -379,7 +396,8 @@ fn control(mut stream: UnixStream, request: serde_json::Value) {
         ControlRequest::Shutdown { reboot } => {
             let _ = stream
                 .write_all(&serde_json::to_vec(&ControlAnswer::of(Ok(()))).unwrap_or_default());
-            drop(stream);
+            // The node reads the answer to its end before the guest goes.
+            let _ = stream.shutdown(std::net::Shutdown::Both);
             let ending = if reboot {
                 Ending::Reboot
             } else {
@@ -522,6 +540,41 @@ mod tests {
             kind(&Request::new(Op::Exec(empty)).to_line()),
             Kind::Invalid
         );
+    }
+
+    #[test]
+    fn a_file_written_with_its_request_is_read_back_whole() {
+        let (_guard, processes, _dir) = processes(64 << 20);
+        let dir = crate::processes::tests::tempdir::Dir::new();
+        let path = dir.path().join("new/dirs/data.bin").display().to_string();
+        // Every byte value, over more than one frame.
+        let bytes: Vec<u8> = (0..=255u8).cycle().take(150_000).collect();
+
+        let mut request = Request::new(Op::WriteFile(proto::WriteFile {
+            path: path.clone(),
+            mode: Some(0o755),
+        }))
+        .to_line();
+        proto::write_data(&mut request, &bytes).unwrap();
+        request.extend(proto::encode_frame(FrameKind::End, b""));
+        let written = frames(&exchange(&processes, &request));
+        let [reply] = written.as_slice() else {
+            panic!("{written:?}");
+        };
+        assert_eq!(reply.kind, FrameKind::Reply);
+        let info: proto::FileInfo = serde_json::from_slice(&reply.payload).unwrap();
+        assert_eq!((info.size, info.mode), (150_000, 0o755));
+
+        let request = Request::new(Op::ReadFile(proto::FilePath { path })).to_line();
+        let frames = frames(&exchange(&processes, &request));
+        assert_eq!(frames.first().unwrap().kind, FrameKind::Reply);
+        assert_eq!(frames.last().unwrap().kind, FrameKind::End);
+        let read: Vec<u8> = frames
+            .iter()
+            .filter(|f| f.kind == FrameKind::Data)
+            .flat_map(|f| f.payload.clone())
+            .collect();
+        assert!(read == bytes, "the file read back differs");
     }
 
     #[test]

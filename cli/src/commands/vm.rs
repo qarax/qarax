@@ -17,7 +17,9 @@ use crate::{
 };
 
 use super::{
-    OutputFormat, build_accelerator_config, format_bytes, parse_key_value_pairs, print_output,
+    OutputFormat, build_accelerator_config,
+    files::{self, FileCommand},
+    format_bytes, parse_key_value_pairs, print_output,
     process::{self, ProcessCommand},
     resolve_boot_source_id, resolve_host_id, resolve_instance_type_id, resolve_network_id,
     resolve_object_id, resolve_pool_id, resolve_security_group_id, resolve_vm_id,
@@ -241,6 +243,8 @@ enum VmCommand {
     },
     #[command(flatten)]
     Process(ProcessCommand),
+    #[command(flatten)]
+    Files(FileCommand),
     /// Attach a storage object as a disk on a VM (local, NFS, or OverlayBD)
     AttachDisk {
         /// VM name or ID
@@ -894,6 +898,11 @@ pub async fn run(args: VmArgs, client: &Client, output: OutputFormat) -> anyhow:
         VmCommand::Process(command) => {
             let id = resolve_vm_id(client, command.target()).await?;
             process::run(client, &format!("/vms/{id}"), command, output).await?;
+        }
+        VmCommand::Files(command) => {
+            let copy = command.copy()?;
+            let id = resolve_vm_id(client, &copy.target).await?;
+            files::run(client, &format!("/vms/{id}"), copy, output).await?;
         }
 
         VmCommand::AttachDisk {

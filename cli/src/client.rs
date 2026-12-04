@@ -130,6 +130,47 @@ impl Client {
         Self::check_error(resp).await
     }
 
+    /// GET request with `query`, returning the response once its status is
+    /// checked, for a body to read as it comes.
+    pub async fn get_response_query(
+        &self,
+        path: &str,
+        query: &[(&str, &str)],
+    ) -> anyhow::Result<reqwest::Response> {
+        let resp = self
+            .inner
+            .get(self.url(path))
+            .query(query)
+            .send()
+            .await
+            .with_context(|| format!("GET {path}"))?;
+        Self::check_error(resp).await
+    }
+
+    /// PUT request with `query` and a raw body, deserializing the response as
+    /// JSON.
+    pub async fn put_body<T: DeserializeOwned>(
+        &self,
+        path: &str,
+        query: &[(&str, &str)],
+        body: reqwest::Body,
+    ) -> anyhow::Result<T> {
+        let resp = self
+            .inner
+            .put(self.url(path))
+            .query(query)
+            .header(reqwest::header::CONTENT_TYPE, "application/octet-stream")
+            .body(body)
+            .send()
+            .await
+            .with_context(|| format!("PUT {path}"))?;
+        Self::check_error(resp)
+            .await?
+            .json()
+            .await
+            .context("failed to parse response")
+    }
+
     /// GET request, returning the response body as plain text.
     pub async fn get_text(&self, path: &str) -> anyhow::Result<String> {
         let resp = self

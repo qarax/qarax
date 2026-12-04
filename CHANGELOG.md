@@ -27,6 +27,14 @@ The first release.
   tmpfs of at most 64 MiB (an eighth of the guest's memory when that's less),
   dropping the oldest first. Commands start in the image's working directory,
   as its entrypoint does.
+- Files in a guest, through its guest agent, for VMs and sandboxes alike:
+  `GET`, `HEAD` and `PUT /v1/vms/{id}/files?path=...` (and the same under
+  `/v1/sandboxes/{id}`) read a file raw, describe what is at a path, and write
+  a file of any size or content, making its parent directories; `qarax
+  vm|sandbox cp` copies one in or out (`NAME:PATH` on one side, `-` for
+  standard input or output). A write replaces the file only once all of it
+  has arrived, keeping the replaced file's mode and owner unless given a
+  `mode`; a symlink at the path is followed.
 - Images: OCI images booted lazily through OverlayBD (on Cloud Hypervisor and
   Firecracker), cloud and disk images, kernel boot sources, instance types and
   VM templates.

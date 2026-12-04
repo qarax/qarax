@@ -2,6 +2,7 @@
 
 import asyncio
 import contextlib
+import io
 import os
 import re
 import time
@@ -29,7 +30,14 @@ from qarax_api_client.api.sandboxes import (
 )
 from qarax_api_client.api.sandboxes import fork as fork_sandbox
 from qarax_api_client.api.sandboxes import get as get_sandbox
-from qarax_api_client.api.sandboxes import get_process, list_processes, signal_process
+from qarax_api_client.api.sandboxes import (
+    get_process,
+    list_processes,
+    read_file,
+    signal_process,
+    stat_file,
+    write_file,
+)
 from qarax_api_client.api.sandboxes import list_ as list_sandboxes
 from qarax_api_client.api.storage_objects import create as create_storage_object
 from qarax_api_client.api.storage_objects import delete as delete_storage_object
@@ -58,6 +66,7 @@ from qarax_api_client.api.vms import start as start_vm
 from qarax_api_client.api.vms import stop as stop_vm
 from qarax_api_client.models import (
     ExecRequest,
+    FileKind,
     ForkSandboxRequest,
     Hypervisor,
     NewBootSource,
@@ -76,6 +85,7 @@ from qarax_api_client.models import (
 from qarax_api_client.models.attach_pool_host_request import AttachPoolHostRequest
 from qarax_api_client.models.new_sandbox import NewSandbox
 from qarax_api_client.models.sandbox_status import SandboxStatus
+from qarax_api_client.types import File
 
 from helpers import (
     AUTH_HEADERS,
@@ -92,6 +102,7 @@ from helpers import (
     node_storage_diagnostics,
     overlaybd_disk_wwids,
     program,
+    qarax_cli,
     remove_file_from_nodes,
     shell,
     up_hosts,
@@ -1171,6 +1182,91 @@ async def test_a_sandbox_runs_processes_through_its_guest_agent(client, sandbox_
             assert page.items == []
         finally:
             await call_api(delete_sandbox, client=c, sandbox_id=sandbox_id)
+
+
+@pytest.mark.asyncio
+async def test_a_sandbox_keeps_the_files_written_to_it(client, sandbox_template, tmp_path):
+    """A sandbox's files, through its guest agent: a binary file far past what
+    a command line holds, written with its mode and read back whole, copies
+    in and out with the CLI, and what isn't a file refused."""
+    async with client as c:
+        created = await call_api(
+            create_sandbox,
+            client=c,
+            body=NewSandbox(
+                name=f"e2e-sandbox-files-{uuid.uuid4().hex[:8]}",
+                vm_template_id=sandbox_template,
+                idle_timeout_secs=120,
+            ),
+        )
+        sandbox_id = created.id
+        try:
+            await wait_for_sandbox_status(c, sandbox_id, SandboxStatus.READY)
+
+            # Every byte value, 1 MiB of them, into directories that don't
+            # exist yet.
+            data = bytes(range(256)) * 4096
+            written = await call_api(
+                write_file,
+                client=c,
+                sandbox_id=sandbox_id,
+                path="/work/e2e/data.bin",
+                mode="755",
+                body=File(payload=io.BytesIO(data)),
+            )
+            assert (written.kind, written.size, written.mode) == (
+                FileKind.FILE,
+                len(data),
+                "0755",
+            ), written
+            listed = await call_api(
+                exec_sandbox, client=c, sandbox_id=sandbox_id, body=program("ls", "-l", "/work/e2e")
+            )
+            [entry] = listed.output.text.splitlines()[-1:]
+            assert entry.split()[0] == "-rwxr-xr-x", listed.output.text
+            assert entry.split()[4] == str(len(data)), listed.output.text
+
+            response = await read_file.asyncio_detailed(
+                client=c, sandbox_id=sandbox_id, path="/work/e2e/data.bin"
+            )
+            assert response.status_code == 200, response.content[:200]
+            assert response.content == data, "the file read back differs"
+            assert response.headers["x-qarax-file-mode"] == "0755"
+
+            # The CLI copies a script in, under its own name, keeping its
+            # mode, and the file out again.
+            script = tmp_path / "hello.sh"
+            script.write_text("#!/bin/sh\necho copied-in\n")
+            script.chmod(0o755)
+            await asyncio.to_thread(qarax_cli, "sandbox", "cp", str(script), f"{created.name}:/work/e2e/")
+            ran = await call_api(
+                exec_sandbox, client=c, sandbox_id=sandbox_id, body=program("/work/e2e/hello.sh")
+            )
+            assert (ran.exit_code, ran.output.text) == (0, "copied-in\n"), ran
+            await asyncio.to_thread(
+                qarax_cli, "sandbox", "cp", f"{created.name}:/work/e2e/data.bin", str(tmp_path)
+            )
+            copied = tmp_path / "data.bin"
+            assert copied.read_bytes() == data, "the file copied out differs"
+            assert copied.stat().st_mode & 0o7777 == 0o755
+
+            # A directory is described, but not read as a file; nothing at a
+            # path is not found.
+            stat = await stat_file.asyncio_detailed(
+                client=c, sandbox_id=sandbox_id, path="/work/e2e"
+            )
+            assert stat.status_code == 200
+            assert stat.headers["x-qarax-file-kind"] == "directory"
+            response = await read_file.asyncio_detailed(
+                client=c, sandbox_id=sandbox_id, path="/work/e2e"
+            )
+            assert response.status_code == 409, response.content
+            response = await read_file.asyncio_detailed(
+                client=c, sandbox_id=sandbox_id, path="/work/e2e/missing"
+            )
+            assert response.status_code == 404, response.content
+        finally:
+            await delete_sandbox.asyncio_detailed(client=c, sandbox_id=sandbox_id)
 
 
 @pytest.mark.asyncio

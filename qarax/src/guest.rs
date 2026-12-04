@@ -1,12 +1,14 @@
 //! qarax's end of the guest agent protocol ([`guest_protocol`]): calls to the
 //! guest agent of a VM, through its node, which passes the bytes along.
 
+use std::fmt::Display;
 use std::time::Duration;
 
 use axum::body::Bytes;
-use futures::Stream;
+use futures::{Stream, StreamExt};
 use guest_protocol::{
-    self as proto, DecodeError, ErrorKind, ErrorReply, Frame, FrameDecoder, FrameKind, Op, Request,
+    self as proto, DecodeError, ErrorKind, ErrorReply, FileInfo, Frame, FrameDecoder, FrameKind,
+    Op, Request,
 };
 use serde::de::DeserializeOwned;
 use uuid::Uuid;
@@ -14,8 +16,8 @@ use uuid::Uuid;
 use crate::errors::Error;
 use crate::grpc_client::{NodeClient, node::GuestCallOutput};
 
-/// How long a call may go without a byte from the agent, past the wait it
-/// asks the agent for.
+/// How long a call may go with no bytes passing, past the wait it asks the
+/// agent for.
 const IDLE_MARGIN: Duration = Duration::from_secs(30);
 /// The agent sends a followed log's caller an empty frame at least this often.
 const KEEPALIVE: Duration = Duration::from_secs(10);
@@ -30,7 +32,7 @@ impl Guest {
     /// Ask the agent for `op`, which may take it up to `wait`, and return its
     /// reply.
     pub async fn call<T: DeserializeOwned>(&self, op: Op, wait: Duration) -> Result<T, Error> {
-        let mut answer = self.open(op, wait).await?;
+        let mut answer = self.open(op, futures::stream::empty(), wait).await?;
         answer.reply().await
     }
 
@@ -46,8 +48,79 @@ impl Guest {
         ),
         Error,
     > {
-        let mut answer = self.open(Op::Output(read), KEEPALIVE).await?;
-        let start = answer.reply().await?;
+        self.streamed(Op::Output(read), KEEPALIVE).await
+    }
+
+    /// Read a regular file: what it is, then its bytes as they come.
+    pub async fn read_file(
+        &self,
+        path: String,
+    ) -> Result<
+        (
+            FileInfo,
+            impl Stream<Item = Result<Bytes, std::io::Error>> + use<>,
+        ),
+        Error,
+    > {
+        self.streamed(Op::ReadFile(proto::FilePath { path }), Duration::ZERO)
+            .await
+    }
+
+    /// Write `bytes` to a file as `write` asks. The file takes its place once
+    /// `bytes` ends; if `bytes` fails first, the call ends and the file stays
+    /// as it was.
+    pub async fn write_file<E: Display>(
+        &self,
+        write: proto::WriteFile,
+        bytes: impl Stream<Item = Result<Bytes, E>> + Send + 'static,
+    ) -> Result<FileInfo, Error> {
+        let (failed, why) = tokio::sync::oneshot::channel::<String>();
+        let frames =
+            futures::stream::unfold(Some((Box::pin(bytes), failed)), |sending| async move {
+                let (mut bytes, failed) = sending?;
+                match bytes.next().await {
+                    Some(Ok(chunk)) => {
+                        let mut frames = Vec::with_capacity(chunk.len() + 64);
+                        proto::write_data(&mut frames, &chunk).expect("writing to a Vec");
+                        Some((frames, Some((bytes, failed))))
+                    }
+                    Some(Err(e)) => {
+                        let _ = failed.send(e.to_string());
+                        None
+                    }
+                    None => Some((proto::encode_frame(FrameKind::End, b""), None)),
+                }
+            });
+        let call = async {
+            let mut answer = self
+                .open(Op::WriteFile(write), frames, Duration::ZERO)
+                .await?;
+            answer.reply().await
+        };
+        tokio::select! {
+            reply = call => reply,
+            // Dropping the call ends it, and the agent drops what it got.
+            Ok(why) = why => Err(Error::UnprocessableEntity(format!(
+                "reading the file to write: {why}"
+            ))),
+        }
+    }
+
+    /// Ask the agent for `op`, whose reply comes before bytes: the reply,
+    /// then the bytes as they come, to the agent's end frame.
+    async fn streamed<T: DeserializeOwned>(
+        &self,
+        op: Op,
+        wait: Duration,
+    ) -> Result<
+        (
+            T,
+            impl Stream<Item = Result<Bytes, std::io::Error>> + use<T>,
+        ),
+        Error,
+    > {
+        let mut answer = self.open(op, futures::stream::empty(), wait).await?;
+        let reply = answer.reply().await?;
         let bytes = futures::stream::unfold(Some(answer), |answer| async move {
             let mut answer = answer?;
             loop {
@@ -65,12 +138,16 @@ impl Guest {
                         kind: FrameKind::End,
                         ..
                     })) => return None,
+                    Ok(Some(Frame {
+                        kind: FrameKind::Error,
+                        payload,
+                    })) => Err(std::io::Error::other(agent_error(&payload).to_string())),
                     Ok(Some(frame)) => Err(std::io::Error::other(format!(
-                        "the guest agent sent a {:?} frame mid-output",
+                        "the guest agent sent a {:?} frame among the bytes",
                         frame.kind
                     ))),
                     Ok(None) => Err(std::io::Error::other(
-                        "the guest agent ended the output early",
+                        "the guest agent ended the bytes early",
                     )),
                     Err(e) => Err(std::io::Error::other(e.to_string())),
                 };
@@ -78,13 +155,21 @@ impl Guest {
                 return Some((item, next));
             }
         });
-        Ok((start, bytes))
+        Ok((reply, bytes))
     }
 
-    async fn open(&self, op: Op, wait: Duration) -> Result<Answer, Error> {
+    /// Open a call for `op`, sending `more` after its request.
+    async fn open(
+        &self,
+        op: Op,
+        more: impl Stream<Item = Vec<u8>> + Send + 'static,
+        wait: Duration,
+    ) -> Result<Answer, Error> {
+        let line = Request::new(op).to_line();
+        let input = futures::stream::once(async move { line }).chain(more);
         let stream = self
             .node
-            .guest_call(self.vm_id, Request::new(op).to_line(), wait + IDLE_MARGIN)
+            .guest_call(self.vm_id, input, wait + IDLE_MARGIN)
             .await
             .map_err(|status| refusal(*status))?;
         Ok(Answer {
@@ -194,6 +279,7 @@ fn agent_error(payload: &[u8]) -> Error {
         ErrorKind::Evicted => Error::Gone(reply.message),
         ErrorKind::Busy => Error::TooManyRequests(reply.message),
         ErrorKind::Unsupported => Error::Conflict(format!("{}: {RECREATE}", reply.message)),
+        ErrorKind::Refused => Error::Conflict(reply.message),
         ErrorKind::Internal => Error::BadGateway(reply.message),
     }
 }

@@ -1,26 +1,17 @@
 //! The process routes, short of a guest: what qarax asks the guest agent for
 //! each request, what it makes of each answer, and what it refuses before
 //! calling the agent. The agent itself is tested in qarax-init, and the
-//! whole path in e2e/test_processes.py.
+//! whole path in e2e/test_sandboxes.py.
 
 use crate::support::{
     TestApp,
-    fake_node::{ForkingNode, add_forking_node},
-    running_vm, set_vm_status, spawn_app,
+    fake_node::{ForkingNode, add_forking_node, agent_error, reply},
+    running_vm, sandbox_on, set_vm_status, spawn_app,
 };
 use guest_protocol::{FrameKind, encode_frame};
 use reqwest::StatusCode;
 use serde_json::{Value, json};
 use uuid::Uuid;
-
-fn reply(value: Value) -> Vec<u8> {
-    encode_frame(FrameKind::Reply, &serde_json::to_vec(&value).unwrap())
-}
-
-fn agent_error(kind: &str) -> Vec<u8> {
-    let error = json!({ "kind": kind, "message": format!("the agent says {kind}") });
-    encode_frame(FrameKind::Error, &serde_json::to_vec(&error).unwrap())
-}
 
 /// A process as the agent describes one: SIGTERMed at its time limit.
 fn timed_out_process(id: u64) -> Value {
@@ -351,22 +342,6 @@ async fn signal_defaults_to_sigterm() {
     assert_eq!(signals, ["SIGTERM", "SIGKILL"]);
 }
 
-async fn sandbox_on(app: &TestApp, vm_id: Uuid, status: &str) -> Uuid {
-    let sandbox_id = Uuid::new_v4();
-    sqlx::query(
-        "INSERT INTO sandboxes (id, vm_id, name, status, idle_timeout_secs, last_activity_at) \
-         VALUES ($1, $2, $3, $4::sandbox_status, 300, NOW() - INTERVAL '1 hour')",
-    )
-    .bind(sandbox_id)
-    .bind(vm_id)
-    .bind(format!("sandbox-{}", &sandbox_id.to_string()[..8]))
-    .bind(status)
-    .execute(&app.pool)
-    .await
-    .unwrap();
-    sandbox_id
-}
-
 async fn idle_secs(app: &TestApp, sandbox_id: Uuid) -> f64 {
     sqlx::query_scalar(
         "SELECT EXTRACT(EPOCH FROM NOW() - last_activity_at)::float8 FROM sandboxes WHERE id = $1",
@@ -405,6 +380,6 @@ async fn a_call_to_a_sandbox_is_activity() {
         .await
         .unwrap();
     assert_eq!(res.status(), StatusCode::CONFLICT);
-    assert!(idle_secs(&app, provisioning).await > 3000.0);
+    assert!(idle_secs(&app, provisioning).await > 200.0);
     assert_eq!(node.guest_calls().len(), 1);
 }

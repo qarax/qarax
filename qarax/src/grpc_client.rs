@@ -1,5 +1,6 @@
 // gRPC client for communicating with qarax-node
 
+use futures::StreamExt;
 use std::collections::HashMap;
 use std::io;
 use std::path::Path;
@@ -1500,15 +1501,15 @@ impl NodeClient {
         Ok(response.into_inner())
     }
 
-    /// Open a call to the guest agent of `vm_id`, whose first line is
-    /// `request` (see [`crate::guest`]); the node ends it once the agent
-    /// sends nothing for `idle`. The node fails it, before any bytes flow, if it
-    /// doesn't run the VM or the agent doesn't answer.
-    #[instrument(skip(self, request))]
+    /// Open a call to the guest agent of `vm_id` and send it `input`: the
+    /// request line, and for some calls more (see [`crate::guest`]). The node
+    /// ends the call once no bytes pass for `idle`, and fails it, before any
+    /// bytes flow, if it doesn't run the VM or the agent doesn't answer.
+    #[instrument(skip(self, input))]
     pub async fn guest_call(
         &self,
         vm_id: Uuid,
-        request: Vec<u8>,
+        input: impl futures::Stream<Item = Vec<u8>> + Send + 'static,
         idle: Duration,
     ) -> std::result::Result<tonic::Streaming<GuestCallOutput>, Box<tonic::Status>> {
         let mut client = self
@@ -1519,14 +1520,12 @@ impl NodeClient {
             vm_id: vm_id.to_string(),
             idle_timeout_secs: u32::try_from(idle.as_secs()).unwrap_or(u32::MAX).max(1),
         };
-        let input = tokio_stream::iter([
-            GuestCallInput {
-                input: Some(guest_call_input::Input::Open(open)),
-            },
-            GuestCallInput {
-                input: Some(guest_call_input::Input::Data(request)),
-            },
-        ]);
+        let open = GuestCallInput {
+            input: Some(guest_call_input::Input::Open(open)),
+        };
+        let input = futures::stream::once(async { open }).chain(input.map(|data| GuestCallInput {
+            input: Some(guest_call_input::Input::Data(data)),
+        }));
         Ok(client.guest_call(input).await?.into_inner())
     }
 

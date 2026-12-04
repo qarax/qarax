@@ -282,6 +282,16 @@ pub struct ExecRequest {
     pub max_output_bytes: u32,
 }
 
+/// What is at a path in a guest.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct FileInfo {
+    pub kind: String,
+    pub size: u64,
+    /// Permission bits, in octal.
+    pub mode: String,
+    pub modified: String,
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 pub struct Process {
     pub id: u64,
