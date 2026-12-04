@@ -55,6 +55,10 @@ NODE_CONTAINER_PREFIX = f"{COMPOSE_PROJECT}-qarax-node"
 # Upper bound for a single docker CLI call made by a test.
 DOCKER_TIMEOUT = 120
 E2E_DIR = Path(__file__).parent
+# The CLI the release build made, unless QARAX_CLI names another.
+QARAX_CLI = os.getenv(
+    "QARAX_CLI", str(E2E_DIR.parent / "target/x86_64-unknown-linux-musl/release/qarax")
+)
 # How long a restarted qarax-node may take to accept gRPC again.
 NODE_RESTART_TIMEOUT = 120
 # qarax-node --runtime-dir default: VM sockets, logs and cloud-init seed images.
@@ -240,6 +244,21 @@ async def wait_for_host_status(
                 f"Current: {host.status}"
             )
         await asyncio.sleep(1)
+
+
+def qarax_cli(*args, timeout=60) -> subprocess.CompletedProcess:
+    """Run the qarax CLI against the stack and return its captured output,
+    failing the test, with what it printed, if it fails."""
+    result = subprocess.run(
+        [QARAX_CLI, "--server", QARAX_URL, "--token", QARAX_TEST_TOKEN, *args],
+        capture_output=True,
+        text=True,
+        timeout=timeout,
+    )
+    assert result.returncode == 0, (
+        f"qarax {shlex.join(args)}: exit {result.returncode}\n{result.stdout}{result.stderr}"
+    )
+    return result
 
 
 def docker(*args, check=True) -> subprocess.CompletedProcess:

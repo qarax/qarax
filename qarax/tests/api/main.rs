@@ -5,6 +5,7 @@ mod support;
 
 mod audit_logs;
 mod auth;
+mod files;
 mod hosts;
 mod lifecycle_hooks;
 mod pagination;

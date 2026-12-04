@@ -1399,6 +1399,149 @@ paths:
           description: 'The guest agent doesn''t answer yet, as while its VM boots: try again'
         '504':
           description: The guest agent did not answer in time
+  /v1/sandboxes/{sandbox_id}/files:
+    get:
+      tags:
+      - sandboxes
+      summary: Read a file
+      description: |-
+        The regular file at `path` in the sandbox's guest, raw, to its end as it is
+        read. The headers say what it was when the read began: its size
+        (`x-qarax-file-size`), kind (`x-qarax-file-kind`), mode
+        (`x-qarax-file-mode`) and when it last changed (`last-modified`).
+      operationId: read_file
+      parameters:
+      - name: sandbox_id
+        in: path
+        description: Sandbox unique identifier
+        required: true
+        schema:
+          type: string
+          format: uuid
+      - name: path
+        in: query
+        description: The file's absolute path in the guest. A symlink is followed.
+        required: true
+        schema:
+          type: string
+      responses:
+        '200':
+          description: The file's bytes
+          content:
+            application/octet-stream:
+              schema:
+                type: string
+        '404':
+          description: Sandbox not found, or nothing is at the path
+        '409':
+          description: The sandbox is not ready, the guest can't do it (a directory, a read-only filesystem, a full disk), or its guest agent is older than this qarax
+        '422':
+          description: The path is not absolute
+        '502':
+          description: The guest agent failed, or its node did
+        '503':
+          description: 'The guest agent doesn''t answer yet, as while its VM boots: try again'
+        '504':
+          description: The guest agent did not answer in time
+    put:
+      tags:
+      - sandboxes
+      summary: Write a file
+      description: |-
+        Replaces the file at `path` in the sandbox's guest with the request's body,
+        or creates it and its missing parent directories. The new file takes the
+        path's place at once, and only once the whole body has arrived: a
+        request that fails midway leaves the path as it was.
+      operationId: write_file
+      parameters:
+      - name: sandbox_id
+        in: path
+        description: Sandbox unique identifier
+        required: true
+        schema:
+          type: string
+          format: uuid
+      - name: path
+        in: query
+        description: |-
+          The file's absolute path in the guest. A symlink is followed, and
+          missing parent directories are made.
+        required: true
+        schema:
+          type: string
+      - name: mode
+        in: query
+        description: |-
+          Its permission bits in octal, as chmod takes them, such as 755. By
+          default those of the file it replaces, and 644 for a new file.
+        required: false
+        schema:
+          type: string
+      requestBody:
+        description: The file's bytes
+        content:
+          application/octet-stream:
+            schema:
+              type: string
+              format: binary
+              description: A file's raw bytes, as a request body.
+        required: true
+      responses:
+        '200':
+          description: The file written
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/FileInfo'
+        '404':
+          description: Sandbox not found, or nothing is at the path
+        '409':
+          description: The sandbox is not ready, the guest can't do it (a directory, a read-only filesystem, a full disk), or its guest agent is older than this qarax
+        '422':
+          description: The path is not absolute
+        '502':
+          description: The guest agent failed, or its node did
+        '503':
+          description: 'The guest agent doesn''t answer yet, as while its VM boots: try again'
+        '504':
+          description: The guest agent did not answer in time
+    head:
+      tags:
+      - sandboxes
+      summary: Describe a file
+      description: |-
+        What is at `path` in the sandbox's guest, following symlinks, in the
+        headers a read of it would have, with its size as `content-length`.
+      operationId: stat_file
+      parameters:
+      - name: sandbox_id
+        in: path
+        description: Sandbox unique identifier
+        required: true
+        schema:
+          type: string
+          format: uuid
+      - name: path
+        in: query
+        description: The file's absolute path in the guest. A symlink is followed.
+        required: true
+        schema:
+          type: string
+      responses:
+        '200':
+          description: What is at the path, in the headers
+        '404':
+          description: Sandbox not found, or nothing is at the path
+        '409':
+          description: The sandbox is not ready, the guest can't do it (a directory, a read-only filesystem, a full disk), or its guest agent is older than this qarax
+        '422':
+          description: The path is not absolute
+        '502':
+          description: The guest agent failed, or its node did
+        '503':
+          description: 'The guest agent doesn''t answer yet, as while its VM boots: try again'
+        '504':
+          description: The guest agent did not answer in time
   /v1/sandboxes/{sandbox_id}/fork:
     post:
       tags:
@@ -3018,6 +3161,149 @@ paths:
           description: 'The guest agent doesn''t answer yet, as while its VM boots: try again'
         '504':
           description: The guest agent did not answer in time
+  /v1/vms/{vm_id}/files:
+    get:
+      tags:
+      - vms
+      summary: Read a file
+      description: |-
+        The regular file at `path` in the VM's guest, raw, to its end as it is
+        read. The headers say what it was when the read began: its size
+        (`x-qarax-file-size`), kind (`x-qarax-file-kind`), mode
+        (`x-qarax-file-mode`) and when it last changed (`last-modified`).
+      operationId: read_file
+      parameters:
+      - name: vm_id
+        in: path
+        description: VM unique identifier
+        required: true
+        schema:
+          type: string
+          format: uuid
+      - name: path
+        in: query
+        description: The file's absolute path in the guest. A symlink is followed.
+        required: true
+        schema:
+          type: string
+      responses:
+        '200':
+          description: The file's bytes
+          content:
+            application/octet-stream:
+              schema:
+                type: string
+        '404':
+          description: VM not found, or nothing is at the path
+        '409':
+          description: The VM is not running, the guest can't do it (a directory, a read-only filesystem, a full disk), or its guest agent is older than this qarax
+        '422':
+          description: The path is not absolute, or the VM has no guest agent
+        '502':
+          description: The guest agent failed, or its node did
+        '503':
+          description: 'The guest agent doesn''t answer yet, as while its VM boots: try again'
+        '504':
+          description: The guest agent did not answer in time
+    put:
+      tags:
+      - vms
+      summary: Write a file
+      description: |-
+        Replaces the file at `path` in the VM's guest with the request's body,
+        or creates it and its missing parent directories. The new file takes the
+        path's place at once, and only once the whole body has arrived: a
+        request that fails midway leaves the path as it was.
+      operationId: write_file
+      parameters:
+      - name: vm_id
+        in: path
+        description: VM unique identifier
+        required: true
+        schema:
+          type: string
+          format: uuid
+      - name: path
+        in: query
+        description: |-
+          The file's absolute path in the guest. A symlink is followed, and
+          missing parent directories are made.
+        required: true
+        schema:
+          type: string
+      - name: mode
+        in: query
+        description: |-
+          Its permission bits in octal, as chmod takes them, such as 755. By
+          default those of the file it replaces, and 644 for a new file.
+        required: false
+        schema:
+          type: string
+      requestBody:
+        description: The file's bytes
+        content:
+          application/octet-stream:
+            schema:
+              type: string
+              format: binary
+              description: A file's raw bytes, as a request body.
+        required: true
+      responses:
+        '200':
+          description: The file written
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/FileInfo'
+        '404':
+          description: VM not found, or nothing is at the path
+        '409':
+          description: The VM is not running, the guest can't do it (a directory, a read-only filesystem, a full disk), or its guest agent is older than this qarax
+        '422':
+          description: The path is not absolute, or the VM has no guest agent
+        '502':
+          description: The guest agent failed, or its node did
+        '503':
+          description: 'The guest agent doesn''t answer yet, as while its VM boots: try again'
+        '504':
+          description: The guest agent did not answer in time
+    head:
+      tags:
+      - vms
+      summary: Describe a file
+      description: |-
+        What is at `path` in the VM's guest, following symlinks, in the
+        headers a read of it would have, with its size as `content-length`.
+      operationId: stat_file
+      parameters:
+      - name: vm_id
+        in: path
+        description: VM unique identifier
+        required: true
+        schema:
+          type: string
+          format: uuid
+      - name: path
+        in: query
+        description: The file's absolute path in the guest. A symlink is followed.
+        required: true
+        schema:
+          type: string
+      responses:
+        '200':
+          description: What is at the path, in the headers
+        '404':
+          description: VM not found, or nothing is at the path
+        '409':
+          description: The VM is not running, the guest can't do it (a directory, a read-only filesystem, a full disk), or its guest agent is older than this qarax
+        '422':
+          description: The path is not absolute, or the VM has no guest agent
+        '502':
+          description: The guest agent failed, or its node did
+        '503':
+          description: 'The guest agent doesn''t answer yet, as while its VM boots: try again'
+        '504':
+          description: The guest agent did not answer in time
   /v1/vms/{vm_id}/force-stop:
     post:
       tags:
@@ -4405,6 +4691,34 @@ components:
             reply has it running: follow it with `GET .../processes/{process_id}`.
           minimum: 0
       additionalProperties: false
+    FileInfo:
+      type: object
+      description: What is at a path in the guest.
+      required:
+      - kind
+      - size
+      - mode
+      - modified
+      properties:
+        kind:
+          $ref: '#/components/schemas/FileKind'
+        mode:
+          type: string
+          description: Its permission bits in octal, as chmod takes them, such as "0644".
+        modified:
+          type: string
+          format: date-time
+          description: When it last changed, by the guest's clock.
+        size:
+          type: integer
+          format: int64
+          minimum: 0
+    FileKind:
+      type: string
+      enum:
+      - file
+      - directory
+      - other
     ForkSandboxRequest:
       type: object
       properties:

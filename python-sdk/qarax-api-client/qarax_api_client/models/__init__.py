@@ -32,6 +32,8 @@ from .deploy_host_request import DeployHostRequest
 from .disk_resize_request import DiskResizeRequest
 from .exec_request import ExecRequest
 from .exec_request_env import ExecRequestEnv
+from .file_info import FileInfo
+from .file_kind import FileKind
 from .fork_sandbox_request import ForkSandboxRequest
 from .hook_execution import HookExecution
 from .hook_execution_page import HookExecutionPage
@@ -176,6 +178,8 @@ __all__ = (
     "DiskResizeRequest",
     "ExecRequest",
     "ExecRequestEnv",
+    "FileInfo",
+    "FileKind",
     "ForkSandboxRequest",
     "HookExecution",
     "HookExecutionPage",

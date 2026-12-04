@@ -32,6 +32,8 @@ mod audit_log;
 mod backup;
 mod boot_source;
 mod events;
+mod files;
+mod guest;
 pub(crate) mod host;
 mod instance_type;
 mod job;
@@ -141,6 +143,9 @@ pub struct BackupListQuery {
         processes::vm_get_process,
         processes::vm_process_output,
         processes::vm_signal_process,
+        files::vm_read_file,
+        files::vm_stat_file,
+        files::vm_write_file,
         vm::handler::list_disks,
         vm::handler::attach_disk,
         vm::handler::remove_disk,
@@ -208,6 +213,9 @@ pub struct BackupListQuery {
         processes::sandbox_get_process,
         processes::sandbox_process_output,
         processes::sandbox_signal_process,
+        files::sandbox_read_file,
+        files::sandbox_stat_file,
+        files::sandbox_write_file,
         sandbox::handler::fork,
         sandbox::handler::keepalive,
         sandbox::handler::delete,
@@ -243,6 +251,8 @@ pub struct BackupListQuery {
             crate::model::processes::ProcessPage,
             crate::model::processes::SignalProcessRequest,
             crate::model::processes::ProcessSignal,
+            crate::model::files::FileInfo,
+            crate::model::files::FileKind,
             crate::model::vms::VmStatus,
             crate::model::vms::Hypervisor,
             crate::model::vm_templates::CreateVmTemplateFromVmRequest,
@@ -566,6 +576,12 @@ fn vms() -> Router {
             post(processes::vm_signal_process),
         )
         .route(
+            "/vms/{vm_id}/files",
+            get(files::vm_read_file)
+                .head(files::vm_stat_file)
+                .put(files::vm_write_file),
+        )
+        .route(
             "/vms/{vm_id}/disks",
             get(vm::handler::list_disks).post(vm::handler::attach_disk),
         )
@@ -798,6 +814,12 @@ fn sandboxes() -> Router {
         .route(
             "/sandboxes/{sandbox_id}/processes/{process_id}/signal",
             post(processes::sandbox_signal_process),
+        )
+        .route(
+            "/sandboxes/{sandbox_id}/files",
+            get(files::sandbox_read_file)
+                .head(files::sandbox_stat_file)
+                .put(files::sandbox_write_file),
         )
         .route("/sandboxes/{sandbox_id}/fork", post(sandbox::handler::fork))
         .route(

@@ -2,6 +2,7 @@ pub mod audit_log;
 pub mod backups;
 pub mod boot_sources;
 pub mod events;
+pub mod files;
 pub mod host_gpus;
 pub mod host_numa;
 pub mod hosts;

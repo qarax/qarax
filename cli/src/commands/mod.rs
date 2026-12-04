@@ -2,6 +2,7 @@ pub mod audit_log;
 pub mod backup;
 pub mod boot_source;
 pub mod configure;
+pub mod files;
 pub mod hook;
 pub mod host;
 pub mod instance_type;

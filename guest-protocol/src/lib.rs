@@ -5,8 +5,10 @@
 //! of JSON. The agent answers with frames: a kind byte, the payload's length
 //! as a big-endian u32, and the payload. A call ends with a
 //! [`FrameKind::Reply`] or [`FrameKind::Error`] frame, whose payload is JSON,
-//! except [`Op::Output`]: its reply ([`OutputStart`]) comes first, then the
-//! output in [`FrameKind::Data`] frames, then [`FrameKind::End`].
+//! except [`Op::Output`] and [`Op::ReadFile`]: their reply comes first, then
+//! the bytes in [`FrameKind::Data`] frames, then [`FrameKind::End`]. The
+//! caller of [`Op::WriteFile`] sends the file the same way after its request:
+//! data frames, then an end frame.
 //!
 //! qarax-node's own requests to the agent (ping, shutdown, fork notices)
 //! predate this protocol and keep their one-line JSON answers, so that VMs
@@ -72,7 +74,16 @@ impl Request {
 
 /// The names of the ops, as requests carry them, so that the agent can tell
 /// an op it doesn't know from a malformed one.
-pub const OPS: [&str; 5] = ["exec", "get", "list", "signal", "output"];
+pub const OPS: [&str; 8] = [
+    "exec",
+    "get",
+    "list",
+    "signal",
+    "output",
+    "stat",
+    "read_file",
+    "write_file",
+];
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
@@ -89,6 +100,15 @@ pub enum Op {
     Signal(SignalProcess),
     /// A process's raw output. Replies [`OutputStart`], then the bytes.
     Output(ReadOutput),
+    /// What is at a path, following symlinks. Replies [`FileInfo`].
+    Stat(FilePath),
+    /// A regular file's bytes, to its end as it is read. Replies
+    /// [`FileInfo`], then the bytes.
+    ReadFile(FilePath),
+    /// Replace a file, or create it and its parents, with the bytes the
+    /// caller sends after the request. The file takes their place at once
+    /// and only once the end frame arrives. Replies [`FileInfo`].
+    WriteFile(WriteFile),
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -222,6 +242,41 @@ pub struct ReadOutput {
     pub follow: bool,
 }
 
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FilePath {
+    /// Absolute.
+    pub path: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct WriteFile {
+    /// Absolute. A symlink is followed to the file it names.
+    pub path: String,
+    /// Its permission bits; the replaced file's, or 0644 for a new one, when
+    /// unset.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<u32>,
+}
+
+/// Why the agent would refuse `path` as a file's path.
+pub fn check_path(path: &str) -> Result<(), String> {
+    if !path.starts_with('/') {
+        return Err(format!("{path:?} is not an absolute path"));
+    }
+    if path.contains('\0') {
+        return Err("the path has a NUL byte".into());
+    }
+    Ok(())
+}
+
+/// Why the agent would refuse `mode` as a file's permission bits.
+pub fn check_mode(mode: u32) -> Result<(), String> {
+    if mode > 0o7777 {
+        return Err(format!("mode {mode:o} has bits other than permission bits"));
+    }
+    Ok(())
+}
+
 /// The signals a caller can send.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "UPPERCASE")]
@@ -325,6 +380,27 @@ pub struct ProcessList {
     pub processes: Vec<Process>,
 }
 
+/// What is at a path.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FileInfo {
+    pub kind: FileKind,
+    pub size: u64,
+    /// Its permission bits.
+    pub mode: u32,
+    /// When it last changed, in milliseconds since the Unix epoch, by the
+    /// guest's clock.
+    pub modified_ms: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FileKind {
+    File,
+    Directory,
+    /// A device, socket or FIFO.
+    Other,
+}
+
 /// The reply to [`Op::Output`], before the bytes.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct OutputStart {
@@ -346,7 +422,7 @@ pub struct ErrorReply {
 pub enum ErrorKind {
     /// The request is malformed or asks for something the agent won't do.
     Invalid,
-    /// No such process.
+    /// No such process or file.
     NotFound,
     /// The process's output was deleted to make room for newer output.
     Evicted,
@@ -354,6 +430,9 @@ pub enum ErrorKind {
     Busy,
     /// The agent doesn't know this protocol version or op.
     Unsupported,
+    /// The guest can't do it as things are: a directory where a file was
+    /// asked for, a read-only filesystem, a full disk.
+    Refused,
     /// Anything else, such as a failed write in the guest.
     Internal,
 }
@@ -625,6 +704,30 @@ mod tests {
             })
         );
         assert_eq!(serde_json::from_slice::<Request>(&line).unwrap(), request);
+    }
+
+    #[test]
+    fn file_ops_name_their_path_and_refuse_others() {
+        let write = Request::new(Op::WriteFile(WriteFile {
+            path: "/work/run.sh".into(),
+            mode: Some(0o755),
+        }));
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&write.to_line()).unwrap(),
+            serde_json::json!({"v": 2, "op": "write_file", "path": "/work/run.sh", "mode": 493})
+        );
+        let read = Request::new(Op::ReadFile(FilePath {
+            path: "/etc/hostname".into(),
+        }));
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&read.to_line()).unwrap(),
+            serde_json::json!({"v": 2, "op": "read_file", "path": "/etc/hostname"})
+        );
+        assert!(check_path("/a/b").is_ok());
+        assert!(check_path("a/b").is_err());
+        assert!(check_path("/a\0b").is_err());
+        assert!(check_mode(0o7777).is_ok());
+        assert!(check_mode(0o10000).is_err());
     }
 
     #[test]

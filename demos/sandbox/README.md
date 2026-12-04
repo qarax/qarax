@@ -74,8 +74,8 @@ The `sandbox_reaper` background task runs every 10 seconds
 `last_activity_at + idle_timeout_secs < NOW()`. Each one moves to `destroying`,
 and its VM is stopped and deleted along with the sandbox.
 
-Calls to a sandbox's processes (`qarax sandbox exec`, `ps`, `logs` and `kill`),
-for as long as they last, and `qarax sandbox keepalive` (POST
+Calls to a sandbox's processes and files (`qarax sandbox exec`, `ps`, `logs`,
+`kill` and `cp`), for as long as they last, and `qarax sandbox keepalive` (POST
 `/sandboxes/{id}/keepalive`) reset the idle clock. `qarax sandbox get` doesn't,
 so monitoring a sandbox doesn't keep it alive. A sandbox claimed from a pool
 starts its idle clock at the claim.

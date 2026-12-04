@@ -323,3 +323,22 @@ pub async fn set_vm_status(pool: &PgPool, vm_id: Uuid, status: &str) {
         .await
         .unwrap();
 }
+
+/// A sandbox with `status` on VM `vm_id`, last active four minutes ago:
+/// within its idle timeout, so that the reaper leaves it, and long enough ago
+/// that a touch shows.
+pub async fn sandbox_on(app: &TestApp, vm_id: Uuid, status: &str) -> Uuid {
+    let sandbox_id = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO sandboxes (id, vm_id, name, status, idle_timeout_secs, last_activity_at) \
+         VALUES ($1, $2, $3, $4::sandbox_status, 300, NOW() - INTERVAL '4 minutes')",
+    )
+    .bind(sandbox_id)
+    .bind(vm_id)
+    .bind(format!("sandbox-{}", &sandbox_id.to_string()[..8]))
+    .bind(status)
+    .execute(&app.pool)
+    .await
+    .unwrap();
+    sandbox_id
+}

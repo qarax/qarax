@@ -11,7 +11,9 @@ use crate::{
 };
 
 use super::{
-    OutputFormat, print_output,
+    OutputFormat,
+    files::{self, FileCommand},
+    print_output,
     process::{self, ProcessCommand},
     resolve_network_id, resolve_vm_template_id,
 };
@@ -76,6 +78,8 @@ enum SandboxCommand {
     },
     #[command(flatten)]
     Process(ProcessCommand),
+    #[command(flatten)]
+    Files(FileCommand),
 }
 
 #[derive(Subcommand)]
@@ -320,6 +324,11 @@ pub async fn run(args: SandboxArgs, client: &Client, output: OutputFormat) -> an
         SandboxCommand::Process(command) => {
             let id = resolve_sandbox_id(client, command.target()).await?;
             process::run(client, &format!("/sandboxes/{id}"), command, output).await?;
+        }
+        SandboxCommand::Files(command) => {
+            let copy = command.copy()?;
+            let id = resolve_sandbox_id(client, &copy.target).await?;
+            files::run(client, &format!("/sandboxes/{id}"), copy, output).await?;
         }
     }
 
