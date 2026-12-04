@@ -125,7 +125,7 @@ plumb_host_veth() {
 	run sudo ip link set "$veth" up
 }
 
-# `vm exec` fails (HTTP 422) until the guest agent is up, and etcdctl fails
+# `vm exec` fails (HTTP 503) until the guest agent is up, and etcdctl fails
 # until the members have elected a leader: both are expected while the VMs boot.
 cluster_healthy() {
 	qarax vm exec "${NODES[0]}" -- etcdctl --endpoints="$ENDPOINTS" endpoint health >/dev/null 2>&1

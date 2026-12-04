@@ -8,6 +8,7 @@ mod auth;
 mod hosts;
 mod lifecycle_hooks;
 mod pagination;
+mod processes;
 mod sandbox_fork;
 mod sandbox_pools;
 mod snapshots;

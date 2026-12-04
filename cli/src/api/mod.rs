@@ -7,6 +7,7 @@ pub mod instance_types;
 pub mod jobs;
 pub mod models;
 pub mod networks;
+pub mod processes;
 pub mod sandbox_pools;
 pub mod sandboxes;
 pub mod security_groups;

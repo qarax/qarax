@@ -316,8 +316,8 @@ async def test_nic_hotplug_running_vm(client):
                     f"ip addr add {address}/24 dev eth0 && ip link set eth0 up && "
                     "ping -c 3 -W 1 10.97.0.1",
                 )
-                assert ", 0% packet loss" in result.stdout, (
-                    f"exit={result.exit_code} stdout={result.stdout!r} stderr={result.stderr!r}"
+                assert ", 0% packet loss" in result.output.text, (
+                    f"exit={result.exit_code} output={result.output.text!r}"
                 )
 
                 # Hotunplug
@@ -398,16 +398,16 @@ async def test_rate_limits_throttle_hotplugged_disk_and_nic(client):
                     "done; exit 1",
                 )
                 assert result.exit_code == 0, (
-                    f"the guest never saw the disk and NIC: {result.stdout!r} {result.stderr!r}"
+                    f"the guest never saw the disk and NIC: {result.output.text!r}"
                 )
-                disk_device = result.stdout.strip()
+                disk_device = result.output.text.strip()
 
                 started = time.monotonic()
                 result = await exec_when_ready(
                     c, vm_id, f"busybox dd if={disk_device} of=/dev/null bs=1M count=4"
                 )
                 elapsed = time.monotonic() - started
-                assert result.exit_code == 0, f"dd failed: {result.stderr!r}"
+                assert result.exit_code == 0, f"dd failed: {result.output.text!r}"
                 assert elapsed >= 2, f"read 4 MiB at 1 MiB/s in {elapsed:.2f}s"
 
                 address = nic.ip_address.split("/")[0]
@@ -417,9 +417,9 @@ async def test_rate_limits_throttle_hotplugged_disk_and_nic(client):
                     f"ip addr add {address}/24 dev eth0 && ip link set eth0 up && "
                     "ping -c 1 -s 48000 -W 15 10.96.0.1",
                 )
-                rtt = re.search(r"time=([\d.]+) ms", result.stdout)
+                rtt = re.search(r"time=([\d.]+) ms", result.output.text)
                 assert rtt, (
-                    f"exit={result.exit_code} stdout={result.stdout!r} stderr={result.stderr!r}"
+                    f"exit={result.exit_code} output={result.output.text!r}"
                 )
                 assert float(rtt.group(1)) >= 1500, (
                     f"a 48 KB ping at 16 KiB/s each way took {rtt.group(1)} ms"

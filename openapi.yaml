@@ -1354,6 +1354,15 @@ paths:
     post:
       tags:
       - sandboxes
+      summary: Run a command
+      description: |-
+        Starts the command in the sandbox's guest and waits up to `wait_secs` for it to
+        finish. Its stdout and stderr are one output, kept in a log in the guest
+        (`output.log_path`); the reply quotes up to `max_output_bytes` of it, its start
+        and its end when there is more. A command that outlasts the wait goes on
+        in the background, and the reply has it running: follow it with
+        `GET .../processes/{process_id}`. What a command leaves running in the
+        background doesn't hold up its reply.
       operationId: exec
       parameters:
       - name: sandbox_id
@@ -1367,21 +1376,29 @@ paths:
         content:
           application/json:
             schema:
-              $ref: '#/components/schemas/ExecSandboxRequest'
+              $ref: '#/components/schemas/ExecRequest'
         required: true
       responses:
         '200':
-          description: Command executed inside the sandbox
+          description: The process, exited or still running
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/ExecSandboxResponse'
+                $ref: '#/components/schemas/Process'
         '404':
           description: Sandbox not found
+        '409':
+          description: The sandbox is not ready, or its guest agent is older than this qarax
         '422':
-          description: Sandbox is not ready or guest exec is unavailable
-        '500':
-          description: Internal server error
+          description: Invalid command, or the sandbox has no guest agent
+        '429':
+          description: Too many processes run in the guest
+        '502':
+          description: The guest agent failed, or its node did
+        '503':
+          description: 'The guest agent doesn''t answer yet, as while its VM boots: try again'
+        '504':
+          description: The guest agent did not answer in time
   /v1/sandboxes/{sandbox_id}/fork:
     post:
       tags:
@@ -1450,6 +1467,244 @@ paths:
           description: Sandbox not found
         '500':
           description: Internal server error
+  /v1/sandboxes/{sandbox_id}/processes:
+    get:
+      tags:
+      - sandboxes
+      summary: List processes
+      description: The processes the guest agent started, newest first.
+      operationId: list_processes
+      parameters:
+      - name: sandbox_id
+        in: path
+        description: Sandbox unique identifier
+        required: true
+        schema:
+          type: string
+          format: uuid
+      - name: running
+        in: query
+        description: Only processes still running.
+        required: false
+        schema:
+          type: boolean
+      - name: limit
+        in: query
+        description: Maximum number of processes to return, 1 to 1000 (default 100)
+        required: false
+        schema:
+          type: integer
+          format: int32
+          minimum: 0
+      - name: cursor
+        in: query
+        description: The `next_cursor` of the previous page; omit it for the first page
+        required: false
+        schema:
+          type: string
+      responses:
+        '200':
+          description: A page of processes
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ProcessPage'
+        '404':
+          description: Sandbox not found
+        '409':
+          description: The sandbox is not ready, or its guest agent is older than this qarax
+        '502':
+          description: The guest agent failed, or its node did
+        '503':
+          description: 'The guest agent doesn''t answer yet, as while its VM boots: try again'
+        '504':
+          description: The guest agent did not answer in time
+  /v1/sandboxes/{sandbox_id}/processes/{process_id}:
+    get:
+      tags:
+      - sandboxes
+      summary: Get a process
+      description: |-
+        Waits up to `wait_secs` for the process to exit, then returns it with its
+        output from `since`.
+      operationId: get_process
+      parameters:
+      - name: sandbox_id
+        in: path
+        description: Sandbox unique identifier
+        required: true
+        schema:
+          type: string
+          format: uuid
+      - name: process_id
+        in: path
+        description: Process id
+        required: true
+        schema:
+          type: integer
+          format: int64
+          minimum: 0
+      - name: wait_secs
+        in: query
+        description: |-
+          Wait up to this many seconds, 0 to 300 (default 0), for the process
+          to exit.
+        required: false
+        schema:
+          type: integer
+          format: int32
+          minimum: 0
+      - name: since
+        in: query
+        description: |-
+          Quote the output from this offset: the `next_offset` of an earlier
+          reply, for only what came after it (default 0).
+        required: false
+        schema:
+          type: integer
+          format: int64
+          minimum: 0
+      - name: max_output_bytes
+        in: query
+        description: The most output the reply quotes, 1 KiB to 1 MiB (default 16 KiB).
+        required: false
+        schema:
+          type: integer
+          format: int32
+          minimum: 0
+      responses:
+        '200':
+          description: The process
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Process'
+        '404':
+          description: Sandbox or process not found
+        '409':
+          description: The sandbox is not ready, or its guest agent is older than this qarax
+        '502':
+          description: The guest agent failed, or its node did
+        '503':
+          description: 'The guest agent doesn''t answer yet, as while its VM boots: try again'
+        '504':
+          description: The guest agent did not answer in time
+  /v1/sandboxes/{sandbox_id}/processes/{process_id}/output:
+    get:
+      tags:
+      - sandboxes
+      summary: Read a process's output
+      description: |-
+        The output, raw, from `offset`: all of it that the guest keeps, or, with
+        `follow`, also what the process writes from then on, until it exits. The
+        headers say where it starts (`x-qarax-output-from`), how long it was when
+        the read began (`x-qarax-output-size`) and whether the process was running
+        (`x-qarax-process-running`).
+      operationId: process_output
+      parameters:
+      - name: sandbox_id
+        in: path
+        description: Sandbox unique identifier
+        required: true
+        schema:
+          type: string
+          format: uuid
+      - name: process_id
+        in: path
+        description: Process id
+        required: true
+        schema:
+          type: integer
+          format: int64
+          minimum: 0
+      - name: offset
+        in: query
+        description: Where to start; negative counts back from the end (default 0).
+        required: false
+        schema:
+          type: integer
+          format: int64
+      - name: limit
+        in: query
+        description: The most bytes to send.
+        required: false
+        schema:
+          type: integer
+          format: int64
+          minimum: 0
+      - name: follow
+        in: query
+        description: Keep sending output as the process writes it, until it exits.
+        required: false
+        schema:
+          type: boolean
+      responses:
+        '200':
+          description: The output
+          content:
+            application/octet-stream:
+              schema:
+                type: string
+        '404':
+          description: Sandbox or process not found
+        '409':
+          description: The sandbox is not ready, or its guest agent is older than this qarax
+        '410':
+          description: The output was deleted to make room for newer output
+        '502':
+          description: The guest agent failed, or its node did
+        '503':
+          description: 'The guest agent doesn''t answer yet, as while its VM boots: try again'
+        '504':
+          description: The guest agent did not answer in time
+  /v1/sandboxes/{sandbox_id}/processes/{process_id}/signal:
+    post:
+      tags:
+      - sandboxes
+      summary: Signal a process
+      description: |-
+        Sends the signal to the process and to what it started, its process
+        group, including what it left running in the background after it exited.
+      operationId: signal_process
+      parameters:
+      - name: sandbox_id
+        in: path
+        description: Sandbox unique identifier
+        required: true
+        schema:
+          type: string
+          format: uuid
+      - name: process_id
+        in: path
+        description: Process id
+        required: true
+        schema:
+          type: integer
+          format: int64
+          minimum: 0
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/SignalProcessRequest'
+        required: true
+      responses:
+        '200':
+          description: The process, as it was when signalled
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Process'
+        '404':
+          description: Sandbox or process not found
+        '409':
+          description: The sandbox is not ready, or its guest agent is older than this qarax
+        '502':
+          description: The guest agent failed, or its node did
+        '503':
+          description: 'The guest agent doesn''t answer yet, as while its VM boots: try again'
+        '504':
+          description: The guest agent did not answer in time
   /v1/scheduling/config:
     get:
       tags:
@@ -2718,6 +2973,15 @@ paths:
     post:
       tags:
       - vms
+      summary: Run a command
+      description: |-
+        Starts the command in the vm's guest and waits up to `wait_secs` for it to
+        finish. Its stdout and stderr are one output, kept in a log in the guest
+        (`output.log_path`); the reply quotes up to `max_output_bytes` of it, its start
+        and its end when there is more. A command that outlasts the wait goes on
+        in the background, and the reply has it running: follow it with
+        `GET .../processes/{process_id}`. What a command leaves running in the
+        background doesn't hold up its reply.
       operationId: exec
       parameters:
       - name: vm_id
@@ -2731,21 +2995,29 @@ paths:
         content:
           application/json:
             schema:
-              $ref: '#/components/schemas/ExecVmRequest'
+              $ref: '#/components/schemas/ExecRequest'
         required: true
       responses:
         '200':
-          description: Command executed inside the VM
+          description: The process, exited or still running
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/ExecVmResponse'
+                $ref: '#/components/schemas/Process'
         '404':
           description: VM not found
+        '409':
+          description: The VM is not running, or its guest agent is older than this qarax
         '422':
-          description: VM is not running or guest exec is unavailable
-        '500':
-          description: Internal server error
+          description: Invalid command, or the vm has no guest agent
+        '429':
+          description: Too many processes run in the guest
+        '502':
+          description: The guest agent failed, or its node did
+        '503':
+          description: 'The guest agent doesn''t answer yet, as while its VM boots: try again'
+        '504':
+          description: The guest agent did not answer in time
   /v1/vms/{vm_id}/force-stop:
     post:
       tags:
@@ -2937,6 +3209,244 @@ paths:
           description: VM is held by a running start, migrate or commit job
         '500':
           description: Internal server error
+  /v1/vms/{vm_id}/processes:
+    get:
+      tags:
+      - vms
+      summary: List processes
+      description: The processes the guest agent started, newest first.
+      operationId: list_processes
+      parameters:
+      - name: vm_id
+        in: path
+        description: VM unique identifier
+        required: true
+        schema:
+          type: string
+          format: uuid
+      - name: running
+        in: query
+        description: Only processes still running.
+        required: false
+        schema:
+          type: boolean
+      - name: limit
+        in: query
+        description: Maximum number of processes to return, 1 to 1000 (default 100)
+        required: false
+        schema:
+          type: integer
+          format: int32
+          minimum: 0
+      - name: cursor
+        in: query
+        description: The `next_cursor` of the previous page; omit it for the first page
+        required: false
+        schema:
+          type: string
+      responses:
+        '200':
+          description: A page of processes
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ProcessPage'
+        '404':
+          description: VM not found
+        '409':
+          description: The VM is not running, or its guest agent is older than this qarax
+        '502':
+          description: The guest agent failed, or its node did
+        '503':
+          description: 'The guest agent doesn''t answer yet, as while its VM boots: try again'
+        '504':
+          description: The guest agent did not answer in time
+  /v1/vms/{vm_id}/processes/{process_id}:
+    get:
+      tags:
+      - vms
+      summary: Get a process
+      description: |-
+        Waits up to `wait_secs` for the process to exit, then returns it with its
+        output from `since`.
+      operationId: get_process
+      parameters:
+      - name: vm_id
+        in: path
+        description: VM unique identifier
+        required: true
+        schema:
+          type: string
+          format: uuid
+      - name: process_id
+        in: path
+        description: Process id
+        required: true
+        schema:
+          type: integer
+          format: int64
+          minimum: 0
+      - name: wait_secs
+        in: query
+        description: |-
+          Wait up to this many seconds, 0 to 300 (default 0), for the process
+          to exit.
+        required: false
+        schema:
+          type: integer
+          format: int32
+          minimum: 0
+      - name: since
+        in: query
+        description: |-
+          Quote the output from this offset: the `next_offset` of an earlier
+          reply, for only what came after it (default 0).
+        required: false
+        schema:
+          type: integer
+          format: int64
+          minimum: 0
+      - name: max_output_bytes
+        in: query
+        description: The most output the reply quotes, 1 KiB to 1 MiB (default 16 KiB).
+        required: false
+        schema:
+          type: integer
+          format: int32
+          minimum: 0
+      responses:
+        '200':
+          description: The process
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Process'
+        '404':
+          description: VM or process not found
+        '409':
+          description: The VM is not running, or its guest agent is older than this qarax
+        '502':
+          description: The guest agent failed, or its node did
+        '503':
+          description: 'The guest agent doesn''t answer yet, as while its VM boots: try again'
+        '504':
+          description: The guest agent did not answer in time
+  /v1/vms/{vm_id}/processes/{process_id}/output:
+    get:
+      tags:
+      - vms
+      summary: Read a process's output
+      description: |-
+        The output, raw, from `offset`: all of it that the guest keeps, or, with
+        `follow`, also what the process writes from then on, until it exits. The
+        headers say where it starts (`x-qarax-output-from`), how long it was when
+        the read began (`x-qarax-output-size`) and whether the process was running
+        (`x-qarax-process-running`).
+      operationId: process_output
+      parameters:
+      - name: vm_id
+        in: path
+        description: VM unique identifier
+        required: true
+        schema:
+          type: string
+          format: uuid
+      - name: process_id
+        in: path
+        description: Process id
+        required: true
+        schema:
+          type: integer
+          format: int64
+          minimum: 0
+      - name: offset
+        in: query
+        description: Where to start; negative counts back from the end (default 0).
+        required: false
+        schema:
+          type: integer
+          format: int64
+      - name: limit
+        in: query
+        description: The most bytes to send.
+        required: false
+        schema:
+          type: integer
+          format: int64
+          minimum: 0
+      - name: follow
+        in: query
+        description: Keep sending output as the process writes it, until it exits.
+        required: false
+        schema:
+          type: boolean
+      responses:
+        '200':
+          description: The output
+          content:
+            application/octet-stream:
+              schema:
+                type: string
+        '404':
+          description: VM or process not found
+        '409':
+          description: The VM is not running, or its guest agent is older than this qarax
+        '410':
+          description: The output was deleted to make room for newer output
+        '502':
+          description: The guest agent failed, or its node did
+        '503':
+          description: 'The guest agent doesn''t answer yet, as while its VM boots: try again'
+        '504':
+          description: The guest agent did not answer in time
+  /v1/vms/{vm_id}/processes/{process_id}/signal:
+    post:
+      tags:
+      - vms
+      summary: Signal a process
+      description: |-
+        Sends the signal to the process and to what it started, its process
+        group, including what it left running in the background after it exited.
+      operationId: signal_process
+      parameters:
+      - name: vm_id
+        in: path
+        description: VM unique identifier
+        required: true
+        schema:
+          type: string
+          format: uuid
+      - name: process_id
+        in: path
+        description: Process id
+        required: true
+        schema:
+          type: integer
+          format: int64
+          minimum: 0
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/SignalProcessRequest'
+        required: true
+      responses:
+        '200':
+          description: The process, as it was when signalled
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Process'
+        '404':
+          description: VM or process not found
+        '409':
+          description: The VM is not running, or its guest agent is older than this qarax
+        '502':
+          description: The guest agent failed, or its node did
+        '503':
+          description: 'The guest agent doesn''t answer yet, as while its VM boots: try again'
+        '504':
+          description: The guest agent did not answer in time
   /v1/vms/{vm_id}/resize:
     put:
       tags:
@@ -3832,70 +4342,69 @@ components:
           type: integer
           format: int64
           description: New disk size in bytes. Must be larger than the current size and a multiple of 1 MiB.
-    ExecSandboxRequest:
+    ExecRequest:
       type: object
-      required:
-      - command
+      description: A command to run in the guest. Give `command` or `argv`.
       properties:
-        command:
-          type: array
+        argv:
+          type:
+          - array
+          - 'null'
           items:
             type: string
-        timeout_secs:
+          description: A program and its arguments, run without a shell.
+        command:
+          type:
+          - string
+          - 'null'
+          description: A command line for `/bin/sh -c`.
+        cwd:
+          type:
+          - string
+          - 'null'
+          description: 'The working directory: the image''s working directory when unset.'
+        env:
+          type: object
+          description: Environment variables, on top of the image's.
+          additionalProperties:
+            type: string
+          propertyNames:
+            type: string
+        kill_after_secs:
           type:
           - integer
           - 'null'
-          format: int64
-          minimum: 0
-    ExecSandboxResponse:
-      type: object
-      required:
-      - exit_code
-      - stdout
-      - stderr
-      - timed_out
-      properties:
-        exit_code:
-          type: integer
           format: int32
-        stderr:
-          type: string
-        stdout:
-          type: string
-        timed_out:
-          type: boolean
-    ExecVmRequest:
-      type: object
-      required:
-      - command
-      properties:
-        command:
-          type: array
-          items:
-            type: string
-        timeout_secs:
+          description: |-
+            Stop the process, and what it started, if it runs this long: SIGTERM,
+            then SIGKILL 3 seconds later.
+          minimum: 0
+        max_output_bytes:
           type:
           - integer
           - 'null'
-          format: int64
-          minimum: 0
-    ExecVmResponse:
-      type: object
-      required:
-      - exit_code
-      - stdout
-      - stderr
-      - timed_out
-      properties:
-        exit_code:
-          type: integer
           format: int32
-        stderr:
-          type: string
-        stdout:
-          type: string
-        timed_out:
-          type: boolean
+          description: |-
+            The most output the reply quotes, 1 KiB to 1 MiB (default 16 KiB).
+            Longer output is quoted by its start and its end; the process's log
+            in the guest has all of it.
+          minimum: 0
+        stdin:
+          type:
+          - string
+          - 'null'
+          description: The process's standard input, up to 1 MiB; none when unset.
+        wait_secs:
+          type:
+          - integer
+          - 'null'
+          format: int32
+          description: |-
+            How long to wait for the process to finish, 0 to 300 seconds
+            (default 30). One that runs longer goes on in the background, and the
+            reply has it running: follow it with `GET .../processes/{process_id}`.
+          minimum: 0
+      additionalProperties: false
     ForkSandboxRequest:
       type: object
       properties:
@@ -5502,6 +6011,136 @@ components:
           format: uuid
         host_name:
           type: string
+    Process:
+      type: object
+      description: A process the guest agent started.
+      required:
+      - id
+      - argv
+      - cwd
+      - state
+      - timed_out
+      - started_at
+      - duration_ms
+      properties:
+        argv:
+          type: array
+          items:
+            type: string
+        cwd:
+          type: string
+        duration_ms:
+          type: integer
+          format: int64
+          description: How long it has run, or ran.
+          minimum: 0
+        exit_code:
+          type:
+          - integer
+          - 'null'
+          format: int32
+          description: |-
+            Once it has exited: its exit status, or 128 plus the number of the
+            signal that ended it, as a shell reports it. 127 when it couldn't be
+            started, with why in its output.
+        id:
+          type: integer
+          format: int64
+          description: The process's id among the guest's processes, not its pid.
+          minimum: 0
+        output:
+          oneOf:
+          - $ref: '#/components/schemas/ProcessOutput'
+            description: Its output, stdout and stderr together; in the replies that quote it.
+          - type: 'null'
+        signal:
+          type:
+          - string
+          - 'null'
+          description: The signal that ended it, such as SIGKILL, if one did.
+        started_at:
+          type: string
+          format: date-time
+          description: By the guest's clock.
+        state:
+          $ref: '#/components/schemas/ProcessState'
+        timed_out:
+          type: boolean
+          description: Whether it ran past its `kill_after_secs`.
+    ProcessOutput:
+      type: object
+      description: What a reply quotes of a process's output.
+      required:
+      - text
+      - from
+      - next_offset
+      - omitted_bytes
+      properties:
+        from:
+          type: integer
+          format: int64
+          description: |-
+            The offset `text` starts at: past the one asked for when the output
+            there was dropped to make room for newer output.
+          minimum: 0
+        log_path:
+          type:
+          - string
+          - 'null'
+          description: |-
+            Where all of the output is in the guest, for commands that search it.
+            Null once it was deleted to make room for newer output.
+        next_offset:
+          type: integer
+          format: int64
+          description: |-
+            The end of the output when it was read: ask `since` it for only what
+            comes after.
+          minimum: 0
+        omitted_bytes:
+          type: integer
+          format: int64
+          description: How many bytes between `from` and `next_offset` `text` leaves out.
+          minimum: 0
+        text:
+          type: string
+          description: |-
+            The output from `from` to `next_offset`: whole, or its start and its
+            end, with a line between them that says how much is left out and
+            where the rest is.
+    ProcessPage:
+      type: object
+      description: |-
+        One page of a guest's processes, newest first. Pass `next_cursor` as
+        `cursor` to get the next page; it is null on the last one.
+      required:
+      - items
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/Process'
+        next_cursor:
+          type:
+          - string
+          - 'null'
+    ProcessSignal:
+      type: string
+      enum:
+      - SIGHUP
+      - SIGINT
+      - SIGQUIT
+      - SIGKILL
+      - SIGUSR1
+      - SIGUSR2
+      - SIGTERM
+      - SIGCONT
+      - SIGSTOP
+    ProcessState:
+      type: string
+      enum:
+      - running
+      - exited
     RateLimiterConfig:
       type: object
       description: |-
@@ -5840,6 +6479,14 @@ components:
         security_group_id:
           type: string
           format: uuid
+    SignalProcessRequest:
+      type: object
+      description: A signal to send a process, and what it started.
+      properties:
+        signal:
+          $ref: '#/components/schemas/ProcessSignal'
+          description: Default SIGTERM.
+      additionalProperties: false
     Snapshot:
       type: object
       required:

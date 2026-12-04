@@ -20,6 +20,27 @@ pub enum Error {
     #[error("not found")]
     NotFound,
 
+    /// What was asked for existed, but was deleted.
+    #[error("{0}")]
+    Gone(String),
+
+    #[error("{0}")]
+    TooManyRequests(String),
+
+    /// Something qarax relies on, such as a node or a guest agent, failed.
+    #[error("{0}")]
+    BadGateway(String),
+
+    /// Something qarax relies on, such as a guest agent whose VM is still
+    /// booting, can't take the request yet: it may be made again.
+    #[error("{0}")]
+    ServiceUnavailable(String),
+
+    /// Something qarax relies on, such as a node or a guest agent, didn't
+    /// answer in time.
+    #[error("{0}")]
+    GatewayTimeout(String),
+
     #[error("missing or invalid API token")]
     Unauthorized,
 }

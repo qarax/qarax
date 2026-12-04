@@ -1,5 +1,6 @@
 use super::*;
 use std::assert_matches;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use crate::vmm::testing::{PAST_VMM_ANSWER_TIMEOUT, serve_vmm};
 
@@ -167,33 +168,6 @@ fn resolve_vsock_config_sets_defaults() {
                 .as_ref()
         )
     );
-}
-
-#[tokio::test]
-async fn exec_vm_rejects_empty_command() {
-    let runtime_dir = TempDir::new().unwrap();
-    let manager = test_manager(&runtime_dir);
-
-    let err = manager
-        .exec_vm("test-vm", Vec::new(), None)
-        .await
-        .unwrap_err();
-
-    assert_matches!(err, VmManagerError::ExecInvalid(_));
-}
-
-#[test]
-fn build_guest_exec_request_is_newline_framed_json() {
-    let payload =
-        VmManager::build_guest_exec_request(vec!["/bin/echo".into(), "hello".into()], Some(5))
-            .unwrap();
-
-    assert_eq!(payload.last(), Some(&b'\n'));
-
-    let body = std::str::from_utf8(&payload[..payload.len() - 1]).unwrap();
-    let json: serde_json::Value = serde_json::from_str(body).unwrap();
-    assert_eq!(json["command"], serde_json::json!(["/bin/echo", "hello"]));
-    assert_eq!(json["timeout_secs"], 5);
 }
 
 #[tokio::test]

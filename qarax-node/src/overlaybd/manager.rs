@@ -1057,6 +1057,10 @@ impl OverlayBdManager {
             "entrypoint": oci_config.entrypoint.unwrap_or_default(),
             "cmd": oci_config.cmd.unwrap_or_default(),
             "env": oci_config.env.unwrap_or_default(),
+            // The image's working directory: its entrypoint's, and the
+            // default of the commands the guest agent runs. An empty one is
+            // the OCI way of leaving it unset.
+            "working_dir": oci_config.working_dir.filter(|dir| !dir.is_empty()),
         });
         let config_path = mount_dir.join(".qarax-config.json");
         tokio::fs::write(&config_path, init_config.to_string())

@@ -17,4 +17,5 @@ pub struct OciImageConfigDetails {
     pub env: Option<Vec<String>>,
     pub entrypoint: Option<Vec<String>>,
     pub cmd: Option<Vec<String>>,
+    pub working_dir: Option<String>,
 }

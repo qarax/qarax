@@ -5,15 +5,16 @@ use uuid::Uuid;
 use crate::{
     api::{
         self,
-        models::{
-            ConfigureSandboxPoolRequest, ExecSandboxRequest, ForkSandboxRequest, NewSandbox,
-            Sandbox,
-        },
+        models::{ConfigureSandboxPoolRequest, ForkSandboxRequest, NewSandbox, Sandbox},
     },
     client::Client,
 };
 
-use super::{OutputFormat, print_output, resolve_network_id, resolve_vm_template_id};
+use super::{
+    OutputFormat, print_output,
+    process::{self, ProcessCommand},
+    resolve_network_id, resolve_vm_template_id,
+};
 
 #[derive(Args)]
 pub struct SandboxArgs {
@@ -73,17 +74,8 @@ enum SandboxCommand {
         #[arg(long, default_value_t = 1)]
         count: u32,
     },
-    /// Execute a command inside a running sandbox
-    Exec {
-        /// Sandbox name or ID
-        sandbox: String,
-        /// Kill the guest command if it runs longer than this many seconds
-        #[arg(long)]
-        timeout: Option<u64>,
-        /// Command and arguments to execute inside the sandbox
-        #[arg(required = true, trailing_var_arg = true, allow_hyphen_values = true)]
-        command: Vec<String>,
-    },
+    #[command(flatten)]
+    Process(ProcessCommand),
 }
 
 #[derive(Subcommand)]
@@ -325,38 +317,9 @@ pub async fn run(args: SandboxArgs, client: &Client, output: OutputFormat) -> an
                 print_sandbox_table(&forks);
             }
         }
-        SandboxCommand::Exec {
-            sandbox,
-            timeout,
-            command,
-        } => {
-            let id = resolve_sandbox_id(client, &sandbox).await?;
-            let response = api::sandboxes::exec(
-                client,
-                id,
-                &ExecSandboxRequest {
-                    command,
-                    timeout_secs: timeout,
-                },
-            )
-            .await?;
-
-            if !matches!(output, OutputFormat::Table) {
-                print_output(&response, output)?;
-            } else {
-                if !response.stdout.is_empty() {
-                    print!("{}", response.stdout);
-                }
-                if !response.stderr.is_empty() {
-                    eprint!("{}", response.stderr);
-                }
-                if response.timed_out {
-                    anyhow::bail!("sandbox command timed out");
-                }
-                if response.exit_code != 0 {
-                    anyhow::bail!("sandbox command exited with status {}", response.exit_code);
-                }
-            }
+        SandboxCommand::Process(command) => {
+            let id = resolve_sandbox_id(client, command.target()).await?;
+            process::run(client, &format!("/sandboxes/{id}"), command, output).await?;
         }
     }
 

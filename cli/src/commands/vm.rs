@@ -8,9 +8,8 @@ use crate::{
         self,
         models::{
             AttachDiskRequest, CommitVmRequest, CreateSnapshotRequest, CreateVmResult,
-            DiskResizeRequest, ExecVmRequest, HotplugNicRequest, NewVm, NewVmNetwork,
-            RateLimiterConfig, RestoreRequest, VmImagePreflightRequest, VmMigrateRequest,
-            VmResizeRequest,
+            DiskResizeRequest, HotplugNicRequest, NewVm, NewVmNetwork, RateLimiterConfig,
+            RestoreRequest, VmImagePreflightRequest, VmMigrateRequest, VmResizeRequest,
         },
     },
     client::Client,
@@ -19,6 +18,7 @@ use crate::{
 
 use super::{
     OutputFormat, build_accelerator_config, format_bytes, parse_key_value_pairs, print_output,
+    process::{self, ProcessCommand},
     resolve_boot_source_id, resolve_host_id, resolve_instance_type_id, resolve_network_id,
     resolve_object_id, resolve_pool_id, resolve_security_group_id, resolve_vm_id,
     resolve_vm_template_id,
@@ -239,17 +239,8 @@ enum VmCommand {
         /// VM name or ID
         vm: String,
     },
-    /// Execute a command inside a running VM via the guest agent
-    Exec {
-        /// VM name or ID
-        vm: String,
-        /// Kill the guest command if it runs longer than this many seconds
-        #[arg(long)]
-        timeout: Option<u64>,
-        /// Command and arguments to execute inside the VM
-        #[arg(required = true, trailing_var_arg = true, allow_hyphen_values = true)]
-        command: Vec<String>,
-    },
+    #[command(flatten)]
+    Process(ProcessCommand),
     /// Attach a storage object as a disk on a VM (local, NFS, or OverlayBD)
     AttachDisk {
         /// VM name or ID
@@ -900,38 +891,9 @@ pub async fn run(args: VmArgs, client: &Client, output: OutputFormat) -> anyhow:
             console::attach(client.base_url(), client.token(), id).await?;
         }
 
-        VmCommand::Exec {
-            vm,
-            timeout,
-            command,
-        } => {
-            let id = resolve_vm_id(client, &vm).await?;
-            let response = api::vms::exec(
-                client,
-                id,
-                &ExecVmRequest {
-                    command,
-                    timeout_secs: timeout,
-                },
-            )
-            .await?;
-
-            if !matches!(output, OutputFormat::Table) {
-                print_output(&response, output)?;
-            } else {
-                if !response.stdout.is_empty() {
-                    print!("{}", response.stdout);
-                }
-                if !response.stderr.is_empty() {
-                    eprint!("{}", response.stderr);
-                }
-                if response.timed_out {
-                    anyhow::bail!("vm command timed out");
-                }
-                if response.exit_code != 0 {
-                    anyhow::bail!("vm command exited with status {}", response.exit_code);
-                }
-            }
+        VmCommand::Process(command) => {
+            let id = resolve_vm_id(client, command.target()).await?;
+            process::run(client, &format!("/vms/{id}"), command, output).await?;
         }
 
         VmCommand::AttachDisk {

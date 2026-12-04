@@ -30,10 +30,8 @@ from .create_vm_response import CreateVmResponse
 from .create_vm_template_from_vm_request import CreateVmTemplateFromVmRequest
 from .deploy_host_request import DeployHostRequest
 from .disk_resize_request import DiskResizeRequest
-from .exec_sandbox_request import ExecSandboxRequest
-from .exec_sandbox_response import ExecSandboxResponse
-from .exec_vm_request import ExecVmRequest
-from .exec_vm_response import ExecVmResponse
+from .exec_request import ExecRequest
+from .exec_request_env import ExecRequestEnv
 from .fork_sandbox_request import ForkSandboxRequest
 from .hook_execution import HookExecution
 from .hook_execution_page import HookExecutionPage
@@ -86,6 +84,11 @@ from .placement_policy import PlacementPolicy
 from .placement_policy_preferred_host_labels import PlacementPolicyPreferredHostLabels
 from .placement_policy_required_host_labels import PlacementPolicyRequiredHostLabels
 from .pool_host import PoolHost
+from .process import Process
+from .process_output import ProcessOutput
+from .process_page import ProcessPage
+from .process_signal import ProcessSignal
+from .process_state import ProcessState
 from .rate_limiter_config import RateLimiterConfig
 from .register_lun_request import RegisterLunRequest
 from .restore_backup_response import RestoreBackupResponse
@@ -103,6 +106,7 @@ from .security_group_direction import SecurityGroupDirection
 from .security_group_page import SecurityGroupPage
 from .security_group_protocol import SecurityGroupProtocol
 from .security_group_rule import SecurityGroupRule
+from .signal_process_request import SignalProcessRequest
 from .snapshot import Snapshot
 from .snapshot_status import SnapshotStatus
 from .storage_object import StorageObject
@@ -170,10 +174,8 @@ __all__ = (
     "CreateVmTemplateFromVmRequest",
     "DeployHostRequest",
     "DiskResizeRequest",
-    "ExecSandboxRequest",
-    "ExecSandboxResponse",
-    "ExecVmRequest",
-    "ExecVmResponse",
+    "ExecRequest",
+    "ExecRequestEnv",
     "ForkSandboxRequest",
     "HookExecution",
     "HookExecutionPage",
@@ -226,6 +228,11 @@ __all__ = (
     "PlacementPolicyPreferredHostLabels",
     "PlacementPolicyRequiredHostLabels",
     "PoolHost",
+    "Process",
+    "ProcessOutput",
+    "ProcessPage",
+    "ProcessSignal",
+    "ProcessState",
     "RateLimiterConfig",
     "RegisterLunRequest",
     "RestoreBackupResponse",
@@ -243,6 +250,7 @@ __all__ = (
     "SecurityGroupPage",
     "SecurityGroupProtocol",
     "SecurityGroupRule",
+    "SignalProcessRequest",
     "Snapshot",
     "SnapshotStatus",
     "StorageObject",

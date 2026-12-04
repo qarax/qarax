@@ -10,6 +10,7 @@ pub mod jobs;
 pub mod lifecycle_hooks;
 pub mod network_interfaces;
 pub mod networks;
+pub mod processes;
 pub mod sandbox_pool_members;
 pub mod sandbox_pools;
 pub mod sandboxes;

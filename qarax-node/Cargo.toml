@@ -20,6 +20,7 @@ prost = "0.13.5"
 tokio = { version = "1.34.0", features = ["full", "process"] }
 tokio-stream = { version = "0.1.14", features = ["sync"] }
 common = { path = "../common" }
+guest-protocol = { path = "../guest-protocol" }
 clap = { version = "4.4.8", features = ["derive", "env"] }
 tracing = { version = "0.1.40", features = ["log"] }
 tracing-subscriber = "0.3.18"

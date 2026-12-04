@@ -7,6 +7,7 @@ pub mod host;
 pub mod instance_type;
 pub mod job;
 pub mod network;
+pub mod process;
 pub mod sandbox;
 pub mod security_group;
 pub mod storage;

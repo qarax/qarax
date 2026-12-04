@@ -1,5 +1,5 @@
 use crate::support::{
-    TestApp, add_up_host, fake_node::add_forking_node, set_total_memory, spawn_app,
+    TestApp, add_up_host, fake_node::add_forking_node, running_vm, set_total_memory, spawn_app,
 };
 use reqwest::StatusCode;
 use serde_json::json;
@@ -247,33 +247,6 @@ VALUES ($1, $2, $3, 'READY')
 }
 
 const MIB: i64 = 1024 * 1024;
-
-/// A running 256 MiB Firecracker VM on `host_id`, with the guest agent when
-/// `guest_agent`.
-async fn running_vm(app: &TestApp, host_id: Uuid, guest_agent: bool) -> Uuid {
-    let vm_id = Uuid::new_v4();
-    sqlx::query(
-        r#"
-INSERT INTO vms (
-    id, name, tags, status, host_id, hypervisor, config,
-    boot_vcpus, max_vcpus, memory_size, boot_mode
-)
-VALUES (
-    $1, $2, ARRAY[]::TEXT[], 'RUNNING', $3, 'FIRECRACKER', $4,
-    1, 1, $5, 'KERNEL'
-)
-        "#,
-    )
-    .bind(vm_id)
-    .bind(format!("sandbox-pool-{}", &vm_id.to_string()[..8]))
-    .bind(host_id)
-    .bind(json!({ "guest_agent": guest_agent }))
-    .bind(256 * MIB)
-    .execute(&app.pool)
-    .await
-    .unwrap();
-    vm_id
-}
 
 /// The template's forking pool with its seeds and members, all ready and
 /// made at once: the pool manager boots seeds of its own for a forking pool

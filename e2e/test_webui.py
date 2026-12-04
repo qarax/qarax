@@ -323,11 +323,11 @@ async def test_browser_sandbox_runs_a_command(page: Page):
         command = page.get_by_role("textbox", name="Command")
         await command.fill("echo ui-$((6 * 7)); echo to-stderr >&2; exit 3")
         await page.get_by_role("button", name="Run", exact=True).click()
-        # The shell ran it: the arithmetic is done, each stream is shown, and
-        # so is the exit code.
+        # The shell ran it: the arithmetic is done, its output has what it
+        # wrote to stdout and to stderr, in the order it wrote them (the
+        # match reads the line break as a space), and the exit code shows.
         await expect(page.get_by_text("Exit code 3", exact=True)).to_be_visible()
-        await expect(page.get_by_text("ui-42", exact=True)).to_be_visible()
-        await expect(page.get_by_text("to-stderr", exact=True)).to_be_visible()
+        await expect(page.get_by_text("ui-42 to-stderr", exact=True)).to_be_visible()
 
         await page.get_by_role("button", name="Delete", exact=True).click()
         dialog = page.get_by_role("dialog", name=f"Delete {name}?")
