@@ -476,12 +476,15 @@ async fn ensure_storage_object_can_be_attached_tx(
 }
 
 async fn ensure_vm_disk_attachments_can_start(pool: &sqlx::PgPool, vm_id: Uuid) -> Result<()> {
-    let host_id = vms::get(pool, vm_id).await?.host_id;
+    let vm = vms::get(pool, vm_id).await?;
+    let host_id = vm.host_id;
+    let mut has_image_disk = false;
     for disk in vm_disks::list_by_vm(pool, vm_id).await? {
         let Some(storage_object_id) = disk.storage_object_id else {
             continue;
         };
         let object = storage_objects::get(pool, storage_object_id).await?;
+        has_image_disk |= object.object_type == storage_objects::StorageObjectType::OciImage;
         let storage_pool = storage_pools::get(pool, object.storage_pool_id).await?;
         ensure_storage_object_can_be_attached(pool, &object, &storage_pool, Some(vm_id)).await?;
         // Disks added to a Created VM were only recorded; the node can only
@@ -495,6 +498,16 @@ async fn ensure_vm_disk_attachments_can_start(pool: &sqlx::PgPool, vm_id: Uuid) 
                 disk.logical_name, storage_pool.name
             )));
         }
+    }
+
+    // Without the disk of its image, a VM made from one would boot the
+    // default kernel and initramfs, and look as if it ran its image.
+    if let Some(image_ref) = vm.image_ref
+        && !has_image_disk
+    {
+        return Err(crate::errors::Error::UnprocessableEntity(format!(
+            "VM has no disk of its image {image_ref}: the image's import failed or the disk was removed. Create the VM again"
+        )));
     }
 
     Ok(())
@@ -4911,6 +4924,10 @@ async fn run_vm_commit_copy_and_swap(
     .execute(storage_tx.as_mut())
     .await
     .context("Failed to update vm_disk storage object")?;
+    // With its disk: a VM with an image_ref starts only with the image's disk.
+    vms::clear_image_ref(storage_tx.as_mut(), vm_id)
+        .await
+        .context("Failed to clear the VM's image_ref")?;
     storage_tx.commit().await?;
 
     // Step 4: Clean up old OCI storage objects (non-fatal)
@@ -4931,11 +4948,6 @@ async fn run_vm_commit_copy_and_swap(
             error = %e,
             "Failed to delete old OverlaybdUpper storage object"
         );
-    }
-
-    // Step 5: Clear image_ref on the VM (non-fatal)
-    if let Err(e) = vms::clear_image_ref(db_pool, vm_id).await {
-        warn!(vm_id = %vm_id, error = %e, "Failed to clear image_ref on VM");
     }
 
     Ok((disk_so_id, disk_path))

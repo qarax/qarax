@@ -105,7 +105,10 @@ These need action if you ran a build from before them:
   `sha256-<hex>`) and skips the copy and conversion when the local registry
   has that conversion already: creating a VM from an image imported before
   costs a manifest lookup, not a pull and a conversion (about 5 s for
-  `python:3.13-slim`). Earlier builds converted the mirror in place, so
+  `python:3.13-slim`). The image object's `image_ref` pins the conversion by
+  the digest of its manifest (`...@sha256:<hex>`), which its `digest` holds
+  (it was empty), so a VM's disk keeps the layers it was created with.
+  Earlier builds converted the mirror in place, so
   importing it again gave an empty disk. An image you pushed to the local
   registry that an earlier build imported holds OverlayBD layers under its
   own tag now: push it again before importing it.

@@ -32,11 +32,17 @@ sync_uio_nodes() {
 	done
 }
 
+# Each TCMU device (an OCI image disk) takes a UIO device, whose minor is its
+# number, and overlaybd-tcmu opens its node as soon as the kernel adds it:
+# sooner than the loop below can make it. So make the nodes of the first 256
+# up front.
 UIO_MAJOR=$(awk '/[[:space:]]uio$/{print $1}' /proc/devices 2>/dev/null | head -1)
 if [ -n "$UIO_MAJOR" ]; then
-	echo "Pre-creating common UIO device nodes (major=${UIO_MAJOR})"
-	for i in 0 1 2 3 4 5 6 7; do
+	echo "Pre-creating UIO device nodes 0-255 (major=${UIO_MAJOR})"
+	i=0
+	while [ "$i" -lt 256 ]; do
 		[ -e "/dev/uio${i}" ] || mknod "/dev/uio${i}" c "${UIO_MAJOR}" "${i}"
+		i=$((i + 1))
 	done
 else
 	echo "WARNING: could not determine UIO major; overlaybd-tcmu may fail"

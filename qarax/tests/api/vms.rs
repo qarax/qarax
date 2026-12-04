@@ -1516,6 +1516,39 @@ async fn test_rejected_commit_leaves_vm_status_alone() {
     );
 }
 
+/// A failed image import leaves its VM with no disk of the image. Starting
+/// it would boot the default kernel and initramfs, and report it running.
+#[tokio::test]
+async fn test_start_refuses_a_vm_without_the_disk_of_its_image() {
+    let app = spawn_app().await;
+    let client = reqwest::Client::new();
+    add_up_host(&client, &app.address, "test-host").await;
+    let vm_id = create_vm(&client, &app.address, vm_body("vm-import-failed")).await;
+    // What a failed import leaves: the image_ref, no disk of it, Unknown.
+    sqlx::query("UPDATE vms SET image_ref = 'registry.invalid/img:latest' WHERE id = $1")
+        .bind(vm_id)
+        .execute(&app.pool)
+        .await
+        .unwrap();
+    set_vm_status(&app.pool, vm_id, "UNKNOWN").await;
+
+    let res = client
+        .post(format!("{}/vms/{vm_id}/start", app.address))
+        .send()
+        .await
+        .unwrap();
+    assert_unprocessable(
+        res,
+        "VM has no disk of its image registry.invalid/img:latest",
+    )
+    .await;
+
+    assert_eq!(
+        vms::get(&app.pool, vm_id).await.unwrap().status,
+        VmStatus::Unknown
+    );
+}
+
 #[tokio::test]
 async fn test_migrate_rejects_invalid_requests() {
     let app = spawn_app().await;
