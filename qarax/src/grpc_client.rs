@@ -267,8 +267,9 @@ use node::{
     BlankDiskSource, CloudInitConfig, ConsoleConfig, ConsoleInput, ConsoleLogResponse,
     CopyFileRequest, CpusConfig, CreateDiskRequest, DeleteSnapshotRequest, DetachNetworkRequest,
     DetachStoragePoolRequest, DiskConfig, DownloadFileRequest, ExecVmRequest, ExecVmResponse, Fork,
-    ForkVmRequest, HypervisorType, ImportOverlayBdRequest, ImportOverlayBdResponse, MemoryConfig,
-    NetConfig, NodeInfo, NumaPlacement, OverlayBdDiskSource, PayloadConfig, PreflightImageRequest,
+    ForkVmRequest, HypervisorType, ImageBoot, ImportErofsImageRequest, ImportErofsImageResponse,
+    ImportOverlayBdRequest, ImportOverlayBdResponse, MemoryConfig, NetConfig, NodeInfo,
+    NumaPlacement, OverlayBdDiskSource, PayloadConfig, PreflightImageRequest,
     PreflightImageResponse, ReceiveMigrationRequest, RemoveDeviceRequest, ResizeDiskRequest,
     ResizeVmRequest, RestoreVmRequest, SendMigrationRequest, SnapshotVmRequest, StoragePoolKind,
     SyncNetworkIsolationRequest, SyncVmFirewallRequest, SyncVpcOverlaysRequest, TransferResponse,
@@ -326,6 +327,9 @@ pub struct CreateVmRequest {
     /// Limits shared by several disks, which name one as their
     /// `rate_limit_group`
     pub rate_limit_groups: Vec<node::RateLimitGroupConfig>,
+    /// The OCI image the node boots from its EROFS image, if the VM boots one
+    /// that way
+    pub image: Option<ImageBoot>,
 }
 
 impl From<&RateLimiterConfig> for node::RateLimiterConfig {
@@ -577,6 +581,7 @@ impl NodeClient {
             console,
             hypervisor,
             rate_limit_groups,
+            image,
         } = req;
         debug!("Creating VM {} on node {}", vm_id, self.address);
 
@@ -666,6 +671,9 @@ impl NodeClient {
             devices,
             vsock,
             numa_placement,
+            // The node adds the device of `image`.
+            pmem: vec![],
+            image,
         };
 
         client
@@ -1181,6 +1189,33 @@ impl NodeClient {
             .map_err(|s| {
                 anyhow::anyhow!(
                     "gRPC import_overlaybd_image failed: code={:?} message={}",
+                    s.code(),
+                    s.message()
+                )
+            })?;
+
+        Ok(response.into_inner())
+    }
+
+    /// Make the EROFS image of an OCI image on the node, which a VM boots
+    /// through `VmConfig.image`, pulling it from its own registry.
+    #[instrument(skip(self))]
+    pub async fn import_erofs_image(&self, image_ref: &str) -> Result<ImportErofsImageResponse> {
+        debug!(
+            "Importing EROFS image {} on node {}",
+            image_ref, self.address
+        );
+
+        let mut client = self.connect_vm_service().await?;
+
+        let response = client
+            .import_erofs_image(ImportErofsImageRequest {
+                image_ref: image_ref.to_string(),
+            })
+            .await
+            .map_err(|s| {
+                anyhow::anyhow!(
+                    "gRPC import_erofs_image failed: code={:?} message={}",
                     s.code(),
                     s.message()
                 )

@@ -33,6 +33,19 @@ pub struct Vm {
     pub max_vcpus: i32,
     pub memory_size: i64,
     pub image_ref: Option<String>,
+    pub image_boot: Option<String>,
+    pub image_resolved_ref: Option<String>,
+}
+
+impl Vm {
+    /// The VM's image and how it boots it, e.g. `alpine:latest (erofs)`.
+    pub fn image(&self) -> Option<String> {
+        let image_ref = self.image_ref.as_ref()?;
+        Some(match &self.image_boot {
+            Some(boot) => format!("{image_ref} ({boot})"),
+            None => image_ref.clone(),
+        })
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -99,6 +112,8 @@ pub struct NewVm {
     pub numa_config: Option<serde_json::Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub persistent_upper_pool_id: Option<Uuid>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub image_boot: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub placement_policy: Option<serde_json::Value>,
     #[serde(skip_serializing_if = "Option::is_none")]

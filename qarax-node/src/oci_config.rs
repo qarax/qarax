@@ -18,3 +18,14 @@ pub struct OciImageConfigDetails {
     pub entrypoint: Option<Vec<String>>,
     pub cmd: Option<Vec<String>>,
 }
+
+impl OciImageConfigDetails {
+    /// The /.qarax-config.json qarax-init reads to start the image's workload.
+    pub fn qarax_init_config(&self) -> serde_json::Value {
+        serde_json::json!({
+            "entrypoint": self.entrypoint.clone().unwrap_or_default(),
+            "cmd": self.cmd.clone().unwrap_or_default(),
+            "env": self.env.clone().unwrap_or_default(),
+        })
+    }
+}

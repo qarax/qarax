@@ -133,6 +133,7 @@ pub(crate) fn resolved_vm(name: &str) -> ResolvedNewVm {
         boot_mode: None,
         description: None,
         image_ref: None,
+        image_boot: None,
         cloud_init_user_data: None,
         cloud_init_meta_data: None,
         cloud_init_network_config: None,

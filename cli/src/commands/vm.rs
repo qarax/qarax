@@ -85,6 +85,13 @@ enum VmCommand {
         /// OCI image reference (triggers async creation)
         #[arg(long)]
         image_ref: Option<String>,
+        /// How to boot the image (the --image-ref or the template's):
+        /// 'overlaybd' (default; needs an OverlayBD pool on the host) or
+        /// 'erofs' (the host flattens the image into a read-only EROFS image
+        /// mapped into the guest; the root's writes live in guest memory and
+        /// are lost when the VM stops)
+        #[arg(long, value_parser = ["overlaybd", "erofs"])]
+        image_boot: Option<String>,
         /// Boot mode: 'kernel' (direct Linux boot via kernel+initramfs, default) or
         /// 'firmware' (UEFI/EDK2 — required for cloud images, Windows, or any disk
         /// with its own EFI bootloader; use with --root-disk pointing to a UEFI image).
@@ -529,7 +536,7 @@ pub async fn run(args: VmArgs, client: &Client, output: OutputFormat) -> anyhow:
                             .unwrap_or_else(|| "-".to_string()),
                         vcpus: format!("{}/{}", vm.boot_vcpus, vm.max_vcpus),
                         memory: format_bytes(vm.memory_size),
-                        image_ref: vm.image_ref.clone().unwrap_or_else(|| "-".to_string()),
+                        image_ref: vm.image().unwrap_or_else(|| "-".to_string()),
                         tags: if vm.tags.is_empty() {
                             "-".to_string()
                         } else {
@@ -578,8 +585,11 @@ pub async fn run(args: VmArgs, client: &Client, output: OutputFormat) -> anyhow:
                 if let Some(desc) = &vm.description {
                     println!("Description: {desc}");
                 }
-                if let Some(img) = &vm.image_ref {
-                    println!("Image:       {img}");
+                if let Some(image) = vm.image() {
+                    println!("Image:       {image}");
+                }
+                if let Some(pinned) = &vm.image_resolved_ref {
+                    println!("Pinned:      {pinned}");
                 }
                 if !vm.tags.is_empty() {
                     println!("Tags:        {}", vm.tags.join(", "));
@@ -616,6 +626,7 @@ pub async fn run(args: VmArgs, client: &Client, output: OutputFormat) -> anyhow:
             root_disk,
             description,
             image_ref,
+            image_boot,
             boot_mode,
             network,
             ip,
@@ -766,6 +777,7 @@ pub async fn run(args: VmArgs, client: &Client, output: OutputFormat) -> anyhow:
                 accelerator_config,
                 numa_config,
                 persistent_upper_pool_id,
+                image_boot,
                 placement_policy,
                 guest_agent: guest_agent.then_some(true),
                 ha_enabled: ha.then_some(true),

@@ -66,6 +66,9 @@ RUN dnf install -y \
     # overlaybd-tcmu comes from an Azure Linux 3.0 RPM built against OpenSSL 3,
     # and Fedora 45's openssl-libs is OpenSSL 4 (libssl.so.4).
     openssl3-libs \
+    # mkfs.erofs, for booting OCI images from EROFS over virtio-pmem; its
+    # layer merge needs 1.9.4 (Fedora 45 has it).
+    erofs-utils \
     && dnf clean all
 
 # Install Cloud Hypervisor (static binary)

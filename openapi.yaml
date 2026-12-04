@@ -4278,6 +4278,12 @@ components:
       enum:
       - cloud_hv
       - firecracker
+    ImageBoot:
+      type: string
+      description: How a VM made from an OCI image boots it.
+      enum:
+      - overlaybd
+      - erofs
     ImportToPoolRequest:
       type: object
       required:
@@ -5118,6 +5124,15 @@ components:
           oneOf:
           - $ref: '#/components/schemas/Hypervisor'
           - type: 'null'
+        image_boot:
+          oneOf:
+          - $ref: '#/components/schemas/ImageBoot'
+            description: |-
+              How to boot `image_ref` (the request's or its template's):
+              `overlaybd` (the default) or `erofs`, which needs neither an
+              OverlayBD pool nor a registry of qarax's, but keeps the root's writes
+              in guest memory only. Needs `image_ref`, and boot mode `kernel`.
+          - type: 'null'
         image_ref:
           type:
           - string
@@ -5204,7 +5219,7 @@ components:
             When set alongside `image_ref`, the OverlayBD upper layer (upper.data +
             upper.index) is stored as a persistent `OverlaybdUpper` StorageObject on
             this pool instead of being ephemeral. The pool must be Local or NFS and
-            must be attached to the host running the VM.
+            must be attached to the host running the VM. OverlayBD only.
         placement_policy:
           oneOf:
           - $ref: '#/components/schemas/PlacementPolicy'
@@ -6239,10 +6254,23 @@ components:
         id:
           type: string
           format: uuid
+        image_boot:
+          oneOf:
+          - $ref: '#/components/schemas/ImageBoot'
+            description: How the VM boots `image_ref`; set exactly when it is.
+          - type: 'null'
         image_ref:
           type:
           - string
           - 'null'
+        image_resolved_ref:
+          type:
+          - string
+          - 'null'
+          description: |-
+            The image an EROFS-booted VM boots: `image_ref` pinned to its
+            manifest digest by the import on the VM's host, once that has
+            finished.
         kvm_hyperv:
           type: boolean
         max_vcpus:

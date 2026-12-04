@@ -121,7 +121,7 @@ pub(crate) async fn evacuation_scheduling_request(
         architecture: persisted_vm_architecture(vm),
         storage_pool_id: None,
         required_network_ids,
-        requires_overlaybd: vm.image_ref.is_some(),
+        requires_overlaybd: vm.image_boot == Some(crate::model::vms::ImageBoot::Overlaybd),
         gpu,
         placement_policy: persisted_vm_placement_policy(vm),
         excluded_host_ids: vec![source_host_id],

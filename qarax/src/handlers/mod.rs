@@ -231,6 +231,7 @@ pub struct BackupListQuery {
             crate::model::vms::ExecVmResponse,
             crate::model::vms::VmStatus,
             crate::model::vms::Hypervisor,
+            crate::model::vms::ImageBoot,
             crate::model::vm_templates::CreateVmTemplateFromVmRequest,
             crate::model::storage_objects::StorageObject,
             crate::model::storage_objects::NewStorageObject,

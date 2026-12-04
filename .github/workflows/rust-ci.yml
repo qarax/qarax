@@ -40,6 +40,10 @@ jobs:
       # The workspace's sqlx (Cargo.lock); Renovate updates both together.
       # renovate: datasource=crate depName=sqlx-cli versioning=semver
       SQLX_CLI_VERSION: 0.8.6
+      # mkfs.erofs for the EROFS image builder's tests (qarax-node/src/erofs.rs),
+      # whose layer merge needs 1.9.4: Ubuntu 24.04 has 1.7.1, 26.04 has 1.9.1.
+      # renovate: datasource=git-tags depName=erofs-utils packageName=https://git.kernel.org/pub/scm/linux/kernel/git/xiang/erofs-utils.git extractVersion=^v(?<version>.+)$
+      EROFS_UTILS_VERSION: 1.9.4
       # Enough for a backtrace's file and line; full debug info is most of
       # what the linker has to write for each test binary.
       CARGO_PROFILE_DEV_DEBUG: line-tables-only
@@ -83,6 +87,22 @@ jobs:
         with:
           enable-cache: true
           cache-dependency-glob: python-sdk/uv.lock
+      - uses: actions/cache@v6
+        id: erofs-utils
+        with:
+          path: ~/.local/erofs-utils
+          key: erofs-utils-${{ env.EROFS_UTILS_VERSION }}-${{ runner.os }}-${{ runner.arch }}
+      - name: Build erofs-utils
+        if: steps.erofs-utils.outputs.cache-hit != 'true'
+        working-directory: ${{ runner.temp }}
+        run: |
+          sudo apt-get update && sudo apt-get install -y liblz4-dev liblzma-dev uuid-dev zlib1g-dev
+          git clone --depth 1 --branch "v$EROFS_UTILS_VERSION" https://git.kernel.org/pub/scm/linux/kernel/git/xiang/erofs-utils.git
+          cd erofs-utils
+          ./autogen.sh
+          ./configure --prefix="$HOME/.local/erofs-utils"
+          make -j"$(nproc)" install
+      - run: echo "$HOME/.local/erofs-utils/bin" >> "$GITHUB_PATH"
       - run: make check-test
       - run: make check-openapi
       - run: make check-sdk

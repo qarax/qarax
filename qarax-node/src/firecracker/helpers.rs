@@ -25,6 +25,11 @@ impl FirecrackerManager {
         self.runtime_dir.join(format!("{}-fc-cidata.img", vm_id))
     }
 
+    /// The initramfs of a VM that boots an image from EROFS.
+    pub(super) fn initramfs_path(&self, vm_id: &str) -> PathBuf {
+        self.runtime_dir.join(format!("{vm_id}-fc-initramfs.cpio"))
+    }
+
     pub(super) fn next_vsock_cid() -> i64 {
         NEXT_VSOCK_CID.fetch_add(1, Ordering::Relaxed)
     }
@@ -147,6 +152,7 @@ mod tests {
             runtime_dir.path(),
             "/bin/true",
             Duration::from_secs(1),
+            None,
             None,
         );
         let mut vsock = crate::rpc::node::VsockConfig::default();

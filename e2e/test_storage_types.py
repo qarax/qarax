@@ -4,6 +4,7 @@ E2E tests for OCI image storage (OverlayBD).
 These tests verify:
 - Creating VMs with an OCI image_ref (async job path)
 - Booting an OCI image on each hypervisor
+- Booting an OCI image from its EROFS image (no OverlayBD) on each hypervisor
 - Image preflight marks the test image bootable
 - Persistent OverlayBD upper layers and their resize/delete guards
 - Committing an OCI-backed VM to a raw disk
@@ -47,7 +48,13 @@ from qarax_api_client.api.vms import (
     resize_disk,
 )
 from qarax_api_client.api.vms import start as start_vm
-from qarax_api_client.models import Hypervisor, NewStoragePool, NewVm, StoragePoolType
+from qarax_api_client.models import (
+    Hypervisor,
+    ImageBoot,
+    NewStoragePool,
+    NewVm,
+    StoragePoolType,
+)
 from qarax_api_client.models.attach_pool_host_request import AttachPoolHostRequest
 from qarax_api_client.models.create_vm_response import CreateVmResponse
 from qarax_api_client.models.disk_resize_request import DiskResizeRequest
@@ -249,6 +256,80 @@ async def test_vm_boots_an_oci_image(client, bootable_oci_image_ref, hypervisor)
                 [f"overlaybd-{vm_id}"] if vm_id else [],
                 [overlaybd_pool_id],
             )
+
+
+@pytest.mark.parametrize("hypervisor", [Hypervisor.CLOUD_HV, Hypervisor.FIRECRACKER])
+@pytest.mark.asyncio
+async def test_vm_boots_an_oci_image_from_erofs(client, bootable_oci_image_ref, hypervisor):
+    """A VM boots an OCI image from its EROFS image on either hypervisor, with
+    no OverlayBD pool: its host pins and flattens the image, which the guest
+    maps read-only as /dev/pmem0 with DAX, under an overlay root it can write."""
+    test_id = str(uuid.uuid4())[:8]
+    async with client as c:
+        hosts = _up_hosts((await list_hosts.asyncio(client=c)).items)
+        assert hosts, "No UP hosts registered"
+
+        vm_id = None
+        try:
+            result = await call_api(
+                create_vm,
+                client=c,
+                body=NewVm(
+                    name=f"e2e-erofs-boot-{hypervisor.value}-{test_id}",
+                    hypervisor=hypervisor,
+                    boot_vcpus=1,
+                    max_vcpus=1,
+                    memory_size=268435456,
+                    image_ref=bootable_oci_image_ref,
+                    image_boot=ImageBoot.EROFS,
+                    guest_agent=True,
+                ),
+            )
+            assert isinstance(result, CreateVmResponse), type(result)
+            vm_id = UUID(str(result.vm_id))
+            await wait_for_job(c, result.job_id)
+
+            vm = await call_api(get_vm, client=c, vm_id=vm_id)
+            assert vm.image_boot == ImageBoot.EROFS, vm.image_boot
+            assert "@sha256:" in str(vm.image_resolved_ref), vm.image_resolved_ref
+
+            started = await call_api(start_vm, client=c, vm_id=vm_id)
+            try:
+                await wait_for_start(c, vm_id, started.job_id)
+            except TimeoutError as e:
+                raise TimeoutError(f"{e}\n{vm_diagnostics(vm_id)}") from e
+
+            try:
+                root = await exec_when_ready(
+                    c, vm_id, "awk '$2 == \"/\" { print $3 }' /proc/mounts"
+                )
+            except AssertionError as e:
+                raise AssertionError(f"{e}\n{vm_diagnostics(vm_id)}") from e
+            assert root.exit_code == 0, root.stderr
+            assert root.stdout.split() == ["overlay"], root.stdout
+
+            # qarax-init mounted /dev/pmem0 before it switched to the overlay,
+            # so that mount is outside the guest's root and /proc/mounts leaves
+            # it out. Mounting the device again shares its superblock, whose
+            # options /proc/mounts lists for the new mount.
+            image = await exec_when_ready(
+                c,
+                vm_id,
+                "mkdir -p /tmp/image && mount -t erofs -o ro /dev/pmem0 /tmp/image "
+                "&& awk '$1 == \"/dev/pmem0\" { print $3, $4 }' /proc/mounts",
+            )
+            assert image.exit_code == 0, image.stderr
+            fstype, options = image.stdout.split()
+            assert fstype == "erofs", image.stdout
+            assert "dax=always" in options.split(","), image.stdout
+
+            written = await exec_when_ready(
+                c, vm_id, "echo written > /etc/e2e-erofs && cat /etc/e2e-erofs"
+            )
+            assert written.exit_code == 0, written.stderr
+            assert written.stdout.strip() == "written", written.stdout
+        finally:
+            await _cleanup(c, vm_id, [], [])
 
 
 @pytest.mark.asyncio

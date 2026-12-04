@@ -206,7 +206,7 @@ make ci-checks   # every check, in order
 make check-clippy  # or any single check-* target
 ```
 
-They need `cargo-nextest`, `sqlx-cli`, `cargo-audit`, `uv`, `ruff`, `shellcheck` and `shfmt`.
+They need `cargo-nextest`, `sqlx-cli`, `cargo-audit`, `uv`, `ruff`, `shellcheck`, `shfmt` and erofs-utils 1.9.4 or later (qarax-node's tests run `mkfs.erofs`; CI builds it, since Ubuntu's is older).
 
 ### Advisory ignores
 

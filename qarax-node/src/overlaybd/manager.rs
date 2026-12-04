@@ -142,8 +142,7 @@ pub struct OverlayBdManager {
     device_discovery: Mutex<()>,
     /// A lock per image being imported, by the conversion it makes.
     imports: Mutex<HashMap<String, Arc<Mutex<()>>>>,
-    /// Registry clients for imports, by the hosts they speak plain HTTP to.
-    clients: Mutex<HashMap<Vec<String>, Client>>,
+    clients: RegistryClients,
 }
 
 impl OverlayBdManager {
@@ -161,7 +160,7 @@ impl OverlayBdManager {
             mounts: Arc::new(Mutex::new(HashMap::new())),
             device_discovery: Mutex::new(()),
             imports: Mutex::default(),
-            clients: Mutex::default(),
+            clients: RegistryClients::default(),
         }
     }
 
@@ -184,11 +183,8 @@ impl OverlayBdManager {
         let mirror_ref = build_target_ref(image_ref, registry_url)?;
 
         let mut excepts = vec![registry_host(registry_url)];
-        let source_host = source.registry().to_string();
-        if source_host.starts_with("localhost") || source_host.starts_with("127.0.0.1") {
-            excepts.push(source_host);
-        }
-        let client = self.registry_client(excepts).await;
+        excepts.extend(plain_http_source(&source));
+        let client = self.clients.get(excepts).await;
 
         let (manifest, digest) =
             rate_limited(|| client.pull_image_manifest(&source, &RegistryAuth::Anonymous))
@@ -239,24 +235,6 @@ impl OverlayBdManager {
             imported.image_ref, imported.size_bytes
         );
         Ok(imported)
-    }
-
-    /// The registry client for imports that speak plain HTTP to `plain_http`.
-    /// It is kept for the next import, which then reuses its connections and
-    /// registry tokens: a new client's TLS handshake and token request take
-    /// about 0.6 s of an import from public.ecr.aws.
-    async fn registry_client(&self, plain_http: Vec<String>) -> Client {
-        self.clients
-            .lock()
-            .await
-            .entry(plain_http)
-            .or_insert_with_key(|hosts| {
-                Client::new(ClientConfig {
-                    protocol: ClientProtocol::HttpsExcept(hosts.clone()),
-                    ..Default::default()
-                })
-            })
-            .clone()
     }
 
     /// Copy the image `manifest` describes from `source`'s registry to
@@ -1053,13 +1031,8 @@ impl OverlayBdManager {
         let oci_config = self.fetch_oci_config(image_ref, registry_url).await?;
 
         // Write /.qarax-config.json
-        let init_config = serde_json::json!({
-            "entrypoint": oci_config.entrypoint.unwrap_or_default(),
-            "cmd": oci_config.cmd.unwrap_or_default(),
-            "env": oci_config.env.unwrap_or_default(),
-        });
         let config_path = mount_dir.join(".qarax-config.json");
-        tokio::fs::write(&config_path, init_config.to_string())
+        tokio::fs::write(&config_path, oci_config.qarax_init_config().to_string())
             .await
             .map_err(|e| OverlayBdError::MountFailed(format!("write .qarax-config.json: {}", e)))?;
 
@@ -1541,7 +1514,39 @@ async fn manifest_digest_and_size(
     Ok((digest, manifest.layers.iter().map(|l| l.size).sum()))
 }
 
-async fn pull_blob(
+/// Registry clients for imports, by the hosts they speak plain HTTP to. A
+/// client is kept for the next import, which then reuses its connections and
+/// registry tokens: a new client's TLS handshake and token request take about
+/// 0.6 s of an import from public.ecr.aws. A client resolves a multi-platform
+/// image to the image for this node's platform.
+#[derive(Default)]
+pub(crate) struct RegistryClients(Mutex<HashMap<Vec<String>, Client>>);
+
+impl RegistryClients {
+    /// The client for imports that speak plain HTTP to `plain_http`.
+    pub(crate) async fn get(&self, plain_http: Vec<String>) -> Client {
+        self.0
+            .lock()
+            .await
+            .entry(plain_http)
+            .or_insert_with_key(|hosts| {
+                Client::new(ClientConfig {
+                    protocol: ClientProtocol::HttpsExcept(hosts.clone()),
+                    ..Default::default()
+                })
+            })
+            .clone()
+    }
+}
+
+/// The registry of `source` if imports speak plain HTTP to it: one on
+/// localhost or 127.0.0.1.
+pub(crate) fn plain_http_source(source: &Reference) -> Option<String> {
+    let host = source.registry();
+    (host.starts_with("localhost") || host.starts_with("127.0.0.1")).then(|| host.to_string())
+}
+
+pub(crate) async fn pull_blob(
     client: &Client,
     image: &Reference,
     descriptor: &OciDescriptor,
@@ -1554,7 +1559,7 @@ async fn pull_blob(
 /// Make `request` to a registry, again after a pause while the registry
 /// refuses it for its rate limit, for up to [`RATE_LIMIT_WAIT`]; any other
 /// answer is the result.
-async fn rate_limited<T, F, Fut>(request: F) -> Result<T, OciDistributionError>
+pub(crate) async fn rate_limited<T, F, Fut>(request: F) -> Result<T, OciDistributionError>
 where
     F: Fn() -> Fut,
     Fut: Future<Output = Result<T, OciDistributionError>>,

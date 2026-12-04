@@ -240,6 +240,12 @@ pub struct Vm {
 
     // OCI image boot support
     pub image_ref: Option<String>,
+    /// How the VM boots `image_ref`; set exactly when it is.
+    pub image_boot: Option<ImageBoot>,
+    /// The image an EROFS-booted VM boots: `image_ref` pinned to its
+    /// manifest digest by the import on the VM's host, once that has
+    /// finished.
+    pub image_resolved_ref: Option<String>,
 
     // Cloud-init NoCloud seed data
     pub cloud_init_user_data: Option<String>,
@@ -278,6 +284,8 @@ pub struct VmRow {
     pub memory_thp: bool,
 
     pub image_ref: Option<String>,
+    pub image_boot: Option<ImageBoot>,
+    pub image_resolved_ref: Option<String>,
 
     pub cloud_init_user_data: Option<String>,
     pub cloud_init_meta_data: Option<String>,
@@ -318,6 +326,8 @@ impl From<VmRow> for Vm {
             memory_thp: row.memory_thp,
 
             image_ref: row.image_ref,
+            image_boot: row.image_boot,
+            image_resolved_ref: row.image_resolved_ref,
 
             cloud_init_user_data: row.cloud_init_user_data,
             cloud_init_meta_data: row.cloud_init_meta_data,
@@ -350,6 +360,26 @@ pub enum Hypervisor {
 pub enum BootMode {
     Kernel,
     Firmware,
+}
+
+/// How a VM made from an OCI image boots it.
+#[derive(
+    Deserialize, Serialize, Debug, Clone, Copy, Eq, PartialEq, Type, EnumString, Display, ToSchema,
+)]
+#[sqlx(rename_all = "SCREAMING_SNAKE_CASE")]
+#[sqlx(type_name = "image_boot")]
+#[serde(rename_all = "snake_case")]
+#[strum(serialize_all = "snake_case")]
+pub enum ImageBoot {
+    /// The image as a block device, loaded lazily from the registry of an
+    /// OverlayBD pool attached to the VM's host. The root's writes go to a
+    /// writable layer on the host, which a persistent upper keeps.
+    Overlaybd,
+    /// The image flattened into a read-only EROFS image on the VM's host and
+    /// mapped into the guest through virtio-pmem, under an overlay. The
+    /// root's writes go to guest memory and are lost when the VM stops; it
+    /// can't be committed or live-migrated.
+    Erofs,
 }
 
 /// How a live migration moves guest memory.
@@ -618,8 +648,14 @@ pub struct NewVm {
     /// When set alongside `image_ref`, the OverlayBD upper layer (upper.data +
     /// upper.index) is stored as a persistent `OverlaybdUpper` StorageObject on
     /// this pool instead of being ephemeral. The pool must be Local or NFS and
-    /// must be attached to the host running the VM.
+    /// must be attached to the host running the VM. OverlayBD only.
     pub persistent_upper_pool_id: Option<Uuid>,
+
+    /// How to boot `image_ref` (the request's or its template's):
+    /// `overlaybd` (the default) or `erofs`, which needs neither an
+    /// OverlayBD pool nor a registry of qarax's, but keeps the root's writes
+    /// in guest memory only. Needs `image_ref`, and boot mode `kernel`.
+    pub image_boot: Option<ImageBoot>,
 
     /// Placement policy controlling host reservation classes, labels, affinity,
     /// anti-affinity, and spread preferences during scheduling.
@@ -679,6 +715,8 @@ pub struct ResolvedNewVm {
     pub boot_mode: Option<BootMode>,
     pub description: Option<String>,
     pub image_ref: Option<String>,
+    /// Set exactly when `image_ref` is.
+    pub image_boot: Option<ImageBoot>,
     pub cloud_init_user_data: Option<String>,
     pub cloud_init_meta_data: Option<String>,
     pub cloud_init_network_config: Option<String>,
@@ -749,6 +787,7 @@ pub async fn resolve_create_request(pool: &PgPool, request: NewVm) -> Result<Res
         accelerator_config,
         numa_config,
         persistent_upper_pool_id,
+        image_boot,
         placement_policy,
         guest_agent,
         ha_enabled,
@@ -844,6 +883,23 @@ pub async fn resolve_create_request(pool: &PgPool, request: NewVm) -> Result<Res
         config[DISK_RATE_LIMITER_CONFIG_KEY] = serde_json::json!(limiter);
     }
 
+    let image_ref = image_ref.or_else(|| {
+        vm_template
+            .as_ref()
+            .and_then(|template| template.image_ref.clone())
+    });
+    let boot_mode = boot_mode.or_else(|| {
+        vm_template
+            .as_ref()
+            .and_then(|template| template.boot_mode.clone())
+    });
+    let image_boot = resolve_image_boot(
+        image_ref.as_deref(),
+        image_boot,
+        boot_mode.as_ref(),
+        persistent_upper_pool_id,
+    )?;
+
     Ok(ResolvedNewVm {
         name,
         tags: tags.unwrap_or_default(),
@@ -933,21 +989,14 @@ pub async fn resolve_create_request(pool: &PgPool, request: NewVm) -> Result<Res
                 .as_ref()
                 .and_then(|template| template.root_disk_object_id)
         }),
-        boot_mode: boot_mode.or_else(|| {
-            vm_template
-                .as_ref()
-                .and_then(|template| template.boot_mode.clone())
-        }),
+        boot_mode,
         description: description.or_else(|| {
             vm_template
                 .as_ref()
                 .and_then(|template| template.description.clone())
         }),
-        image_ref: image_ref.or_else(|| {
-            vm_template
-                .as_ref()
-                .and_then(|template| template.image_ref.clone())
-        }),
+        image_ref,
+        image_boot,
         cloud_init_user_data: cloud_init_user_data.or_else(|| {
             vm_template
                 .as_ref()
@@ -1005,6 +1054,40 @@ pub async fn resolve_create_request(pool: &PgPool, request: NewVm) -> Result<Res
     })
 }
 
+/// How a VM boots its image: as asked, through OverlayBD by default. A VM
+/// without an image has none.
+fn resolve_image_boot(
+    image_ref: Option<&str>,
+    image_boot: Option<ImageBoot>,
+    boot_mode: Option<&BootMode>,
+    persistent_upper_pool_id: Option<Uuid>,
+) -> Result<Option<ImageBoot>, Error> {
+    match (image_ref, image_boot) {
+        (None, None) => Ok(None),
+        (None, Some(_)) => Err(Error::UnprocessableEntity(
+            "image_boot needs an image_ref, from the request or its VM template".into(),
+        )),
+        (Some(_), None | Some(ImageBoot::Overlaybd)) => Ok(Some(ImageBoot::Overlaybd)),
+        (Some(_), Some(ImageBoot::Erofs)) => {
+            if persistent_upper_pool_id.is_some() {
+                return Err(Error::UnprocessableEntity(
+                    "persistent_upper_pool_id is for image_boot overlaybd: a VM booted from \
+                     EROFS keeps its root's writes in guest memory"
+                        .into(),
+                ));
+            }
+            if boot_mode == Some(&BootMode::Firmware) {
+                return Err(Error::UnprocessableEntity(
+                    "image_boot erofs boots the image with the VM's kernel: it needs boot_mode \
+                     kernel"
+                        .into(),
+                ));
+            }
+            Ok(Some(ImageBoot::Erofs))
+        }
+    }
+}
+
 /// Ordered by name.
 pub async fn list(
     pool: &PgPool,
@@ -1037,6 +1120,8 @@ SELECT id,
         memory_prefault as "memory_prefault!",
         memory_thp as "memory_thp!",
         image_ref as "image_ref?",
+        image_boot as "image_boot: _",
+        image_resolved_ref as "image_resolved_ref?",
         cloud_init_user_data as "cloud_init_user_data?",
         cloud_init_meta_data as "cloud_init_meta_data?",
         cloud_init_network_config as "cloud_init_network_config?",
@@ -1087,6 +1172,8 @@ SELECT id,
         memory_prefault as "memory_prefault!",
         memory_thp as "memory_thp!",
         image_ref as "image_ref?",
+        image_boot as "image_boot: _",
+        image_resolved_ref as "image_resolved_ref?",
         cloud_init_user_data as "cloud_init_user_data?",
         cloud_init_meta_data as "cloud_init_meta_data?",
         cloud_init_network_config as "cloud_init_network_config?",
@@ -1129,6 +1216,8 @@ SELECT id,
         memory_prefault as "memory_prefault!",
         memory_thp as "memory_thp!",
         image_ref as "image_ref?",
+        image_boot as "image_boot: _",
+        image_resolved_ref as "image_resolved_ref?",
         cloud_init_user_data as "cloud_init_user_data?",
         cloud_init_meta_data as "cloud_init_meta_data?",
         cloud_init_network_config as "cloud_init_network_config?",
@@ -1169,7 +1258,7 @@ INSERT INTO vms (
     boot_vcpus, max_vcpus, cpu_topology, kvm_hyperv,
     memory_size, memory_hotplug_size, memory_mergeable, memory_shared,
     memory_hugepages, memory_hugepage_size, memory_prefault, memory_thp,
-    boot_source_id, boot_mode, description, image_ref,
+    boot_source_id, boot_mode, description, image_ref, image_boot,
     cloud_init_user_data, cloud_init_meta_data, cloud_init_network_config,
     config
 )
@@ -1178,9 +1267,9 @@ VALUES (
     $7, $8, $9, $10,
     $11, $12, $13, $14,
     $15, $16, $17, $18,
-    $19, $20, $21, $22,
-    $23, $24, $25,
-    $26
+    $19, $20, $21, $22, $23,
+    $24, $25, $26,
+    $27
 )
         "#,
         id,
@@ -1205,6 +1294,7 @@ VALUES (
         vm.boot_mode.clone().unwrap_or(BootMode::Kernel) as BootMode,
         vm.description.as_deref(),
         vm.image_ref.as_deref(),
+        vm.image_boot as Option<ImageBoot>,
         vm.cloud_init_user_data.as_deref(),
         vm.cloud_init_meta_data.as_deref(),
         vm.cloud_init_network_config.as_deref(),
@@ -1217,7 +1307,8 @@ VALUES (
 }
 
 /// A row for a VM forked from `source_id`: the source's host and
-/// configuration under a new name, `PENDING` until its node has started it.
+/// configuration, its image and how it boots it included, under a new name,
+/// `PENDING` until its node has started it.
 /// `memory_copy_on_write`: the fork's memory maps its source's memory image
 /// (see [`transition_tx`]).
 pub async fn create_fork_tx(
@@ -1235,7 +1326,7 @@ INSERT INTO vms (
     memory_size, memory_hotplug_size, memory_mergeable, memory_shared,
     memory_hugepages, memory_hugepage_size, memory_prefault, memory_thp,
     memory_copy_on_write,
-    boot_source_id, boot_mode, description, image_ref,
+    boot_source_id, boot_mode, description, image_ref, image_boot, image_resolved_ref,
     cloud_init_user_data, cloud_init_meta_data, cloud_init_network_config,
     config
 )
@@ -1245,7 +1336,7 @@ SELECT
     memory_size, memory_hotplug_size, memory_mergeable, memory_shared,
     memory_hugepages, memory_hugepage_size, memory_prefault, memory_thp,
     $4,
-    boot_source_id, boot_mode, description, image_ref,
+    boot_source_id, boot_mode, description, image_ref, image_boot, image_resolved_ref,
     cloud_init_user_data, cloud_init_meta_data, cloud_init_network_config,
     config
 FROM vms
@@ -1422,13 +1513,35 @@ pub async fn announce_transition(pool: &PgPool, vm_id: Uuid, previous: VmStatus,
     }
 }
 
+/// Make the VM one that boots no image (its disks hold what it boots).
 pub async fn clear_image_ref<'e>(
     executor: impl sqlx::PgExecutor<'e>,
     vm_id: Uuid,
 ) -> Result<(), sqlx::Error> {
-    sqlx::query!("UPDATE vms SET image_ref = NULL WHERE id = $1", vm_id)
-        .execute(executor)
-        .await?;
+    sqlx::query!(
+        "UPDATE vms SET image_ref = NULL, image_boot = NULL, image_resolved_ref = NULL \
+         WHERE id = $1",
+        vm_id
+    )
+    .execute(executor)
+    .await?;
+    Ok(())
+}
+
+/// Record the pinned ref an EROFS VM's import resolved its image to, which
+/// the VM boots from then on.
+pub async fn set_image_resolved_ref(
+    pool: &PgPool,
+    vm_id: Uuid,
+    image_resolved_ref: &str,
+) -> Result<(), sqlx::Error> {
+    sqlx::query!(
+        "UPDATE vms SET image_resolved_ref = $1 WHERE id = $2",
+        image_resolved_ref,
+        vm_id
+    )
+    .execute(pool)
+    .await?;
     Ok(())
 }
 
@@ -1475,6 +1588,8 @@ SELECT id,
         memory_prefault as "memory_prefault!",
         memory_thp as "memory_thp!",
         image_ref as "image_ref?",
+        image_boot as "image_boot: _",
+        image_resolved_ref as "image_resolved_ref?",
         cloud_init_user_data as "cloud_init_user_data?",
         cloud_init_meta_data as "cloud_init_meta_data?",
         cloud_init_network_config as "cloud_init_network_config?",

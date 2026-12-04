@@ -23,8 +23,8 @@ use crate::{
         CreateVmRequest, NodeClient, net_configs_from_db,
         node::{
             ConsoleConfig as ProtoConsoleConfig, ConsoleMode as ProtoConsoleMode, CpuPinning,
-            DiskConfig, ImageFormat as ProtoImageFormat, NetConfig, NumaPlacement,
-            RngConfig as ProtoRngConfig, VhostMode, VsockConfig,
+            DiskConfig, ImageBoot as ProtoImageBoot, ImageFormat as ProtoImageFormat, NetConfig,
+            NumaPlacement, RngConfig as ProtoRngConfig, VhostMode, VsockConfig,
         },
     },
     handlers::audit::{AuditEvent, AuditEventExt},
@@ -48,8 +48,9 @@ use crate::{
         vm_rng,
         vm_templates::{self, CreateVmTemplateFromVmRequest},
         vms::{
-            self, BootMode, ExecVmRequest, ExecVmResponse, Hypervisor, MigrationMemoryMode,
-            MigrationOptions, NewVm, NewVmNetwork, ResolvedNewVm, Vm, VmOp, VmStatus,
+            self, BootMode, ExecVmRequest, ExecVmResponse, Hypervisor, ImageBoot,
+            MigrationMemoryMode, MigrationOptions, NewVm, NewVmNetwork, ResolvedNewVm, Vm, VmOp,
+            VmStatus,
         },
     },
     network_policy,
@@ -256,7 +257,7 @@ async fn scheduling_request_for_vm(
         architecture: Some(resolved_vm_architecture(env, vm.architecture.as_deref())),
         storage_pool_id,
         required_network_ids,
-        requires_overlaybd: vm.image_ref.is_some(),
+        requires_overlaybd: vm.image_boot == Some(ImageBoot::Overlaybd),
         gpu: gpu_request(accel),
         placement_policy: vm.placement_policy.clone(),
         excluded_host_ids: vm.excluded_host_ids.clone(),
@@ -502,15 +503,31 @@ async fn ensure_vm_disk_attachments_can_start(pool: &sqlx::PgPool, vm_id: Uuid) 
 
     // Without the disk of its image, a VM made from one would boot the
     // default kernel and initramfs, and look as if it ran its image.
-    if let Some(image_ref) = vm.image_ref
+    if let (Some(image_ref), Some(ImageBoot::Overlaybd)) = (&vm.image_ref, vm.image_boot)
         && !has_image_disk
     {
         return Err(crate::errors::Error::UnprocessableEntity(format!(
             "VM has no disk of its image {image_ref}: the image's import failed or the disk was removed. Create the VM again"
         )));
     }
+    erofs_boot_ref(&vm)?;
 
     Ok(())
+}
+
+/// The image an EROFS-booted VM boots, which it has once the import on its
+/// host has pinned it; none for other VMs.
+fn erofs_boot_ref(vm: &Vm) -> Result<Option<&str>> {
+    match vm.image_boot {
+        Some(ImageBoot::Erofs) => vm.image_resolved_ref.as_deref().map(Some).ok_or_else(|| {
+            crate::errors::Error::UnprocessableEntity(
+                "VM's EROFS image isn't on its host: its import is still running or failed (see \
+                 the VM's image pull job). If it failed, create the VM again"
+                    .into(),
+            )
+        }),
+        Some(ImageBoot::Overlaybd) | None => Ok(None),
+    }
 }
 
 async fn ensure_ip_address_is_available(
@@ -934,6 +951,9 @@ pub(crate) async fn create_vm_with_image_internal(
         .image_ref
         .clone()
         .expect("image_ref must be set when calling create_vm_with_image_internal");
+    let image_boot = vm
+        .image_boot
+        .expect("resolve_create_request sets image_boot with image_ref");
 
     // Pick host eagerly so we return 422 immediately if none are UP
     let accel_config = vm
@@ -966,18 +986,24 @@ pub(crate) async fn create_vm_with_image_internal(
         ensure_storage_object_can_be_attached_tx(&mut tx, &object, &storage_pool, None).await?;
     }
 
-    // The selected host must have an OverlayBD storage pool for OCI image boot.
-    let overlaybd_pool = storage_pools::find_overlaybd_for_host(tx.as_mut(), host.id)
-        .await
-        .map_err(|e| {
-            tracing::error!("Failed to query OverlayBD pool for host {}: {}", host.id, e);
-            crate::errors::Error::InternalServerError
-        })?
-        .ok_or_else(|| {
-            crate::errors::Error::UnprocessableEntity(
-                "no OverlayBD storage pool attached to the selected host".into(),
-            )
-        })?;
+    // An OverlayBD image comes from the host's OverlayBD storage pool; an
+    // EROFS one is made on the host itself.
+    let import = match image_boot {
+        ImageBoot::Overlaybd => ImageImport::Overlaybd(
+            storage_pools::find_overlaybd_for_host(tx.as_mut(), host.id)
+                .await
+                .map_err(|e| {
+                    tracing::error!("Failed to query OverlayBD pool for host {}: {}", host.id, e);
+                    crate::errors::Error::InternalServerError
+                })?
+                .ok_or_else(|| {
+                    crate::errors::Error::UnprocessableEntity(
+                        "no OverlayBD storage pool attached to the selected host".into(),
+                    )
+                })?,
+        ),
+        ImageBoot::Erofs => ImageImport::Erofs,
+    };
 
     // Resolve boot info based on boot_mode (stored for use at start time)
     let boot_mode = vm.boot_mode.clone().unwrap_or(BootMode::Kernel);
@@ -1121,7 +1147,7 @@ pub(crate) async fn create_vm_with_image_internal(
         tracing::info!(vm_id = %vm_id, job_id = %job_id, image_ref = %image_ref, "Starting async OCI image pull");
 
         if let Err(e) = jobs::mark_running(&db_pool, job_id).await {
-            fail_overlaybd_create(
+            fail_image_pull(
                 &db_pool,
                 vm_id,
                 job_id,
@@ -1133,20 +1159,36 @@ pub(crate) async fn create_vm_with_image_internal(
 
         let node_client = NodeClient::new(&host.address, host.port as u16);
 
-        run_overlaybd_create(
-            &node_client,
-            &db_pool,
-            vm_id,
-            job_id,
-            &image_ref,
-            &overlaybd_pool.config,
-            overlaybd_pool.id,
-            persistent_upper_pool_id,
-        )
-        .await;
+        match import {
+            ImageImport::Overlaybd(overlaybd_pool) => {
+                run_overlaybd_create(
+                    &node_client,
+                    &db_pool,
+                    vm_id,
+                    job_id,
+                    &image_ref,
+                    &overlaybd_pool.config,
+                    overlaybd_pool.id,
+                    persistent_upper_pool_id,
+                )
+                .await
+            }
+            ImageImport::Erofs => {
+                run_erofs_import(&node_client, &db_pool, vm_id, job_id, &image_ref).await
+            }
+        }
     });
 
     Ok((vm_id, job_id))
+}
+
+/// Where a VM's image-pull job gets its image.
+enum ImageImport {
+    /// From the OverlayBD pool attached to the VM's host, into whose registry
+    /// the host converts it.
+    Overlaybd(storage_pools::StoragePool),
+    /// The VM's host makes the image's EROFS image itself.
+    Erofs,
 }
 
 /// Allocate an IP from the given network and create the default network interface record for a VM.
@@ -1183,10 +1225,42 @@ async fn register_static_ips_tx(
 
 /// Fail an image-pull job. The VM it was creating never reached a node, so it
 /// leaves `Pending` for `Unknown`.
-async fn fail_overlaybd_create(db_pool: &sqlx::PgPool, vm_id: Uuid, job_id: Uuid, msg: String) {
+async fn fail_image_pull(db_pool: &sqlx::PgPool, vm_id: Uuid, job_id: Uuid, msg: String) {
     tracing::error!(vm_id = %vm_id, job_id = %job_id, error = %msg, "VM image pull failed");
     let _ = jobs::mark_failed(db_pool, job_id, &msg).await;
     let _ = vms::transition(db_pool, vm_id, &[VmStatus::Pending], VmStatus::Unknown).await;
+}
+
+/// Background task for an EROFS VM: its host makes the EROFS image of the
+/// VM's image, and the VM records the ref the host pinned the image to, which
+/// it boots from then on. The image gets no storage object or disk: the host
+/// keeps it, and maps it into the VM when it starts.
+async fn run_erofs_import(
+    node_client: &NodeClient,
+    db_pool: &sqlx::PgPool,
+    vm_id: Uuid,
+    job_id: Uuid,
+    image_ref: &str,
+) {
+    let import = match node_client.import_erofs_image(image_ref).await {
+        Ok(import) => import,
+        Err(e) => {
+            let msg = format!("Failed to import EROFS image: {e:#}");
+            fail_image_pull(db_pool, vm_id, job_id, msg).await;
+            return;
+        }
+    };
+    if let Err(e) = vms::set_image_resolved_ref(db_pool, vm_id, &import.image_ref).await {
+        let msg = format!("Failed to record the VM's imported image: {e}");
+        fail_image_pull(db_pool, vm_id, job_id, msg).await;
+        return;
+    }
+
+    let _ = vms::transition(db_pool, vm_id, &[VmStatus::Pending], VmStatus::Created).await;
+    let result = serde_json::json!({ "image_ref": import.image_ref, "digest": import.digest });
+    let _ = jobs::mark_completed(db_pool, job_id, Some(result)).await;
+
+    tracing::info!(vm_id = %vm_id, job_id = %job_id, "VM creation job completed (erofs)");
 }
 
 /// Background task for the OverlayBD lazy block loading path.
@@ -1206,7 +1280,7 @@ async fn run_overlaybd_create(
         Some(cfg) => cfg.url,
         None => {
             let msg = "OverlayBD pool config missing 'url' field".to_string();
-            fail_overlaybd_create(db_pool, vm_id, job_id, msg).await;
+            fail_image_pull(db_pool, vm_id, job_id, msg).await;
             return;
         }
     };
@@ -1219,7 +1293,7 @@ async fn run_overlaybd_create(
         Ok(r) => r,
         Err(e) => {
             let msg = format!("Failed to import OverlayBD image: {}", e);
-            fail_overlaybd_create(db_pool, vm_id, job_id, msg).await;
+            fail_image_pull(db_pool, vm_id, job_id, msg).await;
             return;
         }
     };
@@ -1250,7 +1324,7 @@ async fn run_overlaybd_create(
         Ok(id) => id,
         Err(e) => {
             let msg = format!("Failed to create storage object for OverlayBD disk: {}", e);
-            fail_overlaybd_create(db_pool, vm_id, job_id, msg).await;
+            fail_image_pull(db_pool, vm_id, job_id, msg).await;
             return;
         }
     };
@@ -1260,7 +1334,7 @@ async fn run_overlaybd_create(
         Ok(d) => d,
         Err(e) => {
             let msg = format!("Failed to list existing disks: {}", e);
-            fail_overlaybd_create(db_pool, vm_id, job_id, msg).await;
+            fail_image_pull(db_pool, vm_id, job_id, msg).await;
             return;
         }
     };
@@ -1296,7 +1370,7 @@ async fn run_overlaybd_create(
                 if let Err(cleanup_err) = storage_objects::delete(db_pool, so_id).await {
                     tracing::warn!(vm_id = %vm_id, storage_object_id = %so_id, error = %cleanup_err, "Failed to clean up orphaned OciImage storage object");
                 }
-                fail_overlaybd_create(db_pool, vm_id, job_id, msg).await;
+                fail_image_pull(db_pool, vm_id, job_id, msg).await;
                 return;
             }
         }
@@ -1324,7 +1398,7 @@ async fn run_overlaybd_create(
         {
             tracing::warn!(vm_id = %vm_id, storage_object_id = %upper_id, error = %cleanup_err, "Failed to clean up orphaned OverlaybdUpper storage object");
         }
-        fail_overlaybd_create(db_pool, vm_id, job_id, msg).await;
+        fail_image_pull(db_pool, vm_id, job_id, msg).await;
         return;
     }
 
@@ -2824,26 +2898,43 @@ async fn build_create_vm_request(env: &App, vm: &Vm) -> Result<CreateVmRequest> 
 
     let has_vhost_user_network = networks.iter().any(|n| n.vhost_user.unwrap_or(false));
 
-    // Choose cmdline based on what's attached
-    let (cmdline, memory_shared) = if has_overlaybd_boot {
+    let image = erofs_boot_ref(vm)?.map(|image_ref| ProtoImageBoot {
+        image_ref: image_ref.to_string(),
+    });
+
+    // Choose cmdline based on what's attached. A VM booting an image gets no
+    // initramfs of ours: an OverlayBD one's kernel mounts /dev/vda (ext4)
+    // directly (the test initramfs contains /.qarax-config.json, which
+    // prevents switch_root), and an EROFS one's node makes the VM an
+    // initramfs of its own, whose qarax-init mounts /dev/pmem0 under an
+    // overlay.
+    // net.ifnames=0: keep eth0 naming (prevents udev renaming to ens*/enp*)
+    let (cmdline, memory_shared, initramfs) = if image.is_some() {
         (
-            // net.ifnames=0: keep eth0 naming (prevents udev renaming to ens*/enp*)
+            // dax=always: the guest reads the image's pages from the host's
+            // page cache instead of copying them into its own.
+            Some(format!(
+                "console=ttyS0 root=/dev/pmem0 rootfstype=erofs rootflags=dax=always net.ifnames=0 biosdevname=0{}",
+                ip_params
+            )),
+            false,
+            None,
+        )
+    } else if has_overlaybd_boot {
+        (
             // init=/.qarax-init: use our injected init binary instead of the OCI image's /sbin/init
             Some(format!(
                 "console=ttyS0 root=/dev/vda rw net.ifnames=0 biosdevname=0 init=/.qarax-init{}",
                 ip_params
             )),
             false,
+            None,
         )
     } else {
         // Plain boot with kernel/initramfs only (or firmware — cmdline stays None)
         let c = default_cmdline.map(|s| format!("{}{}", s, ip_params));
-        (c, vm.memory_shared)
+        (c, vm.memory_shared, initramfs)
     };
-
-    // For overlaybd boot, don't pass an initramfs — the kernel mounts /dev/vda (ext4)
-    // directly. The test initramfs contains /.qarax-config.json which prevents switch_root.
-    let initramfs = if has_overlaybd_boot { None } else { initramfs };
 
     // Auto-generate meta-data if not provided by the caller.
     let cloud_init_meta_data = vm.cloud_init_meta_data.clone().or_else(|| {
@@ -2939,6 +3030,7 @@ async fn build_create_vm_request(env: &App, vm: &Vm) -> Result<CreateVmRequest> 
         console: console_override,
         hypervisor: vm.hypervisor.clone(),
         rate_limit_groups: vm_disk_group.into_iter().collect(),
+        image,
     })
 }
 
@@ -3899,6 +3991,14 @@ pub(crate) async fn plan_vm_migration(
         ));
     }
 
+    // The destination would need the image's EROFS image before the VM
+    // arrives, and nothing makes it there yet.
+    if vm.image_boot == Some(ImageBoot::Erofs) {
+        return Err(crate::errors::Error::UnprocessableEntity(
+            "live migration is not supported yet for VMs booted from an EROFS image".into(),
+        ));
+    }
+
     let source_host = host_for_vm(env, vm_id).await?;
     let target_host = hosts::require_by_id(env.pool(), target_host_id).await?;
 
@@ -4134,6 +4234,8 @@ pub(crate) async fn execute_planned_vm_migration(
         devices: create_req.devices,
         vsock: create_req.vsock,
         numa_placement: None,
+        pmem: vec![],
+        image: create_req.image,
     };
 
     let receiver_url = dest_client
@@ -4597,6 +4699,13 @@ pub async fn commit(
     if vm.image_ref.is_none() {
         return Err(crate::errors::Error::UnprocessableEntity(
             "VM has no image_ref — only OCI image-based VMs can be committed".into(),
+        ));
+    }
+    if vm.image_boot == Some(ImageBoot::Erofs) {
+        return Err(crate::errors::Error::UnprocessableEntity(
+            "VM boots its image from EROFS, which keeps the root's writes in guest memory: \
+             there is no disk to commit"
+                .into(),
         ));
     }
 

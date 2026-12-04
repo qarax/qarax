@@ -229,6 +229,14 @@ impl VmManager {
             }
         }
 
+        crate::image_boot::prepare(
+            self.image_boot.as_deref(),
+            &mut config,
+            &self.initramfs_path(&vm_id),
+        )
+        .await
+        .map_err(|e| VmManagerError::StorageError(e.to_string()))?;
+
         // Resolve storage-backed disks: map each disk that has oci_image_ref set
         // through the appropriate storage backend.
         let storage_backend_kind = crate::storage::overlaybd::map_oci_disks(
@@ -663,6 +671,7 @@ impl VmManager {
         if tokio::fs::try_exists(&seed_path).await.unwrap_or(false) {
             let _ = tokio::fs::remove_file(&seed_path).await;
         }
+        let _ = tokio::fs::remove_file(self.initramfs_path(vm_id)).await;
 
         // Clean up TAP devices created by qarax-node
         for tap in &instance.tap_devices {

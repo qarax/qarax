@@ -22,14 +22,14 @@ use crate::rpc::node::{
     AttachNetworkResponse, AttachStoragePoolRequest, AttachStoragePoolResponse, ConsoleInput,
     ConsoleLogResponse, ConsoleOutput, ConsolePtyPathResponse, DeleteSnapshotRequest,
     DetachNetworkRequest, DetachNetworkResponse, DetachStoragePoolRequest, DeviceCounters,
-    ExecVmRequest, ExecVmResponse, ForkVmRequest, GpuInfo, HypervisorType, ImportOverlayBdRequest,
-    ImportOverlayBdResponse, NodeInfo, NumaNode, PreflightCheck, PreflightImageRequest,
-    PreflightImageResponse, ProbeImageFormatRequest, ProbeImageFormatResponse,
-    ReceiveMigrationRequest, ReceiveMigrationResponse, RemoveDeviceRequest, ResizeDiskRequest,
-    ResizeVmRequest, RestoreVmRequest, SendMigrationRequest, SnapshotVmRequest, StoragePoolKind,
-    SyncNetworkIsolationRequest, SyncVmFirewallRequest, SyncVpcOverlaysRequest, VmConfig,
-    VmCounters, VmFirewallInterface, VmId, VmList, VmMemory, VmState, WaitForGuestAgentRequest,
-    vm_service_server::VmService,
+    ExecVmRequest, ExecVmResponse, ForkVmRequest, GpuInfo, HypervisorType, ImportErofsImageRequest,
+    ImportErofsImageResponse, ImportOverlayBdRequest, ImportOverlayBdResponse, NodeInfo, NumaNode,
+    PreflightCheck, PreflightImageRequest, PreflightImageResponse, ProbeImageFormatRequest,
+    ProbeImageFormatResponse, ReceiveMigrationRequest, ReceiveMigrationResponse,
+    RemoveDeviceRequest, ResizeDiskRequest, ResizeVmRequest, RestoreVmRequest,
+    SendMigrationRequest, SnapshotVmRequest, StoragePoolKind, SyncNetworkIsolationRequest,
+    SyncVmFirewallRequest, SyncVpcOverlaysRequest, VmConfig, VmCounters, VmFirewallInterface, VmId,
+    VmList, VmMemory, VmState, WaitForGuestAgentRequest, vm_service_server::VmService,
 };
 use crate::vmm::{VmmError, VmmManager, guest_agent};
 use common::cpu_list::expand_cpu_list;
@@ -1015,6 +1015,37 @@ impl VmService for VmServiceImpl {
                 Err(Status::internal(format!("OverlayBD import failed: {}", e)))
             }
         }
+    }
+
+    async fn import_erofs_image(
+        &self,
+        request: Request<ImportErofsImageRequest>,
+    ) -> Result<Response<ImportErofsImageResponse>, Status> {
+        let image_ref = request.into_inner().image_ref;
+        let source = oci_client::Reference::try_from(image_ref.as_str())
+            .map_err(|e| Status::invalid_argument(format!("invalid image {image_ref}: {e}")))?;
+        let image_boot = self.ch_manager.image_boot().ok_or_else(|| {
+            Status::unimplemented("EROFS image boot is not configured on this node")
+        })?;
+        let image = image_boot.images().import(&image_ref).await.map_err(|e| {
+            error!("Failed to import EROFS image {image_ref}: {e}");
+            Status::internal(format!("EROFS import of {image_ref} failed: {e}"))
+        })?;
+        let pinned = oci_client::Reference::with_digest(
+            source.registry().to_string(),
+            source.repository().to_string(),
+            image.digest.clone(),
+        );
+        info!(
+            "EROFS image of {image_ref} ready at {} ({} bytes)",
+            image.path.display(),
+            image.size_bytes
+        );
+        Ok(Response::new(ImportErofsImageResponse {
+            image_ref: pinned.whole(),
+            digest: image.digest,
+            size_bytes: i64::try_from(image.size_bytes).unwrap_or(i64::MAX),
+        }))
     }
 
     async fn read_console_log(

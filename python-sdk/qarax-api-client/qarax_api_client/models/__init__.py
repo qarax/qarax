@@ -48,6 +48,7 @@ from .host_placement_labels import HostPlacementLabels
 from .host_resource_capacity import HostResourceCapacity
 from .host_status import HostStatus
 from .hypervisor import Hypervisor
+from .image_boot import ImageBoot
 from .import_to_pool_request import ImportToPoolRequest
 from .import_to_pool_response import ImportToPoolResponse
 from .instance_type import InstanceType
@@ -188,6 +189,7 @@ __all__ = (
     "HostResourceCapacity",
     "HostStatus",
     "Hypervisor",
+    "ImageBoot",
     "ImportToPoolRequest",
     "ImportToPoolResponse",
     "InstanceType",

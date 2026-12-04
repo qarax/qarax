@@ -43,6 +43,10 @@ impl VmManager {
             );
         }
 
+        if !config.pmem.is_empty() {
+            sdk_config.pmem = Some(config.pmem.iter().map(Self::proto_pmem_to_sdk).collect());
+        }
+
         if !config.rate_limit_groups.is_empty() {
             sdk_config.rate_limit_groups = Some(
                 config
@@ -313,6 +317,17 @@ impl VmManager {
             )),
             ..Default::default()
         })
+    }
+
+    /// A file the guest maps read-only: Cloud Hypervisor maps it private
+    /// (`discard_writes`), so the guest's writes stay in its own copy and the
+    /// file, which other VMs may map too, is never written.
+    fn proto_pmem_to_sdk(pmem: &crate::rpc::node::PmemConfig) -> models::PmemConfig {
+        models::PmemConfig {
+            id: Some(pmem.id.clone()),
+            discard_writes: Some(true),
+            ..models::PmemConfig::new(pmem.path.clone())
+        }
     }
 
     pub(super) fn proto_net_to_sdk(
