@@ -374,13 +374,7 @@ impl OverlayBdManager {
             .map(PathBuf::from)
             .unwrap_or_else(|| config_dir.join("upper.data"));
 
-        // Build the registry blob URL used by overlaybd to fetch image data lazily.
-        let (repo_name, _tag) = parse_image_ref(image_ref)?;
-        let repo_blob_url = format!(
-            "{}/v2/{}/blobs/",
-            registry_url.trim_end_matches('/'),
-            repo_name
-        );
+        let repo_blob_url = repo_blob_url(image_ref, registry_url)?;
 
         // 1. Create the writable upper layer (idempotent: skip if already exists).
         if !upper_data.exists() {
@@ -1109,19 +1103,11 @@ impl OverlayBdManager {
         image_ref: &str,
         registry_url: &str,
     ) -> Result<OciImageConfig, OverlayBdError> {
-        let host = registry_host(registry_url);
-
-        let full_ref_str = if image_ref.starts_with(&host) {
-            image_ref.to_string()
-        } else {
-            format!("{}/{}", host, image_ref)
-        };
-
-        let local_ref = Reference::try_from(full_ref_str.as_str())
-            .map_err(|e| OverlayBdError::InvalidImageRef(e.to_string()))?;
+        let local_ref = local_reference(image_ref, registry_url)?;
+        let full_ref_str = local_ref.whole();
 
         let client = Client::new(ClientConfig {
-            protocol: ClientProtocol::HttpsExcept(vec![host]),
+            protocol: ClientProtocol::HttpsExcept(vec![registry_host(registry_url)]),
             ..Default::default()
         });
 
@@ -1153,20 +1139,11 @@ impl OverlayBdManager {
         image_ref: &str,
         registry_url: &str,
     ) -> Result<Vec<serde_json::Value>, OverlayBdError> {
-        let host = registry_host(registry_url);
-
-        // image_ref already includes the registry host (e.g. "registry:5000/docker/library/alpine:latest")
-        let full_ref_str = if image_ref.starts_with(&host) {
-            image_ref.to_string()
-        } else {
-            format!("{}/{}", host, image_ref)
-        };
-
-        let local_ref = Reference::try_from(full_ref_str.as_str())
-            .map_err(|e| OverlayBdError::InvalidImageRef(e.to_string()))?;
+        let local_ref = local_reference(image_ref, registry_url)?;
+        let full_ref_str = local_ref.whole();
 
         let client = Client::new(ClientConfig {
-            protocol: ClientProtocol::HttpsExcept(vec![host]),
+            protocol: ClientProtocol::HttpsExcept(vec![registry_host(registry_url)]),
             ..Default::default()
         });
 
@@ -1668,32 +1645,27 @@ fn build_target_ref(image_ref: &str, registry_url: &str) -> Result<String, Overl
     Ok(format!("{}/{}", host, bare))
 }
 
-/// Parse an image reference into (repo_name, tag).
-fn parse_image_ref(image_ref: &str) -> Result<(String, String), OverlayBdError> {
-    let without_registry = if image_ref.contains('/') {
-        let parts: Vec<&str> = image_ref.splitn(2, '/').collect();
-        if parts[0].contains('.') || parts[0].contains(':') {
-            parts[1]
-        } else {
-            image_ref
-        }
+/// `image_ref` in the local registry at `registry_url`, whose host it may
+/// leave out.
+fn local_reference(image_ref: &str, registry_url: &str) -> Result<Reference, OverlayBdError> {
+    let host = registry_host(registry_url);
+    let full_ref = if image_ref.starts_with(&host) {
+        image_ref.to_string()
     } else {
-        image_ref
+        format!("{host}/{image_ref}")
     };
+    Reference::try_from(full_ref.as_str())
+        .map_err(|e| OverlayBdError::InvalidImageRef(e.to_string()))
+}
 
-    let (repo, tag) = match without_registry.rsplit_once(':') {
-        Some((r, t)) => (r.to_string(), t.to_string()),
-        None => (without_registry.to_string(), "latest".to_string()),
-    };
-
-    if repo.is_empty() {
-        return Err(OverlayBdError::InvalidImageRef(format!(
-            "Empty repository in: {}",
-            image_ref
-        )));
-    }
-
-    Ok((repo, tag))
+/// Where overlaybd-tcmu fetches the blobs of `image_ref`: its TCMU config's
+/// `repoBlobUrl`.
+fn repo_blob_url(image_ref: &str, registry_url: &str) -> Result<String, OverlayBdError> {
+    Ok(format!(
+        "{}/v2/{}/blobs/",
+        registry_url.trim_end_matches('/'),
+        local_reference(image_ref, registry_url)?.repository()
+    ))
 }
 
 fn looks_like_device_path(path: &str) -> bool {
@@ -1706,7 +1678,10 @@ mod tests {
 
     use oci_client::errors::OciDistributionError;
 
-    use super::{Conversion, OverlayBdManager, Reference, looks_like_device_path, rate_limited};
+    use super::{
+        Conversion, OverlayBdManager, Reference, looks_like_device_path, rate_limited,
+        repo_blob_url,
+    };
 
     /// A cache dir where `vm` has an OverlayBD disk with the upper `upper_dir`
     /// (its own config dir when `None`).
@@ -1842,6 +1817,15 @@ mod tests {
         assert_eq!(pinned.registry(), output.registry());
         assert_eq!(pinned.repository(), output.repository());
         assert_eq!(pinned.digest(), Some(manifest_digest.as_str()));
+        // overlaybd-tcmu fetches its blobs from the repository's.
+        assert_eq!(
+            repo_blob_url(
+                &conversion.pinned_ref(&manifest_digest),
+                "http://registry:5000/"
+            )
+            .unwrap(),
+            "http://registry:5000/v2/test/alpine/blobs/"
+        );
     }
 
     #[tokio::test]
