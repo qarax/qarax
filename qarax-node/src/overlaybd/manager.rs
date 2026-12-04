@@ -13,11 +13,16 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
+use nix::errno::Errno;
+use nix::fcntl::OFlag;
 use oci_client::Reference;
 use oci_client::client::{Client, ClientConfig, ClientProtocol, Config, ImageLayer};
+use oci_client::errors::{OciDistributionError, OciErrorCode};
+use oci_client::manifest::OciImageManifest;
 use oci_client::secrets::RegistryAuth;
 use thiserror::Error;
 use tokio::sync::Mutex;
+use tokio::time::Instant;
 use tracing::{info, warn};
 use uuid::Uuid;
 
@@ -34,6 +39,12 @@ const OVERLAYBD_COMMIT: &str = "/opt/overlaybd/bin/overlaybd-commit";
 /// Virtual disk size presented to Cloud Hypervisor (sparse, so barely uses space).
 const DISK_SIZE_GB: u64 = 64;
 const DISK_SIZE_BYTES: u64 = DISK_SIZE_GB * 1024 * 1024 * 1024;
+
+/// How long a mount waits for overlaybd-tcmu to open a device, and for the
+/// kernel to make its SCSI disk and let go of it, and how often it looks.
+/// Each takes some milliseconds.
+const MOUNT_WAIT: Duration = Duration::from_secs(10);
+const MOUNT_POLL_INTERVAL: Duration = Duration::from_millis(5);
 
 #[derive(Debug, Error)]
 pub enum OverlayBdError {
@@ -123,6 +134,10 @@ pub struct OverlayBdManager {
     /// two mounts in flight at once would otherwise both claim whichever
     /// device appeared first, and the second VM fails to lock its disk.
     device_discovery: Mutex<()>,
+    /// A lock per image being imported, by the conversion it makes.
+    imports: Mutex<HashMap<String, Arc<Mutex<()>>>>,
+    /// Registry clients for imports, by the hosts they speak plain HTTP to.
+    clients: Mutex<HashMap<Vec<String>, Client>>,
 }
 
 impl OverlayBdManager {
@@ -139,15 +154,17 @@ impl OverlayBdManager {
             cache_dir,
             mounts: Arc::new(Mutex::new(HashMap::new())),
             device_discovery: Mutex::new(()),
+            imports: Mutex::default(),
+            clients: Mutex::default(),
         }
     }
 
-    /// Import an OCI image into the local OverlayBD storage pool:
-    ///   1. Copy the source OCI image to the local registry using `oci-client`.
-    ///   2. Convert the mirrored image to OverlayBD format using `convertor`.
-    ///
-    /// Returns the image reference in the target registry.
     /// Import an OCI image into the local registry in OverlayBD format.
+    ///
+    /// The conversion is named by the digest of the manifest the image's
+    /// reference names now (see [`Conversion`]), so an image this registry
+    /// already has a conversion of is neither copied nor converted again, and
+    /// a tag that moved upstream gets a conversion of its own.
     ///
     /// Returns `(target_ref, converted_size_bytes)` where `converted_size_bytes`
     /// is the sum of the converted layer sizes stored in the local registry —
@@ -157,23 +174,54 @@ impl OverlayBdManager {
         image_ref: &str,
         registry_url: &str,
     ) -> Result<(String, i64), OverlayBdError> {
-        // The image is mirrored into the local registry as it is, and its
-        // conversion goes to a tag of its own. Converted in place, the mirror
-        // would hold OverlayBD layers, and importing the image again (as a
-        // preflight does) would convert those as if they were tar layers: a
-        // disk with no files.
+        let source = Reference::try_from(image_ref)
+            .map_err(|e| OverlayBdError::InvalidImageRef(e.to_string()))?;
         let mirror_ref = build_target_ref(image_ref, registry_url)?;
-        info!("Copying OCI image {} → {}", image_ref, mirror_ref);
-        self.copy_image(image_ref, &mirror_ref, registry_url)
-            .await?;
 
-        let conversion = Conversion::of(&mirror_ref)?;
+        let mut excepts = vec![registry_host(registry_url)];
+        let source_host = source.registry().to_string();
+        if source_host.starts_with("localhost") || source_host.starts_with("127.0.0.1") {
+            excepts.push(source_host);
+        }
+        let client = self.registry_client(excepts).await;
+
+        let (manifest, digest) = client
+            .pull_image_manifest(&source, &RegistryAuth::Anonymous)
+            .await
+            .map_err(|e| OverlayBdError::OciError(e.to_string()))?;
+        let conversion = Conversion::of(&mirror_ref, &digest)?;
         let target_ref = conversion.output_ref();
-        info!(
-            "Converting {} to OverlayBD format as {}",
-            mirror_ref, target_ref
-        );
-        self.convert_to_overlaybd(&conversion).await?;
+
+        // Two imports of one image at once (a sandbox pool filling up) would
+        // both convert it; the second waits for the first and finds its
+        // conversion instead.
+        let import = self
+            .imports
+            .lock()
+            .await
+            .entry(target_ref.clone())
+            .or_default()
+            .clone();
+        let _import = import.lock().await;
+
+        if manifest_exists(&client, &target_ref).await? {
+            info!(
+                "{} ({}) is already in OverlayBD format as {}",
+                image_ref, digest, target_ref
+            );
+        } else {
+            let input_ref = conversion.input_ref();
+            info!(
+                "Copying OCI image {} ({}) → {}",
+                image_ref, digest, input_ref
+            );
+            Self::copy_image(&client, &source, manifest, &input_ref).await?;
+            info!(
+                "Converting {} to OverlayBD format as {}",
+                input_ref, target_ref
+            );
+            self.convert_to_overlaybd(&conversion).await?;
+        }
 
         let size_bytes = self
             .fetch_image_size(&target_ref, registry_url)
@@ -191,6 +239,24 @@ impl OverlayBdManager {
             target_ref, size_bytes
         );
         Ok((target_ref, size_bytes))
+    }
+
+    /// The registry client for imports that speak plain HTTP to `plain_http`.
+    /// It is kept for the next import, which then reuses its connections and
+    /// registry tokens: a new client's TLS handshake and token request take
+    /// about 0.6 s of an import from public.ecr.aws.
+    async fn registry_client(&self, plain_http: Vec<String>) -> Client {
+        self.clients
+            .lock()
+            .await
+            .entry(plain_http)
+            .or_insert_with_key(|hosts| {
+                Client::new(ClientConfig {
+                    protocol: ClientProtocol::HttpsExcept(hosts.clone()),
+                    ..Default::default()
+                })
+            })
+            .clone()
     }
 
     /// Fetch the total compressed layer size of an image in the local registry.
@@ -219,37 +285,20 @@ impl OverlayBdManager {
         Ok(total)
     }
 
-    /// Copy an OCI image from an arbitrary source registry to the local registry.
+    /// Copy the image `manifest` describes from `source`'s registry to
+    /// `target`, pulling its layers concurrently.
     async fn copy_image(
-        &self,
-        source: &str,
+        client: &Client,
+        source: &Reference,
+        manifest: OciImageManifest,
         target: &str,
-        registry_url: &str,
     ) -> Result<(), OverlayBdError> {
-        let source_ref = Reference::try_from(source)
-            .map_err(|e| OverlayBdError::InvalidImageRef(e.to_string()))?;
         let target_ref = Reference::try_from(target)
             .map_err(|e| OverlayBdError::InvalidImageRef(e.to_string()))?;
 
-        let mut excepts = vec![registry_host(registry_url)];
-        let source_host = source_ref.registry().to_string();
-        if source_host.starts_with("localhost") || source_host.starts_with("127.0.0.1") {
-            excepts.push(source_host);
-        }
-
-        let client = Client::new(ClientConfig {
-            protocol: ClientProtocol::HttpsExcept(excepts),
-            ..Default::default()
-        });
-
-        let (manifest, _digest) = client
-            .pull_image_manifest(&source_ref, &RegistryAuth::Anonymous)
-            .await
-            .map_err(|e| OverlayBdError::OciError(e.to_string()))?;
-
         let mut config_data: Vec<u8> = Vec::new();
         client
-            .pull_blob(&source_ref, &manifest.config, &mut config_data)
+            .pull_blob(source, &manifest.config, &mut config_data)
             .await
             .map_err(|e| OverlayBdError::OciError(e.to_string()))?;
 
@@ -259,24 +308,25 @@ impl OverlayBdManager {
             annotations: manifest.config.annotations.clone(),
         };
 
-        let mut image_layers: Vec<ImageLayer> = Vec::new();
-        for layer_desc in &manifest.layers {
-            let mut buf: Vec<u8> = Vec::new();
-            client
-                .pull_blob(&source_ref, layer_desc, &mut buf)
-                .await
-                .map_err(|e| OverlayBdError::OciError(e.to_string()))?;
-            info!(
-                "Pulled layer {} ({} bytes)",
-                &layer_desc.digest[..std::cmp::min(16, layer_desc.digest.len())],
-                buf.len()
-            );
-            image_layers.push(ImageLayer {
-                data: buf.into(),
-                media_type: layer_desc.media_type.clone(),
-                annotations: layer_desc.annotations.clone(),
-            });
-        }
+        let image_layers =
+            futures::future::try_join_all(manifest.layers.iter().map(|layer_desc| async move {
+                let mut buf: Vec<u8> = Vec::new();
+                client
+                    .pull_blob(source, layer_desc, &mut buf)
+                    .await
+                    .map_err(|e| OverlayBdError::OciError(e.to_string()))?;
+                info!(
+                    "Pulled layer {} ({} bytes)",
+                    &layer_desc.digest[..std::cmp::min(16, layer_desc.digest.len())],
+                    buf.len()
+                );
+                Ok::<_, OverlayBdError>(ImageLayer {
+                    data: buf.into(),
+                    media_type: layer_desc.media_type.clone(),
+                    annotations: layer_desc.annotations.clone(),
+                })
+            }))
+            .await?;
 
         client
             .push(
@@ -1214,10 +1264,8 @@ impl OverlayBdManager {
     async fn wait_for_tcmu_configured(&self, tcmu_dir: &Path) -> Result<(), OverlayBdError> {
         let info_file = tcmu_dir.join("info");
 
-        for _ in 0..100 {
-            // up to 10 s
-            tokio::time::sleep(Duration::from_millis(100)).await;
-
+        let deadline = Instant::now() + MOUNT_WAIT;
+        while Instant::now() < deadline {
             match tokio::fs::read_to_string(&info_file).await {
                 Ok(content) if content.contains("SectorSize: 512") => {
                     info!("TCMU backstore configured (sector size set)");
@@ -1228,6 +1276,7 @@ impl OverlayBdManager {
                 }
                 _ => {}
             }
+            tokio::time::sleep(MOUNT_POLL_INTERVAL).await;
         }
 
         let final_status = tokio::fs::read_to_string(&info_file)
@@ -1370,7 +1419,47 @@ impl OverlayBdManager {
             }
         }
 
+        Self::wait_for_exclusive_open(&dev_path).await?;
+
         Ok(dev_path)
+    }
+
+    /// Wait until `dev_path` can be opened exclusively, as a mount opens it.
+    /// A new SCSI disk shows up in /sys/block/ some milliseconds before the
+    /// kernel lets it be opened (ENXIO), and then holds it while it scans it
+    /// for partitions (EBUSY), when a mount fails with "Can't open blockdev".
+    /// (So does one of a disk a host's multipathd claims, which this then
+    /// names.)
+    async fn wait_for_exclusive_open(dev_path: &str) -> Result<(), OverlayBdError> {
+        let deadline = Instant::now() + MOUNT_WAIT;
+        loop {
+            // O_EXCL without O_CREAT claims a block device: EBUSY while
+            // something else has it.
+            match tokio::fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(OFlag::O_EXCL.bits())
+                .open(dev_path)
+                .await
+            {
+                Ok(_) => return Ok(()),
+                Err(e)
+                    if [Errno::ENXIO, Errno::EBUSY]
+                        .iter()
+                        .any(|errno| e.raw_os_error() == Some(*errno as i32)) =>
+                {
+                    if Instant::now() >= deadline {
+                        return Err(OverlayBdError::MountFailed(format!(
+                            "{dev_path} could not be opened exclusively after {}s: {e}",
+                            MOUNT_WAIT.as_secs()
+                        )));
+                    }
+                    tokio::time::sleep(MOUNT_POLL_INTERVAL).await;
+                }
+                Err(e) => {
+                    return Err(OverlayBdError::MountFailed(format!("open {dev_path}: {e}")));
+                }
+            }
+        }
     }
 
     /// Return the set of "sd*" device names currently present in /sys/block/.
@@ -1396,8 +1485,8 @@ impl OverlayBdManager {
         &self,
         known: &HashSet<String>,
     ) -> Result<String, OverlayBdError> {
-        for _ in 0..100 {
-            tokio::time::sleep(Duration::from_millis(100)).await;
+        let deadline = Instant::now() + MOUNT_WAIT;
+        while Instant::now() < deadline {
             let current = self.list_sd_devices().await?;
             for dev in &current {
                 if !known.contains(dev) {
@@ -1405,6 +1494,7 @@ impl OverlayBdManager {
                     return Ok(dev.clone());
                 }
             }
+            tokio::time::sleep(MOUNT_POLL_INTERVAL).await;
         }
         Err(OverlayBdError::MountFailed(
             "No new sd* block device appeared in /sys/block/ after 10s".into(),
@@ -1433,9 +1523,11 @@ impl OverlayBdManager {
     }
 }
 
-/// An OverlayBD conversion of an image in the local registry: it reads the
-/// image's tag and writes `<tag>_overlaybd` (the convertor's own convention)
-/// in the same repository, never the tag it reads.
+/// The OverlayBD conversion of one image manifest, named by the manifest's
+/// digest: the image is mirrored into the local registry's repository of it
+/// as `<algorithm>-<hex>` and converted to `<algorithm>-<hex>_overlaybd` (the
+/// convertor's own suffix) beside it. The tags name that content alone, so an
+/// image is converted once, and the conversion never reads its own output.
 #[derive(Debug, PartialEq, Eq)]
 struct Conversion {
     /// `registry/repository`, as the convertor takes it.
@@ -1445,10 +1537,10 @@ struct Conversion {
 }
 
 impl Conversion {
-    fn of(mirror_ref: &str) -> Result<Self, OverlayBdError> {
+    fn of(mirror_ref: &str, digest: &str) -> Result<Self, OverlayBdError> {
         let reference = Reference::try_from(mirror_ref)
             .map_err(|e| OverlayBdError::InvalidImageRef(e.to_string()))?;
-        let input_tag = reference.tag().unwrap_or("latest").to_string();
+        let input_tag = digest.replace(':', "-");
         Ok(Self {
             repository: format!("{}/{}", reference.registry(), reference.repository()),
             output_tag: format!("{input_tag}_overlaybd"),
@@ -1456,8 +1548,40 @@ impl Conversion {
         })
     }
 
+    fn input_ref(&self) -> String {
+        format!("{}:{}", self.repository, self.input_tag)
+    }
+
     fn output_ref(&self) -> String {
         format!("{}:{}", self.repository, self.output_tag)
+    }
+}
+
+/// Whether `reference` names a manifest in its registry.
+async fn manifest_exists(client: &Client, reference: &str) -> Result<bool, OverlayBdError> {
+    let parsed = Reference::try_from(reference)
+        .map_err(|e| OverlayBdError::InvalidImageRef(e.to_string()))?;
+    match client
+        .fetch_manifest_digest(&parsed, &RegistryAuth::Anonymous)
+        .await
+    {
+        Ok(_) => Ok(true),
+        // The distribution spec's answer for a tag or repository the registry
+        // doesn't have; a proxy in front of one may send a bare 404.
+        Err(OciDistributionError::RegistryError { envelope, .. })
+            if envelope.errors.iter().any(|e| {
+                matches!(
+                    e.code,
+                    OciErrorCode::ManifestUnknown | OciErrorCode::NameUnknown
+                )
+            }) =>
+        {
+            Ok(false)
+        }
+        Err(OciDistributionError::ServerError { code: 404, .. }) => Ok(false),
+        Err(e) => Err(OverlayBdError::OciError(format!(
+            "look up {reference}: {e}"
+        ))),
     }
 }
 
@@ -1526,7 +1650,7 @@ fn looks_like_device_path(path: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{Conversion, OverlayBdManager, looks_like_device_path};
+    use super::{Conversion, OverlayBdManager, Reference, looks_like_device_path};
 
     /// A cache dir where `vm` has an OverlayBD disk with the upper `upper_dir`
     /// (its own config dir when `None`).
@@ -1626,25 +1750,24 @@ mod tests {
     }
 
     #[test]
-    fn a_conversion_writes_a_tag_of_its_own() {
-        let conversion = Conversion::of("registry:5000/test/alpine:3.20").unwrap();
+    fn a_conversion_is_named_by_the_image_digest() {
+        let hex = "0123456789abcdef".repeat(4);
+        let digest = format!("sha256:{hex}");
+        let conversion = Conversion::of("registry:5000/test/alpine:3.20", &digest).unwrap();
         assert_eq!(
-            conversion,
-            Conversion {
-                repository: "registry:5000/test/alpine".into(),
-                input_tag: "3.20".into(),
-                output_tag: "3.20_overlaybd".into(),
-            }
+            conversion.input_ref(),
+            format!("registry:5000/test/alpine:sha256-{hex}")
         );
         assert_eq!(
             conversion.output_ref(),
-            "registry:5000/test/alpine:3.20_overlaybd"
+            format!("registry:5000/test/alpine:sha256-{hex}_overlaybd")
         );
+        // Valid references: a digest's ':' has no place in a tag.
+        Reference::try_from(conversion.output_ref()).unwrap();
+        // The same image under another tag is the same conversion.
         assert_eq!(
-            Conversion::of("registry:5000/test/alpine")
-                .unwrap()
-                .output_ref(),
-            "registry:5000/test/alpine:latest_overlaybd"
+            Conversion::of("registry:5000/test/alpine", &digest).unwrap(),
+            conversion
         );
     }
 

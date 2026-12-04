@@ -39,17 +39,21 @@ qarax storage-pool import --pool overlaybd-pool --image-ref alpine:latest --name
 
 This triggers an async background job that:
 
-1. Copies the source image to the pool's local OCI registry (`registry_url` from pool config)
-   via `oci-client`.
-2. Converts it to OverlayBD format using the `convertor` binary
+1. Resolves the image reference to its manifest digest (for a multi-platform image, the
+   node's platform's manifest). The conversion is named by that digest, as the tag
+   `sha256-<hex>_overlaybd` in the image's repository in the pool's local OCI registry
+   (`registry_url` from pool config). If that tag exists, the image was converted already
+   and the next two steps are skipped: importing an image again, as each VM created from it
+   does, costs a manifest lookup, and a tag that moved upstream gets a conversion of its own.
+2. Copies the source image to the local registry as `sha256-<hex>` via `oci-client`.
+3. Converts it to OverlayBD format using the `convertor` binary
    (from [accelerated-container-image](https://github.com/containerd/accelerated-container-image)),
-   which writes the lazy-loadable OverlayBD layers to the tag `<tag>_overlaybd` in the same
-   repository. The mirrored image itself stays as it is, so importing it again converts it
-   afresh.
-3. Stores a `StorageObject` of type `OciImage` in the database:
+   which writes the lazy-loadable OverlayBD layers to `sha256-<hex>_overlaybd`. Concurrent
+   imports of one image on a node convert it once.
+4. Stores a `StorageObject` of type `OciImage` in the database:
    ```json
    {
-     "image_ref": "registry:5000/docker/library/alpine:latest_overlaybd",
+     "image_ref": "registry:5000/docker/library/alpine:sha256-<hex>_overlaybd",
      "registry_url": "http://registry:5000",
      "digest": "sha256:..."
    }
