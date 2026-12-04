@@ -1188,12 +1188,13 @@ async def test_a_sandbox_keeps_the_files_written_to_it(client, sandbox_template,
     """A sandbox's files, through its guest agent: a binary file far past what
     a command line holds, written with its mode and read back whole, copies
     in and out with the CLI, and what isn't a file refused."""
+    name = f"e2e-sandbox-files-{uuid.uuid4().hex[:8]}"
     async with client as c:
         created = await call_api(
             create_sandbox,
             client=c,
             body=NewSandbox(
-                name=f"e2e-sandbox-files-{uuid.uuid4().hex[:8]}",
+                name=name,
                 vm_template_id=sandbox_template,
                 idle_timeout_secs=120,
             ),
@@ -1239,13 +1240,13 @@ async def test_a_sandbox_keeps_the_files_written_to_it(client, sandbox_template,
             script = tmp_path / "hello.sh"
             script.write_text("#!/bin/sh\necho copied-in\n")
             script.chmod(0o755)
-            await asyncio.to_thread(qarax_cli, "sandbox", "cp", str(script), f"{created.name}:/work/e2e/")
+            await asyncio.to_thread(qarax_cli, "sandbox", "cp", str(script), f"{name}:/work/e2e/")
             ran = await call_api(
                 exec_sandbox, client=c, sandbox_id=sandbox_id, body=program("/work/e2e/hello.sh")
             )
             assert (ran.exit_code, ran.output.text) == (0, "copied-in\n"), ran
             await asyncio.to_thread(
-                qarax_cli, "sandbox", "cp", f"{created.name}:/work/e2e/data.bin", str(tmp_path)
+                qarax_cli, "sandbox", "cp", f"{name}:/work/e2e/data.bin", str(tmp_path)
             )
             copied = tmp_path / "data.bin"
             assert copied.read_bytes() == data, "the file copied out differs"
