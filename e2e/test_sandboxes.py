@@ -2,7 +2,6 @@
 
 import asyncio
 import contextlib
-import io
 import os
 import re
 import time
@@ -1212,7 +1211,9 @@ async def test_a_sandbox_keeps_the_files_written_to_it(client, sandbox_template,
                 sandbox_id=sandbox_id,
                 path="/work/e2e/data.bin",
                 mode="755",
-                body=File(payload=io.BytesIO(data)),
+                # Bytes rather than a file object: an async httpx client
+                # can't send a synchronous one.
+                body=File(payload=data),
             )
             assert (written.kind, written.size, written.mode) == (
                 FileKind.FILE,
