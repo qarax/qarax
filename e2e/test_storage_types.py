@@ -240,8 +240,8 @@ async def test_vm_boots_an_oci_image(client, bootable_oci_image_ref, hypervisor)
                 os_release = await exec_when_ready(c, vm_id, "cat /etc/os-release")
             except AssertionError as e:
                 raise AssertionError(f"{e}\n{vm_diagnostics(vm_id)}") from e
-            assert os_release.exit_code == 0, os_release.stderr
-            assert "Alpine" in os_release.stdout, os_release.stdout
+            assert os_release.exit_code == 0, os_release.output.text
+            assert "Alpine" in os_release.output.text, os_release.output.text
         finally:
             await _cleanup(
                 c,

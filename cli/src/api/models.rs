@@ -262,19 +262,60 @@ pub struct VmMigrateResponse {
     pub job_id: Uuid,
 }
 
+// Processes
+
 #[derive(Debug, Serialize)]
-pub struct ExecVmRequest {
-    pub command: Vec<String>,
+pub struct ExecRequest {
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub timeout_secs: Option<u64>,
+    pub command: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub argv: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<String>,
+    #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub env: std::collections::BTreeMap<String, String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stdin: Option<String>,
+    pub wait_secs: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub kill_after_secs: Option<u32>,
+    pub max_output_bytes: u32,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
-pub struct ExecVmResponse {
-    pub exit_code: i32,
-    pub stdout: String,
-    pub stderr: String,
+pub struct Process {
+    pub id: u64,
+    pub argv: Vec<String>,
+    pub cwd: String,
+    pub state: ProcessState,
+    pub exit_code: Option<i32>,
+    pub signal: Option<String>,
     pub timed_out: bool,
+    pub started_at: String,
+    pub duration_ms: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub output: Option<ProcessOutput>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProcessState {
+    Running,
+    Exited,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct ProcessOutput {
+    pub text: String,
+    pub from: u64,
+    pub next_offset: u64,
+    pub omitted_bytes: u64,
+    pub log_path: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct SignalProcessRequest<'a> {
+    pub signal: &'a str,
 }
 
 // Hosts
@@ -874,23 +915,8 @@ pub struct CreateSandboxResponse {
 }
 
 #[derive(Debug, Serialize)]
-pub struct ExecSandboxRequest {
-    pub command: Vec<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub timeout_secs: Option<u64>,
-}
-
-#[derive(Debug, Serialize)]
 pub struct ForkSandboxRequest {
     pub count: u32,
-}
-
-#[derive(Debug, Serialize, Deserialize)]
-pub struct ExecSandboxResponse {
-    pub exit_code: i32,
-    pub stdout: String,
-    pub stderr: String,
-    pub timed_out: bool,
 }
 
 #[derive(Debug, Serialize, Deserialize)]

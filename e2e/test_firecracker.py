@@ -313,7 +313,7 @@ async def test_fc_disk_rate_limit_throttles_reads(client):
                 c, vm_id, "busybox dd if=/dev/vda of=/dev/null bs=1M count=4"
             )
             elapsed = time.monotonic() - started
-            assert result.exit_code == 0, f"dd failed: {result.stderr!r}"
+            assert result.exit_code == 0, f"dd failed: {result.output.text!r}"
             assert elapsed >= 2, f"read 4 MiB at 1 MiB/s in {elapsed:.2f}s"
         finally:
             if vm_id:

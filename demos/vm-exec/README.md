@@ -41,7 +41,7 @@ Each run first deletes VMs left by an earlier run (names start with
 ## What success looks like
 
 The demo prints the `qarax vm exec` output from inside the guest. The command
-is `printf vm-exec && uname -s`, so the expected stdout is the marker followed
+is `printf vm-exec && uname -s`, so the expected output is the marker followed
 directly by the kernel name:
 
 ```text

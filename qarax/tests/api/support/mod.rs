@@ -286,6 +286,33 @@ pub async fn set_total_memory(app: &TestApp, host_id: Uuid, bytes: i64) {
         .unwrap();
 }
 
+/// A running 256 MiB Firecracker VM on `host_id`, with the guest agent when
+/// `guest_agent`.
+pub async fn running_vm(app: &TestApp, host_id: Uuid, guest_agent: bool) -> Uuid {
+    let vm_id = Uuid::new_v4();
+    sqlx::query(
+        r#"
+INSERT INTO vms (
+    id, name, tags, status, host_id, hypervisor, config,
+    boot_vcpus, max_vcpus, memory_size, boot_mode
+)
+VALUES (
+    $1, $2, ARRAY[]::TEXT[], 'RUNNING', $3, 'FIRECRACKER', $4,
+    1, 1, $5, 'KERNEL'
+)
+        "#,
+    )
+    .bind(vm_id)
+    .bind(format!("vm-{}", &vm_id.to_string()[..8]))
+    .bind(host_id)
+    .bind(serde_json::json!({ "guest_agent": guest_agent }))
+    .bind(256i64 << 20)
+    .execute(&app.pool)
+    .await
+    .unwrap();
+    vm_id
+}
+
 /// Forces a VM's status in the database, for guards that need a state only a
 /// real node could reach.
 pub async fn set_vm_status(pool: &PgPool, vm_id: Uuid, status: &str) {

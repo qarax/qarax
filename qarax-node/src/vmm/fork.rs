@@ -477,13 +477,13 @@ async fn readdress_guest(vsock_path: &Path, request: &[u8]) -> Result<(), VmmErr
 
     let response = guest_agent::request(vsock_path, request, TIMEOUT).await?;
     let ack: guest_agent::Ack = serde_json::from_slice(&response).map_err(|e| {
-        VmmError::ExecError(format!(
+        VmmError::GuestAgentError(format!(
             "invalid answer to the fork's addresses from the guest agent: {e}"
         ))
     })?;
     if ack.exit_code != 0 {
         // An older qarax-init answers it as an invalid exec request.
-        return Err(VmmError::ExecError(format!(
+        return Err(VmmError::GuestAgentError(format!(
             "the guest agent did not take the fork's addresses (exit {}): {}",
             ack.exit_code,
             ack.stderr.trim_end()
@@ -507,13 +507,13 @@ async fn send_fork_notice(vsock_path: &Path) -> Result<(), VmmError> {
         match guest_agent::request(vsock_path, &notice, ATTEMPT_TIMEOUT).await {
             Ok(response) => {
                 let ack: guest_agent::Ack = serde_json::from_slice(&response).map_err(|e| {
-                    VmmError::ExecError(format!(
+                    VmmError::GuestAgentError(format!(
                         "invalid answer to the fork notice from the guest agent: {e}"
                     ))
                 })?;
                 if ack.exit_code != 0 {
                     // An older qarax-init answers it as an invalid exec request.
-                    return Err(VmmError::ExecError(format!(
+                    return Err(VmmError::GuestAgentError(format!(
                         "the guest agent refused the fork notice (exit {}): its \
                          qarax-init may be older than forking",
                         ack.exit_code

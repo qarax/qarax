@@ -118,6 +118,18 @@ impl Client {
         Ok(items)
     }
 
+    /// GET request, returning the response once its status is checked, for
+    /// a body to read as it comes.
+    pub async fn get_response(&self, path: &str) -> anyhow::Result<reqwest::Response> {
+        let resp = self
+            .inner
+            .get(self.url(path))
+            .send()
+            .await
+            .with_context(|| format!("GET {path}"))?;
+        Self::check_error(resp).await
+    }
+
     /// GET request, returning the response body as plain text.
     pub async fn get_text(&self, path: &str) -> anyhow::Result<String> {
         let resp = self

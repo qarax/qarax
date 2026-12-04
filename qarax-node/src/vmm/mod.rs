@@ -11,7 +11,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 
 use crate::rpc::node::{
-    DiskConfig as ProtoDiskConfig, ExecVmResponse, Fork, ImageFormat, NetConfig as ProtoNetConfig,
+    DiskConfig as ProtoDiskConfig, Fork, ImageFormat, NetConfig as ProtoNetConfig,
     SendMigrationRequest, VfioDeviceConfig as ProtoVfioDeviceConfig, VmConfig as ProtoVmConfig,
     VmState,
 };
@@ -60,17 +60,14 @@ pub enum VmmError {
     #[error("Storage backend error: {0}")]
     StorageError(String),
 
-    #[error("Exec agent not configured for VM {0}")]
-    ExecUnavailable(String),
+    #[error("Guest agent unavailable: {0}")]
+    GuestAgentUnavailable(String),
 
-    #[error("Exec request is invalid: {0}")]
-    ExecInvalid(String),
+    #[error("Guest agent error: {0}")]
+    GuestAgentError(String),
 
-    #[error("Exec guest agent error: {0}")]
-    ExecError(String),
-
-    #[error("Exec guest agent timed out after {0}s")]
-    ExecTimeout(u64),
+    #[error("Guest agent did not answer within {0}s")]
+    GuestAgentTimeout(u64),
 
     #[error("Operation not supported by this hypervisor: {0}")]
     Unsupported(&'static str),
@@ -109,10 +106,7 @@ impl From<crate::cloud_hypervisor::VmManagerError> for VmmError {
             E::OverlayBdError(e) => VmmError::OverlayBdError(e.to_string()),
             E::MigrationError(msg) => VmmError::MigrationError(msg),
             E::StorageError(msg) => VmmError::StorageError(msg),
-            E::ExecUnavailable(msg) => VmmError::ExecUnavailable(msg),
-            E::ExecInvalid(msg) => VmmError::ExecInvalid(msg),
-            E::ExecError(msg) => VmmError::ExecError(msg),
-            E::ExecTimeout(secs) => VmmError::ExecTimeout(secs),
+            E::GuestAgentUnavailable(msg) => VmmError::GuestAgentUnavailable(msg),
             E::SdkError(e) => VmmError::ProcessError(format!("SDK error: {}", e)),
         }
     }
@@ -224,15 +218,6 @@ pub trait VmmManager: Send + Sync + 'static {
 
     async fn send_migration(&self, _req: &SendMigrationRequest) -> Result<(), VmmError> {
         Err(VmmError::Unsupported("send_migration"))
-    }
-
-    async fn exec_vm(
-        &self,
-        _vm_id: &str,
-        _command: Vec<String>,
-        _timeout_secs: Option<u64>,
-    ) -> Result<ExecVmResponse, VmmError> {
-        Err(VmmError::Unsupported("exec_vm"))
     }
 
     /// The host end of a running VM's guest-agent vsock.

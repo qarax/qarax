@@ -29,7 +29,7 @@ from qarax_api_client.api.vms import exec_ as exec_vm
 from qarax_api_client.api.vms import get as get_vm
 from qarax_api_client.api.vms import start as start_vm
 from qarax_api_client.models import (
-    ExecVmRequest,
+    ExecRequest,
     HostStatus,
     JobStatus,
     NewNetwork,
@@ -94,16 +94,30 @@ async def call_api_detailed(endpoint_module, **kwargs):
     return await endpoint_module.asyncio_detailed(**kwargs)
 
 
+def shell(script, timeout=15):
+    """An exec request for a /bin/sh script, which waits for it and stops it
+    after timeout seconds."""
+    return ExecRequest(command=script, wait_secs=timeout + 5, kill_after_secs=timeout)
+
+
+def program(*argv, timeout=15):
+    """An exec request for a program and its arguments, which waits for it and
+    stops it after timeout seconds."""
+    return ExecRequest(argv=list(argv), wait_secs=timeout + 5, kill_after_secs=timeout)
+
+
 async def exec_when_ready(client, vm_id, script, timeout=60):
-    """Run a shell script in the guest once its agent answers, within timeout seconds."""
-    request = ExecVmRequest(command=["/bin/sh", "-c", script], timeout_secs=20)
+    """Run a shell script in the guest once its agent answers, within timeout
+    seconds, and return the process, with its output in output.text."""
     deadline = time.monotonic() + timeout
     while True:
-        response = await call_api_detailed(exec_vm, client=client, vm_id=vm_id, body=request)
+        response = await call_api_detailed(
+            exec_vm, client=client, vm_id=vm_id, body=shell(script, timeout=20)
+        )
         if response.status_code == 200:
             return response.parsed
-        # 422 until the guest agent is up.
-        assert response.status_code == 422, response.content.decode()
+        # 503 until the guest agent is up.
+        assert response.status_code == 503, response.content.decode()
         assert time.monotonic() < deadline, "the guest agent never answered"
         await asyncio.sleep(1)
 

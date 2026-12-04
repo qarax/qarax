@@ -1,10 +1,10 @@
-use futures::Stream;
+use futures::{Stream, StreamExt};
 use std::net::Ipv4Addr;
 use std::path::Path;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tonic::{Request, Response, Status};
 use tracing::{debug, error, info, instrument, warn};
 
@@ -22,13 +22,14 @@ use crate::rpc::node::{
     AttachNetworkResponse, AttachStoragePoolRequest, AttachStoragePoolResponse, ConsoleInput,
     ConsoleLogResponse, ConsoleOutput, ConsolePtyPathResponse, DeleteSnapshotRequest,
     DetachNetworkRequest, DetachNetworkResponse, DetachStoragePoolRequest, DeviceCounters,
-    ExecVmRequest, ExecVmResponse, ForkVmRequest, GpuInfo, HypervisorType, ImportOverlayBdRequest,
-    ImportOverlayBdResponse, NodeInfo, NumaNode, PreflightCheck, PreflightImageRequest,
-    PreflightImageResponse, ProbeImageFormatRequest, ProbeImageFormatResponse,
-    ReceiveMigrationRequest, ReceiveMigrationResponse, RemoveDeviceRequest, ResizeDiskRequest,
-    ResizeVmRequest, RestoreVmRequest, SendMigrationRequest, SnapshotVmRequest, StoragePoolKind,
-    SyncNetworkIsolationRequest, SyncVmFirewallRequest, SyncVpcOverlaysRequest, VmConfig,
-    VmCounters, VmFirewallInterface, VmId, VmList, VmMemory, VmState, WaitForGuestAgentRequest,
+    ForkVmRequest, GpuInfo, GuestAgentInfo, GuestCallInput, GuestCallOutput, HypervisorType,
+    ImportOverlayBdRequest, ImportOverlayBdResponse, NodeInfo, NumaNode, PreflightCheck,
+    PreflightImageRequest, PreflightImageResponse, ProbeImageFormatRequest,
+    ProbeImageFormatResponse, ReceiveMigrationRequest, ReceiveMigrationResponse,
+    RemoveDeviceRequest, ResizeDiskRequest, ResizeVmRequest, RestoreVmRequest,
+    SendMigrationRequest, SnapshotVmRequest, StoragePoolKind, SyncNetworkIsolationRequest,
+    SyncVmFirewallRequest, SyncVpcOverlaysRequest, VmConfig, VmCounters, VmFirewallInterface, VmId,
+    VmList, VmMemory, VmState, WaitForGuestAgentRequest, guest_call_input,
     vm_service_server::VmService,
 };
 use crate::vmm::{VmmError, VmmManager, guest_agent};
@@ -601,33 +602,54 @@ impl VmService for VmServiceImpl {
         }
     }
 
-    async fn exec_vm(
+    async fn guest_call(
         &self,
-        request: Request<ExecVmRequest>,
-    ) -> Result<Response<ExecVmResponse>, Status> {
-        let req = request.into_inner();
-        info!("Executing command inside VM: {}", req.vm_id);
+        request: Request<tonic::Streaming<GuestCallInput>>,
+    ) -> Result<Response<Self::GuestCallStream>, Status> {
+        /// How long the agent has to take the connection.
+        const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 
-        let manager = self
-            .find_manager(&req.vm_id)
-            .await
-            .ok_or_else(|| Status::not_found(format!("VM {} not found", req.vm_id)))?;
-        match manager
-            .exec_vm(&req.vm_id, req.command, req.timeout_secs)
-            .await
-        {
-            Ok(response) => Ok(Response::new(response)),
-            Err(e) => {
-                error!("Failed to exec command in VM {}: {}", req.vm_id, e);
-                Err(map_vmm_error(e))
+        let mut input = request.into_inner();
+        let open = match input.message().await? {
+            Some(GuestCallInput {
+                input: Some(guest_call_input::Input::Open(open)),
+            }) => open,
+            _ => {
+                return Err(Status::invalid_argument(
+                    "a guest call starts with an open message",
+                ));
             }
-        }
+        };
+        let vm_id = open.vm_id;
+        debug!("Guest call to VM {vm_id}");
+        let manager = self
+            .find_manager(&vm_id)
+            .await
+            .ok_or_else(|| Status::not_found(format!("VM {} not found", vm_id)))?;
+        let socket = manager
+            .guest_agent_socket(&vm_id)
+            .await
+            .map_err(map_vmm_error)?;
+        let agent = guest_agent::connect(&socket, CONNECT_TIMEOUT)
+            .await
+            .map_err(|e| {
+                Status::unavailable(format!(
+                    "the guest agent of VM {vm_id} does not answer: {e}"
+                ))
+            })?;
+        let idle = Duration::from_secs(open.idle_timeout_secs.max(1).into());
+
+        let (tx, rx) = tokio::sync::mpsc::channel(8);
+        tokio::spawn(tunnel(vm_id, input, agent, idle, tx));
+        Ok(Response::new(
+            Box::pin(tokio_stream::wrappers::ReceiverStream::new(rx)) as Self::GuestCallStream,
+        ))
     }
 
     async fn wait_for_guest_agent(
         &self,
         request: Request<WaitForGuestAgentRequest>,
-    ) -> Result<Response<()>, Status> {
+    ) -> Result<Response<GuestAgentInfo>, Status> {
         let req = request.into_inner();
         info!("Waiting for the guest agent of VM: {}", req.vm_id);
 
@@ -635,7 +657,7 @@ impl VmService for VmServiceImpl {
             .find_manager(&req.vm_id)
             .await
             .ok_or_else(|| Status::not_found(format!("VM {} not found", req.vm_id)))?;
-        guest_agent::wait_until_up(
+        let protocol = guest_agent::wait_until_up(
             manager.as_ref(),
             &req.vm_id,
             Duration::from_secs(req.timeout_secs),
@@ -645,7 +667,7 @@ impl VmService for VmServiceImpl {
             warn!("Guest agent of VM {} did not answer: {}", req.vm_id, e);
             map_vmm_error(e)
         })?;
-        Ok(Response::new(()))
+        Ok(Response::new(GuestAgentInfo { protocol }))
     }
 
     async fn add_network_device(
@@ -1600,6 +1622,9 @@ impl VmService for VmServiceImpl {
 
     type AttachConsoleStream =
         Pin<Box<dyn Stream<Item = Result<ConsoleOutput, Status>> + Send + 'static>>;
+
+    type GuestCallStream =
+        Pin<Box<dyn Stream<Item = Result<GuestCallOutput, Status>> + Send + 'static>>;
 }
 /// Discover GPUs bound to vfio-pci by scanning /sys/bus/pci/devices.
 // PCI class codes for display controllers
@@ -1885,11 +1910,10 @@ fn map_vmm_error(e: VmmError) -> Status {
         VmmError::OverlayBdError(msg) => Status::internal(format!("OverlayBD error: {}", msg)),
         VmmError::MigrationError(msg) => Status::internal(format!("Migration error: {}", msg)),
         VmmError::StorageError(msg) => Status::internal(format!("Storage error: {}", msg)),
-        VmmError::ExecUnavailable(msg) => Status::failed_precondition(msg),
-        VmmError::ExecInvalid(msg) => Status::invalid_argument(msg),
-        VmmError::ExecError(msg) => Status::internal(msg),
-        VmmError::ExecTimeout(secs) => {
-            Status::deadline_exceeded(format!("guest exec timed out after {}s", secs))
+        VmmError::GuestAgentUnavailable(msg) => Status::failed_precondition(msg),
+        VmmError::GuestAgentError(msg) => Status::unavailable(msg),
+        VmmError::GuestAgentTimeout(secs) => {
+            Status::deadline_exceeded(format!("the guest agent did not answer within {secs}s"))
         }
         VmmError::Unsupported(op) => Status::unimplemented(format!(
             "Operation not supported by this hypervisor: {}",
@@ -1919,10 +1943,129 @@ fn preflight_response(
     }
 }
 
+/// Pass a guest call's bytes between its caller and the guest agent, until
+/// the agent closes the connection, sends nothing for `idle` or the caller
+/// goes away. The caller's end of its input is not the end of the call: the
+/// agent's answer follows the request.
+async fn tunnel(
+    vm_id: String,
+    mut input: impl Stream<Item = Result<GuestCallInput, Status>> + Unpin,
+    mut agent: impl AsyncRead + AsyncWrite + Unpin,
+    idle: Duration,
+    tx: tokio::sync::mpsc::Sender<Result<GuestCallOutput, Status>>,
+) {
+    let mut buf = vec![0u8; 64 * 1024];
+    let mut caller_sending = true;
+    loop {
+        tokio::select! {
+            read = tokio::time::timeout(idle, agent.read(&mut buf)) => {
+                let output = match read {
+                    Ok(Ok(0)) => break,
+                    Ok(Ok(n)) => Ok(GuestCallOutput { data: buf[..n].to_vec() }),
+                    Ok(Err(e)) => Err(Status::unavailable(format!(
+                        "reading from the guest agent of VM {vm_id}: {e}"
+                    ))),
+                    Err(_) => Err(Status::deadline_exceeded(format!(
+                        "the guest agent of VM {vm_id} sent nothing for {}s",
+                        idle.as_secs()
+                    ))),
+                };
+                let failed = output.is_err();
+                // A failed send: the caller went away.
+                if tx.send(output).await.is_err() || failed {
+                    break;
+                }
+            }
+            message = input.next(), if caller_sending => match message {
+                Some(Ok(GuestCallInput {
+                    input: Some(guest_call_input::Input::Data(data)),
+                })) => {
+                    if let Err(e) = agent.write_all(&data).await {
+                        let _ = tx
+                            .send(Err(Status::unavailable(format!(
+                                "writing to the guest agent of VM {vm_id}: {e}"
+                            ))))
+                            .await;
+                        break;
+                    }
+                }
+                None => caller_sending = false,
+                Some(Ok(_)) => {
+                    let _ = tx
+                        .send(Err(Status::invalid_argument("a guest call opens once")))
+                        .await;
+                    break;
+                }
+                Some(Err(_)) => break,
+            },
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use tempfile::TempDir;
+    use tokio::net::UnixStream;
+    use tokio::sync::mpsc;
+    use tokio_stream::wrappers::ReceiverStream;
+
+    fn data(bytes: &[u8]) -> GuestCallInput {
+        GuestCallInput {
+            input: Some(guest_call_input::Input::Data(bytes.to_vec())),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_guest_call_carries_the_answer_after_the_request_ends() {
+        let (agent, mut guest) = UnixStream::pair().unwrap();
+        let (caller, input) = mpsc::channel(4);
+        let (tx, mut rx) = mpsc::channel(8);
+        let call = tokio::spawn(tunnel(
+            "vm".into(),
+            ReceiverStream::new(input),
+            agent,
+            Duration::from_secs(5),
+            tx,
+        ));
+
+        caller.send(Ok(data(b"{\"v\":2,"))).await.unwrap();
+        caller.send(Ok(data(b"\"op\":\"list\"}\n"))).await.unwrap();
+        // The caller has sent all it will, well before the agent answers.
+        drop(caller);
+        let mut request = [0u8; 20];
+        guest.read_exact(&mut request).await.unwrap();
+        assert_eq!(&request, b"{\"v\":2,\"op\":\"list\"}\n");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        guest.write_all(b"the answer").await.unwrap();
+        drop(guest);
+
+        let mut answer = Vec::new();
+        while let Some(output) = rx.recv().await {
+            answer.extend(output.unwrap().data);
+        }
+        assert_eq!(answer, b"the answer");
+        call.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_guest_call_ends_when_the_agent_goes_quiet() {
+        let (agent, _guest) = UnixStream::pair().unwrap();
+        let (_caller, input) = mpsc::channel(1);
+        let (tx, mut rx) = mpsc::channel(8);
+        tunnel(
+            "vm".into(),
+            ReceiverStream::new(input),
+            agent,
+            Duration::from_millis(200),
+            tx,
+        )
+        .await;
+
+        let status = rx.recv().await.unwrap().unwrap_err();
+        assert_eq!(status.code(), tonic::Code::DeadlineExceeded);
+        assert!(rx.recv().await.is_none());
+    }
 
     #[test]
     fn parse_version_output_takes_first_non_empty_line() {

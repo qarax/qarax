@@ -24,9 +24,6 @@ from qarax_api_client.api.vms import (
     delete as delete_vm,
 )
 from qarax_api_client.api.vms import (
-    exec_ as exec_vm,
-)
-from qarax_api_client.api.vms import (
     force_stop as force_stop_vm,
 )
 from qarax_api_client.api.vms import (
@@ -45,7 +42,6 @@ from qarax_api_client.api.vms import (
     stop as stop_vm,
 )
 from qarax_api_client.models import (
-    ExecVmRequest,
     HostStatus,
     Hypervisor,
     NewVm,
@@ -196,45 +192,12 @@ async def test_vm_exec_runs_command(client):
             vm = await wait_for_status(c, vm_id_str, VmStatus.RUNNING)
             assert vm.guest_agent is True
 
-            request = ExecVmRequest(
-                command=["/bin/sh", "-c", "printf vm-exec && uname -s"],
-                timeout_secs=15,
+            result = await exec_when_ready(
+                c, vm_id_str, "printf vm-exec && uname -s", timeout=VM_OPERATION_TIMEOUT
             )
-            deadline = time.time() + VM_OPERATION_TIMEOUT
-            response = None
-            last_body = ""
-
-            while time.time() < deadline:
-                response = await call_api_detailed(
-                    exec_vm,
-                    client=c,
-                    vm_id=vm_id_str,
-                    body=request,
-                )
-                status_code = getattr(response.status_code, "value", response.status_code)
-                if status_code == 200:
-                    break
-
-                body = getattr(response, "content", b"")
-                if isinstance(body, bytes):
-                    body = body.decode(errors="replace")
-                last_body = body
-                assert status_code == 422, (
-                    f"Unexpected vm exec status {status_code}: {last_body}"
-                )
-                await asyncio.sleep(1)
-            else:
-                raise AssertionError(
-                    f"VM exec did not become ready within {VM_OPERATION_TIMEOUT}s: {last_body}"
-                )
-
-            result = response.parsed
-            assert result is not None
-            assert result.exit_code == 0
+            assert result.exit_code == 0, result.output.text
             assert result.timed_out is False
-            assert "vm-exec" in result.stdout
-            assert "Linux" in result.stdout
-            assert result.stderr == ""
+            assert result.output.text == "vm-execLinux\n"
         finally:
             if vm_id_str is not None:
                 await call_api(delete_vm, client=c, vm_id=vm_id_str)

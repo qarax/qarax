@@ -273,7 +273,7 @@ async def test_resize_disk_running_vm(client):
             # The guest's only disk; its size is in 512-byte sectors.
             size_in_guest = "cat /sys/block/vda/size"
             result = await exec_when_ready(c, vm_id, size_in_guest)
-            assert result.stdout.strip() == str(initial_size // 512), result
+            assert result.output.text.strip() == str(initial_size // 512), result
 
             await _resize(c, vm_id, attached.logical_name, new_size)
 
@@ -285,7 +285,7 @@ async def test_resize_disk_running_vm(client):
                 f"done; {size_in_guest}; exit 1",
             )
             assert result.exit_code == 0, (
-                f"the guest still sees {result.stdout.strip()} sectors, "
+                f"the guest still sees {result.output.text.strip()} sectors, "
                 f"not {new_size // 512}"
             )
             vm = await call_api(get_vm, client=c, vm_id=vm_id)
@@ -365,7 +365,7 @@ async def test_guest_cannot_turn_its_raw_disk_into_qcow2(client):
                 "done; exit 1",
             )
             assert result.exit_code == 0, f"the guest never saw the disk again: {result}"
-            assert result.stdout.split() == ["51", "46", "49", "fb"], result.stdout
+            assert result.output.text.split() == ["51", "46", "49", "fb"], result.output.text
         finally:
             if vm_id:
                 await call_api(delete_vm, client=c, vm_id=vm_id)

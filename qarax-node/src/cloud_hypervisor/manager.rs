@@ -23,7 +23,6 @@ use cloud_hypervisor_sdk::models::{
 use futures::stream::StreamExt;
 use http_body_util::{Empty, Full, combinators::BoxBody};
 use hyper::Request;
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt};
 use tokio::net::UnixStream;
 
 use prost::Message;
@@ -33,7 +32,7 @@ use crate::rpc::node::StoragePoolKind;
 use crate::rpc::node::{
     ConsoleConfig as ProtoConsoleConfig, ConsoleMode as ProtoConsoleMode,
     CpuTopology as ProtoCpuTopology, CpusConfig as ProtoCpusConfig, DiskConfig as ProtoDiskConfig,
-    ExecVmResponse, ImageFormat as ProtoImageFormat, MemoryConfig as ProtoMemoryConfig,
+    ImageFormat as ProtoImageFormat, MemoryConfig as ProtoMemoryConfig,
     MigrationMemoryMode as ProtoMigrationMemoryMode,
     MigrationTimeoutAction as ProtoMigrationTimeoutAction, NetConfig as ProtoNetConfig,
     NumaPlacement as ProtoNumaPlacement, PayloadConfig as ProtoPayloadConfig,
@@ -116,17 +115,8 @@ pub enum VmManagerError {
     #[error("Storage backend error: {0}")]
     StorageError(String),
 
-    #[error("Exec agent not configured for VM {0}")]
-    ExecUnavailable(String),
-
-    #[error("Exec request is invalid: {0}")]
-    ExecInvalid(String),
-
-    #[error("Exec guest agent error: {0}")]
-    ExecError(String),
-
-    #[error("Exec guest agent timed out after {0}s")]
-    ExecTimeout(u64),
+    #[error("Guest agent unavailable: {0}")]
+    GuestAgentUnavailable(String),
 }
 
 /// A VM's config and status, as reads of the node's VMs see them.
@@ -340,8 +330,8 @@ impl Drop for VmManager {
 
 mod api;
 mod config;
-mod exec;
 mod fork;
+mod guest_io;
 mod helpers;
 mod hotplug;
 mod lifecycle;
