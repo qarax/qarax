@@ -35,7 +35,6 @@ use tokio::sync::{Mutex, OwnedMappedMutexGuard, OwnedMutexGuard, watch};
 use tracing::{debug, info, warn};
 
 use crate::image_boot::ImageBoot;
-use crate::rpc::node::ExecVmResponse;
 use crate::rpc::node::{
     Fork, NetConfig as ProtoNetConfig, RateLimiterConfig as ProtoRateLimiterConfig,
     TokenBucket as ProtoTokenBucket, VmConfig as ProtoVmConfig, VmState, VmStatus,
@@ -45,7 +44,7 @@ use crate::storage::overlaybd::{OverlayBdBackend, map_oci_disks};
 use crate::vmm::vms::Vms;
 use crate::vmm::{VmmError, VmmManager, guest_agent};
 
-mod exec;
+mod api;
 mod fork;
 use fork::{ForkMemory, ForkMemoryLock, tracks_dirty_pages};
 mod helpers;
@@ -478,8 +477,9 @@ impl FirecrackerManager {
         )
         .await
         .and_then(|response| {
-            serde_json::from_slice::<guest_agent::Ack>(&response)
-                .map_err(|e| VmmError::ExecError(format!("invalid guest-agent response: {e}")))
+            serde_json::from_slice::<guest_agent::Ack>(&response).map_err(|e| {
+                VmmError::GuestAgentError(format!("invalid guest-agent response: {e}"))
+            })
         });
         match accepted {
             Ok(guest_agent::Ack { exit_code: 0, .. }) => {}
@@ -1036,15 +1036,6 @@ impl VmmManager for FirecrackerManager {
         adding.finish([(vm_id.to_string(), ManagedVm::new(instance))]);
         info!("FC: VM {} restored successfully from {}", vm_id, source_url);
         Ok(())
-    }
-
-    async fn exec_vm(
-        &self,
-        vm_id: &str,
-        command: Vec<String>,
-        timeout_secs: Option<u64>,
-    ) -> Result<ExecVmResponse, VmmError> {
-        FirecrackerManager::exec_vm(self, vm_id, command, timeout_secs).await
     }
 
     async fn guest_agent_socket(&self, vm_id: &str) -> Result<PathBuf, VmmError> {

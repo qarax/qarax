@@ -1,47 +1,51 @@
 from __future__ import annotations
 
+import datetime
 from collections.abc import Mapping
 from typing import Any, TypeVar
 
 from attrs import define as _attrs_define
 from attrs import field as _attrs_field
 
-T = TypeVar("T", bound="ExecSandboxResponse")
+from ..models.file_kind import FileKind
+
+T = TypeVar("T", bound="FileInfo")
 
 
 @_attrs_define
-class ExecSandboxResponse:
-    """
+class FileInfo:
+    """What is at a path in the guest.
+
     Attributes:
-        exit_code (int):
-        stderr (str):
-        stdout (str):
-        timed_out (bool):
+        kind (FileKind):
+        mode (str): Its permission bits in octal, as chmod takes them, such as "0644".
+        modified (datetime.datetime): When it last changed, by the guest's clock.
+        size (int):
     """
 
-    exit_code: int
-    stderr: str
-    stdout: str
-    timed_out: bool
+    kind: FileKind
+    mode: str
+    modified: datetime.datetime
+    size: int
     additional_properties: dict[str, Any] = _attrs_field(init=False, factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
-        exit_code = self.exit_code
+        kind = self.kind.value
 
-        stderr = self.stderr
+        mode = self.mode
 
-        stdout = self.stdout
+        modified = self.modified.isoformat()
 
-        timed_out = self.timed_out
+        size = self.size
 
         field_dict: dict[str, Any] = {}
         field_dict.update(self.additional_properties)
         field_dict.update(
             {
-                "exit_code": exit_code,
-                "stderr": stderr,
-                "stdout": stdout,
-                "timed_out": timed_out,
+                "kind": kind,
+                "mode": mode,
+                "modified": modified,
+                "size": size,
             }
         )
 
@@ -50,23 +54,23 @@ class ExecSandboxResponse:
     @classmethod
     def from_dict(cls: type[T], src_dict: Mapping[str, Any]) -> T:
         d = dict(src_dict)
-        exit_code = d.pop("exit_code")
+        kind = FileKind(d.pop("kind"))
 
-        stderr = d.pop("stderr")
+        mode = d.pop("mode")
 
-        stdout = d.pop("stdout")
+        modified = datetime.datetime.fromisoformat(d.pop("modified"))
 
-        timed_out = d.pop("timed_out")
+        size = d.pop("size")
 
-        exec_sandbox_response = cls(
-            exit_code=exit_code,
-            stderr=stderr,
-            stdout=stdout,
-            timed_out=timed_out,
+        file_info = cls(
+            kind=kind,
+            mode=mode,
+            modified=modified,
+            size=size,
         )
 
-        exec_sandbox_response.additional_properties = d
-        return exec_sandbox_response
+        file_info.additional_properties = d
+        return file_info
 
     @property
     def additional_keys(self) -> list[str]:

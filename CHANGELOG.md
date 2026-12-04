@@ -13,8 +13,28 @@ The first release.
 ### What's in it
 
 - VMs on Cloud Hypervisor and Firecracker: create, start, stop, pause, resume,
-  resize (CPU, memory, disks), hot-plug disks and NICs, console and `exec`
-  through the guest agent, cloud-init.
+  resize (CPU, memory, disks), hot-plug disks and NICs, console, processes
+  through the guest agent (below), cloud-init.
+- Processes in a guest, through its guest agent, for VMs and sandboxes alike
+  (`POST /v1/vms/{id}/exec`, `GET /v1/vms/{id}/processes`, and the same under
+  `/v1/sandboxes/{id}`; `qarax vm|sandbox exec`, `ps`, `logs`, `kill`). An
+  exec's reply quotes the command's output, stdout and stderr together, up to
+  `max_output_bytes`: past that its start and its end, and where the whole of
+  it is in the guest, for commands that search it. A command that outlasts
+  `wait_secs` runs on, to wait for, read as it writes (`.../output?follow=true`)
+  or signal along with what it started, and what a command leaves running in
+  the background doesn't hold up its reply. The guest keeps the output on a
+  tmpfs of at most 64 MiB (an eighth of the guest's memory when that's less),
+  dropping the oldest first. Commands start in the image's working directory,
+  as its entrypoint does.
+- Files in a guest, through its guest agent, for VMs and sandboxes alike:
+  `GET`, `HEAD` and `PUT /v1/vms/{id}/files?path=...` (and the same under
+  `/v1/sandboxes/{id}`) read a file raw, describe what is at a path, and write
+  a file of any size or content, making its parent directories; `qarax
+  vm|sandbox cp` copies one in or out (`NAME:PATH` on one side, `-` for
+  standard input or output). A write replaces the file only once all of it
+  has arrived, keeping the replaced file's mode and owner unless given a
+  `mode`; a symlink at the path is followed.
 - Images: OCI images booted lazily through OverlayBD (on Cloud Hypervisor and
   Firecracker), cloud and disk images, kernel boot sources, instance types and
   VM templates. A VM can instead boot its OCI image from a read-only EROFS
@@ -139,3 +159,14 @@ These need action if you ran a build from before them:
   after that reaches none of them. The node keeps the snapshot while the seed
   runs, and forks the seed with a call (`ForkSeed`) that older nodes don't
   answer: upgrade the nodes with the control plane.
+- `exec` (`POST /v1/vms/{id}/exec`, `POST /v1/sandboxes/{id}/exec`) takes a
+  shell command line in `command` or a program and its arguments in `argv`,
+  with `wait_secs` and `kill_after_secs`, in place of an argv in `command` and
+  `timeout_secs`, and returns the process, with its stdout and stderr together
+  in `output.text`, in place of `stdout` and `stderr`. A guest agent that
+  isn't up yet answers 503 (it was 422), and `qarax vm|sandbox exec` exits
+  with the command's exit code. The guest agent speaks a new protocol, and
+  nodes call it with a new call (`GuestCall`): upgrade the nodes with the
+  control plane. A VM or sandbox booted by an earlier build answers 409 until
+  it is restarted or recreated, a sandbox whose agent is older doesn't become
+  ready, and the upgrade replaces the sandbox pools' members.

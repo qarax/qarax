@@ -1,5 +1,6 @@
 // gRPC client for communicating with qarax-node
 
+use futures::StreamExt;
 use std::collections::HashMap;
 use std::io;
 use std::path::Path;
@@ -266,16 +267,17 @@ use node::{
     AddDiskDeviceRequest, AddNetworkDeviceRequest, AttachNetworkRequest, AttachStoragePoolRequest,
     BlankDiskSource, CloudInitConfig, ConsoleConfig, ConsoleInput, ConsoleLogResponse,
     CopyFileRequest, CpusConfig, CreateDiskRequest, DeleteSnapshotRequest, DetachNetworkRequest,
-    DetachStoragePoolRequest, DiskConfig, DownloadFileRequest, ExecVmRequest, ExecVmResponse, Fork,
-    ForkVmRequest, HypervisorType, ImageBoot, ImportErofsImageRequest, ImportErofsImageResponse,
-    ImportOverlayBdRequest, ImportOverlayBdResponse, MemoryConfig, NetConfig, NodeInfo,
-    NumaPlacement, OverlayBdDiskSource, PayloadConfig, PreflightImageRequest,
+    DetachStoragePoolRequest, DiskConfig, DownloadFileRequest, Fork, ForkVmRequest, GuestCallInput,
+    GuestCallOpen, GuestCallOutput, HypervisorType, ImageBoot, ImportErofsImageRequest,
+    ImportErofsImageResponse, ImportOverlayBdRequest, ImportOverlayBdResponse, MemoryConfig,
+    NetConfig, NodeInfo, NumaPlacement, OverlayBdDiskSource, PayloadConfig, PreflightImageRequest,
     PreflightImageResponse, ReceiveMigrationRequest, RemoveDeviceRequest, ResizeDiskRequest,
     ResizeVmRequest, RestoreVmRequest, SendMigrationRequest, SnapshotVmRequest, StoragePoolKind,
     SyncNetworkIsolationRequest, SyncVmFirewallRequest, SyncVpcOverlaysRequest, TransferResponse,
     UrlDiskSource, VfioDeviceConfig, VmConfig, VmCounters, VmFirewallInterface, VmId, VmState,
     VpcOverlayConfig, VsockConfig, WaitForGuestAgentRequest,
-    file_transfer_service_client::FileTransferServiceClient, vm_service_client::VmServiceClient,
+    file_transfer_service_client::FileTransferServiceClient, guest_call_input,
+    vm_service_client::VmServiceClient,
 };
 
 /// Client for communicating with qarax-node via gRPC, over the connection to
@@ -396,14 +398,6 @@ pub fn net_configs_from_db(networks: &[NetworkInterface]) -> Vec<NetConfig> {
 }
 
 impl NodeClient {
-    fn is_retryable_guest_agent_error(message: &str) -> bool {
-        message.contains("failed to connect to guest-agent socket")
-            || message.contains("failed to open vsock stream to guest agent")
-            || message.contains("failed to read guest-agent handshake")
-            || message.contains("guest-agent handshake exceeds")
-            || message.contains("guest-agent connect failed")
-    }
-
     /// Create a new client for the specified qarax-node address. It connects
     /// with the TLS identity [`init_node_tls`] set; the node's certificate
     /// must be valid for `host`.
@@ -1542,63 +1536,47 @@ impl NodeClient {
         Ok(response.into_inner())
     }
 
-    /// Execute a command inside the guest using the sandbox guest agent.
-    #[instrument(skip(self, command))]
-    pub async fn exec_vm(
+    /// Open a call to the guest agent of `vm_id` and send it `input`: the
+    /// request line, and for some calls more (see [`crate::guest`]). The node
+    /// ends the call once no bytes pass for `idle`, and fails it, before any
+    /// bytes flow, if it doesn't run the VM or the agent doesn't answer.
+    #[instrument(skip(self, input))]
+    pub async fn guest_call(
         &self,
         vm_id: Uuid,
-        command: Vec<String>,
-        timeout_secs: Option<u64>,
-    ) -> Result<ExecVmResponse> {
-        debug!(
-            "Executing guest command for VM {} on node {}: {:?}",
-            vm_id, self.address, command
-        );
-
-        let mut client = self.connect_vm_service().await?;
-
-        let response = client
-            .exec_vm(ExecVmRequest {
-                vm_id: vm_id.to_string(),
-                command,
-                timeout_secs,
-            })
+        input: impl futures::Stream<Item = Vec<u8>> + Send + 'static,
+        idle: Duration,
+    ) -> std::result::Result<tonic::Streaming<GuestCallOutput>, Box<tonic::Status>> {
+        let mut client = self
+            .connect_vm_service()
             .await
-            .map_err(|status| {
-                let message = status.message().to_string();
-                match status.code() {
-                    tonic::Code::NotFound => crate::errors::Error::NotFound.into(),
-                    tonic::Code::InvalidArgument
-                    | tonic::Code::FailedPrecondition
-                    | tonic::Code::DeadlineExceeded => {
-                        crate::errors::Error::UnprocessableEntity(message).into()
-                    }
-                    tonic::Code::Internal if Self::is_retryable_guest_agent_error(&message) => {
-                        crate::errors::Error::UnprocessableEntity(format!(
-                            "guest agent is not ready yet: {message}"
-                        ))
-                        .into()
-                    }
-                    _ => anyhow::Error::new(NodeError(status))
-                        .context("Failed to exec command on qarax-node"),
-                }
-            })?;
-
-        Ok(response.into_inner())
+            .map_err(|e| tonic::Status::unavailable(format!("{e:#}")))?;
+        let open = GuestCallOpen {
+            vm_id: vm_id.to_string(),
+            idle_timeout_secs: u32::try_from(idle.as_secs()).unwrap_or(u32::MAX).max(1),
+        };
+        let open = GuestCallInput {
+            input: Some(guest_call_input::Input::Open(open)),
+        };
+        let input = futures::stream::once(async { open }).chain(input.map(|data| GuestCallInput {
+            input: Some(guest_call_input::Input::Data(data)),
+        }));
+        Ok(client.guest_call(input).await?.into_inner())
     }
 
-    /// Wait until the guest agent of a VM answers, at most `timeout`.
+    /// Wait until the guest agent of a VM answers, at most `timeout`, and
+    /// return the protocol it speaks: 0 for an agent that predates them.
     #[instrument(skip(self))]
-    pub async fn wait_for_guest_agent(&self, vm_id: Uuid, timeout: Duration) -> Result<()> {
+    pub async fn wait_for_guest_agent(&self, vm_id: Uuid, timeout: Duration) -> Result<u32> {
         let mut client = self.connect_vm_service().await?;
-        client
+        let info = client
             .wait_for_guest_agent(WaitForGuestAgentRequest {
                 vm_id: vm_id.to_string(),
                 timeout_secs: timeout.as_secs().max(1),
             })
             .await
             .map_err(|status| anyhow::anyhow!("{}", status.message()))?;
-        Ok(())
+        Ok(info.into_inner().protocol)
     }
 
     /// Get node information (versions, hostname) from the qarax-node

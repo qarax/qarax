@@ -9,7 +9,8 @@ Qarax is a two-tier VM management platform for Cloud Hypervisor and Firecracker:
 - **qarax-node** (data plane): gRPC service (tonic) running on hypervisor hosts, managing VMs through one backend per hypervisor (Cloud Hypervisor or Firecracker SDK)
 - **common**: Shared logging/telemetry helpers
 - **cli**: Command-line client (clap)
-- **qarax-init**: PID 1 init process for OCI-booted VMs
+- **qarax-init**: PID 1 init process for OCI-booted VMs, and the guest agent: it runs commands in the guest and keeps their output (`qarax-init/src/processes.rs`), and reads and writes the guest's files (`qarax-init/src/files.rs`)
+- **guest-protocol**: The guest agent's protocol (a JSON request line, answered in framed replies and data), shared by qarax-init and the control plane; nodes pass its bytes through (`GuestCall`)
 - **webui**: Web UI (SvelteKit single-page app on PatternFly 6, pnpm), built to static files the control plane serves at `/ui`. Its design context (users, voice, principles) is in `.impeccable.md`: read it before UI work
 
 Communication flow: Control plane → gRPC (`proto/node.proto`) → Data plane → hypervisor API (Cloud Hypervisor or Firecracker, chosen per VM). VMs are scheduled onto hosts in "up" state; subsequent VM operations route to the scheduled host.
@@ -86,7 +87,7 @@ Do not jump to code investigation when services may not be running or the wrong 
 
 ### Control Plane (qarax)
 
-- `qarax/src/handlers/` — Axum HTTP handlers by resource (hosts, vms, instance_types, vm_templates, storage_pools, storage_objects, boot_sources, networks, security_groups, transfers, lifecycle_hooks, jobs, sandboxes, backups, events (SSE), audit_log)
+- `qarax/src/handlers/` — Axum HTTP handlers by resource (processes and files (a guest's, under both `/vms/{id}` and `/sandboxes/{id}`; calls in `qarax/src/guest.rs`), hosts, vms, instance_types, vm_templates, storage_pools, storage_objects, boot_sources, networks, security_groups, transfers, lifecycle_hooks, jobs, sandboxes, backups, events (SSE), audit_log)
 - `qarax/src/auth.rs` — Bearer-token middleware (see API Authentication)
 - `qarax/src/handlers/ui.rs` — Serves the web UI's build at `/ui` from `ui_dir` (`UI_DIR`), `index.html` for any page
 - `qarax/src/secret_provider.rs` — Resolves host `credential_ref`s (`env://NAME`, `file:///path`); passwords are never stored in the DB

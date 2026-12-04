@@ -5,16 +5,20 @@
 //! ImportErofsImage with [`EROFS_PINNED_REF`], and keeps each CreateVM
 //! request it refuses, for what the control plane asks a node to boot. It
 //! counts the connections it takes, and restarts, or stops answering without
-//! closing them, when told to.
+//! closing them, when told to. Its guest agents answer each call with the next
+//! answer a test gave it ([`ForkingNode::answer_guest_call`]).
 
+use std::collections::VecDeque;
 use std::io;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 
+use futures::{Stream, StreamExt};
+use guest_protocol::{FrameDecoder, FrameKind, encode_frame};
 use qarax::grpc_client::node::{
-    self,
+    self, guest_call_input,
     vm_service_server::{VmService, VmServiceServer},
 };
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
@@ -44,6 +48,36 @@ pub struct ForkingNode {
     connections: Arc<AtomicUsize>,
     frozen: Arc<AtomicBool>,
     server: Arc<Mutex<Option<Running>>>,
+    guest: Arc<Mutex<GuestAgent>>,
+}
+
+/// What the node's guest agents answer, and the calls they took.
+#[derive(Default)]
+struct GuestAgent {
+    answers: VecDeque<Vec<u8>>,
+    calls: Vec<GuestCall>,
+}
+
+/// A call a guest agent took: the VM, its request, and the bytes of a file
+/// sent after it.
+#[derive(Debug, Clone)]
+pub struct GuestCall {
+    pub vm_id: String,
+    pub request: serde_json::Value,
+    pub upload: Vec<u8>,
+    /// Whether the file's bytes came to their end frame.
+    pub upload_ended: bool,
+}
+
+/// An agent's reply frame.
+pub fn reply(value: serde_json::Value) -> Vec<u8> {
+    encode_frame(FrameKind::Reply, &serde_json::to_vec(&value).unwrap())
+}
+
+/// An agent's error frame of `kind`.
+pub fn agent_error(kind: &str) -> Vec<u8> {
+    let error = serde_json::json!({ "kind": kind, "message": format!("the agent says {kind}") });
+    encode_frame(FrameKind::Error, &serde_json::to_vec(&error).unwrap())
 }
 
 /// The node's server, running, and what stops it.
@@ -66,6 +100,18 @@ impl ForkingNode {
     /// The ForkSeed requests it has answered, oldest first.
     pub fn seed_forks(&self) -> Vec<node::ForkVmRequest> {
         self.seed_forks.lock().unwrap().clone()
+    }
+
+    /// Answer the next guest call with `bytes`, as the agent would send them.
+    /// A call with no answer given fails as one to an agent that doesn't
+    /// answer.
+    pub fn answer_guest_call(&self, bytes: Vec<u8>) {
+        self.guest.lock().unwrap().answers.push_back(bytes);
+    }
+
+    /// The guest calls it has passed on, oldest first.
+    pub fn guest_calls(&self) -> Vec<GuestCall> {
+        self.guest.lock().unwrap().calls.clone()
     }
 
     /// The connections it has taken.
@@ -189,6 +235,7 @@ pub async fn add_forking_node(app: &TestApp, name: &str) -> (Uuid, ForkingNode) 
         connections: Default::default(),
         frozen: Default::default(),
         server: Default::default(),
+        guest: Default::default(),
     };
     node.serve(listener);
     let host_id = Uuid::new_v4();
@@ -228,6 +275,62 @@ vm_service! {
     ForkingNode {
         type AttachConsoleStream =
             futures::stream::Empty<Result<node::ConsoleOutput, Status>>;
+        type GuestCallStream =
+            Pin<Box<dyn Stream<Item = Result<node::GuestCallOutput, Status>> + Send>>;
+
+        async fn guest_call(
+            &self,
+            request: Request<tonic::Streaming<node::GuestCallInput>>,
+        ) -> Result<Response<Self::GuestCallStream>, Status> {
+            let mut input = request.into_inner();
+            let Some(guest_call_input::Input::Open(open)) =
+                input.message().await?.and_then(|message| message.input)
+            else {
+                return Err(Status::invalid_argument("a call starts with its open"));
+            };
+            // All the caller sends, which ends before the agent answers.
+            let mut sent = Vec::new();
+            while let Some(message) = input.message().await? {
+                let Some(guest_call_input::Input::Data(data)) = message.input else {
+                    return Err(Status::invalid_argument("a call opens once"));
+                };
+                sent.extend(data);
+            }
+            let Some(newline) = sent.iter().position(|&byte| byte == b'\n') else {
+                return Err(Status::invalid_argument("a call's request follows its open"));
+            };
+            let mut frames = FrameDecoder::default();
+            frames.push(&sent[newline + 1..]);
+            let (mut upload, mut upload_ended) = (Vec::new(), false);
+            while let Some(frame) = frames.next_frame().unwrap() {
+                match frame.kind {
+                    FrameKind::Data => upload.extend(frame.payload),
+                    FrameKind::End => upload_ended = true,
+                    kind => panic!("a {kind:?} frame from the caller"),
+                }
+            }
+            let answer = {
+                let mut guest = self.guest.lock().unwrap();
+                guest.calls.push(GuestCall {
+                    vm_id: open.vm_id,
+                    request: serde_json::from_slice(&sent[..newline]).unwrap(),
+                    upload,
+                    upload_ended,
+                });
+                guest.answers.pop_front()
+            };
+            let answer =
+                answer.ok_or_else(|| Status::unavailable("the guest agent did not answer"))?;
+            // A few bytes at a time, as a node passes on what it reads, which
+            // splits frames anywhere.
+            let chunks: Vec<_> = answer
+                .chunks(5)
+                .map(|chunk| node::GuestCallOutput {
+                    data: chunk.to_vec(),
+                })
+                .collect();
+            Ok(Response::new(Box::pin(futures::stream::iter(chunks).map(Ok))))
+        }
 
         async fn fork_vm(
             &self,
@@ -292,8 +395,7 @@ vm_service! {
     list_vms(()) -> node::VmList;
     get_vm_counters(node::VmId) -> node::VmCounters;
     read_console_log(node::VmId) -> node::ConsoleLogResponse;
-    exec_vm(node::ExecVmRequest) -> node::ExecVmResponse;
-    wait_for_guest_agent(node::WaitForGuestAgentRequest) -> ();
+    wait_for_guest_agent(node::WaitForGuestAgentRequest) -> node::GuestAgentInfo;
     attach_console(tonic::Streaming<node::ConsoleInput>) -> Self::AttachConsoleStream;
     get_console_pty_path(node::VmId) -> node::ConsolePtyPathResponse;
     add_network_device(node::AddNetworkDeviceRequest) -> ();

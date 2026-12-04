@@ -167,6 +167,7 @@ mod tests {
             env: Some(vec!["PATH=/usr/bin".to_string()]),
             entrypoint: Some(vec!["python3".to_string()]),
             cmd: Some(vec!["-c".to_string(), "print(1)".to_string()]),
+            working_dir: Some("/app".to_string()),
         };
         let dir = tempfile::tempdir().unwrap();
         let archive = dir.path().join("initramfs.cpio");
@@ -197,6 +198,7 @@ mod tests {
                 "entrypoint": ["python3"],
                 "cmd": ["-c", "print(1)"],
                 "env": ["PATH=/usr/bin"],
+                "working_dir": "/app",
             })
         );
         for dir in ["dev", "proc", "sys"] {

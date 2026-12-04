@@ -1,4 +1,4 @@
 [workspace]
-default-members = ["qarax", "common", "qarax-node", "cli", "qarax-init"]
-members = ["qarax", "common", "qarax-node", "qarax-init", "cli"]
+default-members = ["qarax", "common", "qarax-node", "cli", "qarax-init", "guest-protocol"]
+members = ["qarax", "common", "qarax-node", "qarax-init", "cli", "guest-protocol"]
 resolver = "2"

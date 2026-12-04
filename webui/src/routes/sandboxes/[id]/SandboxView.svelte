@@ -2,14 +2,7 @@
 	import { untrack } from 'svelte';
 	import { goto } from '$app/navigation';
 	import { resolve } from '$app/paths';
-	import {
-		ApiError,
-		allHosts,
-		allVmTemplates,
-		api,
-		call,
-		type ExecResult
-	} from '#lib/api/client.ts';
+	import { ApiError, allHosts, allVmTemplates, api, call, type Process } from '#lib/api/client.ts';
 	import { Remote, keepFresh } from '#lib/remote.svelte.ts';
 	import { SANDBOX_STATUS, SANDBOX_STATUS_HELP, vmStatusLook } from '#lib/status.ts';
 	import { ago, seconds } from '#lib/format.ts';
@@ -117,9 +110,7 @@
 		seq: number;
 		command: string;
 		state:
-			| { kind: 'running' }
-			| { kind: 'done'; result: ExecResult }
-			| { kind: 'failed'; error: string };
+			{ kind: 'running' } | { kind: 'done'; result: Process } | { kind: 'failed'; error: string };
 	};
 	/** The latest commands run from this page, newest first. */
 	let runs: Run[] = $state([]);
@@ -140,7 +131,13 @@
 			const result = await call(
 				api.POST('/v1/sandboxes/{sandbox_id}/exec', {
 					...path,
-					body: { command: ['/bin/sh', '-c', line], timeout_secs: EXEC_TIMEOUT_SECS }
+					// Past the time limit, and the 3 s a stopped command gets
+					// before SIGKILL, so that the reply has it exited.
+					body: {
+						command: line,
+						wait_secs: EXEC_TIMEOUT_SECS + 5,
+						kill_after_secs: EXEC_TIMEOUT_SECS
+					}
 				})
 			);
 			state = { kind: 'done', result };
@@ -155,9 +152,10 @@
 	/** Output ends in a newline, which a code block would show as an empty last line. */
 	const withoutLastNewline = (text: string) => text.replace(/\n$/, '');
 
-	function exitLook(result: ExecResult) {
+	function exitLook(result: Process) {
 		if (result.timed_out)
 			return { tone: 'fault' as const, text: `Timed out after ${EXEC_TIMEOUT_SECS} s` };
+		if (result.state === 'running') return { tone: 'busy' as const, text: 'Still running' };
 		return {
 			tone: result.exit_code === 0 ? ('run' as const) : ('fault' as const),
 			text: `Exit code ${result.exit_code}`
@@ -347,7 +345,7 @@
 																<span class="pf-v6-c-helper-text__item-text">
 																	Commands run in the sandbox's shell (<code>/bin/sh -c</code>), for
 																	up to {EXEC_TIMEOUT_SECS}
-																	s. For a longer one, use
+																	s, and show their output and errors together. For a longer one, use
 																	<code
 																		>qarax sandbox exec {sandbox.name} --timeout SECONDS -- …</code
 																	>.
@@ -396,29 +394,18 @@
 													><span class="message">{run.state.error}</span></Notice
 												>
 											{:else if run.state.kind === 'done'}
-												{@const stdout = withoutLastNewline(run.state.result.stdout)}
-												{@const stderr = withoutLastNewline(run.state.result.stderr)}
-												{#if !stdout && !stderr}
+												<!-- Signal replies have no output; exec replies always do. -->
+												{@const output = withoutLastNewline(run.state.result.output?.text ?? '')}
+												{#if output}
+													<div class="pf-v6-c-code-block">
+														<div class="pf-v6-c-code-block__content">
+															<pre class="pf-v6-c-code-block__pre output"><code
+																	class="pf-v6-c-code-block__code">{output}</code
+																></pre>
+														</div>
+													</div>
+												{:else}
 													<p class="qx-subtle">No output.</p>
-												{/if}
-												{#if stdout}
-													<div class="pf-v6-c-code-block">
-														<div class="pf-v6-c-code-block__content">
-															<pre class="pf-v6-c-code-block__pre output"><code
-																	class="pf-v6-c-code-block__code">{stdout}</code
-																></pre>
-														</div>
-													</div>
-												{/if}
-												{#if stderr}
-													<p class="stream qx-subtle">stderr</p>
-													<div class="pf-v6-c-code-block">
-														<div class="pf-v6-c-code-block__content">
-															<pre class="pf-v6-c-code-block__pre output"><code
-																	class="pf-v6-c-code-block__code">{stderr}</code
-																></pre>
-														</div>
-													</div>
 												{/if}
 											{/if}
 										</div>
@@ -490,11 +477,6 @@
 
 	.command {
 		overflow-wrap: anywhere;
-	}
-
-	.stream {
-		margin-block: var(--pf-t--global--spacer--sm) var(--pf-t--global--spacer--xs);
-		font-size: var(--pf-t--global--font--size--body--sm);
 	}
 
 	.output {

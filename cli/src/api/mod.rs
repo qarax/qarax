@@ -1,12 +1,14 @@
 pub mod audit_log;
 pub mod backups;
 pub mod boot_sources;
+pub mod files;
 pub mod hooks;
 pub mod hosts;
 pub mod instance_types;
 pub mod jobs;
 pub mod models;
 pub mod networks;
+pub mod processes;
 pub mod sandbox_pools;
 pub mod sandboxes;
 pub mod security_groups;

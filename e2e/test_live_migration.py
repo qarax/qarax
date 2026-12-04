@@ -267,8 +267,8 @@ async def test_live_migration(client, two_hosts, options):
             )
             # The guest itself moved: its agent answers through the target node.
             result = await exec_when_ready(c, vm_id, "echo alive")
-            assert result.stdout.strip() == "alive", (
-                f"exit={result.exit_code} stdout={result.stdout!r} stderr={result.stderr!r}"
+            assert result.output.text.strip() == "alive", (
+                f"exit={result.exit_code} output={result.output.text!r}"
             )
         finally:
             if vm_id is not None:
@@ -343,7 +343,7 @@ async def test_failed_migration_leaves_nothing_on_the_destination(client, two_ho
             vm = await wait_for_status(c, vm_id, VmStatus.RUNNING)
             assert vm.host_id == source_host_id
             result = await exec_when_ready(c, vm_id, "echo alive")
-            assert result.stdout.strip() == "alive", result
+            assert result.output.text.strip() == "alive", result
             assert not _vmm_processes(target, vm_id), (
                 "the failed migration left a Cloud Hypervisor on the destination"
             )

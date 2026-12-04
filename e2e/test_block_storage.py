@@ -198,7 +198,7 @@ async def test_vm_on_bootc_node_boots_with_a_block_pool_lun(bootc_host_id):
             )
             assert result.exit_code == 0, (
                 f"the guest did not write to a {LUN_SIZE}-byte disk: "
-                f"{result.stdout!r} {result.stderr!r}"
+                f"{result.output.text!r}"
             )
             written = docker(
                 "exec",

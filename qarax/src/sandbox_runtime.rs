@@ -220,7 +220,8 @@ async fn handle_vm_status(
 }
 
 /// Wait, until `deadline`, for the guest agent of a running sandbox VM to
-/// answer: for an image, a while after the VM runs.
+/// answer: for an image, a while after the VM runs. An agent older than
+/// qarax's protocol fails the wait, since the sandbox's exec wouldn't work.
 async fn wait_for_guest_agent(env: &App, vm_id: Uuid, deadline: Instant) -> ReadyOutcome {
     let vm = match vms::get(env.pool(), vm_id).await {
         Ok(vm) => vm,
@@ -242,7 +243,13 @@ async fn wait_for_guest_agent(env: &App, vm_id: Uuid, deadline: Instant) -> Read
         .wait_for_guest_agent(vm_id, deadline.saturating_duration_since(Instant::now()))
         .await
     {
-        Ok(()) => ReadyOutcome::Ready,
+        Ok(protocol) if protocol >= guest_protocol::VERSION => ReadyOutcome::Ready,
+        Ok(protocol) => ReadyOutcome::Failed(format!(
+            "the guest agent speaks protocol {protocol}, older than this qarax's {}: \
+             upgrade qarax-node on host {}",
+            guest_protocol::VERSION,
+            host.name
+        )),
         Err(e) => ReadyOutcome::Failed(format!("the guest agent did not answer: {e:#}")),
     }
 }

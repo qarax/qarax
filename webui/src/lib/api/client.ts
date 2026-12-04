@@ -29,7 +29,7 @@ export type NewSandbox = Schemas['NewSandbox'];
 export type SandboxStatus = Schemas['SandboxStatus'];
 export type SandboxPool = Schemas['SandboxPool'];
 export type VmTemplate = Schemas['VmTemplate'];
-export type ExecResult = Schemas['ExecSandboxResponse'];
+export type Process = Schemas['Process'];
 
 /** A request the control plane answered with an error status. */
 export class ApiError extends Error {

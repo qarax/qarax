@@ -1819,6 +1819,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "guest-protocol"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "h2"
 version = "0.4.20"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3645,6 +3653,7 @@ dependencies = [
  "config",
  "dhat",
  "futures",
+ "guest-protocol",
  "hex",
  "hmac 0.13.0",
  "http",
@@ -3684,6 +3693,7 @@ dependencies = [
 name = "qarax-init"
 version = "0.1.0"
 dependencies = [
+ "guest-protocol",
  "libc",
  "nix 0.32.0",
  "serde",
@@ -3706,6 +3716,7 @@ dependencies = [
  "firecracker-rust-sdk",
  "futures",
  "gethostname 0.5.0",
+ "guest-protocol",
  "http",
  "http-body-util",
  "hyper",

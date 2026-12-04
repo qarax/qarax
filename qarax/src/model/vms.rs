@@ -678,20 +678,6 @@ pub struct NewVm {
     pub config: serde_json::Value,
 }
 
-#[derive(Serialize, Deserialize, Debug, Clone, ToSchema)]
-pub struct ExecVmRequest {
-    pub command: Vec<String>,
-    pub timeout_secs: Option<u64>,
-}
-
-#[derive(Serialize, Deserialize, Debug, Clone, ToSchema)]
-pub struct ExecVmResponse {
-    pub exit_code: i32,
-    pub stdout: String,
-    pub stderr: String,
-    pub timed_out: bool,
-}
-
 #[derive(Debug, Clone)]
 pub struct ResolvedNewVm {
     pub name: String,

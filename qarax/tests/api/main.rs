@@ -5,9 +5,11 @@ mod support;
 
 mod audit_logs;
 mod auth;
+mod files;
 mod hosts;
 mod lifecycle_hooks;
 mod pagination;
+mod processes;
 mod sandbox_fork;
 mod sandbox_pools;
 mod snapshots;

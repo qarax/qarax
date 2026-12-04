@@ -29,6 +29,14 @@ from qarax_api_client.api.sandboxes import (
 )
 from qarax_api_client.api.sandboxes import fork as fork_sandbox
 from qarax_api_client.api.sandboxes import get as get_sandbox
+from qarax_api_client.api.sandboxes import (
+    get_process,
+    list_processes,
+    read_file,
+    signal_process,
+    stat_file,
+    write_file,
+)
 from qarax_api_client.api.sandboxes import list_ as list_sandboxes
 from qarax_api_client.api.storage_objects import create as create_storage_object
 from qarax_api_client.api.storage_objects import delete as delete_storage_object
@@ -56,8 +64,8 @@ from qarax_api_client.api.vms import list_nics
 from qarax_api_client.api.vms import start as start_vm
 from qarax_api_client.api.vms import stop as stop_vm
 from qarax_api_client.models import (
-    ExecSandboxRequest,
-    ExecVmRequest,
+    ExecRequest,
+    FileKind,
     ForkSandboxRequest,
     Hypervisor,
     NewBootSource,
@@ -65,6 +73,9 @@ from qarax_api_client.models import (
     NewStoragePool,
     NewTransfer,
     NewVmTemplate,
+    ProcessSignal,
+    ProcessState,
+    SignalProcessRequest,
     StorageObjectType,
     StoragePoolType,
     TransferStatus,
@@ -73,6 +84,7 @@ from qarax_api_client.models import (
 from qarax_api_client.models.attach_pool_host_request import AttachPoolHostRequest
 from qarax_api_client.models.new_sandbox import NewSandbox
 from qarax_api_client.models.sandbox_status import SandboxStatus
+from qarax_api_client.types import File
 
 from helpers import (
     AUTH_HEADERS,
@@ -88,7 +100,10 @@ from helpers import (
     isolated_network,
     node_storage_diagnostics,
     overlaybd_disk_wwids,
+    program,
+    qarax_cli,
     remove_file_from_nodes,
+    shell,
     up_hosts,
     vm_diagnostics,
     wait_for_start,
@@ -535,17 +550,13 @@ async def test_sandbox_defaults_to_firecracker_when_template_omits_hypervisor(cl
             result = await exec_sandbox.asyncio(
                 client=c,
                 sandbox_id=sandbox_id,
-                body=ExecSandboxRequest(
-                    command=["/bin/sh", "-c", "printf sandbox-fc-default && uname -s"],
-                    timeout_secs=15,
-                ),
+                body=shell("printf sandbox-fc-default && uname -s"),
             )
             assert result is not None
             assert result.exit_code == 0
             assert result.timed_out is False
-            assert "sandbox-fc-default" in result.stdout
-            assert "Linux" in result.stdout
-            assert result.stderr == ""
+            assert "sandbox-fc-default" in result.output.text
+            assert "Linux" in result.output.text
         finally:
             if sandbox_id is not None:
                 await delete_sandbox.asyncio_detailed(client=c, sandbox_id=sandbox_id)
@@ -575,10 +586,10 @@ async def test_sandbox_fork_continues_from_its_source(client, hypervisor):
                 exec_sandbox,
                 client=c,
                 sandbox_id=sandbox_id,
-                body=ExecSandboxRequest(command=["/bin/sh", "-c", script], timeout_secs=15),
+                body=shell(script),
             )
-            assert result.exit_code == 0, result.stderr
-            return result.stdout.strip()
+            assert result.exit_code == 0, result.output.text
+            return result.output.text.strip()
 
         try:
             source = await call_api(
@@ -677,19 +688,11 @@ async def test_sandbox_fork_is_charged_the_memory_it_holds_of_its_own(client, hy
                 exec_sandbox,
                 client=c,
                 sandbox_id=forks[0].id,
-                body=ExecSandboxRequest(
-                    command=[
-                        "/bin/busybox",
-                        "dd",
-                        "if=/dev/zero",
-                        "of=/root/fill",
-                        "bs=1M",
-                        "count=96",
-                    ],
-                    timeout_secs=30,
+                body=program(
+                    "/bin/busybox", "dd", "if=/dev/zero", "of=/root/fill", "bs=1M", "count=96", timeout=30
                 ),
             )
-            assert result.exit_code == 0, result.stderr
+            assert result.exit_code == 0, result.output.text
             deadline = time.time() + 75
             while (grown := await allocated(host_id) - forked) < 90 * mib:
                 assert time.time() < deadline, (
@@ -722,10 +725,10 @@ async def test_sandbox_fork_of_an_oci_sandbox_forks_its_disk(client, bootable_oc
                 exec_sandbox,
                 client=c,
                 sandbox_id=sandbox_id,
-                body=ExecSandboxRequest(command=["/bin/sh", "-c", script], timeout_secs=15),
+                body=shell(script),
             )
-            assert result.exit_code == 0, result.stderr
-            return result.stdout.strip()
+            assert result.exit_code == 0, result.output.text
+            return result.output.text.strip()
 
         async with oci_sandbox_template(
             c, Hypervisor.FIRECRACKER, bootable_oci_image_ref
@@ -825,10 +828,10 @@ async def test_sandbox_fork_on_a_network_gets_addresses_of_its_own(client, hyper
                 exec_sandbox,
                 client=c,
                 sandbox_id=sandbox_id,
-                body=ExecSandboxRequest(command=["/bin/sh", "-c", script], timeout_secs=15),
+                body=shell(script),
             )
-            assert result.exit_code == 0, f"{script}: {result.stdout} {result.stderr}"
-            return result.stdout
+            assert result.exit_code == 0, f"{script}: {result.output.text}"
+            return result.output.text
 
         async def guest_nic(sandbox_id):
             """eth0's MAC, IPv4 address and default gateway, in the guest."""
@@ -942,7 +945,7 @@ async def test_sandbox_fork_with_cloud_init_has_a_seed_of_its_own(client):
             started = await call_api(start_vm, client=c, vm_id=fork.vm_id)
             await wait_for_start(c, fork.vm_id, started.job_id)
             result = await exec_when_ready(c, fork.vm_id, "cat /sys/block/vda/size")
-            assert result.exit_code == 0 and int(result.stdout) > 0, result
+            assert result.exit_code == 0 and int(result.output.text) > 0, result
         finally:
             for sandbox_id in sandbox_ids:
                 await delete_sandbox.asyncio_detailed(client=c, sandbox_id=sandbox_id)
@@ -970,10 +973,10 @@ async def test_sandbox_fork_copies_its_data_disk(client):
                 exec_sandbox,
                 client=c,
                 sandbox_id=sandbox_id,
-                body=ExecSandboxRequest(command=["/bin/sh", "-c", script], timeout_secs=15),
+                body=shell(script),
             )
-            assert result.exit_code == 0, f"{script}: {result.stdout} {result.stderr}"
-            return result.stdout.strip()
+            assert result.exit_code == 0, f"{script}: {result.output.text}"
+            return result.output.text.strip()
 
         async def disks_owned_by(vm_ids):
             objects = await call_api(
@@ -1041,10 +1044,10 @@ async def test_a_sandbox_forked_again_forks_from_a_diff(client):
                 exec_sandbox,
                 client=c,
                 sandbox_id=sandbox_id,
-                body=ExecSandboxRequest(command=["/bin/sh", "-c", script], timeout_secs=15),
+                body=shell(script),
             )
-            assert result.exit_code == 0, f"{script}: {result.stdout} {result.stderr}"
-            return result.stdout.strip()
+            assert result.exit_code == 0, f"{script}: {result.output.text}"
+            return result.output.text.strip()
 
         async def fork_once(sandbox_id):
             response = await call_api_detailed(
@@ -1091,37 +1094,181 @@ async def test_a_sandbox_forked_again_forks_from_a_diff(client):
 
 
 @pytest.mark.asyncio
-async def test_sandbox_exec_runs_command(client, sandbox_template):
-    """POST /sandboxes/{id}/exec executes a command inside the running sandbox."""
+async def test_a_sandbox_runs_processes_through_its_guest_agent(client, sandbox_template):
+    """A sandbox's processes, through its guest agent: a command's output and
+    exit code, what it leaves running in the background, one that outlasts
+    its wait and its output as it comes, signals and time limits."""
     async with client as c:
-        req = NewSandbox(
-            name=f"e2e-sandbox-exec-{uuid.uuid4().hex[:8]}",
-            vm_template_id=sandbox_template,
-            idle_timeout_secs=120,
+        created = await call_api(
+            create_sandbox,
+            client=c,
+            body=NewSandbox(
+                name=f"e2e-sandbox-processes-{uuid.uuid4().hex[:8]}",
+                vm_template_id=sandbox_template,
+                idle_timeout_secs=120,
+            ),
         )
-        resp = await call_api(create_sandbox, client=c, body=req)
+        sandbox_id = created.id
+
+        async def run(body):
+            return await call_api(exec_sandbox, client=c, sandbox_id=sandbox_id, body=body)
+
+        async def get(process, wait_secs=0):
+            return await call_api(
+                get_process,
+                client=c,
+                sandbox_id=sandbox_id,
+                process_id=process.id,
+                wait_secs=wait_secs,
+            )
 
         try:
-            sandbox = await wait_for_sandbox_status(c, resp.id, SandboxStatus.READY)
-            # READY means the sandbox VM is running.
+            sandbox = await wait_for_sandbox_status(c, sandbox_id, SandboxStatus.READY)
             assert sandbox.vm_status == VmStatus.RUNNING, sandbox.vm_status
 
-            result = await exec_sandbox.asyncio(
+            # Ready means exec works, at once.
+            first = await run(shell("printf sandbox-exec && uname -s"))
+            assert (first.state, first.exit_code) == (ProcessState.EXITED, 0), first
+            assert first.timed_out is False
+            assert first.output.text == "sandbox-execLinux\n"
+
+            # What a command leaves running doesn't hold up its reply.
+            started = time.monotonic()
+            background = await run(shell("sleep 60 & echo started", timeout=30))
+            assert time.monotonic() - started < 10
+            assert (background.exit_code, background.output.text) == (0, "started\n"), background
+
+            # One that outlasts its wait runs on, and its output comes as it
+            # writes it.
+            slow = await run(ExecRequest(command="echo one; sleep 2; echo two", wait_secs=0))
+            assert slow.state == ProcessState.RUNNING, slow
+            httpx_client = c.get_async_httpx_client()
+            async with httpx_client.stream(
+                "GET",
+                f"{QARAX_URL}/v1/sandboxes/{sandbox_id}/processes/{slow.id}/output",
+                params={"follow": "true"},
+            ) as response:
+                assert response.status_code == 200
+                output = b"".join([chunk async for chunk in response.aiter_bytes()])
+            assert output == b"one\ntwo\n"
+            slow = await get(slow, wait_secs=10)
+            assert (slow.state, slow.exit_code) == (ProcessState.EXITED, 0), slow
+
+            # A signal ends it, and a time limit, SIGTERM first.
+            sleeper = await run(ExecRequest(argv=["sleep", "300"], wait_secs=0))
+            await call_api(
+                signal_process,
                 client=c,
-                sandbox_id=resp.id,
-                body=ExecSandboxRequest(
-                    command=["/bin/sh", "-c", "printf sandbox-exec && uname -s"],
-                    timeout_secs=15,
-                ),
+                sandbox_id=sandbox_id,
+                process_id=sleeper.id,
+                body=SignalProcessRequest(signal=ProcessSignal.SIGKILL),
             )
-            assert result is not None
-            assert result.exit_code == 0
-            assert result.timed_out is False
-            assert "sandbox-exec" in result.stdout
-            assert "Linux" in result.stdout
-            assert result.stderr == ""
+            sleeper = await get(sleeper, wait_secs=10)
+            assert (sleeper.exit_code, sleeper.signal) == (137, "SIGKILL"), sleeper
+            limited = await run(ExecRequest(argv=["sleep", "300"], wait_secs=15, kill_after_secs=1))
+            assert (limited.exit_code, limited.signal, limited.timed_out) == (143, "SIGTERM", True), limited
+
+            page = await call_api(list_processes, client=c, sandbox_id=sandbox_id)
+            assert [process.id for process in page.items] == [
+                limited.id,
+                sleeper.id,
+                slow.id,
+                background.id,
+                first.id,
+            ]
+            # The background command exited, whatever it left running.
+            page = await call_api(list_processes, client=c, sandbox_id=sandbox_id, running=True)
+            assert page.items == []
         finally:
-            await call_api(delete_sandbox, client=c, sandbox_id=resp.id)
+            await call_api(delete_sandbox, client=c, sandbox_id=sandbox_id)
+
+
+@pytest.mark.asyncio
+async def test_a_sandbox_keeps_the_files_written_to_it(client, sandbox_template, tmp_path):
+    """A sandbox's files, through its guest agent: a binary file far past what
+    a command line holds, written with its mode and read back whole, copies
+    in and out with the CLI, and what isn't a file refused."""
+    name = f"e2e-sandbox-files-{uuid.uuid4().hex[:8]}"
+    async with client as c:
+        created = await call_api(
+            create_sandbox,
+            client=c,
+            body=NewSandbox(
+                name=name,
+                vm_template_id=sandbox_template,
+                idle_timeout_secs=120,
+            ),
+        )
+        sandbox_id = created.id
+        try:
+            await wait_for_sandbox_status(c, sandbox_id, SandboxStatus.READY)
+
+            # Every byte value, 1 MiB of them, into directories that don't
+            # exist yet.
+            data = bytes(range(256)) * 4096
+            written = await call_api(
+                write_file,
+                client=c,
+                sandbox_id=sandbox_id,
+                path="/work/e2e/data.bin",
+                mode="755",
+                # Bytes rather than a file object: an async httpx client
+                # can't send a synchronous one.
+                body=File(payload=data),
+            )
+            assert (written.kind, written.size, written.mode) == (
+                FileKind.FILE,
+                len(data),
+                "0755",
+            ), written
+            listed = await call_api(
+                exec_sandbox, client=c, sandbox_id=sandbox_id, body=program("ls", "-l", "/work/e2e")
+            )
+            [entry] = listed.output.text.splitlines()[-1:]
+            assert entry.split()[0] == "-rwxr-xr-x", listed.output.text
+            assert entry.split()[4] == str(len(data)), listed.output.text
+
+            response = await read_file.asyncio_detailed(
+                client=c, sandbox_id=sandbox_id, path="/work/e2e/data.bin"
+            )
+            assert response.status_code == 200, response.content[:200]
+            assert response.content == data, "the file read back differs"
+            assert response.headers["x-qarax-file-mode"] == "0755"
+
+            # The CLI copies a script in, under its own name, keeping its
+            # mode, and the file out again.
+            script = tmp_path / "hello.sh"
+            script.write_text("#!/bin/sh\necho copied-in\n")
+            script.chmod(0o755)
+            await asyncio.to_thread(qarax_cli, "sandbox", "cp", str(script), f"{name}:/work/e2e/")
+            ran = await call_api(
+                exec_sandbox, client=c, sandbox_id=sandbox_id, body=program("/work/e2e/hello.sh")
+            )
+            assert (ran.exit_code, ran.output.text) == (0, "copied-in\n"), ran
+            await asyncio.to_thread(
+                qarax_cli, "sandbox", "cp", f"{name}:/work/e2e/data.bin", str(tmp_path)
+            )
+            copied = tmp_path / "data.bin"
+            assert copied.read_bytes() == data, "the file copied out differs"
+            assert copied.stat().st_mode & 0o7777 == 0o755
+
+            # A directory is described, but not read as a file; nothing at a
+            # path is not found.
+            stat = await stat_file.asyncio_detailed(
+                client=c, sandbox_id=sandbox_id, path="/work/e2e"
+            )
+            assert stat.status_code == 200
+            assert stat.headers["x-qarax-file-kind"] == "directory"
+            response = await read_file.asyncio_detailed(
+                client=c, sandbox_id=sandbox_id, path="/work/e2e"
+            )
+            assert response.status_code == 409, response.content
+            response = await read_file.asyncio_detailed(
+                client=c, sandbox_id=sandbox_id, path="/work/e2e/missing"
+            )
+            assert response.status_code == 404, response.content
+        finally:
+            await delete_sandbox.asyncio_detailed(client=c, sandbox_id=sandbox_id)
 
 
 @pytest.mark.asyncio
@@ -1210,10 +1357,10 @@ async def test_an_oci_sandbox_pool_hands_out_members_that_booted_its_image(
                     exec_sandbox,
                     client=c,
                     sandbox_id=created.id,
-                    body=ExecSandboxRequest(command=["cat", "/etc/os-release"], timeout_secs=15),
+                    body=program("cat", "/etc/os-release"),
                 )
-                assert result.exit_code == 0, result.stderr
-                assert "Alpine" in result.stdout, result.stdout
+                assert result.exit_code == 0, result.output.text
+                assert "Alpine" in result.output.text, result.output.text
             finally:
                 if created is not None:
                     await delete_sandbox.asyncio_detailed(client=c, sandbox_id=created.id)
@@ -1267,18 +1414,13 @@ async def test_a_forking_sandbox_pool_fills_with_forks_of_its_seed(
                     exec_sandbox,
                     client=c,
                     sandbox_id=sandbox_id,
-                    body=ExecSandboxRequest(
-                        # From the member's disk, not the page cache it inherited.
-                        command=[
-                            "/bin/sh",
-                            "-c",
-                            "echo 3 > /proc/sys/vm/drop_caches; cat /root/marker 2>/dev/null || echo none",
-                        ],
-                        timeout_secs=15,
+                    # From the member's disk, not the page cache it inherited.
+                    body=shell(
+                        "echo 3 > /proc/sys/vm/drop_caches; cat /root/marker 2>/dev/null || echo none"
                     ),
                 )
-                assert result.exit_code == 0, result.stderr
-                return result.stdout.strip()
+                assert result.exit_code == 0, result.output.text
+                return result.output.text.strip()
 
             try:
                 response = await httpx_client.put(pool_url, json={"min_ready": 1, "fork": True})
@@ -1299,9 +1441,9 @@ async def test_a_forking_sandbox_pool_fills_with_forks_of_its_seed(
                     exec_vm,
                     client=c,
                     vm_id=seed_vm_id,
-                    body=ExecVmRequest(command=["/bin/sh", "-c", write], timeout_secs=15),
+                    body=shell(write),
                 )
-                assert result.exit_code == 0, result.stderr
+                assert result.exit_code == 0, result.output.text
 
                 first = await claim()
                 assert first.vm_id != seed_vm_id
@@ -1318,9 +1460,9 @@ async def test_a_forking_sandbox_pool_fills_with_forks_of_its_seed(
                     exec_vm,
                     client=c,
                     vm_id=seed_vm_id,
-                    body=ExecVmRequest(command=["cat", "/root/marker"], timeout_secs=15),
+                    body=program("cat", "/root/marker"),
                 )
-                assert result.stdout.strip() == "seeded", result
+                assert result.output.text.strip() == "seeded", result
             finally:
                 for sandbox_id in sandbox_ids:
                     await delete_sandbox.asyncio_detailed(client=c, sandbox_id=sandbox_id)
@@ -1356,12 +1498,9 @@ async def test_a_pool_that_keeps_only_its_seed_forks_it_for_each_sandbox(client)
                         exec_vm,
                         client=c,
                         vm_id=seed_vm_id,
-                        body=ExecVmRequest(
-                            command=["/bin/sh", "-c", f"echo {marker} > /root/marker"],
-                            timeout_secs=15,
-                        ),
+                        body=shell(f"echo {marker} > /root/marker"),
                     )
-                    assert result.exit_code == 0, result.stderr
+                    assert result.exit_code == 0, result.output.text
                     created = await call_api(
                         create_sandbox,
                         client=c,
@@ -1379,11 +1518,11 @@ async def test_a_pool_that_keeps_only_its_seed_forks_it_for_each_sandbox(client)
                         exec_sandbox,
                         client=c,
                         sandbox_id=created.id,
-                        body=ExecSandboxRequest(command=["cat", "/root/marker"], timeout_secs=15),
+                        body=program("cat", "/root/marker"),
                     )
-                    assert result.exit_code == 0, result.stderr
+                    assert result.exit_code == 0, result.output.text
                     # The first took the seed's snapshot; the second loads it.
-                    assert result.stdout.strip() == "first"
+                    assert result.output.text.strip() == "first"
 
                 # It kept nothing ready, and the same seed.
                 pool = (await httpx_client.get(pool_url)).json()
@@ -1433,13 +1572,10 @@ async def test_a_forking_pool_keeps_a_seed_on_each_of_its_seed_hosts(client):
                     exec_sandbox,
                     client=c,
                     sandbox_id=created.id,
-                    body=ExecSandboxRequest(
-                        command=["/bin/sh", "-c", "cat /root/marker 2>/dev/null || echo none"],
-                        timeout_secs=15,
-                    ),
+                    body=shell("cat /root/marker 2>/dev/null || echo none"),
                 )
-                assert result.exit_code == 0, result.stderr
-                return result.stdout.strip()
+                assert result.exit_code == 0, result.output.text
+                return result.output.text.strip()
 
             try:
                 # The seeds first: a member made while only one runs would
@@ -1462,12 +1598,9 @@ async def test_a_forking_pool_keeps_a_seed_on_each_of_its_seed_hosts(client):
                         exec_vm,
                         client=c,
                         vm_id=seed_vm_id,
-                        body=ExecVmRequest(
-                            command=["/bin/sh", "-c", f"echo {host_id} > /root/marker"],
-                            timeout_secs=15,
-                        ),
+                        body=shell(f"echo {host_id} > /root/marker"),
                     )
-                    assert result.exit_code == 0, result.stderr
+                    assert result.exit_code == 0, result.output.text
 
                 response = await httpx_client.put(pool_url, json={**body, "min_ready": 2})
                 assert response.status_code == 200, response.text

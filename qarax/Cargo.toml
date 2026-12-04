@@ -31,6 +31,7 @@ thiserror = "1.0.50"
 tokio = { version = "1.34.0", features = ["full", "tracing"] }
 tower-http = { version = "0.7.1", features = ["trace", "uuid", "cors", "request-id", "fs"] }
 common = { path = "../common" }
+guest-protocol = { path = "../guest-protocol" }
 tracing = "0.1.40"
 http = "1.0.0"
 tower = { version = "0.5.0", features = ["util"] }

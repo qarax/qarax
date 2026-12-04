@@ -296,6 +296,33 @@ pub async fn set_erofs_image_boot(app: &TestApp, host_id: Uuid) {
         .unwrap();
 }
 
+/// A running 256 MiB Firecracker VM on `host_id`, with the guest agent when
+/// `guest_agent`.
+pub async fn running_vm(app: &TestApp, host_id: Uuid, guest_agent: bool) -> Uuid {
+    let vm_id = Uuid::new_v4();
+    sqlx::query(
+        r#"
+INSERT INTO vms (
+    id, name, tags, status, host_id, hypervisor, config,
+    boot_vcpus, max_vcpus, memory_size, boot_mode
+)
+VALUES (
+    $1, $2, ARRAY[]::TEXT[], 'RUNNING', $3, 'FIRECRACKER', $4,
+    1, 1, $5, 'KERNEL'
+)
+        "#,
+    )
+    .bind(vm_id)
+    .bind(format!("vm-{}", &vm_id.to_string()[..8]))
+    .bind(host_id)
+    .bind(serde_json::json!({ "guest_agent": guest_agent }))
+    .bind(256i64 << 20)
+    .execute(&app.pool)
+    .await
+    .unwrap();
+    vm_id
+}
+
 /// Forces a VM's status in the database, for guards that need a state only a
 /// real node could reach.
 pub async fn set_vm_status(pool: &PgPool, vm_id: Uuid, status: &str) {
@@ -305,4 +332,23 @@ pub async fn set_vm_status(pool: &PgPool, vm_id: Uuid, status: &str) {
         .execute(pool)
         .await
         .unwrap();
+}
+
+/// A sandbox with `status` on VM `vm_id`, last active four minutes ago:
+/// within its idle timeout, so that the reaper leaves it, and long enough ago
+/// that a touch shows.
+pub async fn sandbox_on(app: &TestApp, vm_id: Uuid, status: &str) -> Uuid {
+    let sandbox_id = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO sandboxes (id, vm_id, name, status, idle_timeout_secs, last_activity_at) \
+         VALUES ($1, $2, $3, $4::sandbox_status, 300, NOW() - INTERVAL '4 minutes')",
+    )
+    .bind(sandbox_id)
+    .bind(vm_id)
+    .bind(format!("sandbox-{}", &sandbox_id.to_string()[..8]))
+    .bind(status)
+    .execute(&app.pool)
+    .await
+    .unwrap();
+    sandbox_id
 }

@@ -288,7 +288,7 @@ async def test_restore_brings_back_the_disk(client, hypervisor):
                 read_disk_marker(6),
             )
             assert result.exit_code == 0, result
-            assert result.stdout == "before", result.stdout
+            assert result.output.text == "before", result.output.text
 
 
 @pytest.mark.asyncio

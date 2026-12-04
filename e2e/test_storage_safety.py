@@ -2,14 +2,12 @@
 
 import asyncio
 import os
-import subprocess
 import uuid
-from pathlib import Path
 
 import httpx2
 import pytest
 
-from helpers import AUTH_HEADERS, QARAX_TEST_TOKEN, QARAX_URL, compose_container, docker
+from helpers import AUTH_HEADERS, QARAX_URL, compose_container, docker, qarax_cli
 
 
 @pytest.mark.asyncio
@@ -79,15 +77,7 @@ async def test_pool_capacity_accounts_for_create_resize_and_delete(pool_type):
             assert response.status_code == 422, response.text
             assert (await client.delete(f"/vms/{vm_id}")).status_code == 204
             vm_id = None
-            cli = os.getenv("QARAX_CLI", str(Path(__file__).resolve().parents[1] / "target/x86_64-unknown-linux-musl/release/qarax"))
-            result = await asyncio.to_thread(
-                subprocess.run,
-                [
-                    cli, "--server", QARAX_URL, "--token", QARAX_TEST_TOKEN,
-                    "storage-object", "delete", object_id,
-                ],
-                text=True, capture_output=True, check=True, timeout=60,
-            )
+            result = await asyncio.to_thread(qarax_cli, "storage-object", "delete", object_id)
             assert "Deleted storage object" in result.stdout
             docker("exec", container, "test", "!", "-e", disk_path)
             object_id = None

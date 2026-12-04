@@ -180,17 +180,6 @@ impl crate::vmm::VmmManager for VmManager {
             .map_err(Into::into)
     }
 
-    async fn exec_vm(
-        &self,
-        vm_id: &str,
-        command: Vec<String>,
-        timeout_secs: Option<u64>,
-    ) -> Result<crate::rpc::node::ExecVmResponse, crate::vmm::VmmError> {
-        VmManager::exec_vm(self, vm_id, command, timeout_secs)
-            .await
-            .map_err(Into::into)
-    }
-
     async fn fork_vm(
         &self,
         source_id: &str,

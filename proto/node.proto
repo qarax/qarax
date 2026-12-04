@@ -348,17 +348,29 @@ message ConsolePtyPathResponse {
   bool available = 2;     // Whether PTY console is available
 }
 
-message ExecVmRequest {
-  string vm_id = 1;
-  repeated string command = 2;
-  optional uint64 timeout_secs = 3;
+// A call to a VM's guest agent. The first message opens it; the others
+// carry the call's bytes, which qarax-node passes to the agent, and the
+// agent's back, without reading them.
+message GuestCallInput {
+  oneof input {
+    GuestCallOpen open = 1;
+    bytes data = 2;
+  }
 }
 
-message ExecVmResponse {
-  int32 exit_code = 1;
-  string stdout = 2;
-  string stderr = 3;
-  bool timed_out = 4;
+message GuestCallOpen {
+  string vm_id = 1;
+  // How long the agent may send nothing before the node ends the call.
+  uint32 idle_timeout_secs = 2;
+}
+
+message GuestCallOutput {
+  bytes data = 1;
+}
+
+message GuestAgentInfo {
+  // The guest agent protocol the agent speaks; 0 for one that predates them.
+  uint32 protocol = 1;
 }
 
 message WaitForGuestAgentRequest {
@@ -590,10 +602,13 @@ service VmService {
   rpc ListVms(google.protobuf.Empty) returns (VmList) {}
   rpc GetVmCounters(VmID) returns (VmCounters) {}
   rpc ReadConsoleLog(VmID) returns (ConsoleLogResponse) {}
-  rpc ExecVM(ExecVmRequest) returns (ExecVmResponse) {}
   // Returns once the VM's guest agent answers. Fails if it hasn't within
   // timeout_secs, or as soon as the VM stops running.
-  rpc WaitForGuestAgent(WaitForGuestAgentRequest) returns (google.protobuf.Empty) {}
+  rpc WaitForGuestAgent(WaitForGuestAgentRequest) returns (GuestAgentInfo) {}
+  // A call to the VM's guest agent (see the guest-protocol crate). Fails
+  // with NOT_FOUND for a VM the node doesn't run, or UNAVAILABLE when the
+  // agent doesn't answer, before any bytes flow.
+  rpc GuestCall(stream GuestCallInput) returns (stream GuestCallOutput) {}
 
   // Console streaming (for PTY/interactive console access)
   rpc AttachConsole(stream ConsoleInput) returns (stream ConsoleOutput) {}

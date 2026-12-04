@@ -507,7 +507,7 @@ async def test_a_vm_restores_from_a_copy_of_its_backup(client):
                 await wait_for_status(c, vm_id, VmStatus.RUNNING, timeout=VM_OPERATION_TIMEOUT)
                 result = await exec_when_ready(c, vm_id, read_disk_marker(6))
                 assert result.exit_code == 0, result
-                assert result.stdout == "before", result.stdout
+                assert result.output.text == "before", result.output.text
         finally:
             for pool_id in (from_pool, to_pool):
                 if pool_id:
