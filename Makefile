@@ -1,4 +1,4 @@
-.PHONY: build build-release test test-deps clean openapi sdk help lint fmt shfmt shellcheck ruff-check ruff-fmt ci-checks check-fmt check-clippy check-test check-sqlx check-openapi check-sdk check-e2e-lint check-audit check-shell check-webui webui appliance-build appliance-push run-local stop-local
+.PHONY: build build-release test test-deps clean openapi sdk help lint fmt shfmt shellcheck ruff-check ruff-fmt ci-checks sqlx-prepare check-fmt check-clippy check-test check-sqlx check-openapi check-sdk check-e2e-lint check-audit check-shell check-conventions check-webui webui appliance-build appliance-push run-local stop-local
 
 # On macOS, override default musl target (linker fails cross-compiling from Mac)
 UNAME_S := $(shell uname -s)
@@ -22,6 +22,7 @@ help:
 	@echo "  make build      - Build all packages and generate OpenAPI spec"
 	@echo "  make openapi    - Generate OpenAPI spec only"
 	@echo "  make sdk        - Regenerate Python SDK from OpenAPI"
+	@echo "  make sqlx-prepare - Regenerate .sqlx, the offline query cache, after changing a query"
 	@echo "  make test       - Run all tests (requires Postgres, see test-deps)"
 	@echo "  make test-deps  - Start Postgres in Docker for tests"
 	@echo "  make clean      - Clean build artifacts"
@@ -88,14 +89,14 @@ lint: ruff-check
 	cargo clippy --workspace -- -D warnings
 
 fmt: ruff-fmt shfmt
-	cargo fmt
+	cargo +nightly fmt --all
 
 # The CI checks. The GitHub Actions jobs run these targets, so a failing job
 # is reproduced by running its target. check-test and check-sqlx need
 # Postgres (make test-deps). CI builds with the OpenTelemetry features.
 OTEL_FEATURES = --features qarax/otel,qarax-node/otel
 
-ci-checks: check-fmt check-clippy check-test check-openapi check-sdk check-sqlx check-e2e-lint check-audit check-shell check-webui
+ci-checks: check-conventions check-fmt check-clippy check-test check-openapi check-sdk check-sqlx check-e2e-lint check-audit check-shell check-webui
 
 check-fmt:
 	cargo +nightly fmt --all -- --check
@@ -122,8 +123,23 @@ check-sdk: sdk
 # Last of the checks that build: it makes cargo rebuild every crate with
 # queries, for whatever builds next.
 check-sqlx:
-	DATABASE_URL=$(DATABASE_URL) cargo sqlx migrate run
-	DATABASE_URL=$(DATABASE_URL) cargo sqlx prepare --workspace --check
+	$(call sqlx_prepare,--check)
+
+# Writes .sqlx, the offline query cache SQLX_OFFLINE builds check the queries
+# against.
+sqlx-prepare:
+	$(call sqlx_prepare)
+
+# sqlx-cli's prepare against a throwaway database migrated from scratch and
+# dropped afterwards, so a local database with another build's migrations
+# applied can't get in the way and stays as it was. $(1): prepare's flags.
+define sqlx_prepare
+	@url=$(DATABASE_URL)_sqlx_$$$$; \
+	trap 'cargo sqlx database drop -y -f -D "$$url" >/dev/null' EXIT; \
+	cargo sqlx database create -D "$$url" && \
+	cargo sqlx migrate run -D "$$url" && \
+	cargo sqlx prepare --workspace $(1) -D "$$url"
+endef
 
 # Pyflakes over the e2e tests (rules in e2e/pyproject.toml), with the SDK's
 # pinned ruff. E2E only runs on master and labelled PRs, so without this an
@@ -133,6 +149,12 @@ check-e2e-lint:
 
 check-audit:
 	cargo audit
+
+# Rules no compiler checks: docs name files and make targets that exist, demos
+# reuse demos/lib.sh, raw API calls go to /v1, and the Cloud Hypervisor SDK
+# tag matches versions/. See the script's docstring.
+check-conventions:
+	python3 scripts/check-conventions.py
 
 # The web UI against the committed spec: formatting, types (its API types are
 # generated from openapi.yaml, so an API change it doesn't follow fails here)

@@ -1,6 +1,10 @@
 //! The HTTP integration tests, as one test binary: a module per resource, so
 //! the control plane is linked into one executable and not one per file.
 
+// Tests set up rows the API has no route for with ad hoc SQL, which needs no
+// entry in the offline query cache.
+#![allow(clippy::disallowed_methods)]
+
 mod support;
 
 mod audit_logs;

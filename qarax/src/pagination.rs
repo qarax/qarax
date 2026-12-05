@@ -167,3 +167,33 @@ page_types! {
     VmTemplatePage(crate::model::vm_templates::VmTemplate),
     VmPage(crate::model::vms::Vm),
 }
+
+#[cfg(test)]
+mod tests {
+    use utoipa::OpenApi;
+
+    /// A list at the top of the API (`/v1/vms`) grows with use, so it returns
+    /// its page type from [`page_types`], never a bare array. Lists under one
+    /// resource (`/v1/vms/{vm_id}/nics`) are bounded and may stay arrays.
+    #[test]
+    fn top_level_lists_return_a_page() {
+        let spec = serde_json::to_value(crate::handlers::ApiDoc::openapi()).unwrap();
+        let mut lists = 0;
+        let mut bare_arrays = Vec::new();
+        for (path, item) in spec["paths"].as_object().unwrap() {
+            let schema = &item["get"]["responses"]["200"]["content"]["application/json"]["schema"];
+            if path.matches('/').count() != 2 || schema.is_null() {
+                continue;
+            }
+            lists += 1;
+            if schema["type"] == "array" {
+                bare_arrays.push(path.as_str());
+            }
+        }
+        assert!(lists > 0, "no top-level GET with a JSON body in the spec");
+        assert!(
+            bare_arrays.is_empty(),
+            "top-level lists must return a page type (page_types!), not a bare array: {bare_arrays:?}"
+        );
+    }
+}
