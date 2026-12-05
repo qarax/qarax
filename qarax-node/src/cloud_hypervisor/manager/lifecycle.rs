@@ -231,6 +231,7 @@ impl VmManager {
 
         crate::image_boot::prepare(
             self.image_boot.as_deref(),
+            crate::image_boot::PmemBacking::FileOrBlockDevice,
             &mut config,
             &self.initramfs_path(&vm_id),
         )

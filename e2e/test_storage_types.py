@@ -6,12 +6,14 @@ These tests verify:
 - Booting an OCI image on each hypervisor
 - Booting an OCI image from its EROFS image (no OverlayBD) on each hypervisor
 - Hosts sharing the EROFS images they build through the image registry
+- A host serving an image from the registry over ublk while it downloads
 - Image preflight marks the test image bootable
 - Persistent OverlayBD upper layers and their resize/delete guards
 - Committing an OCI-backed VM to a raw disk
 """
 
 import asyncio
+import contextlib
 import json
 import os
 import time
@@ -21,6 +23,7 @@ from uuid import UUID
 
 import pytest
 from qarax_api_client import Client
+from qarax_api_client.api.hosts import get as get_host
 from qarax_api_client.api.hosts import list_ as list_hosts
 from qarax_api_client.api.jobs import get as get_job
 from qarax_api_client.api.storage_objects import (
@@ -97,6 +100,7 @@ from helpers import (
     REGISTRY_INTERNAL_URL,
     REGISTRY_PUSH_URL,
     call_api,
+    compose_container,
     containers,
     docker,
     exec_when_ready,
@@ -426,6 +430,168 @@ async def test_hosts_share_the_erofs_images_they_build(
                 if found.returncode == 0
             ]
             assert sums == [pushed.removeprefix("sha256:")] * 2, (pushed, sums)
+        finally:
+            for vm_id in vm_ids:
+                await delete_vm.asyncio_detailed(client=c, vm_id=vm_id)
+
+
+def _mapped_images(container, vm_id, digest):
+    """The image files and ublk devices the processes of VM vm_id map, on
+    the node in container."""
+    script = (
+        f"for p in $(pgrep -f {vm_id}); do "
+        f"grep -h -o -e '/[^ ]*ublkb[0-9]*$' -e '/[^ ]*sha256-{digest}[.]erofs$' "
+        "/proc/$p/maps; done | sort -u"
+    )
+    return docker("exec", container, "sh", "-c", script, check=False).stdout.split()
+
+
+def _served_lazily(container, digest):
+    """Whether the node in container served the image of the manifest
+    sha256:digest from a ublk device. It may have all of the image (a small
+    one, from a registry nearby) before a VM maps it, and the device goes
+    once no VM maps it, so the node's word for it is what lasts."""
+    logs = docker("logs", container, check=False)
+    return any(
+        f"sha256-{digest}.erofs lazily from /dev/ublkb" in line
+        for line in (logs.stdout + logs.stderr).splitlines()
+    )
+
+
+_REGISTRY_ROUTE = (
+    "addr=$(getent hosts registry | cut -d' ' -f1); "
+    "set -- $(ip -o route get $addr); dev=$3; "
+)
+
+
+@contextlib.contextmanager
+def _registry_delayed(nodes, delay_ms):
+    """Delay the packets the node containers nodes send the registry by
+    delay_ms, as a registry far away would, so that an image downloads for
+    longer than a VM takes to start."""
+    try:
+        for node in nodes:
+            docker(
+                "exec",
+                node,
+                "sh",
+                "-ec",
+                _REGISTRY_ROUTE + "tc qdisc add dev $dev root handle 1: prio; "
+                f"tc qdisc add dev $dev parent 1:3 handle 30: netem delay {delay_ms}ms; "
+                "tc filter add dev $dev parent 1:0 protocol ip u32 match ip dst $addr/32 flowid 1:3",
+            )
+        yield
+    finally:
+        for node in nodes:
+            docker(
+                "exec", node, "sh", "-c", _REGISTRY_ROUTE + "tc qdisc del dev $dev root", check=False
+            )
+
+
+async def _wait_until(predicate, what, timeout=120):
+    deadline = time.monotonic() + timeout
+    while not predicate():
+        assert time.monotonic() < deadline, f"{what} within {timeout}s"
+        await asyncio.sleep(2)
+
+
+@pytest.mark.parametrize("hypervisor", [Hypervisor.CLOUD_HV, Hypervisor.FIRECRACKER])
+@pytest.mark.asyncio
+async def test_a_host_boots_an_image_from_the_registry_before_it_has_it(
+    client, two_hosts, bootable_oci_image_ref, hypervisor
+):
+    """A host that gets an image from the image registry serves it over a
+    ublk device while it downloads, and the image ends up whole in its file,
+    as pushed. The registry is made slow, so the download outlasts the VM's
+    start: Cloud Hypervisor boots from the device, Firecracker (which can't
+    map a device) once the file is whole. The VM runs on across the switch,
+    and the device goes once no VM maps it."""
+    image_ref = _push_image_copy(bootable_oci_image_ref)
+    tag = f"e2e-erofs-lazy-{uuid.uuid4().hex[:8]}"
+    async with client as c:
+        vm_ids = []
+
+        async def create(**placement):
+            result = await call_api(
+                create_vm,
+                client=c,
+                body=NewVm(
+                    name=f"{tag}-{len(vm_ids)}",
+                    hypervisor=hypervisor,
+                    boot_vcpus=1,
+                    max_vcpus=1,
+                    memory_size=268435456,
+                    image_ref=image_ref,
+                    image_boot=ImageBoot.EROFS,
+                    guest_agent=True,
+                    tags=[tag],
+                    **placement,
+                ),
+            )
+            vm_ids.append(UUID(str(result.vm_id)))
+            await wait_for_job(c, result.job_id)
+            return await call_api(get_vm, client=c, vm_id=vm_ids[-1])
+
+        try:
+            # The first host builds the image and pushes it.
+            await create()
+            with _registry_delayed(containers(NODE_CONTAINER_PREFIX), 2000):
+                lazy = await create(placement_policy=PlacementPolicy(anti_affinity_tags=[tag]))
+                digest = str(lazy.image_resolved_ref).split("@sha256:")[1]
+                host = await call_api(get_host, client=c, host_id=lazy.host_id)
+                node = compose_container(host.address)
+                image = f"/var/lib/qarax/erofs/sha256-{digest}.erofs"
+                assert _served_lazily(node, digest), f"{host.address} didn't serve {digest} lazily"
+
+                started = await call_api(start_vm, client=c, vm_id=lazy.id)
+                try:
+                    await wait_for_start(c, lazy.id, started.job_id)
+                    booted = await exec_when_ready(c, lazy.id, "cat /etc/os-release", timeout=120)
+                except (TimeoutError, AssertionError) as e:
+                    raise AssertionError(f"{e}\n{vm_diagnostics(lazy.id)}") from e
+                assert booted.exit_code == 0, booted.output.text
+
+            mapped = _mapped_images(node, lazy.id, digest)
+            if hypervisor == Hypervisor.CLOUD_HV:
+                assert len(mapped) == 1 and "ublkb" in mapped[0], mapped
+            else:
+                assert mapped == [image], mapped
+
+            def whole():
+                found = docker(
+                    "exec", node, "sh", "-c", f"test -f {image} && ! test -L {image}", check=False
+                )
+                return found.returncode == 0
+
+            await _wait_until(whole, f"{image} became a whole file")
+            repository = image_ref.removeprefix(f"{REGISTRY_INTERNAL_URL}/").rsplit(":", 1)[0]
+            request = urllib.request.Request(
+                f"http://{REGISTRY_PUSH_URL}/v2/{repository}/manifests/sha256-{digest}.erofs",
+                headers={"Accept": "application/vnd.oci.image.manifest.v1+json"},
+            )
+            with urllib.request.urlopen(request, timeout=30) as response:
+                manifest = json.load(response)
+            (pushed,) = [
+                layer["digest"]
+                for layer in manifest["layers"]
+                if layer["mediaType"] == "application/vnd.qarax.erofs.image.v1"
+            ]
+            summed = docker("exec", node, "sha256sum", image).stdout.split()[0]
+            assert f"sha256:{summed}" == pushed
+
+            again = await exec_when_ready(c, lazy.id, "cat /etc/os-release")
+            assert again.exit_code == 0, again.output.text
+
+            await delete_vm.asyncio_detailed(client=c, vm_id=lazy.id)
+            vm_ids.remove(lazy.id)
+
+            def no_device():
+                records = docker(
+                    "exec", node, "sh", "-c", f"grep -l {digest} /run/ublksrvd/*.json", check=False
+                )
+                return records.stdout.strip() == ""
+
+            await _wait_until(no_device, f"the ublk device of {digest} was removed")
         finally:
             for vm_id in vm_ids:
                 await delete_vm.asyncio_detailed(client=c, vm_id=vm_id)

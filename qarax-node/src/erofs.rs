@@ -15,11 +15,18 @@
 //! cache instead.
 //!
 //! A cluster can keep the images its nodes build in a registry ([`cache`]), so
-//! each is built once.
+//! each is built once. A host with ublk serves an image it gets from there
+//! before it has all of it ([`lazy`]): `<dir>/sha256-<hex>.erofs` is then a
+//! link to the block device that serves the image ([`ublk`]) until the image
+//! is whole in `<dir>/sha256-<hex>.partial`, which then takes its name. VMs
+//! and their snapshots only ever name `.erofs`, so each maps whichever there
+//! is when it starts.
 
 mod cache;
+mod lazy;
+mod ublk;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ffi::OsStr;
 use std::io::SeekFrom;
 use std::path::{Path, PathBuf};
@@ -39,8 +46,10 @@ use tokio::fs::{File, OpenOptions};
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt, BufWriter};
 use tokio::process::Command;
 use tokio::sync::Mutex;
-use tracing::{info, warn};
+use tracing::{error, info, warn};
 use uuid::Uuid;
+
+use lazy::{Fill, LazyImage, Source};
 
 use crate::oci_config::{OciImageConfig, OciImageConfigDetails};
 use crate::overlaybd::manager::{RegistryClients, pull_blob, rate_limited};
@@ -78,6 +87,9 @@ pub enum ErofsError {
     #[error("mkfs.erofs made an image with nothing in it")]
     Empty,
 
+    #[error("lazy image: {0}")]
+    Lazy(String),
+
     #[error("JSON error: {0}")]
     Json(#[from] serde_json::Error),
 
@@ -104,17 +116,87 @@ pub struct ErofsImages {
     /// at once (a sandbox pool filling up) build it once.
     builds: Mutex<HashMap<String, Arc<Mutex<()>>>>,
     clients: RegistryClients,
+    lazy: Option<LazyImages>,
 }
+
+/// The lazy images a node serves, on a host that can.
+pub struct LazyImages {
+    /// The newest last: an image whose fill failed is served on to the VMs
+    /// that map it while a new one fills.
+    served: std::sync::Mutex<Vec<Served>>,
+}
+
+/// A lazy image and the device that serves it.
+struct Served {
+    /// The manifest digest of the image.
+    digest: String,
+    image: Arc<LazyImage>,
+    device: ublk::Device,
+}
+
+impl LazyImages {
+    /// Serving lazy images takes ublk_drv with user recovery, and root.
+    pub fn detect() -> Result<Self, String> {
+        ublk::available()?;
+        Ok(Self {
+            served: std::sync::Mutex::default(),
+        })
+    }
+
+    fn served(&self) -> std::sync::MutexGuard<'_, Vec<Served>> {
+        self.served.lock().unwrap()
+    }
+
+    /// The image of the manifest `digest` served last.
+    fn image(&self, digest: &str) -> Option<Arc<LazyImage>> {
+        self.served()
+            .iter()
+            .rev()
+            .find(|served| served.digest == digest)
+            .map(|served| served.image.clone())
+    }
+}
+
+/// What `<dir>/sha256-<hex>.source.json` keeps of a lazy image still
+/// filling, to fetch it again after the host restarts.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct SourceRecord {
+    cache: String,
+    reference: String,
+    layer: OciDescriptor,
+}
+
+/// The files of an image.
+#[derive(Clone)]
+struct Files {
+    /// The image, or a link to the device serving it while it fills.
+    image: PathBuf,
+    config: PathBuf,
+    /// A lazy image while it fills.
+    partial: PathBuf,
+    /// Where a lazy image still filling comes from ([`SourceRecord`]).
+    source: PathBuf,
+}
+
+/// How often unused devices are looked for, and removed.
+const DEVICE_COLLECTION_INTERVAL: std::time::Duration = std::time::Duration::from_secs(30);
 
 impl ErofsImages {
     /// `insecure_registries` are the registries to pull images from over
-    /// plain HTTP besides those on localhost or 127.0.0.1.
-    pub fn new(dir: PathBuf, mkfs_erofs: PathBuf, insecure_registries: Vec<String>) -> Self {
+    /// plain HTTP besides those on localhost or 127.0.0.1. With `lazy`, an
+    /// image a cache has is served before it is all here.
+    pub fn new(
+        dir: PathBuf,
+        mkfs_erofs: PathBuf,
+        insecure_registries: Vec<String>,
+        lazy: Option<LazyImages>,
+    ) -> Self {
         Self {
             dir,
             mkfs_erofs,
             builds: Mutex::default(),
             clients: RegistryClients::new(insecure_registries),
+            lazy,
         }
     }
 
@@ -129,7 +211,8 @@ impl ErofsImages {
     /// With a `cache`, the image is downloaded from it when it has one, and
     /// an image built here is pushed to it. The cache only saves building the
     /// image: an import whose cache fails builds the image, or keeps it
-    /// unpushed, and logs why.
+    /// unpushed, and logs why. On a host that serves lazy images, an image
+    /// from the cache is served at once, while it downloads.
     pub async fn import(
         &self,
         image_ref: &str,
@@ -151,14 +234,7 @@ impl ErofsImages {
                     ErofsError::Registry(format!("fetch the manifest of {image_ref}: {e}"))
                 })?;
 
-        let build = self
-            .builds
-            .lock()
-            .await
-            .entry(file_name(&digest)?)
-            .or_default()
-            .clone();
-        let _build = build.lock().await;
+        let _build = self.lock(&digest).await?;
 
         if let Some(image) = self.built(&digest).await? {
             info!(
@@ -172,7 +248,7 @@ impl ErofsImages {
             match self.download(cache, &source, &digest).await {
                 Ok(Some(image)) => {
                     info!(
-                        "Downloaded {image_ref} ({digest}) from {cache} as {} in {:?}",
+                        "Got {image_ref} ({digest}) from {cache} as {} in {:?}",
                         image.path.display(),
                         started.elapsed()
                     );
@@ -211,8 +287,21 @@ impl ErofsImages {
         Ok(image)
     }
 
+    /// Hold the lock of the image of the manifest `digest`.
+    async fn lock(&self, digest: &str) -> Result<tokio::sync::OwnedMutexGuard<()>, ErofsError> {
+        let lock = self
+            .builds
+            .lock()
+            .await
+            .entry(file_name(digest)?)
+            .or_default()
+            .clone();
+        Ok(lock.lock_owned().await)
+    }
+
     /// The image built from the manifest `digest` of `source`, downloaded
-    /// from `cache` into place; `None` if the cache doesn't have it.
+    /// from `cache` into place, or served lazily while it downloads; `None`
+    /// if the cache doesn't have it.
     async fn download(
         &self,
         cache: &CacheRegistry,
@@ -224,6 +313,15 @@ impl ErofsImages {
         let Some(artifact) = cache::lookup(&client, &reference).await? else {
             return Ok(None);
         };
+        if let Some(lazy) = &self.lazy {
+            match self
+                .serve_lazily(lazy, cache, &client, &reference, &artifact, digest)
+                .await
+            {
+                Ok(image) => return Ok(Some(image)),
+                Err(e) => warn!("Failed to serve {reference} lazily, downloading it instead: {e}"),
+            }
+        }
         let work = self.work_dir("download", digest).await?;
         let image = work.0.join("image.erofs");
         let config = cache::download(&client, &reference, &artifact, &image).await?;
@@ -245,30 +343,351 @@ impl ErofsImages {
         cache::publish(&client, &reference, image).await
     }
 
-    /// The files of the image built from the manifest with `digest`: the
-    /// image and its config.
-    fn paths(&self, digest: &str) -> Result<(PathBuf, PathBuf), ErofsError> {
+    /// The files of the image built from the manifest with `digest`.
+    fn files(&self, digest: &str) -> Result<Files, ErofsError> {
         let name = file_name(digest)?;
-        Ok((
-            self.dir.join(format!("{name}.erofs")),
-            self.dir.join(format!("{name}.json")),
-        ))
+        Ok(Files {
+            image: self.dir.join(format!("{name}.erofs")),
+            config: self.dir.join(format!("{name}.json")),
+            partial: self.dir.join(format!("{name}.partial")),
+            source: self.dir.join(format!("{name}.source.json")),
+        })
     }
 
-    /// The image built from the manifest with `digest`, if this node has it.
-    /// [`Self::install`] moves the config into place before the image, so an
-    /// image whose file is there has its config too.
+    /// The image built from the manifest with `digest`, if this node has it,
+    /// or serves it lazily. [`Self::install`] and [`Self::serve_lazily`]
+    /// move the config into place before the image, so an image whose file
+    /// is there has its config too.
     async fn built(&self, digest: &str) -> Result<Option<ErofsImage>, ErofsError> {
-        let (path, config_path) = self.paths(digest)?;
-        if !tokio::fs::try_exists(&path).await? {
+        let files = self.files(digest)?;
+        // A link to a device that is gone (the host restarted) is no image.
+        if !tokio::fs::try_exists(&files.image).await? {
             return Ok(None);
         }
+        // The size of a device is no file's.
+        let lazy_size = self
+            .lazy
+            .as_ref()
+            .and_then(|lazy| lazy.image(digest))
+            .map(|image| image.size);
+        let size_bytes = match lazy_size {
+            Some(size) => size,
+            None => tokio::fs::metadata(&files.image).await?.len(),
+        };
         Ok(Some(ErofsImage {
-            size_bytes: tokio::fs::metadata(&path).await?.len(),
-            config: serde_json::from_slice(&tokio::fs::read(&config_path).await?)?,
-            path,
+            size_bytes,
+            config: serde_json::from_slice(&tokio::fs::read(&files.config).await?)?,
+            path: files.image,
             digest: digest.to_string(),
         }))
+    }
+
+    /// Wait until the image of the manifest `digest` is whole in its file,
+    /// for a hypervisor that can't map a block device: at once, unless the
+    /// image is lazy and still filling.
+    pub async fn complete(&self, digest: &str) -> Result<(), ErofsError> {
+        let files = self.files(digest)?;
+        if tokio::fs::symlink_metadata(&files.image)
+            .await
+            .is_ok_and(|metadata| metadata.is_file())
+        {
+            return Ok(());
+        }
+        let Some(mut fill) = self
+            .lazy
+            .as_ref()
+            .and_then(|lazy| lazy.image(digest))
+            .map(|image| image.watch())
+        else {
+            return Err(ErofsError::Lazy(format!(
+                "{digest} is neither here whole nor served"
+            )));
+        };
+        let fill = fill
+            .wait_for(|fill| *fill != Fill::Running)
+            .await
+            .map_err(|_| ErofsError::Lazy(format!("{digest} is no longer served")))?
+            .clone();
+        match fill {
+            Fill::Complete => Ok(()),
+            Fill::Failed(e) => Err(ErofsError::Lazy(e)),
+            Fill::Running => unreachable!("waited for the fill to end"),
+        }
+    }
+
+    /// Serve the cached image `artifact` of the manifest `digest` lazily:
+    /// with its config in place, from a device its image file links to,
+    /// while it downloads.
+    async fn serve_lazily(
+        &self,
+        lazy: &LazyImages,
+        cache: &CacheRegistry,
+        client: &Client,
+        reference: &Reference,
+        artifact: &cache::Artifact,
+        digest: &str,
+    ) -> Result<ErofsImage, ErofsError> {
+        let files = self.files(digest)?;
+        let config = cache::config(client, reference, artifact).await?;
+        write_synced(&files.config, &serde_json::to_vec(&config)?).await?;
+        let record = SourceRecord {
+            cache: cache.to_string(),
+            reference: reference.to_string(),
+            layer: artifact.image.clone(),
+        };
+        write_synced(&files.source, &serde_json::to_vec(&record)?).await?;
+        let source = Source {
+            client: client.clone(),
+            reference: reference.clone(),
+            layer: artifact.image.clone(),
+        };
+        match self.start_lazy(lazy, digest, &files, source).await {
+            Ok(size_bytes) => Ok(ErofsImage {
+                path: files.image,
+                digest: digest.to_string(),
+                size_bytes,
+                config,
+            }),
+            Err(e) => {
+                remove_if_there(&files.source).await;
+                remove_if_there(&files.partial).await;
+                Err(e)
+            }
+        }
+    }
+
+    /// Serve the image of the manifest `digest` from `source`, from the
+    /// start: a device for an empty `.partial`, linked to as its `.erofs`,
+    /// and a fill. Returns the image's size.
+    async fn start_lazy(
+        &self,
+        lazy: &LazyImages,
+        digest: &str,
+        files: &Files,
+        source: Source,
+    ) -> Result<u64, ErofsError> {
+        let size = u64::try_from(source.layer.size).unwrap_or(0);
+        if size == 0 || !size.is_multiple_of(PMEM_ALIGN) {
+            return Err(ErofsError::Lazy(format!(
+                "the image of {} is {size} bytes, not a whole number of 2 MiB sections",
+                source.reference
+            )));
+        }
+        // A new file: a device whose image failed may still serve the old one.
+        remove_if_there(&files.partial).await;
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(&files.partial)?;
+        file.set_len(size)?;
+        let image = Arc::new(LazyImage::empty(file, size));
+        image.fetch_first(&source).await.map_err(ErofsError::Lazy)?;
+        let device = ublk::add(
+            ublk::Record {
+                erofs_image: digest.to_string(),
+            },
+            image.clone(),
+        )
+        .await
+        .map_err(ErofsError::Lazy)?;
+        if let Err(e) = link(&device.path, &files.image).await {
+            if let Err(e) = ublk::remove(device.id) {
+                warn!("{e}");
+            }
+            return Err(e.into());
+        }
+        info!(
+            "Serving {} lazily from {}, fetching it from {}",
+            files.image.display(),
+            device.path.display(),
+            source.reference
+        );
+        lazy.served().push(Served {
+            digest: digest.to_string(),
+            image: image.clone(),
+            device,
+        });
+        tokio::spawn(fill(image, source, files.clone()));
+        Ok(size)
+    }
+
+    /// Take over the lazy images the qarax-node before this one served: each
+    /// device of ours is recovered now, so the VMs that map it go on, and
+    /// each image still filling is fetched again from the start, on a new
+    /// device, in the background, if its device went with a host restart.
+    pub async fn resume_lazy(self: &Arc<Self>) {
+        let Some(lazy) = &self.lazy else {
+            return;
+        };
+        let devices = tokio::task::spawn_blocking(ublk::ours)
+            .await
+            .unwrap_or_default();
+        let mut resumed = HashSet::new();
+        for (id, record) in devices {
+            let digest = record.erofs_image.clone();
+            match self.recover_device(lazy, id, record).await {
+                Ok(()) => {
+                    info!("Recovered ublk device {id} of {digest}");
+                    resumed.insert(digest);
+                }
+                Err(e) => {
+                    warn!("Failed to recover ublk device {id} of {digest}, deleting it: {e}");
+                    if let Err(e) = ublk::delete(id) {
+                        warn!("{e}");
+                    }
+                }
+            }
+        }
+
+        let images = self.clone();
+        tokio::spawn(async move { images.restart_lazy_images(resumed).await });
+    }
+
+    /// Serve again, from the start, the lazy images still filling whose
+    /// devices are gone, all but those `resumed`.
+    async fn restart_lazy_images(&self, resumed: HashSet<String>) {
+        let Some(lazy) = &self.lazy else {
+            return;
+        };
+        let mut entries = match tokio::fs::read_dir(&self.dir).await {
+            Ok(entries) => entries,
+            Err(e) => {
+                warn!("Failed to list {}: {e}", self.dir.display());
+                return;
+            }
+        };
+        while let Ok(Some(entry)) = entries.next_entry().await {
+            let name = entry.file_name();
+            let Some(hex) = name
+                .to_str()
+                .and_then(|name| name.strip_prefix("sha256-"))
+                .and_then(|name| name.strip_suffix(".source.json"))
+            else {
+                continue;
+            };
+            let digest = format!("sha256:{hex}");
+            if resumed.contains(&digest) {
+                continue;
+            }
+            if let Err(e) = self.restart_lazy(lazy, &digest).await {
+                warn!("Failed to serve {digest} lazily again: {e}");
+                if let Ok(files) = self.files(&digest) {
+                    remove_if_there(&files.source).await;
+                    remove_if_there(&files.partial).await;
+                    remove_link(&files.image).await;
+                }
+            }
+        }
+    }
+
+    /// Serve the device `id`, which a qarax-node before this one served, from
+    /// its image's file: the whole image, or the `.partial` of one still
+    /// filling, which is fetched again.
+    async fn recover_device(
+        &self,
+        lazy: &LazyImages,
+        id: u32,
+        record: ublk::Record,
+    ) -> Result<(), ErofsError> {
+        let digest = record.erofs_image.clone();
+        let files = self.files(&digest)?;
+        let whole = tokio::fs::symlink_metadata(&files.image)
+            .await
+            .is_ok_and(|metadata| metadata.is_file());
+        let (image, source) = if whole {
+            let file = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&files.image)?;
+            let size = file.metadata()?.len();
+            (Arc::new(LazyImage::complete(file, size)), None)
+        } else {
+            let source = self.source(&files).await?;
+            let file = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&files.partial)?;
+            let size = file.metadata()?.len();
+            (Arc::new(LazyImage::empty(file, size)), Some(source))
+        };
+        let device = ublk::recover(id, record, image.clone())
+            .await
+            .map_err(ErofsError::Lazy)?;
+        lazy.served().push(Served {
+            digest,
+            image: image.clone(),
+            device,
+        });
+        if let Some(source) = source {
+            tokio::spawn(fill(image, source, files));
+        }
+        Ok(())
+    }
+
+    /// Serve the lazy image of the manifest `digest` again, from the start:
+    /// its device went with a host restart. An import may have got the image
+    /// meanwhile.
+    async fn restart_lazy(&self, lazy: &LazyImages, digest: &str) -> Result<(), ErofsError> {
+        let _lock = self.lock(digest).await?;
+        if self.built(digest).await?.is_some() {
+            return Ok(());
+        }
+        let files = self.files(digest)?;
+        let source = self.source(&files).await?;
+        self.start_lazy(lazy, digest, &files, source)
+            .await
+            .map(drop)
+    }
+
+    /// Where the lazy image whose files are `files` comes from.
+    async fn source(&self, files: &Files) -> Result<Source, ErofsError> {
+        let record: SourceRecord = serde_json::from_slice(&tokio::fs::read(&files.source).await?)?;
+        let cache = CacheRegistry::parse(&record.cache).map_err(ErofsError::Lazy)?;
+        let reference = Reference::try_from(record.reference.as_str())
+            .map_err(|e| ErofsError::InvalidReference(record.reference.clone(), e.to_string()))?;
+        let client = self.clients.get(&reference, cache.plain_http()).await;
+        Ok(Source {
+            client,
+            reference,
+            layer: record.layer,
+        })
+    }
+
+    /// Remove, every [`DEVICE_COLLECTION_INTERVAL`], the devices of lazy
+    /// images that no longer fill and that no VM maps. The file of a whole
+    /// image has taken the name VMs map, so none maps its device again.
+    pub async fn collect_devices(self: Arc<Self>) {
+        let Some(lazy) = &self.lazy else {
+            return;
+        };
+        loop {
+            tokio::time::sleep(DEVICE_COLLECTION_INTERVAL).await;
+            let done: Vec<_> = lazy
+                .served()
+                .iter()
+                .filter(|served| served.image.fill() != Fill::Running)
+                .map(|served| (served.digest.clone(), served.device.clone()))
+                .collect();
+            for (digest, device) in done {
+                let path = device.path.clone();
+                if tokio::task::spawn_blocking(move || ublk::mapped(&path))
+                    .await
+                    .unwrap_or(true)
+                {
+                    continue;
+                }
+                if let Err(e) = ublk::remove(device.id) {
+                    warn!("{e}");
+                    continue;
+                }
+                lazy.served().retain(|served| served.device.id != device.id);
+                info!(
+                    "Removed ublk device {} of {digest}, which no VM maps",
+                    device.id
+                );
+            }
+        }
     }
 
     /// Build the image `manifest` (with `digest`) describes in a directory of
@@ -350,17 +769,17 @@ impl ErofsImages {
         work: &WorkDir,
         image: &Path,
     ) -> Result<ErofsImage, ErofsError> {
-        let (path, config_path) = self.paths(&digest)?;
+        let files = self.files(&digest)?;
         let staged_config = work.0.join("config.json");
         let mut file = File::create(&staged_config).await?;
         file.write_all(&serde_json::to_vec(&config)?).await?;
         file.sync_all().await?;
-        tokio::fs::rename(&staged_config, &config_path).await?;
-        tokio::fs::rename(image, &path).await?;
+        tokio::fs::rename(&staged_config, &files.config).await?;
+        tokio::fs::rename(image, &files.image).await?;
         Ok(ErofsImage {
-            size_bytes: tokio::fs::metadata(&path).await?.len(),
+            size_bytes: tokio::fs::metadata(&files.image).await?.len(),
             config,
-            path,
+            path: files.image,
             digest,
         })
     }
@@ -395,6 +814,77 @@ fn erofs_utils_version(version: &str) -> [u32; 3] {
         part[..digits].parse().unwrap_or(0)
     });
     [0; 3].map(|_| parts.next().unwrap_or(0))
+}
+
+/// Fetch the rest of the lazy image `image` from `source`, check it and
+/// give it its image's name; or, if that fails, remove its files so that the
+/// next import gets the image again, from scratch. The device goes on serving
+/// the VMs that map it, from the file it has open.
+async fn fill(image: Arc<LazyImage>, source: Source, files: Files) {
+    let started = Instant::now();
+    let filled = async {
+        image.fetch_all(&source).await?;
+        lazy::verify(files.partial.clone(), source.layer.digest.clone()).await?;
+        tokio::fs::rename(&files.partial, &files.image)
+            .await
+            .map_err(|e| format!("rename {}: {e}", files.partial.display()))?;
+        remove_if_there(&files.source).await;
+        Ok::<_, String>(())
+    }
+    .await;
+    match filled {
+        Ok(()) => {
+            info!(
+                "Fetched all of {} into {} in {:?}",
+                source.reference,
+                files.image.display(),
+                started.elapsed()
+            );
+            image.finish(Fill::Complete);
+        }
+        Err(e) => {
+            error!("Failed to fetch {}: {e}", source.reference);
+            remove_link(&files.image).await;
+            remove_if_there(&files.source).await;
+            remove_if_there(&files.partial).await;
+            image.finish(Fill::Failed(e));
+        }
+    }
+}
+
+/// Make `link` a link to `device`, in place of a link left from before a
+/// host restart.
+async fn link(device: &Path, link: &Path) -> std::io::Result<()> {
+    remove_link(link).await;
+    tokio::fs::symlink(device, link).await
+}
+
+/// Remove `path` if it is a link (a lazy image's), and not an image.
+async fn remove_link(path: &Path) {
+    if tokio::fs::symlink_metadata(path)
+        .await
+        .is_ok_and(|metadata| metadata.is_symlink())
+    {
+        remove_if_there(path).await;
+    }
+}
+
+async fn remove_if_there(path: &Path) {
+    match tokio::fs::remove_file(path).await {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => warn!("Failed to remove {}: {e}", path.display()),
+    }
+}
+
+/// Write `data` to `path` whole or not at all: to a file beside it, synced,
+/// and renamed over it.
+async fn write_synced(path: &Path, data: &[u8]) -> std::io::Result<()> {
+    let staged = path.with_extension(format!("tmp-{}", Uuid::new_v4()));
+    let mut file = File::create(&staged).await?;
+    file.write_all(data).await?;
+    file.sync_all().await?;
+    tokio::fs::rename(&staged, path).await
 }
 
 /// The name of the files of the image built from the manifest with
@@ -717,7 +1207,12 @@ mod tests {
             vec![0; PMEM_ALIGN as usize],
         )
         .unwrap();
-        let images = ErofsImages::new(dir.path().to_path_buf(), MKFS_EROFS.into(), Vec::new());
+        let images = ErofsImages::new(
+            dir.path().to_path_buf(),
+            MKFS_EROFS.into(),
+            Vec::new(),
+            None,
+        );
 
         let image = images
             .import(&format!("registry.invalid/app@sha256:{hex}"), None)
