@@ -239,8 +239,8 @@ qarax vm create --name web --image-ref docker.io/library/nginx:alpine --image-bo
   --vcpus 1 --memory 512MiB --guest-agent
 ```
 
-(`"image_boot": "erofs"` beside `image_ref` in `POST /v1/vms`; it defaults to
-`overlaybd`, and works with an `image_ref` from the VM's template too.)
+(`"image_boot": "erofs"` beside `image_ref` in `POST /v1/vms`, or on the VM's template,
+which the request's overrides; it defaults to `overlaybd`.)
 
 - **Create**: the VM's image-pull job asks its host to import the image
   (`ImportErofsImage`). The node pulls it from the image's own registry (over HTTPS, or
@@ -276,8 +276,24 @@ What it needs:
 
 Not available for EROFS VMs yet (422): a persistent upper layer
 (`persistent_upper_pool_id`), committing the VM to a disk, and live migration (the
-destination would need the EROFS image first). Sandboxes and sandbox pools boot their
-template's image through OverlayBD, since templates don't record how to boot it.
+destination would need the EROFS image first).
+
+### Sandboxes
+
+A template with `image_boot: erofs` makes the sandboxes created from it, and the seeds and
+members of its sandbox pool, boot its image from EROFS:
+
+```bash
+qarax vm-template create --name py --image-ref docker.io/library/python:3.13-slim \
+  --image-boot erofs --hypervisor firecracker --vcpus 1 --memory 536870912
+```
+
+Each host imports the image once, for the first VM of it there. A sandbox booted this way
+forks with nothing of the image copied: every fork maps the image file its source maps, and
+what the source wrote to its root is in its memory, so each fork has it
+([docs/SANDBOX_FORKING.md](SANDBOX_FORKING.md#what-forks)). Those writes take guest memory,
+up to half of it (the tmpfs default): give a sandbox that writes much, a package install or a
+build, the memory for it, or a disk.
 
 ---
 

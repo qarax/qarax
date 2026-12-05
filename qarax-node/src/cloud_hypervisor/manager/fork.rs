@@ -25,16 +25,16 @@ use crate::overlaybd::FrozenUpper;
 use crate::rpc::node::Fork;
 use crate::vmm::VmmError;
 use crate::vmm::fork::{
-    ForkDisks, SourceDisk, check_forkable, data_disks, fork_config, give_fork_its_seed,
-    readdress_request, source_disk, tell_fork,
+    ForkDisks, SourceDisk, check_forkable, data_disks, fork_config, give_fork_its_initramfs,
+    give_fork_its_seed, readdress_request, source_disk, tell_fork,
 };
 use crate::vmm::seed::{SeedDir, SeedSnapshot};
 use crate::vmm::vms::Adding;
 
 /// The snapshot config a fork restores from: its source's, `snapshot`, on the
 /// fork's own vsock socket, TAPs (with their host-side addresses) and disk
-/// files, from `fork`, its config. Its NICs' MACs and kernel command line are
-/// the fork's too, for when its guest boots again; until then the restored
+/// files, from `fork`, its config. Its NICs' MACs, kernel command line and
+/// initramfs are the fork's too, for when its guest boots again; until then the restored
 /// devices keep what the guest had. A serial port or console on a PTY gets a
 /// PTY of its own, and one on a file or socket the fork's, the source's ID in
 /// its name replaced by the fork's.
@@ -78,13 +78,17 @@ fn fork_snapshot_config(
             };
         }
     }
-    if let Some(cmdline) = fork
-        .payload
-        .as_ref()
-        .and_then(|payload| payload.cmdline.as_ref())
+    if let Some(payload) = fork.payload.as_ref()
         && snapshot["payload"].is_object()
     {
-        snapshot["payload"]["cmdline"] = cmdline.clone().into();
+        for (key, value) in [
+            ("cmdline", &payload.cmdline),
+            ("initramfs", &payload.initramfs),
+        ] {
+            if let Some(value) = value {
+                snapshot["payload"][key] = value.clone().into();
+            }
+        }
     }
     if let Some(vsock) = snapshot.get_mut("vsock").filter(|vsock| !vsock.is_null()) {
         vsock["socket"] = vsock_socket.display().to_string().into();
@@ -413,6 +417,7 @@ impl VmManager {
         let mut process = None;
         let restored = async {
             give_fork_its_seed(&mut config, &self.cloud_init_seed_path(&fork_id)).await?;
+            give_fork_its_initramfs(&mut config, &self.initramfs_path(&fork_id)).await?;
             let fork_dir = self.fork_dir(&fork_id);
             self.link_snapshot(dir, &fork_dir, source_id, &config, &vsock_path)
                 .await?;
@@ -581,6 +586,7 @@ impl VmManager {
             self.socket_path(fork_id),
             self.vsock_socket_path(fork_id),
             self.cloud_init_seed_path(fork_id),
+            self.initramfs_path(fork_id),
         ] {
             if let Err(e) = tokio::fs::remove_file(&path).await
                 && e.kind() != std::io::ErrorKind::NotFound
@@ -605,7 +611,8 @@ mod tests {
     fn a_fork_restores_on_its_own_socket_taps_and_disks() {
         let snapshot = serde_json::json!({
             "cpus": {"boot_vcpus": 1},
-            "payload": {"kernel": "/vmlinux", "cmdline": "ip=10.0.0.2::10.0.0.1:255.255.255.0::eth0:off:"},
+            "payload": {"kernel": "/vmlinux", "cmdline": "ip=10.0.0.2::10.0.0.1:255.255.255.0::eth0:off:",
+                        "initramfs": "/run/source-initramfs.cpio"},
             "disks": [{"id": "rootfs", "path": "/dev/sda"}, {"id": "data", "path": "/pool/a"}],
             "net": [{"id": "net0", "tap": "qtsource0", "ip": "10.0.0.2", "mask": "255.255.255.0",
                      "mac": "02:00:00:00:00:01", "host_mac": "02:00:00:00:01:01"}],
@@ -631,6 +638,7 @@ mod tests {
             }],
             payload: Some(crate::rpc::node::PayloadConfig {
                 cmdline: Some("ip=10.0.0.3::10.0.0.1:255.255.255.0::eth0:off:".into()),
+                initramfs: Some("/run/fork-initramfs.cpio".into()),
                 ..Default::default()
             }),
             ..Default::default()
@@ -654,6 +662,7 @@ mod tests {
             config["payload"]["cmdline"],
             "ip=10.0.0.3::10.0.0.1:255.255.255.0::eth0:off:"
         );
+        assert_eq!(config["payload"]["initramfs"], "/run/fork-initramfs.cpio");
         assert_eq!(config["payload"]["kernel"], "/vmlinux");
         assert_eq!(config["vsock"]["socket"], "/run/fork.vsock");
         assert!(config["serial"].get("file").is_none());

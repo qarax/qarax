@@ -145,8 +145,20 @@ a reflink where the filesystem has them (XFS, btrfs), and takes milliseconds;
 elsewhere it copies the disk's data, its holes left out, and the pause lasts as
 long as copying one disk's data does. Read-only disks, an ISO say, are shared.
 
-Either every fork of a request starts or none does. Each fork has its own copy
-of the source's image storage object, which goes with it when it's deleted.
+A source that booted its image from EROFS (`image_boot: erofs` on its template,
+see [OCI_IMAGES.md](OCI_IMAGES.md#booting-from-erofs)) has no image disk to fork.
+The image is a read-only file on its host that the guest maps through
+virtio-pmem, and each fork maps the same file, as every VM of the image on the
+host does, sharing its pages in the host's page cache. What the source wrote to
+its root is in its memory, on the overlay's tmpfs, so each fork has it with the
+rest of the source's memory: no flush, write-back or copy in the pause, and no
+OverlayBD device per fork. Each fork gets a copy of its source's initramfs
+(qarax-init and the image's config, about 1 MiB), so a Cloud Hypervisor fork
+whose guest reboots boots again after its source is gone.
+
+Either every fork of a request starts or none does. Each fork of an OverlayBD
+source has its own copy of the source's image storage object, which goes with
+it when it's deleted.
 
 ## What it costs
 
@@ -264,8 +276,9 @@ qarax sandbox pool set --template agent-base --min-ready 8 --fork
   members pulls the image for each, as `POST /v1/sandboxes` does; a pool that
   forks pulls it once, for each seed, and each member gets the image with its
   seed's changes to it as they were at the seed's snapshot. The
-  VMs the pool boots go on hosts with an OverlayBD storage pool, as any VM
-  booting an image does.
+  VMs the pool boots go on hosts that boot the image the way the template
+  says, as any VM booting an image does: with an OverlayBD storage pool, or
+  from EROFS on hosts whose node can.
 
 ### A seed's snapshot
 

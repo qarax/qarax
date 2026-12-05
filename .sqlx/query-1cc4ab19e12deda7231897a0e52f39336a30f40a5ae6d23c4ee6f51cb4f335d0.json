@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "\nSELECT id,\n       name,\n       description,\n       hypervisor AS \"hypervisor: _\",\n       boot_vcpus,\n       max_vcpus,\n       cpu_topology AS \"cpu_topology: _\",\n       kvm_hyperv,\n       memory_size,\n       memory_hotplug_size,\n       memory_mergeable,\n       memory_shared,\n       memory_hugepages,\n       memory_hugepage_size,\n       memory_prefault,\n       memory_thp,\n       boot_source_id,\n       root_disk_object_id,\n       boot_mode AS \"boot_mode: _\",\n       image_ref,\n       cloud_init_user_data,\n       cloud_init_meta_data,\n       cloud_init_network_config,\n       network_id,\n       networks AS \"networks: _\",\n       config AS \"config: _\"\nFROM vm_templates\nWHERE ($1::text IS NULL OR name = $1)\n  AND ($2::text IS NULL OR (name, id) > ($2, $3::uuid))\nORDER BY name, id\nLIMIT $4\n        ",
+  "query": "\nSELECT id,\n       name,\n       description,\n       hypervisor AS \"hypervisor: _\",\n       boot_vcpus,\n       max_vcpus,\n       cpu_topology AS \"cpu_topology: _\",\n       kvm_hyperv,\n       memory_size,\n       memory_hotplug_size,\n       memory_mergeable,\n       memory_shared,\n       memory_hugepages,\n       memory_hugepage_size,\n       memory_prefault,\n       memory_thp,\n       boot_source_id,\n       root_disk_object_id,\n       boot_mode AS \"boot_mode: _\",\n       image_ref,\n       image_boot AS \"image_boot: _\",\n       cloud_init_user_data,\n       cloud_init_meta_data,\n       cloud_init_network_config,\n       network_id,\n       networks AS \"networks: _\",\n       config AS \"config: _\"\nFROM vm_templates\nWHERE ($1::text IS NULL OR name = $1)\n  AND ($2::text IS NULL OR (name, id) > ($2, $3::uuid))\nORDER BY name, id\nLIMIT $4\n        ",
   "describe": {
     "columns": [
       {
@@ -126,31 +126,46 @@
       },
       {
         "ordinal": 20,
+        "name": "image_boot: _",
+        "type_info": {
+          "Custom": {
+            "name": "image_boot",
+            "kind": {
+              "Enum": [
+                "OVERLAYBD",
+                "EROFS"
+              ]
+            }
+          }
+        }
+      },
+      {
+        "ordinal": 21,
         "name": "cloud_init_user_data",
         "type_info": "Text"
       },
       {
-        "ordinal": 21,
+        "ordinal": 22,
         "name": "cloud_init_meta_data",
         "type_info": "Text"
       },
       {
-        "ordinal": 22,
+        "ordinal": 23,
         "name": "cloud_init_network_config",
         "type_info": "Text"
       },
       {
-        "ordinal": 23,
+        "ordinal": 24,
         "name": "network_id",
         "type_info": "Uuid"
       },
       {
-        "ordinal": 24,
+        "ordinal": 25,
         "name": "networks: _",
         "type_info": "Jsonb"
       },
       {
-        "ordinal": 25,
+        "ordinal": 26,
         "name": "config: _",
         "type_info": "Jsonb"
       }
@@ -189,8 +204,9 @@
       true,
       true,
       true,
+      true,
       false
     ]
   },
-  "hash": "72655dfa5300ecbb9102fcc30a1663547562e9da058796ffd7533ed0937bb08d"
+  "hash": "1cc4ab19e12deda7231897a0e52f39336a30f40a5ae6d23c4ee6f51cb4f335d0"
 }

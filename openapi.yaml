@@ -6232,6 +6232,13 @@ components:
           oneOf:
           - $ref: '#/components/schemas/Hypervisor'
           - type: 'null'
+        image_boot:
+          oneOf:
+          - $ref: '#/components/schemas/ImageBoot'
+            description: |-
+              How its VMs boot `image_ref`, unless the request to create one says:
+              through OverlayBD when neither does. Needs `image_ref`.
+          - type: 'null'
         image_ref:
           type:
           - string
@@ -7565,6 +7572,13 @@ components:
         id:
           type: string
           format: uuid
+        image_boot:
+          oneOf:
+          - $ref: '#/components/schemas/ImageBoot'
+            description: |-
+              How its VMs boot `image_ref`, unless the request to create one says:
+              through OverlayBD when neither does. Needs `image_ref`.
+          - type: 'null'
         image_ref:
           type:
           - string
