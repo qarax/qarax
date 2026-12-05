@@ -65,6 +65,13 @@ enum VmTemplateCommand {
         /// OCI image reference
         #[arg(long)]
         image_ref: Option<String>,
+        /// How its VMs boot --image-ref, unless the request to create one
+        /// says: 'overlaybd' (when neither says; needs an OverlayBD pool on
+        /// the host) or 'erofs' (the host flattens the image into a read-only
+        /// EROFS image mapped into the guest; the root's writes live in guest
+        /// memory). Sandboxes boot their template's image this way.
+        #[arg(long, value_parser = ["overlaybd", "erofs"], requires = "image_ref")]
+        image_boot: Option<String>,
         /// Network name or ID to attach the VM to
         #[arg(long)]
         network: Option<String>,
@@ -157,6 +164,9 @@ pub async fn run(
                 if let Some(image_ref) = &template.image_ref {
                     println!("Image:       {image_ref}");
                 }
+                if let Some(image_boot) = &template.image_boot {
+                    println!("Image boot:  {image_boot}");
+                }
                 if let Some(network_id) = template.network_id {
                     println!("Network:     {network_id}");
                 }
@@ -174,6 +184,7 @@ pub async fn run(
             root_disk,
             boot_mode,
             image_ref,
+            image_boot,
             network,
         } => {
             let boot_source_id = match boot_source {
@@ -197,6 +208,7 @@ pub async fn run(
                     || root_disk_object_id.is_some()
                     || boot_mode.is_some()
                     || image_ref.is_some()
+                    || image_boot.is_some()
                     || network_id.is_some()
                 {
                     anyhow::bail!(
@@ -218,6 +230,7 @@ pub async fn run(
                     root_disk_object_id,
                     boot_mode,
                     image_ref,
+                    image_boot,
                     network_id,
                     config: None,
                 };

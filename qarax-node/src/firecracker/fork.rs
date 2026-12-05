@@ -46,7 +46,7 @@ use crate::cloud_init;
 use crate::overlaybd::FrozenUpper;
 use crate::vmm::fork::{
     DataDisk, ForkDisks, SourceDisk, blocking, check_forkable, data_disks, fork_config,
-    give_fork_its_seed, readdress_request, source_disk, tell_fork,
+    give_fork_its_initramfs, give_fork_its_seed, readdress_request, source_disk, tell_fork,
 };
 use crate::vmm::seed::{SeedDir, SeedSnapshot};
 use crate::vmm::vms::Adding;
@@ -672,6 +672,10 @@ impl FirecrackerManager {
                 return Err(e);
             }
         }
+        if let Err(e) = give_fork_its_initramfs(&mut config, &self.initramfs_path(&fork_id)).await {
+            self.discard_fork(&fork_id, None, &tap_devices).await;
+            return Err(e);
+        }
         let network_overrides = config
             .networks
             .iter()
@@ -757,6 +761,7 @@ impl FirecrackerManager {
             self.socket_path(fork_id),
             self.vsock_socket_path(fork_id),
             self.cloud_init_seed_path(fork_id),
+            self.initramfs_path(fork_id),
         ] {
             if let Err(e) = tokio::fs::remove_file(&path).await
                 && e.kind() != std::io::ErrorKind::NotFound

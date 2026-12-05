@@ -72,6 +72,7 @@ from qarax_api_client.models import (
     NewStorageObject,
     NewStoragePool,
     NewTransfer,
+    ImageBoot,
     NewVmTemplate,
     ProcessSignal,
     ProcessState,
@@ -400,6 +401,46 @@ async def oci_sandbox_template(c, hypervisor, image_ref):
         if template_id is not None:
             await delete_template.asyncio_detailed(client=c, vm_template_id=template_id)
         await delete_storage_pool.asyncio_detailed(client=c, pool_id=pool_id)
+
+
+@contextlib.asynccontextmanager
+async def erofs_sandbox_template(c, hypervisor, image_ref):
+    """A template of sandboxes that boot `image_ref` on `hypervisor` from its
+    EROFS image, which their host makes: no storage pool. Yields the
+    template's UUID; deletes it after the test's own cleanup."""
+    template_id = uuid.UUID(
+        str(
+            await call_api(
+                create_template,
+                client=c,
+                body=NewVmTemplate(
+                    name=f"e2e-sandbox-erofs-{uuid.uuid4().hex[:8]}",
+                    hypervisor=hypervisor,
+                    boot_vcpus=1,
+                    max_vcpus=1,
+                    memory_size=256 * 1024 * 1024,
+                    image_ref=image_ref,
+                    image_boot=ImageBoot.EROFS,
+                ),
+            )
+        ).strip('"')
+    )
+    try:
+        yield template_id
+    finally:
+        await delete_template.asyncio_detailed(client=c, vm_template_id=template_id)
+
+
+async def root_fstype(c, sandbox_id):
+    """The type of the filesystem a sandbox's guest has at /."""
+    result = await call_api(
+        exec_sandbox,
+        client=c,
+        sandbox_id=sandbox_id,
+        body=shell("awk '$2 == \"/\" { print $3 }' /proc/mounts"),
+    )
+    assert result.exit_code == 0, result.output.text
+    return result.output.text.strip()
 
 
 @pytest_asyncio.fixture(scope="module", loop_scope="module")
@@ -806,6 +847,108 @@ async def test_sandbox_fork_of_an_oci_sandbox_forks_its_disk(client, bootable_oc
                         list_storage_objects, client=c, name=f"overlaybd-{vm_id}"
                     )
                     assert not objects.items, f"VM {vm_id}'s image object outlived it"
+            finally:
+                for sandbox_id in reversed(sandbox_ids):
+                    await delete_sandbox.asyncio_detailed(client=c, sandbox_id=sandbox_id)
+
+
+@pytest.mark.parametrize("hypervisor", [Hypervisor.FIRECRACKER, Hypervisor.CLOUD_HV])
+@pytest.mark.asyncio
+async def test_a_sandbox_booted_from_erofs_forks_with_its_files_and_processes(
+    client, bootable_oci_image_ref, hypervisor
+):
+    """A sandbox that boots its image from EROFS forks on either hypervisor:
+    each fork runs on its source's pinned image under an overlay root, with
+    the files its source wrote there and the processes it ran as they were at
+    the fork, since those writes are in guest memory. Its forks outlive it,
+    and forked again it forks from where it is then."""
+    test_id = uuid.uuid4().hex[:8]
+    # Each count is renamed into place, so a reader never sees it half written.
+    counter = (
+        "setsid sh -c 'i=0; while :; do i=$((i+1)); echo $i > /root/counter.new; "
+        "mv /root/counter.new /root/counter; sleep 0.1; done' </dev/null >/dev/null 2>&1 &"
+    )
+
+    async with client as c:
+        sandbox_ids = []
+
+        async def sh(sandbox_id, script):
+            result = await call_api(
+                exec_sandbox,
+                client=c,
+                sandbox_id=sandbox_id,
+                body=shell(script),
+            )
+            assert result.exit_code == 0, result.output.text
+            return result.output.text.strip()
+
+        async with erofs_sandbox_template(c, hypervisor, bootable_oci_image_ref) as template_id:
+            try:
+                source = await call_api(
+                    create_sandbox,
+                    client=c,
+                    body=NewSandbox(
+                        name=f"e2e-fork-erofs-{test_id}",
+                        vm_template_id=template_id,
+                        idle_timeout_secs=300,
+                    ),
+                )
+                sandbox_ids.append(source.id)
+                await wait_for_sandbox_status(c, source.id, SandboxStatus.READY)
+                source_vm = await call_api(get_vm, client=c, vm_id=source.vm_id)
+                assert source_vm.image_boot == ImageBoot.EROFS, source_vm.image_boot
+                assert await root_fstype(c, source.id) == "overlay"
+                await sh(source.id, f"echo source > /root/state && {counter}")
+
+                response = await call_api_detailed(
+                    fork_sandbox,
+                    client=c,
+                    sandbox_id=source.id,
+                    body=ForkSandboxRequest(count=2),
+                )
+                assert response.status_code == 201, (
+                    f"{response.content.decode(errors='replace')}\n{vm_diagnostics(source.vm_id)}"
+                )
+                forks = response.parsed
+                sandbox_ids.extend(fork.id for fork in forks)
+                # After the fork point: no fork may see it.
+                await sh(source.id, "echo after > /root/after")
+
+                for fork in forks:
+                    vm = await call_api(get_vm, client=c, vm_id=fork.vm_id)
+                    assert vm.image_boot == ImageBoot.EROFS, vm.image_boot
+                    assert vm.image_resolved_ref == source_vm.image_resolved_ref
+                    assert await root_fstype(c, fork.id) == "overlay"
+                    assert await sh(fork.id, "cat /root/state") == "source"
+                    assert await sh(fork.id, "[ -e /root/after ] && echo yes || echo no") == "no"
+                    before = int(await sh(fork.id, "cat /root/counter"))
+                    deadline = time.monotonic() + 10
+                    while int(await sh(fork.id, "cat /root/counter")) <= before:
+                        assert time.monotonic() < deadline, (
+                            "the source's counting process didn't continue in the fork"
+                        )
+                        await asyncio.sleep(0.2)
+                    await sh(fork.id, f"echo {fork.id} > /root/state")
+
+                assert await sh(source.id, "cat /root/state") == "source"
+                for fork in forks:
+                    assert await sh(fork.id, "cat /root/state") == str(fork.id)
+
+                # Forked again, it forks from where it is now: on Firecracker,
+                # from its memory as it has changed since the first round.
+                again = await call_api(
+                    fork_sandbox,
+                    client=c,
+                    sandbox_id=source.id,
+                    body=ForkSandboxRequest(count=1),
+                )
+                sandbox_ids.extend(fork.id for fork in again)
+                assert await sh(again[0].id, "cat /root/after") == "after"
+
+                await call_api(delete_sandbox, client=c, sandbox_id=source.id)
+                sandbox_ids.remove(source.id)
+                for fork in forks:
+                    assert await sh(fork.id, "cat /root/state") == str(fork.id)
             finally:
                 for sandbox_id in reversed(sandbox_ids):
                     await delete_sandbox.asyncio_detailed(client=c, sandbox_id=sandbox_id)
@@ -1532,6 +1675,68 @@ async def test_a_pool_that_keeps_only_its_seed_forks_it_for_each_sandbox(client)
                 assert seed.status == VmStatus.RUNNING, seed.status
             finally:
                 for sandbox_id in sandbox_ids:
+                    await delete_sandbox.asyncio_detailed(client=c, sandbox_id=sandbox_id)
+                # Deleting the pool destroys its seed.
+                response = await httpx_client.delete(pool_url)
+                assert response.status_code in (204, 404), response.text
+
+
+@pytest.mark.asyncio
+async def test_a_forking_pool_of_erofs_sandboxes_hands_out_forks_of_its_seed(
+    client, bootable_oci_image_ref
+):
+    """A forking pool whose template boots its image from EROFS keeps a seed
+    booted from the image on its host, and each sandbox asked for is a fork
+    of the seed that maps the image as the seed does."""
+    async with client as c:
+        httpx_client = c.get_async_httpx_client()
+        async with erofs_sandbox_template(
+            c, Hypervisor.FIRECRACKER, bootable_oci_image_ref
+        ) as template_id:
+            pool_url = f"{QARAX_URL}/v1/vm-templates/{template_id}/sandbox-pool"
+            sandbox_id = None
+            try:
+                response = await httpx_client.put(pool_url, json={"min_ready": 0, "fork": True})
+                assert response.status_code == 200, response.text
+                pool = await wait_for_sandbox_pool(
+                    c,
+                    template_id,
+                    lambda pool: [seed["status"] for seed in pool["seeds"]] == ["ready"],
+                    "a ready seed",
+                )
+                seed_vm_id = uuid.UUID(pool["seeds"][0]["vm_id"])
+                result = await call_api(
+                    exec_vm,
+                    client=c,
+                    vm_id=seed_vm_id,
+                    body=shell("echo seed > /root/marker"),
+                )
+                assert result.exit_code == 0, result.output.text
+
+                created = await call_api(
+                    create_sandbox,
+                    client=c,
+                    body=NewSandbox(
+                        name=f"e2e-erofs-pool-{uuid.uuid4().hex[:8]}",
+                        vm_template_id=template_id,
+                        idle_timeout_secs=300,
+                    ),
+                )
+                sandbox_id = created.id
+                assert created.vm_id != seed_vm_id
+                vm = await call_api(get_vm, client=c, vm_id=created.vm_id)
+                assert vm.image_boot == ImageBoot.EROFS, vm.image_boot
+                assert await root_fstype(c, created.id) == "overlay"
+                result = await call_api(
+                    exec_sandbox,
+                    client=c,
+                    sandbox_id=created.id,
+                    body=program("cat", "/root/marker"),
+                )
+                assert result.exit_code == 0, result.output.text
+                assert result.output.text.strip() == "seed"
+            finally:
+                if sandbox_id is not None:
                     await delete_sandbox.asyncio_detailed(client=c, sandbox_id=sandbox_id)
                 # Deleting the pool destroys its seed.
                 response = await httpx_client.delete(pool_url)

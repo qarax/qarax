@@ -45,7 +45,10 @@ The first release.
   with EROFS, virtio-pmem and DAX, which the node images ship, and only
   hosts whose node has them get such VMs; they can't have a persistent upper
   layer, be committed or be live-migrated yet
-  ([docs/OCI_IMAGES.md](docs/OCI_IMAGES.md#booting-from-erofs)).
+  ([docs/OCI_IMAGES.md](docs/OCI_IMAGES.md#booting-from-erofs)). A template
+  says it for its VMs, sandboxes and sandbox pools (`qarax vm-template create
+  --image-boot erofs`), and a sandbox booted that way forks with nothing of
+  its image copied: each fork maps the image its source maps.
 - Storage pools: local, NFS, OverlayBD and iSCSI block, with capacity
   accounting and durable cleanup of the files qarax provisions. A storage
   object a VM makes for itself, such as the image object of a VM booted from

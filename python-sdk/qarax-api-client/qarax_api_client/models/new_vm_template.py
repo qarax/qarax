@@ -9,6 +9,7 @@ from attrs import field as _attrs_field
 
 from ..models.boot_mode import BootMode
 from ..models.hypervisor import Hypervisor
+from ..models.image_boot import ImageBoot
 from ..types import UNSET, Unset
 
 if TYPE_CHECKING:
@@ -33,6 +34,7 @@ class NewVmTemplate:
         cpu_topology (Any | Unset):
         description (None | str | Unset):
         hypervisor (Hypervisor | None | Unset):
+        image_boot (ImageBoot | None | Unset):
         image_ref (None | str | Unset):
         kvm_hyperv (bool | None | Unset):
         max_vcpus (int | None | Unset):
@@ -60,6 +62,7 @@ class NewVmTemplate:
     cpu_topology: Any | Unset = UNSET
     description: None | str | Unset = UNSET
     hypervisor: Hypervisor | None | Unset = UNSET
+    image_boot: ImageBoot | None | Unset = UNSET
     image_ref: None | str | Unset = UNSET
     kvm_hyperv: bool | None | Unset = UNSET
     max_vcpus: int | None | Unset = UNSET
@@ -136,6 +139,14 @@ class NewVmTemplate:
             hypervisor = self.hypervisor.value
         else:
             hypervisor = self.hypervisor
+
+        image_boot: None | str | Unset
+        if isinstance(self.image_boot, Unset):
+            image_boot = UNSET
+        elif isinstance(self.image_boot, ImageBoot):
+            image_boot = self.image_boot.value
+        else:
+            image_boot = self.image_boot
 
         image_ref: None | str | Unset
         if isinstance(self.image_ref, Unset):
@@ -258,6 +269,8 @@ class NewVmTemplate:
             field_dict["description"] = description
         if hypervisor is not UNSET:
             field_dict["hypervisor"] = hypervisor
+        if image_boot is not UNSET:
+            field_dict["image_boot"] = image_boot
         if image_ref is not UNSET:
             field_dict["image_ref"] = image_ref
         if kvm_hyperv is not UNSET:
@@ -395,6 +408,23 @@ class NewVmTemplate:
             return cast(Hypervisor | None | Unset, data)
 
         hypervisor = _parse_hypervisor(d.pop("hypervisor", UNSET))
+
+        def _parse_image_boot(data: object) -> ImageBoot | None | Unset:
+            if data is None:
+                return data
+            if isinstance(data, Unset):
+                return data
+            try:
+                if not isinstance(data, str):
+                    raise TypeError()
+                image_boot_type_0 = ImageBoot(data)
+
+                return image_boot_type_0
+            except (TypeError, ValueError, AttributeError, KeyError):
+                pass
+            return cast(ImageBoot | None | Unset, data)
+
+        image_boot = _parse_image_boot(d.pop("image_boot", UNSET))
 
         def _parse_image_ref(data: object) -> None | str | Unset:
             if data is None:
@@ -563,6 +593,7 @@ class NewVmTemplate:
             cpu_topology=cpu_topology,
             description=description,
             hypervisor=hypervisor,
+            image_boot=image_boot,
             image_ref=image_ref,
             kvm_hyperv=kvm_hyperv,
             max_vcpus=max_vcpus,

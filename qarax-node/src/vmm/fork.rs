@@ -461,6 +461,32 @@ pub(crate) async fn give_fork_its_seed(
     Ok(Some(seed))
 }
 
+/// Give a fork, `config`, a copy of its source's initramfs at `path` if it
+/// boots an image from EROFS. That initramfs is the source's own
+/// ([`crate::image_boot`]) and goes when the source does, while a Cloud
+/// Hypervisor guest that reboots loads its initramfs again.
+pub(crate) async fn give_fork_its_initramfs(
+    config: &mut ProtoVmConfig,
+    path: &Path,
+) -> Result<(), VmmError> {
+    let Some(initramfs) = config
+        .image
+        .as_ref()
+        .and(config.payload.as_mut())
+        .and_then(|payload| payload.initramfs.as_mut())
+    else {
+        return Ok(());
+    };
+    tokio::fs::copy(&*initramfs, path).await.map_err(|e| {
+        VmmError::ProcessError(format!(
+            "Failed to copy the initramfs {initramfs} for fork {}: {e}",
+            config.vm_id
+        ))
+    })?;
+    *initramfs = path.display().to_string();
+    Ok(())
+}
+
 /// Tell a fork's guest, behind `vsock_path`, that it was forked, and its NICs'
 /// addresses if it has NICs (`readdress`, a [`readdress_request`]).
 pub(crate) async fn tell_fork(vsock_path: &Path, readdress: Option<&[u8]>) -> Result<(), VmmError> {
@@ -534,7 +560,7 @@ async fn send_fork_notice(vsock_path: &Path) -> Result<(), VmmError> {
 mod tests {
     use super::*;
     use crate::rpc::node::{
-        CloudInitConfig, DiskConfig, DiskCopy, NetConfig, PayloadConfig, VsockConfig,
+        CloudInitConfig, DiskConfig, DiskCopy, ImageBoot, NetConfig, PayloadConfig, VsockConfig,
     };
 
     const SEED: &str = cloud_init::SEED_DRIVE;
@@ -800,6 +826,41 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
+    }
+
+    #[tokio::test]
+    async fn a_fork_that_boots_an_image_gets_a_copy_of_its_sources_initramfs() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let source = dir.path().join("source-initramfs.cpio");
+        let fork = dir.path().join("fork-initramfs.cpio");
+        std::fs::write(&source, b"070701 qarax-init and its config").unwrap();
+        let booting = |image| ProtoVmConfig {
+            image,
+            payload: Some(PayloadConfig {
+                initramfs: Some(source.display().to_string()),
+                ..Default::default()
+            }),
+            ..with_guest_agent()
+        };
+
+        let mut config = booting(Some(ImageBoot {
+            image_ref: "registry.invalid/img@sha256:00".into(),
+        }));
+        give_fork_its_initramfs(&mut config, &fork).await.unwrap();
+        let payload = config.payload.unwrap();
+        assert_eq!(payload.initramfs, Some(fork.display().to_string()));
+        assert_eq!(
+            std::fs::read(&fork).unwrap(),
+            std::fs::read(&source).unwrap()
+        );
+
+        // A boot source's initramfs is no VM's own: the fork boots it too.
+        std::fs::remove_file(&fork).unwrap();
+        let mut config = booting(None);
+        give_fork_its_initramfs(&mut config, &fork).await.unwrap();
+        let payload = config.payload.unwrap();
+        assert_eq!(payload.initramfs, Some(source.display().to_string()));
+        assert!(!fork.exists());
     }
 
     #[tokio::test]

@@ -881,7 +881,11 @@ pub async fn resolve_create_request(pool: &PgPool, request: NewVm) -> Result<Res
     });
     let image_boot = resolve_image_boot(
         image_ref.as_deref(),
-        image_boot,
+        image_boot.or_else(|| {
+            vm_template
+                .as_ref()
+                .and_then(|template| template.image_boot)
+        }),
         boot_mode.as_ref(),
         persistent_upper_pool_id,
     )?;
@@ -1042,7 +1046,7 @@ pub async fn resolve_create_request(pool: &PgPool, request: NewVm) -> Result<Res
 
 /// How a VM boots its image: as asked, through OverlayBD by default. A VM
 /// without an image has none.
-fn resolve_image_boot(
+pub(crate) fn resolve_image_boot(
     image_ref: Option<&str>,
     image_boot: Option<ImageBoot>,
     boot_mode: Option<&BootMode>,

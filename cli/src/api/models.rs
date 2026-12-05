@@ -164,6 +164,7 @@ pub struct VmTemplate {
     pub root_disk_object_id: Option<Uuid>,
     pub boot_mode: Option<String>,
     pub image_ref: Option<String>,
+    pub image_boot: Option<String>,
     pub network_id: Option<Uuid>,
 }
 
@@ -188,6 +189,8 @@ pub struct NewVmTemplate {
     pub boot_mode: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub image_ref: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub image_boot: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub network_id: Option<Uuid>,
     #[serde(skip_serializing_if = "Option::is_none")]
