@@ -1,0 +1,278 @@
+//! A registry that keeps the EROFS images nodes build ([`super`]), so each
+//! image is built once and other nodes download it instead of pulling its
+//! layers and running mkfs.erofs.
+//!
+//! The image built from the manifest `sha256:<hex>` of `<registry>/<repository>`
+//! is kept as `<cache>/<repository>:sha256-<hex>.erofs`, an OCI artifact
+//! ([`ARTIFACT_TYPE`]) with two layers: the image, padded for virtio-pmem, and
+//! its config. The tag names the source manifest, so an image of one
+//! manifest pulled from two registries is cached once, as it is the same image.
+
+use std::fmt;
+use std::path::Path;
+
+use bytes::Bytes;
+use futures::Stream;
+use oci_client::Reference;
+use oci_client::client::Client;
+use oci_client::errors::OciDistributionError;
+use oci_client::manifest::{OCI_IMAGE_MEDIA_TYPE, OciDescriptor, OciImageManifest, OciManifest};
+use oci_client::secrets::RegistryAuth;
+use tokio::fs::File;
+use tokio::io::{AsyncReadExt, BufWriter};
+
+use super::{ErofsError, ErofsImage, LAYER_WRITE_BUFFER, PMEM_ALIGN, file_name};
+use crate::oci_config::OciImageConfigDetails;
+use crate::overlaybd::manager::is_not_found;
+
+/// The artifact type of a cached image's manifest.
+pub(super) const ARTIFACT_TYPE: &str = "application/vnd.qarax.erofs.v1";
+/// The layer that is the image.
+const IMAGE_MEDIA_TYPE: &str = "application/vnd.qarax.erofs.image.v1";
+/// The layer that is the image's config: its Env, Entrypoint, Cmd and
+/// WorkingDir, as the node keeps them beside the image.
+const CONFIG_MEDIA_TYPE: &str = "application/vnd.qarax.erofs.config.v1+json";
+/// The config of an artifact that needs none, `{}` (OCI image spec 1.1).
+const EMPTY_MEDIA_TYPE: &str = "application/vnd.oci.empty.v1+json";
+
+/// How much of the image each request of its upload reads from disk.
+const UPLOAD_READ: usize = 4 * 1024 * 1024;
+
+/// A cache registry, from its URL: `http://host[:port]` is spoken to in
+/// plain HTTP, `https://host[:port]` over TLS.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CacheRegistry {
+    host: String,
+    plain_http: bool,
+}
+
+impl CacheRegistry {
+    pub fn parse(url: &str) -> Result<Self, String> {
+        let (plain_http, host) = if let Some(host) = url.strip_prefix("http://") {
+            (true, host)
+        } else if let Some(host) = url.strip_prefix("https://") {
+            (false, host)
+        } else {
+            return Err(format!("{url} is not an http:// or https:// URL"));
+        };
+        let host = host.trim_end_matches('/');
+        if host.is_empty() || host.contains('/') {
+            return Err(format!(
+                "{url} is not a registry's URL: http(s)://host[:port]"
+            ));
+        }
+        Ok(Self {
+            host: host.to_string(),
+            plain_http,
+        })
+    }
+
+    /// The hosts a client for this cache speaks plain HTTP to.
+    pub(super) fn plain_http(&self) -> Vec<String> {
+        self.plain_http
+            .then(|| self.host.clone())
+            .into_iter()
+            .collect()
+    }
+
+    /// Where the image built from the manifest `digest` of `source` is kept.
+    pub(super) fn reference(
+        &self,
+        source: &Reference,
+        digest: &str,
+    ) -> Result<Reference, ErofsError> {
+        Ok(Reference::with_tag(
+            self.host.clone(),
+            source.repository().to_string(),
+            format!("{}.erofs", file_name(digest)?),
+        ))
+    }
+}
+
+impl fmt::Display for CacheRegistry {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let scheme = if self.plain_http { "http" } else { "https" };
+        write!(f, "{scheme}://{}", self.host)
+    }
+}
+
+/// The layers of a cached image.
+pub(super) struct Artifact {
+    image: OciDescriptor,
+    config: OciDescriptor,
+}
+
+/// The cached image `reference` names, if the cache has it.
+pub(super) async fn lookup(
+    client: &Client,
+    reference: &Reference,
+) -> Result<Option<Artifact>, ErofsError> {
+    let manifest = match client
+        .pull_image_manifest(reference, &RegistryAuth::Anonymous)
+        .await
+    {
+        Ok((manifest, _)) => manifest,
+        Err(e) if is_not_found(&e) => return Ok(None),
+        Err(e) => return Err(registry_error(&format!("look up {reference}"), e)),
+    };
+    let layer = |media_type: &str| {
+        manifest
+            .layers
+            .iter()
+            .find(|layer| layer.media_type == media_type)
+            .cloned()
+            .ok_or_else(|| ErofsError::Registry(format!("{reference} has no {media_type} layer")))
+    };
+    if manifest.artifact_type.as_deref() != Some(ARTIFACT_TYPE) {
+        return Err(ErofsError::Registry(format!(
+            "{reference} is not a cached EROFS image: its artifact type is {:?}",
+            manifest.artifact_type
+        )));
+    }
+    Ok(Some(Artifact {
+        image: layer(IMAGE_MEDIA_TYPE)?,
+        config: layer(CONFIG_MEDIA_TYPE)?,
+    }))
+}
+
+/// Download `artifact` from `reference`: its image to `image`, synced, and
+/// its config, which it returns.
+pub(super) async fn download(
+    client: &Client,
+    reference: &Reference,
+    artifact: &Artifact,
+    image: &Path,
+) -> Result<OciImageConfigDetails, ErofsError> {
+    let mut config = Vec::new();
+    client
+        .pull_blob(reference, &artifact.config, &mut config)
+        .await
+        .map_err(|e| registry_error(&format!("pull the config of {reference}"), e))?;
+    let config = serde_json::from_slice(&config)?;
+
+    // pull_blob checks the image against its digest as it writes it.
+    let file = File::create(image).await?;
+    client
+        .pull_blob(
+            reference,
+            &artifact.image,
+            BufWriter::with_capacity(LAYER_WRITE_BUFFER, file),
+        )
+        .await
+        .map_err(|e| registry_error(&format!("pull the image of {reference}"), e))?;
+    let file = File::open(image).await?;
+    let size = file.metadata().await?.len();
+    if size == 0 || !size.is_multiple_of(PMEM_ALIGN) {
+        return Err(ErofsError::Registry(format!(
+            "the image of {reference} is {size} bytes, not a whole number of 2 MiB sections"
+        )));
+    }
+    file.sync_all().await?;
+    Ok(config)
+}
+
+/// Push `image` to the cache as `reference`.
+pub(super) async fn publish(
+    client: &Client,
+    reference: &Reference,
+    image: &ErofsImage,
+) -> Result<(), ErofsError> {
+    let empty = push(
+        client,
+        reference,
+        EMPTY_MEDIA_TYPE,
+        one_chunk(b"{}".to_vec()),
+    )
+    .await?;
+    let config = push(
+        client,
+        reference,
+        CONFIG_MEDIA_TYPE,
+        one_chunk(serde_json::to_vec(&image.config)?),
+    )
+    .await?;
+    let file = File::open(&image.path).await?;
+    let image_layer = push(client, reference, IMAGE_MEDIA_TYPE, file_chunks(file)).await?;
+    let manifest = OciImageManifest {
+        media_type: Some(OCI_IMAGE_MEDIA_TYPE.to_string()),
+        config: empty,
+        layers: vec![image_layer, config],
+        artifact_type: Some(ARTIFACT_TYPE.to_string()),
+        ..Default::default()
+    };
+    client
+        .push_manifest(reference, &OciManifest::Image(manifest))
+        .await
+        .map_err(|e| registry_error(&format!("push the manifest of {reference}"), e))?;
+    Ok(())
+}
+
+/// Push the blob `data` streams to `reference`'s repository, as
+/// `media_type`.
+async fn push(
+    client: &Client,
+    reference: &Reference,
+    media_type: &str,
+    data: impl Stream<Item = Result<Bytes, OciDistributionError>> + Send + 'static,
+) -> Result<OciDescriptor, ErofsError> {
+    let pushed = client
+        .push_blob_stream_chunked(reference, data)
+        .await
+        .map_err(|e| registry_error(&format!("push a {media_type} blob to {reference}"), e))?;
+    Ok(OciDescriptor {
+        media_type: media_type.to_string(),
+        digest: pushed.blob_digest,
+        size: i64::try_from(pushed.size).expect("a blob is far below 8 EiB"),
+        ..Default::default()
+    })
+}
+
+fn one_chunk(data: Vec<u8>) -> impl Stream<Item = Result<Bytes, OciDistributionError>> {
+    futures::stream::iter([Ok(Bytes::from(data))])
+}
+
+/// `file`, read [`UPLOAD_READ`] at a time.
+fn file_chunks(file: File) -> impl Stream<Item = Result<Bytes, OciDistributionError>> {
+    futures::stream::try_unfold(file, |mut file| async move {
+        let mut chunk = Vec::with_capacity(UPLOAD_READ);
+        while chunk.len() < UPLOAD_READ {
+            if (&mut file)
+                .take((UPLOAD_READ - chunk.len()) as u64)
+                .read_to_end(&mut chunk)
+                .await?
+                == 0
+            {
+                break;
+            }
+        }
+        Ok((!chunk.is_empty()).then(|| (Bytes::from(chunk), file)))
+    })
+}
+
+fn registry_error(context: &str, error: OciDistributionError) -> ErofsError {
+    ErofsError::Registry(format!("{context}: {error}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::CacheRegistry;
+
+    #[test]
+    fn a_cache_url_says_whether_its_registry_speaks_plain_http() {
+        let plain = CacheRegistry::parse("http://registry:5000/").unwrap();
+        assert_eq!(plain.plain_http(), ["registry:5000"]);
+        assert_eq!(plain.to_string(), "http://registry:5000");
+
+        let tls = CacheRegistry::parse("https://images.example.com").unwrap();
+        assert!(tls.plain_http().is_empty());
+
+        for bad in [
+            "registry:5000",
+            "ftp://registry",
+            "http://",
+            "http://host/path",
+        ] {
+            assert!(CacheRegistry::parse(bad).is_err(), "{bad}");
+        }
+    }
+}

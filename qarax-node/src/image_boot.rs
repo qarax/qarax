@@ -55,7 +55,7 @@ impl ImageBoot {
         config: &mut VmConfig,
         initramfs: &Path,
     ) -> Result<(), ImageBootError> {
-        let image = self.images.import(image_ref).await?;
+        let image = self.images.import(image_ref, None).await?;
 
         let init =
             tokio::fs::read(&self.qarax_init)

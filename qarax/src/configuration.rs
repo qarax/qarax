@@ -107,6 +107,17 @@ fn default_ha_retry_cooldown_seconds() -> u64 {
     120
 }
 
+/// Where hosts share the images they make of OCI images.
+#[derive(Debug, Clone, Default, serde::Deserialize)]
+pub struct ImageSettings {
+    /// A registry that keeps the EROFS images hosts build, as
+    /// `http://host[:port]` or `https://host[:port]`: a host downloads an
+    /// image another host built instead of building it again. Unset, every
+    /// host builds its own. Overridden by IMAGES_REGISTRY_URL.
+    #[serde(default)]
+    pub registry_url: Option<String>,
+}
+
 #[derive(Debug, Clone, serde::Deserialize, serde::Serialize, utoipa::ToSchema)]
 pub struct SandboxSettings {
     #[serde(default = "default_sandbox_idle_timeout_secs")]
@@ -222,6 +233,8 @@ pub struct Settings {
     pub scheduling: SchedulingSettings,
     #[serde(default)]
     pub sandbox: SandboxSettings,
+    #[serde(default)]
+    pub images: ImageSettings,
     #[serde(default)]
     pub ha: HaSettings,
     #[serde(default)]
@@ -345,6 +358,12 @@ pub fn get_configuration() -> Result<Settings, config::ConfigError> {
                 .ok()
                 .filter(|s| !s.is_empty()),
         )?
+        .set_override_option(
+            "images.registry_url",
+            std::env::var("IMAGES_REGISTRY_URL")
+                .ok()
+                .filter(|s| !s.is_empty()),
+        )?
         // Override HA settings from environment variables if set and non-empty
         .set_override_option(
             "ha.enabled",
@@ -405,6 +424,17 @@ pub fn get_configuration() -> Result<Settings, config::ConfigError> {
         return Err(config::ConfigError::Message(format!(
             "scheduling.fork_memory_headroom_ratio must be between 0 and 1, not {ratio}"
         )));
+    }
+    if let Some(url) = &settings.images.registry_url {
+        let host = url
+            .strip_prefix("http://")
+            .or_else(|| url.strip_prefix("https://"))
+            .map(|host| host.trim_end_matches('/'));
+        if !host.is_some_and(|host| !host.is_empty() && !host.contains('/')) {
+            return Err(config::ConfigError::Message(format!(
+                "images.registry_url must be http://host[:port] or https://host[:port], not {url}"
+            )));
+        }
     }
     Ok(settings)
 }

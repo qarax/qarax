@@ -251,6 +251,15 @@ which the request's overrides; it defaults to `overlaybd`.)
   the image: the node keeps one EROFS image per image digest, shared by every VM of it on
   that node. If the import fails, the job fails and the VM is left `unknown`; starting it
   is refused (422). Delete it and create it again.
+- **Sharing**: with `images.registry_url` in the control plane's configuration
+  (`IMAGES_REGISTRY_URL`), `http://host[:port]` or `https://host[:port]`, hosts share
+  the EROFS images they make through that registry. The first host to import an image
+  builds it and pushes it there, as an OCI artifact (`application/vnd.qarax.erofs.v1`)
+  tagged `sha256-<manifest digest>.erofs` in the image's repository, before its job
+  completes; every other host downloads it instead of building it. The registry has to
+  take pulls and pushes without credentials, like an OverlayBD pool's. A host that can't
+  download the image builds it, and one that can't push it keeps it to itself: both are
+  logged, neither fails the import. Unset, every host builds its own.
 - **Start**: the node maps the EROFS image into the guest read-only through virtio-pmem
   (`/dev/pmem0`) and boots the VM's kernel with an initramfs it makes for the VM, holding
   qarax-init and the image's config. The kernel command line is

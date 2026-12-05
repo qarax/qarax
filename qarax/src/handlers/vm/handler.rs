@@ -986,7 +986,8 @@ pub(crate) async fn create_vm_with_image_internal(
     }
 
     // An OverlayBD image comes from the host's OverlayBD storage pool; an
-    // EROFS one is made on the host itself.
+    // EROFS one is made on the host itself, or downloaded from the image
+    // registry another host pushed it to.
     let import = match image_boot {
         ImageBoot::Overlaybd => ImageImport::Overlaybd(
             storage_pools::find_overlaybd_for_host(tx.as_mut(), host.id)
@@ -1001,7 +1002,9 @@ pub(crate) async fn create_vm_with_image_internal(
                     )
                 })?,
         ),
-        ImageBoot::Erofs => ImageImport::Erofs,
+        ImageBoot::Erofs => ImageImport::Erofs {
+            registry_url: env.images().registry_url.clone(),
+        },
     };
 
     // Resolve boot info based on boot_mode (stored for use at start time)
@@ -1172,8 +1175,16 @@ pub(crate) async fn create_vm_with_image_internal(
                 )
                 .await
             }
-            ImageImport::Erofs => {
-                run_erofs_import(&node_client, &db_pool, vm_id, job_id, &image_ref).await
+            ImageImport::Erofs { registry_url } => {
+                run_erofs_import(
+                    &node_client,
+                    &db_pool,
+                    vm_id,
+                    job_id,
+                    &image_ref,
+                    registry_url.as_deref(),
+                )
+                .await
             }
         }
     });
@@ -1186,8 +1197,10 @@ enum ImageImport {
     /// From the OverlayBD pool attached to the VM's host, into whose registry
     /// the host converts it.
     Overlaybd(storage_pools::StoragePool),
-    /// The VM's host makes the image's EROFS image itself.
-    Erofs,
+    /// The VM's host makes the image's EROFS image, or downloads it from
+    /// `registry_url` (`images.registry_url`) when another host has pushed
+    /// it there.
+    Erofs { registry_url: Option<String> },
 }
 
 /// Allocate an IP from the given network and create the default network interface record for a VM.
@@ -1231,17 +1244,22 @@ async fn fail_image_pull(db_pool: &sqlx::PgPool, vm_id: Uuid, job_id: Uuid, msg:
 }
 
 /// Background task for an EROFS VM: its host makes the EROFS image of the
-/// VM's image, and the VM records the ref the host pinned the image to, which
-/// it boots from then on. The image gets no storage object or disk: the host
-/// keeps it, and maps it into the VM when it starts.
+/// VM's image (or downloads it from `registry_url`, which it pushes the
+/// image it makes to), and the VM records the ref the host pinned the image
+/// to, which it boots from then on. The image gets no storage object or disk:
+/// the host keeps it, and maps it into the VM when it starts.
 async fn run_erofs_import(
     node_client: &NodeClient,
     db_pool: &sqlx::PgPool,
     vm_id: Uuid,
     job_id: Uuid,
     image_ref: &str,
+    registry_url: Option<&str>,
 ) {
-    let import = match node_client.import_erofs_image(image_ref).await {
+    let import = match node_client
+        .import_erofs_image(image_ref, registry_url)
+        .await
+    {
         Ok(import) => import,
         Err(e) => {
             let msg = format!("Failed to import EROFS image: {e:#}");

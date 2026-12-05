@@ -6,8 +6,8 @@ use sqlx::PgPool;
 use crate::{
     App,
     configuration::{
-        AuthSettings, DatabaseSettings, HaSettings, SandboxSettings, SchedulingSettings,
-        VmDefaultsSettings,
+        AuthSettings, DatabaseSettings, HaSettings, ImageSettings, SandboxSettings,
+        SchedulingSettings, VmDefaultsSettings,
     },
     handlers::app,
 };
@@ -20,6 +20,7 @@ pub async fn run(
     vm_defaults: VmDefaultsSettings,
     scheduling: SchedulingSettings,
     sandbox: SandboxSettings,
+    images: ImageSettings,
     auth: AuthSettings,
     ha: HaSettings,
     control_plane_architecture: String,
@@ -38,6 +39,7 @@ pub async fn run(
         vm_defaults,
         scheduling,
         sandbox,
+        images,
         auth,
         control_plane_architecture,
     );
