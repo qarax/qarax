@@ -13,6 +13,11 @@
 //! Every file's data is in whole 4 KiB blocks (`-b4096 -Enoinline_data`): DAX
 //! silently reads a file whose tail is inline in its inode through the page
 //! cache instead.
+//!
+//! A cluster can keep the images its nodes build in a registry ([`cache`]), so
+//! each is built once.
+
+mod cache;
 
 use std::collections::HashMap;
 use std::ffi::OsStr;
@@ -21,6 +26,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
 
+pub use cache::CacheRegistry;
 use oci_client::Reference;
 use oci_client::client::Client;
 use oci_client::manifest::{
@@ -119,7 +125,16 @@ impl ErofsImages {
     /// names now: a tag that moved upstream gets an image of its own. A
     /// reference pinned to a manifest this node has built needs no registry,
     /// so a VM whose image is here starts while its registry is unreachable.
-    pub async fn import(&self, image_ref: &str) -> Result<ErofsImage, ErofsError> {
+    ///
+    /// With a `cache`, the image is downloaded from it when it has one, and
+    /// an image built here is pushed to it. The cache only saves building the
+    /// image: an import whose cache fails builds the image, or keeps it
+    /// unpushed, and logs why.
+    pub async fn import(
+        &self,
+        image_ref: &str,
+        cache: Option<&CacheRegistry>,
+    ) -> Result<ErofsImage, ErofsError> {
         let source = Reference::try_from(image_ref)
             .map_err(|e| ErofsError::InvalidReference(image_ref.to_string(), e.to_string()))?;
         if let Some(digest) = source.digest()
@@ -152,6 +167,24 @@ impl ErofsImages {
             );
             return Ok(image);
         }
+        if let Some(cache) = cache {
+            let started = Instant::now();
+            match self.download(cache, &source, &digest).await {
+                Ok(Some(image)) => {
+                    info!(
+                        "Downloaded {image_ref} ({digest}) from {cache} as {} in {:?}",
+                        image.path.display(),
+                        started.elapsed()
+                    );
+                    return Ok(image);
+                }
+                Ok(None) => info!("{cache} has no EROFS image of {image_ref} ({digest}) yet"),
+                Err(e) => warn!(
+                    "Failed to download {image_ref} ({digest}) from {cache}, building it instead: {e}"
+                ),
+            }
+        }
+
         let started = Instant::now();
         let image = self.build(&client, &source, &manifest, digest).await?;
         info!(
@@ -160,7 +193,56 @@ impl ErofsImages {
             image.path.display(),
             started.elapsed()
         );
+
+        if let Some(cache) = cache {
+            let started = Instant::now();
+            match self.publish(cache, &source, &image).await {
+                Ok(()) => info!(
+                    "Pushed {image_ref} ({}) to {cache} in {:?}",
+                    image.digest,
+                    started.elapsed()
+                ),
+                Err(e) => warn!(
+                    "Failed to push {image_ref} ({}) to {cache}: {e}",
+                    image.digest
+                ),
+            }
+        }
         Ok(image)
+    }
+
+    /// The image built from the manifest `digest` of `source`, downloaded
+    /// from `cache` into place; `None` if the cache doesn't have it.
+    async fn download(
+        &self,
+        cache: &CacheRegistry,
+        source: &Reference,
+        digest: &str,
+    ) -> Result<Option<ErofsImage>, ErofsError> {
+        let reference = cache.reference(source, digest)?;
+        let client = self.clients.get(&reference, cache.plain_http()).await;
+        let Some(artifact) = cache::lookup(&client, &reference).await? else {
+            return Ok(None);
+        };
+        let work = self.work_dir("download", digest).await?;
+        let image = work.0.join("image.erofs");
+        let config = cache::download(&client, &reference, &artifact, &image).await?;
+        self.install(digest.to_string(), config, &work, &image)
+            .await
+            .map(Some)
+    }
+
+    /// Push `image`, built from the manifest of `source` it names, to
+    /// `cache`.
+    async fn publish(
+        &self,
+        cache: &CacheRegistry,
+        source: &Reference,
+        image: &ErofsImage,
+    ) -> Result<(), ErofsError> {
+        let reference = cache.reference(source, &image.digest)?;
+        let client = self.clients.get(&reference, cache.plain_http()).await;
+        cache::publish(&client, &reference, image).await
     }
 
     /// The files of the image built from the manifest with `digest`: the
@@ -174,8 +256,8 @@ impl ErofsImages {
     }
 
     /// The image built from the manifest with `digest`, if this node has it.
-    /// A build moves the config into place before the image, so an image whose
-    /// file is there has its config too.
+    /// [`Self::install`] moves the config into place before the image, so an
+    /// image whose file is there has its config too.
     async fn built(&self, digest: &str) -> Result<Option<ErofsImage>, ErofsError> {
         let (path, config_path) = self.paths(digest)?;
         if !tokio::fs::try_exists(&path).await? {
@@ -190,7 +272,7 @@ impl ErofsImages {
     }
 
     /// Build the image `manifest` (with `digest`) describes in a directory of
-    /// its own, and move its config and then the image into place.
+    /// its own, and move it into place.
     async fn build(
         &self,
         client: &Client,
@@ -205,20 +287,12 @@ impl ErofsImages {
             .map(Compression::of)
             .collect::<Result<Vec<_>, _>>()?;
 
-        let name = file_name(&digest)?;
-        let (path, config_path) = self.paths(&digest)?;
-        tokio::fs::create_dir_all(&self.dir).await?;
-        let work =
-            WorkDir::create(self.dir.join(format!(".build-{name}-{}", Uuid::new_v4()))).await?;
+        let work = self.work_dir("build", &digest).await?;
 
         let config = rate_limited(|| pull_blob(client, source, &manifest.config))
             .await
             .map_err(|e| ErofsError::Registry(format!("pull the config of {source}: {e}")))?;
         let config: OciImageConfig = serde_json::from_slice(&config)?;
-        let built_config = work.0.join("config.json");
-        let mut file = File::create(&built_config).await?;
-        file.write_all(&serde_json::to_vec(&config.config)?).await?;
-        file.sync_all().await?;
 
         let layers = futures::future::try_join_all(
             manifest.layers.iter().zip(compressions).enumerate().map(
@@ -251,12 +325,41 @@ impl ErofsImages {
 
         let built = work.0.join("image.erofs");
         flatten(&self.mkfs_erofs, &layers, &work.0, &built).await?;
+        self.install(digest, config.config, &work, &built).await
+    }
 
-        tokio::fs::rename(&built_config, &config_path).await?;
-        tokio::fs::rename(&built, &path).await?;
+    /// A directory of its own for making the image of the manifest `digest`
+    /// (`purpose` names how), removed when it is dropped.
+    async fn work_dir(&self, purpose: &str, digest: &str) -> Result<WorkDir, ErofsError> {
+        let name = file_name(digest)?;
+        tokio::fs::create_dir_all(&self.dir).await?;
+        Ok(WorkDir::create(
+            self.dir
+                .join(format!(".{purpose}-{name}-{}", Uuid::new_v4())),
+        )
+        .await?)
+    }
+
+    /// Move `image`, made in `work`, into place as the image of the manifest
+    /// `digest`, with `config` beside it: the config first, so an image whose
+    /// file is there has its config too.
+    async fn install(
+        &self,
+        digest: String,
+        config: OciImageConfigDetails,
+        work: &WorkDir,
+        image: &Path,
+    ) -> Result<ErofsImage, ErofsError> {
+        let (path, config_path) = self.paths(&digest)?;
+        let staged_config = work.0.join("config.json");
+        let mut file = File::create(&staged_config).await?;
+        file.write_all(&serde_json::to_vec(&config)?).await?;
+        file.sync_all().await?;
+        tokio::fs::rename(&staged_config, &config_path).await?;
+        tokio::fs::rename(image, &path).await?;
         Ok(ErofsImage {
             size_bytes: tokio::fs::metadata(&path).await?.len(),
-            config: config.config,
+            config,
             path,
             digest,
         })
@@ -617,7 +720,7 @@ mod tests {
         let images = ErofsImages::new(dir.path().to_path_buf(), MKFS_EROFS.into(), Vec::new());
 
         let image = images
-            .import(&format!("registry.invalid/app@sha256:{hex}"))
+            .import(&format!("registry.invalid/app@sha256:{hex}"), None)
             .await
             .unwrap();
 

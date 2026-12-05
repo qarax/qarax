@@ -1192,9 +1192,15 @@ impl NodeClient {
     }
 
     /// Make the EROFS image of an OCI image on the node, which a VM boots
-    /// through `VmConfig.image`, pulling it from its own registry.
+    /// through `VmConfig.image`, pulling it from its own registry, or
+    /// downloading it from `cache_registry`, which keeps the EROFS images
+    /// nodes build.
     #[instrument(skip(self))]
-    pub async fn import_erofs_image(&self, image_ref: &str) -> Result<ImportErofsImageResponse> {
+    pub async fn import_erofs_image(
+        &self,
+        image_ref: &str,
+        cache_registry: Option<&str>,
+    ) -> Result<ImportErofsImageResponse> {
         debug!(
             "Importing EROFS image {} on node {}",
             image_ref, self.address
@@ -1205,6 +1211,7 @@ impl NodeClient {
         let response = client
             .import_erofs_image(ImportErofsImageRequest {
                 image_ref: image_ref.to_string(),
+                cache_registry: cache_registry.map(str::to_string),
             })
             .await
             .map_err(|s| {

@@ -1613,6 +1613,22 @@ fn is_rate_limit(error: &OciDistributionError) -> bool {
     }
 }
 
+/// Whether a registry answered that it has no such tag or repository: the
+/// distribution spec's error for one, or a bare 404, which a proxy in front of
+/// a registry may send.
+pub(crate) fn is_not_found(error: &OciDistributionError) -> bool {
+    match error {
+        OciDistributionError::RegistryError { envelope, .. } => envelope.errors.iter().any(|e| {
+            matches!(
+                e.code,
+                OciErrorCode::ManifestUnknown | OciErrorCode::NameUnknown
+            )
+        }),
+        OciDistributionError::ServerError { code, .. } => *code == 404,
+        _ => false,
+    }
+}
+
 /// Whether `reference` names a manifest in its registry.
 async fn manifest_exists(client: &Client, reference: &str) -> Result<bool, OverlayBdError> {
     let parsed = Reference::try_from(reference)
@@ -1622,19 +1638,7 @@ async fn manifest_exists(client: &Client, reference: &str) -> Result<bool, Overl
         .await
     {
         Ok(_) => Ok(true),
-        // The distribution spec's answer for a tag or repository the registry
-        // doesn't have; a proxy in front of one may send a bare 404.
-        Err(OciDistributionError::RegistryError { envelope, .. })
-            if envelope.errors.iter().any(|e| {
-                matches!(
-                    e.code,
-                    OciErrorCode::ManifestUnknown | OciErrorCode::NameUnknown
-                )
-            }) =>
-        {
-            Ok(false)
-        }
-        Err(OciDistributionError::ServerError { code: 404, .. }) => Ok(false),
+        Err(e) if is_not_found(&e) => Ok(false),
         Err(e) => Err(OverlayBdError::OciError(format!(
             "look up {reference}: {e}"
         ))),

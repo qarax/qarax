@@ -800,6 +800,10 @@ message ImportOverlayBdResponse {
 
 message ImportErofsImageRequest {
   string image_ref = 1;   // e.g. "docker.io/library/python:3.13-slim"
+  // A registry that keeps the EROFS images the cluster's nodes build, as
+  // http://host[:port] or https://host[:port]. The node downloads the image
+  // from it when it has one, and pushes the image it builds otherwise.
+  optional string cache_registry = 2;
 }
 
 message ImportErofsImageResponse {

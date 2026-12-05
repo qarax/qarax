@@ -5,14 +5,17 @@ These tests verify:
 - Creating VMs with an OCI image_ref (async job path)
 - Booting an OCI image on each hypervisor
 - Booting an OCI image from its EROFS image (no OverlayBD) on each hypervisor
+- Hosts sharing the EROFS images they build through the image registry
 - Image preflight marks the test image bootable
 - Persistent OverlayBD upper layers and their resize/delete guards
 - Committing an OCI-backed VM to a raw disk
 """
 
 import asyncio
+import json
 import os
 import time
+import urllib.request
 import uuid
 from uuid import UUID
 
@@ -53,6 +56,7 @@ from qarax_api_client.models import (
     ImageBoot,
     NewStoragePool,
     NewVm,
+    PlacementPolicy,
     StoragePoolType,
 )
 from qarax_api_client.models.attach_pool_host_request import AttachPoolHostRequest
@@ -89,9 +93,11 @@ async def wait_for_job(c, job_id, timeout=JOB_TIMEOUT):
 
 from helpers import (
     AUTH_HEADERS,
+    NODE_CONTAINER_PREFIX,
     REGISTRY_INTERNAL_URL,
     REGISTRY_PUSH_URL,
     call_api,
+    containers,
     docker,
     exec_when_ready,
     node_storage_diagnostics,
@@ -330,6 +336,99 @@ async def test_vm_boots_an_oci_image_from_erofs(client, bootable_oci_image_ref, 
             assert written.output.text.strip() == "written", written.output.text
         finally:
             await _cleanup(c, vm_id, [], [])
+
+
+def _push_image_copy(image_ref):
+    """Push a copy of a test registry image under a new tag, with a label of
+    its own, so its manifest digest is new to every host. Returns its ref."""
+    source = image_ref.replace(REGISTRY_INTERNAL_URL, REGISTRY_PUSH_URL, 1)
+    copy_id = uuid.uuid4().hex[:12]
+    copy = f"{source.rsplit(':', 1)[0]}:copy-{copy_id}"
+    container = docker("create", source).stdout.strip()
+    try:
+        docker("commit", "--change", f"LABEL qarax.e2e.copy={copy_id}", container, copy)
+    finally:
+        docker("rm", container, check=False)
+    docker("push", copy)
+    return copy.replace(REGISTRY_PUSH_URL, REGISTRY_INTERNAL_URL, 1)
+
+
+@pytest.mark.asyncio
+async def test_hosts_share_the_erofs_images_they_build(
+    client, two_hosts, bootable_oci_image_ref
+):
+    """The first host to import an image builds its EROFS image and pushes it
+    to the image registry (images.registry_url: the test registry here); the
+    next host downloads it instead of building its own. mkfs.erofs writes a
+    random UUID and the time into every image it builds, so the two hosts'
+    files match only if one is a copy of the other."""
+    image_ref = _push_image_copy(bootable_oci_image_ref)
+    tag = f"e2e-erofs-share-{uuid.uuid4().hex[:8]}"
+    async with client as c:
+        vm_ids = []
+
+        async def import_on_a_host(**placement):
+            result = await call_api(
+                create_vm,
+                client=c,
+                body=NewVm(
+                    name=f"{tag}-{len(vm_ids)}",
+                    hypervisor=Hypervisor.CLOUD_HV,
+                    boot_vcpus=1,
+                    max_vcpus=1,
+                    memory_size=268435456,
+                    image_ref=image_ref,
+                    image_boot=ImageBoot.EROFS,
+                    tags=[tag],
+                    **placement,
+                ),
+            )
+            vm_ids.append(UUID(str(result.vm_id)))
+            await wait_for_job(c, result.job_id)
+            return await call_api(get_vm, client=c, vm_id=vm_ids[-1])
+
+        try:
+            first = await import_on_a_host()
+            second = await import_on_a_host(
+                placement_policy=PlacementPolicy(anti_affinity_tags=[tag])
+            )
+            assert second.host_id != first.host_id, first.host_id
+            assert second.image_resolved_ref == first.image_resolved_ref
+            digest = str(first.image_resolved_ref).split("@sha256:")[1]
+
+            repository = image_ref.removeprefix(f"{REGISTRY_INTERNAL_URL}/").rsplit(":", 1)[0]
+            request = urllib.request.Request(
+                f"http://{REGISTRY_PUSH_URL}/v2/{repository}/manifests/sha256-{digest}.erofs",
+                headers={"Accept": "application/vnd.oci.image.manifest.v1+json"},
+            )
+            with urllib.request.urlopen(request, timeout=30) as response:
+                manifest = json.load(response)
+            assert manifest["artifactType"] == "application/vnd.qarax.erofs.v1", manifest
+            (pushed,) = [
+                layer["digest"]
+                for layer in manifest["layers"]
+                if layer["mediaType"] == "application/vnd.qarax.erofs.image.v1"
+            ]
+
+            # Each host's copy, from the node containers that have one.
+            sums = [
+                found.stdout.split()[0]
+                for found in (
+                    docker(
+                        "exec",
+                        node,
+                        "sha256sum",
+                        f"/var/lib/qarax/erofs/sha256-{digest}.erofs",
+                        check=False,
+                    )
+                    for node in containers(NODE_CONTAINER_PREFIX)
+                )
+                if found.returncode == 0
+            ]
+            assert sums == [pushed.removeprefix("sha256:")] * 2, (pushed, sums)
+        finally:
+            for vm_id in vm_ids:
+                await delete_vm.asyncio_detailed(client=c, vm_id=vm_id)
 
 
 @pytest.mark.asyncio

@@ -9,6 +9,7 @@ use tonic::{Request, Response, Status};
 use tracing::{debug, error, info, instrument, warn};
 
 use crate::cloud_hypervisor::VmManager;
+use crate::erofs::CacheRegistry;
 use crate::firecracker::FirecrackerManager;
 use crate::networking::{
     Ipv4Cidr,
@@ -1043,16 +1044,28 @@ impl VmService for VmServiceImpl {
         &self,
         request: Request<ImportErofsImageRequest>,
     ) -> Result<Response<ImportErofsImageResponse>, Status> {
-        let image_ref = request.into_inner().image_ref;
+        let ImportErofsImageRequest {
+            image_ref,
+            cache_registry,
+        } = request.into_inner();
         let source = oci_client::Reference::try_from(image_ref.as_str())
             .map_err(|e| Status::invalid_argument(format!("invalid image {image_ref}: {e}")))?;
+        let cache = cache_registry
+            .as_deref()
+            .map(CacheRegistry::parse)
+            .transpose()
+            .map_err(|e| Status::invalid_argument(format!("invalid cache registry: {e}")))?;
         let image_boot = self.ch_manager.image_boot().ok_or_else(|| {
             Status::unimplemented("EROFS image boot is not configured on this node")
         })?;
-        let image = image_boot.images().import(&image_ref).await.map_err(|e| {
-            error!("Failed to import EROFS image {image_ref}: {e}");
-            Status::internal(format!("EROFS import of {image_ref} failed: {e}"))
-        })?;
+        let image = image_boot
+            .images()
+            .import(&image_ref, cache.as_ref())
+            .await
+            .map_err(|e| {
+                error!("Failed to import EROFS image {image_ref}: {e}");
+                Status::internal(format!("EROFS import of {image_ref} failed: {e}"))
+            })?;
         let pinned = oci_client::Reference::with_digest(
             source.registry().to_string(),
             source.repository().to_string(),

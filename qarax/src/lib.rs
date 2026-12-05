@@ -34,7 +34,8 @@ use std::sync::{
 };
 
 use crate::configuration::{
-    AuthSettings, DatabaseSettings, SandboxSettings, SchedulingSettings, VmDefaultsSettings,
+    AuthSettings, DatabaseSettings, ImageSettings, SandboxSettings, SchedulingSettings,
+    VmDefaultsSettings,
 };
 use crate::secret_provider::{ExternalSecretProvider, SecretProvider};
 
@@ -48,6 +49,7 @@ pub struct App {
     vm_defaults: VmDefaultsSettings,
     scheduling: SchedulingSettings,
     sandbox: SandboxSettings,
+    images: ImageSettings,
     auth: AuthSettings,
     control_plane_architecture: Arc<str>,
     maintenance_mode: Arc<AtomicBool>,
@@ -79,6 +81,7 @@ impl App {
         vm_defaults: VmDefaultsSettings,
         scheduling: SchedulingSettings,
         sandbox: SandboxSettings,
+        images: ImageSettings,
         auth: AuthSettings,
         control_plane_architecture: String,
     ) -> Self {
@@ -88,6 +91,7 @@ impl App {
             vm_defaults,
             scheduling,
             sandbox,
+            images,
             auth,
             control_plane_architecture: Arc::from(control_plane_architecture),
             maintenance_mode: Arc::new(AtomicBool::new(false)),
@@ -103,6 +107,7 @@ impl App {
         vm_defaults: VmDefaultsSettings,
         scheduling: SchedulingSettings,
         sandbox: SandboxSettings,
+        images: ImageSettings,
         auth: AuthSettings,
         control_plane_architecture: String,
     ) -> Self {
@@ -113,6 +118,7 @@ impl App {
             vm_defaults,
             scheduling,
             sandbox,
+            images,
             auth,
             control_plane_architecture: Arc::from(control_plane_architecture),
             maintenance_mode: Arc::new(AtomicBool::new(false)),
@@ -143,6 +149,10 @@ impl App {
 
     pub fn sandbox(&self) -> &SandboxSettings {
         &self.sandbox
+    }
+
+    pub fn images(&self) -> &ImageSettings {
+        &self.images
     }
 
     pub fn auth(&self) -> &AuthSettings {
