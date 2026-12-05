@@ -1,0 +1,9 @@
+# Fixed SQL goes through sqlx's compile-time checked macros (query!,
+# query_as!, query_scalar!), so a typo or a type mismatch fails the build
+# instead of a request. The runtime functions are for SQL assembled at run
+# time with QueryBuilder, and for tests.
+disallowed-methods = [
+    { path = "sqlx::query", reason = "use sqlx::query! (checked at compile time)" },
+    { path = "sqlx::query_as", reason = "use sqlx::query_as! (checked at compile time)" },
+    { path = "sqlx::query_scalar", reason = "use sqlx::query_scalar! (checked at compile time)" },
+]

@@ -1,3 +1,7 @@
+// Tests set up rows with ad hoc SQL. Production code uses the checked query
+// macros (clippy.toml), which the build without cfg(test) still enforces.
+#![cfg_attr(test, allow(clippy::disallowed_methods))]
+
 pub mod auth;
 pub mod configuration;
 pub mod database;

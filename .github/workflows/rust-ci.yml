@@ -136,6 +136,7 @@ jobs:
       # shellcheck comes with the runner image.
       - run: make check-audit
       - run: make check-shell
+      - run: make check-conventions
 
   build:
     name: Build

@@ -49,7 +49,7 @@ Reject new matches unless the [retention bar](../SKILL.md#retention-bar) names a
 - **Never runs**: e2e tests skipped in every recent master run; env-gated tests (`ENABLE_BOOTC_UPGRADE_E2E`, `ENABLE_OTEL`) whose gate CI never sets; `#[ignore]`. Check several runs, not one.
 - **Flaky**: grep recent master logs for `FLAKY` and `TRY 2`. nextest retries once, so a flake never turns CI red.
 - **Timeout-dominated**: per-test durations clustering near a timeout. Find what waits: pool or connection timeouts, monitors, server shutdown, `Drop` cleanup, gRPC connect (5 s). A fast test can be slow only because of its harness.
-- **E2E hygiene**: fixed `time.sleep` waits, cleanup that swallows errors and leaks VMs into later tests, ordering dependencies between tests. `e2e/` is not linted in CI (`make ruff-check` only covers `python-sdk/`).
+- **E2E hygiene**: fixed `time.sleep` waits, cleanup that swallows errors and leaks VMs into later tests, ordering dependencies between tests. CI lints `e2e/` with pyflakes only (`make check-e2e-lint`), so none of these are caught.
 
 ## Baseline
 
@@ -60,7 +60,7 @@ gh run list --repo qarax/qarax --branch master --workflow rust-ci.yml --limit 5 
   --json databaseId,conclusion,headSha,displayTitle
 gh run view <run-id> --repo qarax/qarax --json jobs --jq '.jobs[] | [.name, .conclusion, .databaseId] | @tsv'
 
-# Rust (job "CI Checks"): summary, slow, flaky, per-test durations
+# Rust (job "Test"): summary, slow, flaky, per-test durations
 gh run view --repo qarax/qarax --job <check-job-id> --log | sed -E 's/\x1b\[[0-9;]*m//g' > ci.log
 grep -E 'Summary \[|SLOW|FLAKY|TRY [0-9]' ci.log
 grep -oE 'PASS \[ *[0-9.]+s\].*' ci.log | sed -E 's/PASS \[ *([0-9.]+)s\] *(\([^)]*\) *)?/\1 /' | sort -rn | head -30
