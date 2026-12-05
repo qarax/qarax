@@ -19,6 +19,8 @@ qarax uses **bootc** (bootable containers) to deploy VMM hosts. This provides:
 - `qarax.service`: systemd unit for running the control plane on a host (see `docs/INSTALL.md`)
 - `vm-network.conf`: sysctl configuration for VM networking
 - `vm-modules.conf`: Kernel modules to load for VM support
+- `io-uring.conf`: sysctl that allows io_uring to privileged processes, which ublk needs
+- `ublk-disks.rules`: udev rule that keeps blkid from probing ublk disks
 - `README.md`: This file
 
 ## Building the Image
