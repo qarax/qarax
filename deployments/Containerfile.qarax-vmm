@@ -145,6 +145,9 @@ RUN systemctl enable overlaybd-tcmu qarax-node
 # Configure system for VM workloads
 COPY deployments/vm-network.conf /etc/sysctl.d/99-vm-network.conf
 COPY deployments/vm-modules.conf /etc/modules-load.d/vm-modules.conf
+COPY deployments/io-uring.conf /etc/sysctl.d/99-io-uring.conf
+# Sorted before 60-persistent-storage.rules, which reads the flag it sets.
+COPY deployments/ublk-disks.rules /etc/udev/rules.d/59-ublk-disks.rules
 
 # Create necessary directories via tmpfiles.d (bootc/ostree preserves /var
 # as a state directory — RUN mkdir only works on first boot, not after

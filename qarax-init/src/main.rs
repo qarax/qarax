@@ -210,6 +210,28 @@ fn mount_overlay_root(root_dev: &str, root_flags: Option<&str>) -> Result<(), St
     Ok(())
 }
 
+/// Wait for `root_dev` to appear. The kernel can start /init before it
+/// does: libnvdimm adds its disks asynchronously, outside the work the kernel
+/// waits for before starting init, and a pmem disk is added only once the
+/// driver has read the start of its image, which takes as long as the host
+/// takes to serve those pages. As with the kernel's `rootwait`, there is no
+/// time limit.
+fn wait_for_root_device(root_dev: &str) {
+    let path = std::path::Path::new(root_dev);
+    if path.exists() {
+        return;
+    }
+    log(format!("waiting for {root_dev}"));
+    let started = std::time::Instant::now();
+    while !path.exists() {
+        thread::sleep(Duration::from_millis(10));
+    }
+    log(format!(
+        "{root_dev} appeared after {} ms",
+        started.elapsed().as_millis()
+    ));
+}
+
 fn maybe_switch_root() -> bool {
     if std::path::Path::new("/.qarax-init").exists() {
         return false;
@@ -226,6 +248,7 @@ fn maybe_switch_root() -> bool {
     let root_flags = parse_cmdline_param("rootflags=");
 
     log(format!("switching root to {root_dev} ({root_fstype})"));
+    wait_for_root_device(&root_dev);
 
     let _ = std::fs::create_dir_all("/newroot");
     // EROFS is read-only, so it gets a writable overlay on top.
