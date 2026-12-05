@@ -23,7 +23,6 @@ from uuid import UUID
 
 import pytest
 from qarax_api_client import Client
-from qarax_api_client.api.hosts import get as get_host
 from qarax_api_client.api.hosts import list_ as list_hosts
 from qarax_api_client.api.jobs import get as get_job
 from qarax_api_client.api.storage_objects import (
@@ -538,7 +537,11 @@ async def test_a_host_boots_an_image_from_the_registry_before_it_has_it(
             with _registry_delayed(containers(NODE_CONTAINER_PREFIX), 2000):
                 lazy = await create(placement_policy=PlacementPolicy(anti_affinity_tags=[tag]))
                 digest = str(lazy.image_resolved_ref).split("@sha256:")[1]
-                host = await call_api(get_host, client=c, host_id=lazy.host_id)
+                (host,) = [
+                    host
+                    for host in (await list_hosts.asyncio(client=c)).items
+                    if str(host.id) == str(lazy.host_id)
+                ]
                 node = compose_container(host.address)
                 image = f"/var/lib/qarax/erofs/sha256-{digest}.erofs"
                 assert _served_lazily(node, digest), f"{host.address} didn't serve {digest} lazily"
