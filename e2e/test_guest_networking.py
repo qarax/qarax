@@ -236,6 +236,11 @@ async def test_guests_resolve_names_through_their_gateway(guest_network):
     net = await guest_network("10.142.0.0/24", "10.142.0.1")
     _, address = await net.vm()
 
+    # Named after its VM: named after its address, the guest would have
+    # resolvers append the address's tail (142.0.2) to single-label names.
+    hostname = net.guest(address, "uname", "-n")
+    assert hostname.stdout.strip() == f"{net.name}-vm0", hostname
+
     # No server given: the guest's /etc/resolv.conf names its network's DNS
     # server, the gateway. "registry" is a compose service: only the node's
     # own resolver knows it, through the gateway's forwarder.
