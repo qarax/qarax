@@ -63,18 +63,20 @@ runner reuses the compose project and leaves the stack up afterwards, as with
 | `SKIP_BUILD` | Use the existing release binaries (CI downloads them) |
 | `ENABLE_OTEL` | Build with `otel` and run the telemetry test against a local OTLP receiver |
 | `ENABLE_BOOTC_UPGRADE_E2E` | Build a bootc VM and run `test_node_upgrade.py` and `test_block_storage.py` (naming either file also does) |
-| `E2E_SHARD` | Run one CI shard: `bootc` for the tests on the bootc VM (and build it), `k/n` for the k-th of n groups of the other modules |
+| `E2E_SHARD` | Run one CI shard: `bootc` for the tests on the bootc VM (and build it), `k/n` for the k-th of n groups of the other tests |
 
 Every test has a 600 s pytest-timeout (`pyproject.toml`), and skip reasons are
 printed in the summary (`-rs`).
 
-CI runs the suite as five shards on separate runners, each with a stack of
+CI runs the suite as six shards on separate runners, each with a stack of
 its own (`.github/workflows/e2e.yml`): `E2E_SHARD=bootc` runs the tests on the
-bootc VM, the only shard that builds it, and `E2E_SHARD=1/4` to `4/4` split
-the other modules between them. Modules stay whole, balanced by
-`MODULE_SECONDS` in `conftest.py`, so their fixtures and test order are those
-of a full run; a module missing there weighs the average. To rerun one CI
-shard locally: `E2E_SHARD=2/4 ./run_e2e_tests.sh`.
+bootc VM, the only shard that builds it, and `E2E_SHARD=1/5` to `5/5` split
+the other tests between them, balanced by `SHARD_SECONDS` in `conftest.py`.
+A module stays whole, so its fixtures and test order are those of a full run,
+except for the long tests named there, which run apart from it: name a test
+there only if it shares no module fixture or state with its module's other
+tests. A module missing there weighs the average. To rerun one CI shard
+locally: `E2E_SHARD=2/5 ./run_e2e_tests.sh`.
 
 ## Test Overview
 

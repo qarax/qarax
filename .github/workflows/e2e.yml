@@ -10,7 +10,7 @@ jobs:
   e2e:
     name: E2E (${{ matrix.shard }})
     runs-on: ubuntu-latest
-    # A shard takes about 7 minutes; a hung VM or wait must not hold the
+    # A shard takes about 6 minutes; a hung VM or wait must not hold the
     # runner for 6 hours.
     timeout-minutes: 30
     strategy:
@@ -19,9 +19,9 @@ jobs:
       matrix:
         # Each shard runs on a stack of its own (E2E_SHARD in e2e/conftest.py):
         # bootc runs the tests on the bootc node VM, the only shard that builds
-        # it, and k/n the k-th of n groups of the other modules, balanced by
-        # how long they take.
-        shard: [bootc, 1/4, 2/4, 3/4, 4/4]
+        # it, and k/n the k-th of n groups of the other tests, balanced by how
+        # long they take.
+        shard: [bootc, 1/5, 2/5, 3/5, 4/5, 5/5]
     steps:
       - uses: actions/checkout@v7
 
@@ -68,7 +68,10 @@ jobs:
             python-sdk/pyproject.toml
             python-sdk/uv.lock
 
+      # Only the bootc VM build runs qemu-img on the runner; the tests run it
+      # in the node containers.
       - name: Install e2e dependencies
+        if: matrix.shard == 'bootc'
         run: sudo apt-get update && sudo apt-get install -y qemu-utils
 
       - name: Run E2E tests
@@ -83,10 +86,10 @@ jobs:
           KEEP: 1
 
       # Nothing else runs the demos, so a few fast ones run against the e2e
-      # stack (two UP hosts) to catch a demo the code has broken. On one of
-      # the lighter shards: the two longest modules go to 1/4 and 2/4.
+      # stack (two UP hosts) to catch a demo the code has broken. The k/n
+      # shards take about as long as each other; this one runs them.
       - name: Demo smoke
-        if: matrix.shard == '4/4'
+        if: matrix.shard == '5/5'
         run: |
           set -e
           run_demo() {
