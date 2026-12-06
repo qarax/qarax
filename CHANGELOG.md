@@ -48,7 +48,10 @@ The first release.
   ([docs/OCI_IMAGES.md](docs/OCI_IMAGES.md#booting-from-erofs)). A template
   says it for its VMs, sandboxes and sandbox pools (`qarax vm-template create
   --image-boot erofs`), and a sandbox booted that way forks with nothing of
-  its image copied: each fork maps the image its source maps.
+  its image copied: each fork maps the image its source maps. Whatever an
+  image's `/etc/resolv.conf` and `/etc/hosts` hold, its guest resolves names
+  through its network's DNS server, and localhost
+  ([docs/OCI_IMAGES.md](docs/OCI_IMAGES.md#name-resolution-in-the-guest)).
 - Storage pools: local, NFS, OverlayBD and iSCSI block, with capacity
   accounting and durable cleanup of the files qarax provisions. A storage
   object a VM makes for itself, such as the image object of a VM booted from
