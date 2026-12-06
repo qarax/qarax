@@ -97,6 +97,12 @@ if curl -sf --max-time 3 http://localhost:8000/ >/dev/null 2>&1; then
 fi
 
 cleanup() {
+	# The stack's image build, when the script failed before waiting for it.
+	if [ -n "${COMPOSE_BUILD_PID:-}" ]; then
+		kill "$COMPOSE_BUILD_PID" 2>/dev/null || true
+	fi
+	rm -f "${COMPOSE_BUILD_LOG:-}"
+
 	if [ -n "$KEEP" ] || [ -n "${PREEXISTING_STACK:-}" ]; then
 		echo ""
 		echo -e "${GREEN}Services kept running${NC}"
@@ -177,33 +183,49 @@ build_bootc_vm() {
 	local version
 	for version in 0.1.0 0.2.0-test; do
 		printf 'FROM localhost:5001/qarax-node-bootc:base\nRUN mkdir -p /etc/qarax-node && printf "QARAX_NODE_VERSION=%s\\n" > /etc/qarax-node/version.env\n' "$version" |
-			docker buildx build --builder default -q -t "localhost:5001/qarax-node-test:${version}" - >/dev/null
-		docker push -q "localhost:5001/qarax-node-test:${version}"
+			docker buildx build --builder default -t "localhost:5001/qarax-node-test:${version}" -
+		docker push "localhost:5001/qarax-node-test:${version}"
 	done
 }
 
 BOOTC_VM_ENABLED=0
+SERVICES=(postgres nfs-server registry qarax-node qarax-node-2 qarax)
 if needs_bootc_vm "$@"; then
 	BOOTC_VM_ENABLED=1
 	# The tests that need bootc-vm skip without it.
 	export ENABLE_BOOTC_UPGRADE_E2E=1
-	build_bootc_vm
-fi
-
-SERVICES=(postgres nfs-server registry qarax-node qarax-node-2 qarax)
-if [ "$BOOTC_VM_ENABLED" -eq 1 ]; then
 	# iscsi-target: BLOCK pools, which only bootc-vm can log in to.
 	SERVICES+=(bootc-vm iscsi-target)
 fi
 
-# Build and start services
-echo -e "${YELLOW}Starting services...${NC}"
+# The stack's images build in the background while the bootc node VM builds:
+# neither needs the other. Naming the services also enables their compose
+# profiles (nfs-server, qarax-node-2, bootc-vm); --with-dependencies adds certs.
+COMPOSE_BUILD_ARGS=(--with-dependencies)
 if [ -n "$REBUILD" ]; then
-	docker compose build --no-cache "${SERVICES[@]}"
+	COMPOSE_BUILD_ARGS+=(--no-cache)
 fi
-# --wait returns once every service's healthcheck passes. Naming the services
-# also enables their compose profiles (nfs-server, qarax-node-2, bootc-vm).
-if ! docker compose up -d --build --wait --wait-timeout 600 "${SERVICES[@]}"; then
+COMPOSE_BUILD_LOG=$(mktemp)
+docker compose build "${COMPOSE_BUILD_ARGS[@]}" "${SERVICES[@]}" >"$COMPOSE_BUILD_LOG" 2>&1 &
+COMPOSE_BUILD_PID=$!
+
+if [ "$BOOTC_VM_ENABLED" -eq 1 ]; then
+	build_bootc_vm
+fi
+
+echo -e "${YELLOW}Building the stack's images...${NC}"
+build_status=0
+wait "$COMPOSE_BUILD_PID" || build_status=$?
+COMPOSE_BUILD_PID=
+cat "$COMPOSE_BUILD_LOG"
+if [ "$build_status" -ne 0 ]; then
+	echo -e "${RED}The stack's images did not build${NC}"
+	exit 1
+fi
+
+echo -e "${YELLOW}Starting services...${NC}"
+# --wait returns once every service's healthcheck passes.
+if ! docker compose up -d --no-build --wait --wait-timeout 600 "${SERVICES[@]}"; then
 	echo -e "${RED}Services did not become healthy${NC}"
 	docker compose ps
 	docker compose logs
