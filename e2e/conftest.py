@@ -405,33 +405,43 @@ def bootc_host_id():
     delete_host.sync_detailed(host_id=host_id, client=client)
 
 
-# Seconds each module's tests took on a CI runner (Rust CI run 47625884502),
-# for balancing E2E_SHARD groups. Only the balance depends on them: a module
-# missing here weighs the average, and each module still runs in one group.
-MODULE_SECONDS = {
-    "test_storage_types.py": 275,
-    "test_sandboxes.py": 273,
-    "test_vm_lifecycle.py": 68,
+# Seconds each shard unit's tests took on a CI runner (Rust CI run
+# 47658950132), for balancing E2E_SHARD groups. A unit is a module, or a test
+# named here as module::function (all its parameters), which then runs apart
+# from the rest of its module: only tests that share no module fixture or state
+# with the others, and need no order, may be named. Only the balance depends on
+# the seconds: a module missing here weighs the average, and each test still
+# runs in one group.
+SHARD_SECONDS = {
+    "test_storage_types.py::test_a_host_boots_an_image_from_the_registry_before_it_has_it": 120,
+    "test_storage_types.py::test_the_next_lazy_host_fetches_first_what_a_lazy_boot_read": 110,
+    "test_sandboxes.py": 95,
+    "test_vm_lifecycle.py": 75,
+    "test_sandboxes.py::test_a_forking_sandbox_pool_fills_with_forks_of_its_seed": 64,
+    "test_sandboxes.py::test_sandbox_fork_is_charged_the_memory_it_holds_of_its_own": 60,
+    "test_ha_failover.py": 56,
     "test_hotplug.py": 43,
     "test_guest_networking.py": 41,
-    "test_node_restart.py": 40,
-    "test_ha_failover.py": 32,
-    "test_webui.py": 29,
-    "test_backups.py": 25,
-    "test_network.py": 23,
-    "test_live_migration.py": 16,
-    "test_disk_resize.py": 13,
-    "test_snapshots.py": 13,
-    "test_firecracker.py": 12,
-    "test_storage_safety.py": 12,
-    "test_resize.py": 4,
+    "test_storage_types.py": 35,
+    "test_sandboxes.py::test_sandbox_fork_with_cloud_init_has_a_seed_of_its_own": 34,
+    "test_backups.py": 32,
+    "test_snapshots.py": 30,
+    "test_network.py": 24,
+    "test_webui.py": 24,
+    "test_disk_resize.py": 21,
+    "test_sandboxes.py::test_a_forking_pool_keeps_a_seed_on_each_of_its_seed_hosts": 21,
+    "test_live_migration.py": 20,
+    "test_node_restart.py": 20,
+    "test_firecracker.py": 13,
+    "test_storage_safety.py": 13,
+    "test_lifecycle_hooks.py": 8,
+    "test_resize.py": 5,
     "test_cloud_init.py": 2,
-    "test_lifecycle_hooks.py": 2,
     "test_auth.py": 1,
+    "test_gpu_scheduling.py": 1,
     "test_numa.py": 1,
     "test_telemetry.py": 1,
     "test_transfers.py": 1,
-    "test_gpu_scheduling.py": 1,
 }
 
 
@@ -439,17 +449,24 @@ def _uses_bootc_node(item) -> bool:
     return "bootc_host_id" in item.fixturenames
 
 
-def _shard_modules(modules: set[str], index: int, count: int) -> set[str]:
-    """The modules in group `index` (0-based) of `count`: longest first, each
+def _shard_unit(item) -> str:
+    """The unit item is placed with: its test, when SHARD_SECONDS names it,
+    else its module."""
+    test = f"{item.path.name}::{item.originalname}"
+    return test if test in SHARD_SECONDS else item.path.name
+
+
+def _shard_units(units: set[str], index: int, count: int) -> set[str]:
+    """The units in group `index` (0-based) of `count`: longest first, each
     to the group with the least so far."""
-    average = sum(MODULE_SECONDS.values()) / len(MODULE_SECONDS)
+    average = sum(SHARD_SECONDS.values()) / len(SHARD_SECONDS)
     loads = [0.0] * count
     mine = set()
-    for module in sorted(modules, key=lambda m: (-MODULE_SECONDS.get(m, average), m)):
+    for unit in sorted(units, key=lambda u: (-SHARD_SECONDS.get(u, average), u)):
         group = loads.index(min(loads))
-        loads[group] += MODULE_SECONDS.get(module, average)
+        loads[group] += SHARD_SECONDS.get(unit, average)
         if group == index:
-            mine.add(module)
+            mine.add(unit)
     return mine
 
 
@@ -459,8 +476,8 @@ def pytest_collection_modifyitems(config, items):
     CI runs each shard on a stack of its own. E2E_SHARD=bootc keeps the tests
     on the bootc node VM, which only that shard's stack builds
     (run_e2e_tests.sh); E2E_SHARD=k/n keeps the k-th of n groups of the other
-    modules. Modules stay whole, so their fixtures and test order are those of
-    a full run.
+    tests, by unit (SHARD_SECONDS). A module stays whole but for the tests
+    named there, so its fixtures and test order are those of a full run.
     """
     shard = os.getenv("E2E_SHARD")
     if not shard:
@@ -474,10 +491,10 @@ def pytest_collection_modifyitems(config, items):
                 f"E2E_SHARD={shard!r}: expected bootc or k/n with 1 <= k <= n"
             )
         others = [item for item in items if not _uses_bootc_node(item)]
-        mine = _shard_modules(
-            {item.path.name for item in others}, int(match[1]) - 1, int(match[2])
+        mine = _shard_units(
+            {_shard_unit(item) for item in others}, int(match[1]) - 1, int(match[2])
         )
-        keep = [item for item in others if item.path.name in mine]
+        keep = [item for item in others if _shard_unit(item) in mine]
     kept = set(keep)
     config.hook.pytest_deselected(items=[item for item in items if item not in kept])
     items[:] = keep
