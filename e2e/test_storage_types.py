@@ -532,7 +532,7 @@ async def _create_image_vm(c, vm_ids, image_ref, hypervisor, tag, **placement):
         create_vm,
         client=c,
         body=NewVm(
-            name=f"{tag}-{len(vm_ids)}",
+            name=f"{tag}-{uuid.uuid4().hex[:6]}",
             hypervisor=hypervisor,
             boot_vcpus=1,
             max_vcpus=1,
