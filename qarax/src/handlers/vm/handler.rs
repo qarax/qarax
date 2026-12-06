@@ -2567,17 +2567,65 @@ fn subnet_mask_from_cidr(subnet: &str) -> Option<String> {
     networks::Ipv4Subnet::parse(subnet).map(|subnet| subnet.netmask().to_string())
 }
 
+/// A guest NIC the kernel sets up from an `ip=` parameter.
+pub(crate) struct KernelIp {
+    ip: String,
+    gateway: String,
+    mask: String,
+    /// The NIC's position, which makes it eth<index> in the guest.
+    index: usize,
+    dns: String,
+}
+
+/// The kernel `ip=` parameters that set up `nics` in a guest named
+/// `hostname`. Without a hostname the kernel names the guest after its
+/// address, and resolvers take what follows its first dot (142.0.2 of
+/// 10.142.0.2) for the guest's domain, which they append to single-label
+/// names.
+fn kernel_ip_params(nics: &[KernelIp], hostname: &str) -> String {
+    nics.iter()
+        .map(|nic| {
+            format!(
+                " ip={}::{}:{}:{}:eth{}:off:{}",
+                nic.ip, nic.gateway, nic.mask, hostname, nic.index, nic.dns
+            )
+        })
+        .collect()
+}
+
+/// `vm_name` as a hostname: one DNS label of at most 63 characters. What a
+/// label can't have becomes '-': a ':' would end the hostname's `ip=` field,
+/// and a dot would make the rest of the name the guest's domain.
+fn guest_hostname(vm_name: &str) -> String {
+    let label: String = vm_name
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' {
+                c
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    let label: String = label.trim_start_matches('-').chars().take(63).collect();
+    match label.trim_end_matches('-') {
+        // A name with nothing a label can have, such as one in another script.
+        "" => "vm".to_string(),
+        label => label.to_string(),
+    }
+}
+
 /// The node's config for a VM's NICs, `db_networks`, on `host_id` (bridges,
-/// masks, passt), and the kernel `ip=` parameters that set them up in a guest
-/// booted from a kernel.
+/// masks, passt), and the NICs the kernel sets up from `ip=` parameters in a
+/// guest booted from a kernel ([`kernel_ip_params`]).
 pub(crate) async fn net_configs_on_host(
     env: &App,
     db_networks: &[NetworkInterface],
     host_id: Option<Uuid>,
-) -> Result<(Vec<NetConfig>, String)> {
+) -> Result<(Vec<NetConfig>, Vec<KernelIp>)> {
     let mut networks = net_configs_from_db(db_networks);
 
-    let mut ip_params = String::new();
+    let mut kernel_ips = Vec::new();
 
     // Managed networking stores IPs in DB as inet (often /32); provide mask from network CIDR.
     // For passt networks, switch to vhost-user passt backend and let guest networking be dynamic.
@@ -2607,10 +2655,13 @@ pub(crate) async fn net_configs_on_host(
                     // The gateway, like DHCP's default: on an isolated
                     // network the node forwards DNS there.
                     let dns = network.dns.as_deref().unwrap_or(gw);
-                    ip_params.push_str(&format!(
-                        " ip={}::{}:{}::eth{}:off:{}",
-                        ip, gw, mask, i, dns
-                    ));
+                    kernel_ips.push(KernelIp {
+                        ip: ip.clone(),
+                        gateway: gw.to_string(),
+                        mask: mask.to_string(),
+                        index: i,
+                        dns: dns.to_string(),
+                    });
                 }
             }
         }
@@ -2639,7 +2690,7 @@ pub(crate) async fn net_configs_on_host(
         }
     }
 
-    Ok((networks, ip_params))
+    Ok((networks, kernel_ips))
 }
 
 /// Build a `CreateVmRequest` from DB state — called at `vm start` for lazily-provisioned VMs.
@@ -2692,7 +2743,8 @@ async fn build_create_vm_request(env: &App, vm: &Vm) -> Result<CreateVmRequest> 
     let db_disks = vm_disks::list_by_vm(env.pool(), vm_id).await?;
     let db_networks = network_interfaces::list_by_vm(env.pool(), vm_id).await?;
 
-    let (networks, mut ip_params) = net_configs_on_host(env, &db_networks, vm.host_id).await?;
+    let (networks, kernel_ips) = net_configs_on_host(env, &db_networks, vm.host_id).await?;
+    let mut ip_params = kernel_ip_params(&kernel_ips, &guest_hostname(&vm.name));
 
     // Batch-fetch storage objects and pools to avoid N+1 queries.
     // Include both primary (storage_object_id) and upper layer (upper_storage_object_id) SOs.
@@ -5110,6 +5162,34 @@ mod tests {
             capacity_bytes: None,
             allocated_bytes: None,
         }
+    }
+
+    #[test]
+    fn kernel_ip_params_name_the_guest_in_the_hostname_field() {
+        let nic = |net: u8, index| KernelIp {
+            ip: format!("10.0.{net}.5"),
+            gateway: format!("10.0.{net}.1"),
+            mask: "255.255.255.0".to_string(),
+            index,
+            dns: format!("10.0.{net}.1"),
+        };
+        assert_eq!(
+            kernel_ip_params(&[nic(0, 0), nic(1, 1)], "web"),
+            " ip=10.0.0.5::10.0.0.1:255.255.255.0:web:eth0:off:10.0.0.1 \
+             ip=10.0.1.5::10.0.1.1:255.255.255.0:web:eth1:off:10.0.1.1"
+        );
+    }
+
+    #[test]
+    fn a_vm_name_becomes_one_dns_label() {
+        assert_eq!(
+            guest_hostname("e2e-guestnet-1a2b-vm0"),
+            "e2e-guestnet-1a2b-vm0"
+        );
+        assert_eq!(guest_hostname("web.prod_1:a b"), "web-prod-1-a-b");
+        // Cut to 63, without the '-' the cut leaves at the end.
+        assert_eq!(guest_hostname(&("a".repeat(62) + ".b")), "a".repeat(62));
+        assert_eq!(guest_hostname("日本"), "vm");
     }
 
     #[test]

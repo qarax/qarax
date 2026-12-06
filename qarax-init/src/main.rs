@@ -7,7 +7,7 @@ use std::io::Read;
 use std::net::Ipv4Addr;
 use std::os::fd::{AsRawFd, RawFd};
 use std::os::unix::process::CommandExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Arc, OnceLock};
 use std::thread;
@@ -636,6 +636,99 @@ fn raise_pid_max() {
     }
 }
 
+/// Where the kernel shows what it made of the VM's `ip=` parameters, in
+/// resolv.conf's syntax: a `nameserver` line for each DNS server.
+const KERNEL_IP_CONFIG: &str = "/proc/net/pnp";
+
+/// Point the guest's resolver at its network's DNS server, and make sure
+/// localhost resolves. An image's /etc/resolv.conf and /etc/hosts are what its
+/// build left there, since container runtimes replace both at run time: none
+/// (alpine), empty ones (ubuntu), or a public resolver (python:*-slim), which
+/// bypasses the network's server and the names only it knows.
+fn configure_name_resolution() {
+    // Scratch images have no /etc; a failure shows in the writes below.
+    let _ = std::fs::create_dir_all("/etc");
+
+    match std::fs::read_to_string(KERNEL_IP_CONFIG) {
+        Ok(ip_config) => match resolv_conf(&ip_config) {
+            Some(contents) => {
+                if let Err(e) = replace_file(Path::new("/etc/resolv.conf"), &contents) {
+                    log(format!("warning: writing /etc/resolv.conf: {e}"));
+                }
+            }
+            // A VM without a managed network has no ip= parameters, so no
+            // DNS server of its network to name.
+            None => {
+                log("no DNS server in the ip= parameters; keeping the image's /etc/resolv.conf")
+            }
+        },
+        Err(e) => log(format!("warning: reading {KERNEL_IP_CONFIG}: {e}")),
+    }
+
+    let hosts = Path::new("/etc/hosts");
+    let current = match std::fs::read_to_string(hosts) {
+        Ok(current) => current,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(e) => {
+            log(format!("warning: reading /etc/hosts: {e}"));
+            return;
+        }
+    };
+    if let Some(contents) = hosts_with_localhost(&current)
+        && let Err(e) = replace_file(hosts, &contents)
+    {
+        log(format!("warning: writing /etc/hosts: {e}"));
+    }
+}
+
+/// The /etc/resolv.conf naming the DNS servers in `ip_config` (what
+/// KERNEL_IP_CONFIG says), or None when it names none.
+fn resolv_conf(ip_config: &str) -> Option<String> {
+    let nameservers: String = ip_config
+        .lines()
+        .filter(|line| line.starts_with("nameserver "))
+        .map(|line| format!("{line}\n"))
+        .collect();
+    (!nameservers.is_empty()).then(|| {
+        format!(
+            "# The DNS servers of this VM's network, from its ip= kernel parameters.\n{nameservers}"
+        )
+    })
+}
+
+/// `hosts` with localhost added, or None when it names localhost already.
+/// The rest is kept: a VM with a persistent root disk can have entries of its
+/// own there. IPv4 only: the guest kernel has no IPv6, so a ::1 entry would
+/// hand programs that use localhost's first address one they can't use.
+fn hosts_with_localhost(hosts: &str) -> Option<String> {
+    let names_localhost = hosts.lines().any(|line| {
+        let entry = line.split_once('#').map_or(line, |(entry, _comment)| entry);
+        entry
+            .split_whitespace()
+            .skip(1)
+            .any(|name| name == "localhost")
+    });
+    if names_localhost {
+        return None;
+    }
+    let mut hosts = hosts.to_string();
+    if !hosts.is_empty() && !hosts.ends_with('\n') {
+        hosts.push('\n');
+    }
+    hosts.push_str("127.0.0.1\tlocalhost\n");
+    Some(hosts)
+}
+
+/// Replace `path` with a regular file holding `contents`. It is renamed into
+/// place, so a symlink at `path` is replaced rather than followed: an image's
+/// /etc/resolv.conf can link into /run, to a file that doesn't exist here.
+fn replace_file(path: &Path, contents: &str) -> std::io::Result<()> {
+    let mut staged = path.as_os_str().to_owned();
+    staged.push(".qarax-init");
+    std::fs::write(&staged, contents)?;
+    std::fs::rename(&staged, path)
+}
+
 /// Mount the tmpfs for the agent's processes' output, and return how much
 /// output it may hold: an eighth of the guest's memory, up to
 /// MAX_OUTPUT_SPACE. The tmpfs is a little larger, for the pages that the
@@ -715,6 +808,7 @@ fn main() {
     maybe_switch_root();
     setup_loopback();
     raise_pid_max();
+    configure_name_resolution();
 
     let config: Config = std::fs::read_to_string(CONFIG_PATH)
         .ok()
@@ -801,6 +895,51 @@ mod tests {
         .join("\n");
         assert_eq!(default_gateways(&routes, "eth0"), vec![gateway]);
         assert_eq!(default_gateways(&routes, "eth2"), Vec::<Ipv4Addr>::new());
+    }
+
+    #[test]
+    fn resolv_conf_names_the_dns_servers_of_the_ip_parameters() {
+        let conf = resolv_conf("#MANUAL\nnameserver 10.95.0.1\n").unwrap();
+        assert_eq!(
+            conf.lines()
+                .filter(|line| !line.starts_with('#'))
+                .collect::<Vec<_>>(),
+            ["nameserver 10.95.0.1"]
+        );
+        // No ip= parameters: nothing to replace the image's file with.
+        assert_eq!(resolv_conf("#MANUAL\n"), None);
+    }
+
+    #[test]
+    fn localhost_is_added_to_hosts_that_dont_name_it_and_the_rest_kept() {
+        assert_eq!(
+            hosts_with_localhost("").as_deref(),
+            Some("127.0.0.1\tlocalhost\n")
+        );
+        assert_eq!(
+            hosts_with_localhost("10.0.0.5 db\n# 127.0.0.1 localhost").as_deref(),
+            Some("10.0.0.5 db\n# 127.0.0.1 localhost\n127.0.0.1\tlocalhost\n")
+        );
+        assert_eq!(
+            hosts_with_localhost("127.0.0.1\tlocalhost localhost.localdomain\n"),
+            None
+        );
+    }
+
+    #[test]
+    fn replacing_a_dangling_symlink_writes_a_file_in_its_place() {
+        let dir = crate::processes::tests::tempdir::Dir::new();
+        let path = dir.path().join("resolv.conf");
+        // Like an image's link into /run, which is empty at boot.
+        std::os::unix::fs::symlink(dir.path().join("run/resolv.conf"), &path).unwrap();
+
+        replace_file(&path, "nameserver 10.95.0.1\n").unwrap();
+
+        assert!(std::fs::symlink_metadata(&path).unwrap().is_file());
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "nameserver 10.95.0.1\n"
+        );
     }
 
     #[test]

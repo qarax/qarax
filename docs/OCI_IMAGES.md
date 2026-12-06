@@ -334,6 +334,29 @@ build, the memory for it, or a disk.
 
 ---
 
+## Name resolution in the guest
+
+An image's `/etc/resolv.conf` and `/etc/hosts` are whatever its build left there, since
+container runtimes replace both when a container starts: images ship none (alpine), empty
+ones (ubuntu), or a public resolver's address (python:*-slim). On both boot paths,
+qarax-init does what a runtime would before it starts the workload:
+
+- `/etc/resolv.conf` names the DNS server from the VM's `ip=` kernel parameters: its
+  network's `dns`, or else its gateway, which on an isolated network is the node, forwarding
+  queries to its own resolvers. It is written at every boot, so edits to it don't last: set
+  the network's `dns` instead. A VM without a managed network has no `ip=` parameters and
+  keeps the image's file.
+- `/etc/hosts` gets `127.0.0.1 localhost` when it doesn't name localhost, and keeps the rest.
+  There is no `::1` entry: the guest kernel has no IPv6.
+
+The guest's hostname is its VM's name, as one DNS label: characters a label can't have, dots
+among them, become `-`, and it is cut to 63 characters. The control plane passes it in the `ip=`
+parameters, for every VM booted from a kernel with a NIC on a bridged or isolated network.
+Without it, the kernel would name the guest after its address, and resolvers would take
+the address's tail (`142.0.2` of 10.142.0.2) for a domain to append to single-label names.
+
+---
+
 ## Limitations
 
 - **No resize**: OverlayBD disks cannot be resized after creation.
