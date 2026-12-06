@@ -63,9 +63,18 @@ runner reuses the compose project and leaves the stack up afterwards, as with
 | `SKIP_BUILD` | Use the existing release binaries (CI downloads them) |
 | `ENABLE_OTEL` | Build with `otel` and run the telemetry test against a local OTLP receiver |
 | `ENABLE_BOOTC_UPGRADE_E2E` | Build a bootc VM and run `test_node_upgrade.py` and `test_block_storage.py` (naming either file also does) |
+| `E2E_SHARD` | Run one CI shard: `bootc` for the tests on the bootc VM (and build it), `k/n` for the k-th of n groups of the other modules |
 
 Every test has a 600 s pytest-timeout (`pyproject.toml`), and skip reasons are
 printed in the summary (`-rs`).
+
+CI runs the suite as five shards on separate runners, each with a stack of
+its own (`.github/workflows/e2e.yml`): `E2E_SHARD=bootc` runs the tests on the
+bootc VM, the only shard that builds it, and `E2E_SHARD=1/4` to `4/4` split
+the other modules between them. Modules stay whole, balanced by
+`MODULE_SECONDS` in `conftest.py`, so their fixtures and test order are those
+of a full run; a module missing there weighs the average. To rerun one CI
+shard locally: `E2E_SHARD=2/4 ./run_e2e_tests.sh`.
 
 ## Test Overview
 
@@ -73,7 +82,7 @@ printed in the summary (`-rs`).
 |------|--------|
 | `test_auth.py` | The deployed API rejects requests without a token |
 | `test_backups.py` | VM and database backups: create, restore, delete removes stored data |
-| `test_block_storage.py` | A BLOCK (iSCSI) pool attaches to the bootc microVM node, and a VM there boots with a LUN as its disk (`ENABLE_BOOTC_UPGRADE_E2E=1`, which CI sets) |
+| `test_block_storage.py` | A BLOCK (iSCSI) pool attaches to the bootc microVM node, and a VM there boots with a LUN as its disk (`ENABLE_BOOTC_UPGRADE_E2E=1`; CI's `bootc` shard) |
 | `test_cloud_init.py` | Cloud-init seed image written on start and removed on delete (Cloud Hypervisor) |
 | `test_disk_resize.py` | Disk resize on a Shutdown VM grows the backing file on the node |
 | `test_firecracker.py` | Firecracker lifecycle, force stop, cloud-init, snapshot/restore, unsupported disk hotplug, host versions |
@@ -83,7 +92,7 @@ printed in the summary (`-rs`).
 | `test_lifecycle_hooks.py` | Webhooks fire for a VM's status transitions |
 | `test_live_migration.py` | Live migration with a shared NFS disk, host evacuation, placement policies |
 | `test_network.py` | Isolated networks, guest connectivity, cross-host VPC routing and security groups |
-| `test_node_upgrade.py` | bootc deploy and upgrade of the appliance as a Cloud Hypervisor microVM node (`ENABLE_BOOTC_UPGRADE_E2E=1`, which CI sets) |
+| `test_node_upgrade.py` | bootc deploy and upgrade of the appliance as a Cloud Hypervisor microVM node (`ENABLE_BOOTC_UPGRADE_E2E=1`; CI's `bootc` shard) |
 | `test_numa.py` | NUMA topology discovery and NUMA-pinned VM boot |
 | `test_resize.py` | vCPU and memory hotplug on a running VM |
 | `test_sandboxes.py` | Sandbox create, exec, delete, warm pools and idle reaping |

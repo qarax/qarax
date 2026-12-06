@@ -6,6 +6,7 @@ This is required for VM scheduling (the control plane picks a host in UP state).
 """
 
 import os
+import re
 import threading
 import time
 import uuid
@@ -402,3 +403,81 @@ def bootc_host_id():
 
     yield host_id
     delete_host.sync_detailed(host_id=host_id, client=client)
+
+
+# Seconds each module's tests took on a CI runner (Rust CI run 47625884502),
+# for balancing E2E_SHARD groups. Only the balance depends on them: a module
+# missing here weighs the average, and each module still runs in one group.
+MODULE_SECONDS = {
+    "test_storage_types.py": 275,
+    "test_sandboxes.py": 273,
+    "test_vm_lifecycle.py": 68,
+    "test_hotplug.py": 43,
+    "test_guest_networking.py": 41,
+    "test_node_restart.py": 40,
+    "test_ha_failover.py": 32,
+    "test_webui.py": 29,
+    "test_backups.py": 25,
+    "test_network.py": 23,
+    "test_live_migration.py": 16,
+    "test_disk_resize.py": 13,
+    "test_snapshots.py": 13,
+    "test_firecracker.py": 12,
+    "test_storage_safety.py": 12,
+    "test_resize.py": 4,
+    "test_cloud_init.py": 2,
+    "test_lifecycle_hooks.py": 2,
+    "test_auth.py": 1,
+    "test_numa.py": 1,
+    "test_telemetry.py": 1,
+    "test_transfers.py": 1,
+    "test_gpu_scheduling.py": 1,
+}
+
+
+def _uses_bootc_node(item) -> bool:
+    return "bootc_host_id" in item.fixturenames
+
+
+def _shard_modules(modules: set[str], index: int, count: int) -> set[str]:
+    """The modules in group `index` (0-based) of `count`: longest first, each
+    to the group with the least so far."""
+    average = sum(MODULE_SECONDS.values()) / len(MODULE_SECONDS)
+    loads = [0.0] * count
+    mine = set()
+    for module in sorted(modules, key=lambda m: (-MODULE_SECONDS.get(m, average), m)):
+        group = loads.index(min(loads))
+        loads[group] += MODULE_SECONDS.get(module, average)
+        if group == index:
+            mine.add(module)
+    return mine
+
+
+def pytest_collection_modifyitems(config, items):
+    """Keep only one CI shard's tests (E2E_SHARD); unset keeps them all.
+
+    CI runs each shard on a stack of its own. E2E_SHARD=bootc keeps the tests
+    on the bootc node VM, which only that shard's stack builds
+    (run_e2e_tests.sh); E2E_SHARD=k/n keeps the k-th of n groups of the other
+    modules. Modules stay whole, so their fixtures and test order are those of
+    a full run.
+    """
+    shard = os.getenv("E2E_SHARD")
+    if not shard:
+        return
+    if shard == "bootc":
+        keep = [item for item in items if _uses_bootc_node(item)]
+    else:
+        match = re.fullmatch(r"(\d+)/(\d+)", shard)
+        if not match or not 1 <= int(match[1]) <= int(match[2]):
+            raise pytest.UsageError(
+                f"E2E_SHARD={shard!r}: expected bootc or k/n with 1 <= k <= n"
+            )
+        others = [item for item in items if not _uses_bootc_node(item)]
+        mine = _shard_modules(
+            {item.path.name for item in others}, int(match[1]) - 1, int(match[2])
+        )
+        keep = [item for item in others if item.path.name in mine]
+    kept = set(keep)
+    config.hook.pytest_deselected(items=[item for item in items if item not in kept])
+    items[:] = keep

@@ -18,6 +18,9 @@ cd "$(dirname "$0")"
 #   KEEP=1          - Keep services running after tests (for debugging)
 #   SKIP_BUILD=1    - Use the existing release binaries (CI downloads them)
 #   ENABLE_OTEL=1   - Build with `otel` features and point services at a host OTLP receiver
+#   E2E_SHARD=...   - Run one CI shard (conftest.py): `bootc` for the tests on the
+#                     bootc node VM (and build it), `k/n` for the k-th of n
+#                     groups of the other test modules
 #
 # A stack that was already up when this started (e.g. from `make run-local`,
 # which shares the compose project) is left running afterwards, as with KEEP=1.
@@ -55,7 +58,7 @@ is_truthy() {
 }
 
 needs_bootc_vm() {
-	if is_truthy "${ENABLE_BOOTC_UPGRADE_E2E:-}"; then
+	if is_truthy "${ENABLE_BOOTC_UPGRADE_E2E:-}" || [ "${E2E_SHARD:-}" = bootc ]; then
 		return 0
 	fi
 
