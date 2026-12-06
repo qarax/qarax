@@ -334,6 +334,7 @@ async fn serve_tag(queue: &UblkQueue<'_>, tag: u16, image: &LazyImage) -> Result
 /// Read `len` bytes at `offset` into `buf`, once the file has them.
 async fn read(image: &LazyImage, offset: u64, len: u32, buf: *mut u8) -> i32 {
     let chunks = image.chunks(offset, len);
+    image.note_read(chunks.clone());
     if !image.has(chunks.clone()) {
         image.want(chunks.clone());
         let started = Instant::now();
