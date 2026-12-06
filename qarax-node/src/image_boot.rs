@@ -70,8 +70,9 @@ impl ImageBoot {
         initramfs: &Path,
     ) -> Result<(), ImageBootError> {
         let image = self.images.import(image_ref, None).await?;
-        if backing == PmemBacking::File {
-            self.images.complete(&image.digest).await?;
+        match backing {
+            PmemBacking::File => self.images.complete(&image.digest).await?,
+            PmemBacking::FileOrBlockDevice => self.images.booting(&image.digest),
         }
 
         let init =

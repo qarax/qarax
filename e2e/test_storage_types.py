@@ -7,6 +7,7 @@ These tests verify:
 - Booting an OCI image from its EROFS image (no OverlayBD) on each hypervisor
 - Hosts sharing the EROFS images they build through the image registry
 - A host serving an image from the registry over ublk while it downloads
+- A lazy boot's trace, which the next host to serve the image fetches first
 - Image preflight marks the test image bootable
 - Persistent OverlayBD upper layers and their resize/delete guards
 - Committing an OCI-backed VM to a raw disk
@@ -17,6 +18,7 @@ import contextlib
 import json
 import os
 import time
+import urllib.error
 import urllib.request
 import uuid
 from uuid import UUID
@@ -445,16 +447,43 @@ def _mapped_images(container, vm_id, digest):
     return docker("exec", container, "sh", "-c", script, check=False).stdout.split()
 
 
+def _node_log(container):
+    logs = docker("logs", container, check=False)
+    return logs.stdout + logs.stderr
+
+
 def _served_lazily(container, digest):
     """Whether the node in container served the image of the manifest
     sha256:digest from a ublk device. It may have all of the image (a small
     one, from a registry nearby) before a VM maps it, and the device goes
     once no VM maps it, so the node's word for it is what lasts."""
-    logs = docker("logs", container, check=False)
-    return any(
-        f"sha256-{digest}.erofs lazily from /dev/ublkb" in line
-        for line in (logs.stdout + logs.stderr).splitlines()
+    return f"sha256-{digest}.erofs lazily from /dev/ublkb" in _node_log(container)
+
+
+def _registry_url(image_ref, kind, name):
+    repository = image_ref.removeprefix(f"{REGISTRY_INTERNAL_URL}/").rsplit(":", 1)[0]
+    return f"http://{REGISTRY_PUSH_URL}/v2/{repository}/{kind}/{name}"
+
+
+def _registry_manifest(image_ref, tag):
+    """The manifest of tag in the test registry repository of image_ref, or
+    None if it has none."""
+    request = urllib.request.Request(
+        _registry_url(image_ref, "manifests", tag),
+        headers={"Accept": "application/vnd.oci.image.manifest.v1+json"},
     )
+    try:
+        with urllib.request.urlopen(request, timeout=30) as response:
+            return json.load(response)
+    except urllib.error.HTTPError as e:
+        if e.code == 404:
+            return None
+        raise
+
+
+def _registry_blob(image_ref, digest):
+    with urllib.request.urlopen(_registry_url(image_ref, "blobs", digest), timeout=30) as response:
+        return response.read()
 
 
 _REGISTRY_ROUTE = (
@@ -488,10 +517,55 @@ def _registry_delayed(nodes, delay_ms):
 
 
 async def _wait_until(predicate, what, timeout=120):
+    """Poll predicate until it returns something true, and return that."""
     deadline = time.monotonic() + timeout
-    while not predicate():
+    while not (value := predicate()):
         assert time.monotonic() < deadline, f"{what} within {timeout}s"
         await asyncio.sleep(2)
+    return value
+
+
+async def _create_image_vm(c, vm_ids, image_ref, hypervisor, tag, **placement):
+    """Create a VM tagged tag that boots image_ref from EROFS, add it to
+    vm_ids, and return it once its host has the image."""
+    result = await call_api(
+        create_vm,
+        client=c,
+        body=NewVm(
+            name=f"{tag}-{uuid.uuid4().hex[:6]}",
+            hypervisor=hypervisor,
+            boot_vcpus=1,
+            max_vcpus=1,
+            memory_size=268435456,
+            image_ref=image_ref,
+            image_boot=ImageBoot.EROFS,
+            guest_agent=True,
+            tags=[tag],
+            **placement,
+        ),
+    )
+    vm_ids.append(UUID(str(result.vm_id)))
+    await wait_for_job(c, result.job_id)
+    return await call_api(get_vm, client=c, vm_id=vm_ids[-1])
+
+
+async def _host_container(c, host_id):
+    """The node container of the host host_id."""
+    (host,) = [
+        host for host in (await list_hosts.asyncio(client=c)).items if str(host.id) == str(host_id)
+    ]
+    return compose_container(host.address)
+
+
+async def _boot(c, vm_id):
+    """Start VM vm_id and wait until its guest runs a command."""
+    started = await call_api(start_vm, client=c, vm_id=vm_id)
+    try:
+        await wait_for_start(c, vm_id, started.job_id)
+        booted = await exec_when_ready(c, vm_id, "cat /etc/os-release", timeout=120)
+    except (TimeoutError, AssertionError) as e:
+        raise AssertionError(f"{e}\n{vm_diagnostics(vm_id)}") from e
+    assert booted.exit_code == 0, booted.output.text
 
 
 @pytest.mark.parametrize("hypervisor", [Hypervisor.CLOUD_HV, Hypervisor.FIRECRACKER])
@@ -509,50 +583,23 @@ async def test_a_host_boots_an_image_from_the_registry_before_it_has_it(
     tag = f"e2e-erofs-lazy-{uuid.uuid4().hex[:8]}"
     async with client as c:
         vm_ids = []
-
-        async def create(**placement):
-            result = await call_api(
-                create_vm,
-                client=c,
-                body=NewVm(
-                    name=f"{tag}-{len(vm_ids)}",
-                    hypervisor=hypervisor,
-                    boot_vcpus=1,
-                    max_vcpus=1,
-                    memory_size=268435456,
-                    image_ref=image_ref,
-                    image_boot=ImageBoot.EROFS,
-                    guest_agent=True,
-                    tags=[tag],
-                    **placement,
-                ),
-            )
-            vm_ids.append(UUID(str(result.vm_id)))
-            await wait_for_job(c, result.job_id)
-            return await call_api(get_vm, client=c, vm_id=vm_ids[-1])
-
         try:
             # The first host builds the image and pushes it.
-            await create()
+            await _create_image_vm(c, vm_ids, image_ref, hypervisor, tag)
             with _registry_delayed(containers(NODE_CONTAINER_PREFIX), 2000):
-                lazy = await create(placement_policy=PlacementPolicy(anti_affinity_tags=[tag]))
+                lazy = await _create_image_vm(
+                    c,
+                    vm_ids,
+                    image_ref,
+                    hypervisor,
+                    tag,
+                    placement_policy=PlacementPolicy(anti_affinity_tags=[tag]),
+                )
                 digest = str(lazy.image_resolved_ref).split("@sha256:")[1]
-                (host,) = [
-                    host
-                    for host in (await list_hosts.asyncio(client=c)).items
-                    if str(host.id) == str(lazy.host_id)
-                ]
-                node = compose_container(host.address)
+                node = await _host_container(c, lazy.host_id)
                 image = f"/var/lib/qarax/erofs/sha256-{digest}.erofs"
-                assert _served_lazily(node, digest), f"{host.address} didn't serve {digest} lazily"
-
-                started = await call_api(start_vm, client=c, vm_id=lazy.id)
-                try:
-                    await wait_for_start(c, lazy.id, started.job_id)
-                    booted = await exec_when_ready(c, lazy.id, "cat /etc/os-release", timeout=120)
-                except (TimeoutError, AssertionError) as e:
-                    raise AssertionError(f"{e}\n{vm_diagnostics(lazy.id)}") from e
-                assert booted.exit_code == 0, booted.output.text
+                assert _served_lazily(node, digest), f"{node} didn't serve {digest} lazily"
+                await _boot(c, lazy.id)
 
             mapped = _mapped_images(node, lazy.id, digest)
             if hypervisor == Hypervisor.CLOUD_HV:
@@ -567,13 +614,7 @@ async def test_a_host_boots_an_image_from_the_registry_before_it_has_it(
                 return found.returncode == 0
 
             await _wait_until(whole, f"{image} became a whole file")
-            repository = image_ref.removeprefix(f"{REGISTRY_INTERNAL_URL}/").rsplit(":", 1)[0]
-            request = urllib.request.Request(
-                f"http://{REGISTRY_PUSH_URL}/v2/{repository}/manifests/sha256-{digest}.erofs",
-                headers={"Accept": "application/vnd.oci.image.manifest.v1+json"},
-            )
-            with urllib.request.urlopen(request, timeout=30) as response:
-                manifest = json.load(response)
+            manifest = _registry_manifest(image_ref, f"sha256-{digest}.erofs")
             (pushed,) = [
                 layer["digest"]
                 for layer in manifest["layers"]
@@ -595,6 +636,65 @@ async def test_a_host_boots_an_image_from_the_registry_before_it_has_it(
                 return records.stdout.strip() == ""
 
             await _wait_until(no_device, f"the ublk device of {digest} was removed")
+        finally:
+            for vm_id in vm_ids:
+                await delete_vm.asyncio_detailed(client=c, vm_id=vm_id)
+
+
+@pytest.mark.asyncio
+async def test_the_next_lazy_host_fetches_first_what_a_lazy_boot_read(
+    client, two_hosts, bootable_oci_image_ref
+):
+    """A host that boots a Cloud Hypervisor VM from an image it serves
+    lazily notes the chunks the boot reads, and once it has the whole image
+    pushes them beside it as its boot trace. The next host that serves the
+    image lazily fetches those chunks first."""
+    image_ref = _push_image_copy(bootable_oci_image_ref)
+    tag = f"e2e-erofs-trace-{uuid.uuid4().hex[:8]}"
+    nodes = containers(NODE_CONTAINER_PREFIX)
+    elsewhere = PlacementPolicy(anti_affinity_tags=[tag])
+    async with client as c:
+        vm_ids = []
+        try:
+            # The first host builds the image; the second serves it lazily.
+            builder = await _create_image_vm(c, vm_ids, image_ref, Hypervisor.CLOUD_HV, tag)
+            with _registry_delayed(nodes, 2000):
+                first = await _create_image_vm(
+                    c, vm_ids, image_ref, Hypervisor.CLOUD_HV, tag, placement_policy=elsewhere
+                )
+                await _boot(c, first.id)
+            digest = str(first.image_resolved_ref).split("@sha256:")[1]
+
+            # Once the host has the whole image and the boot's window is over.
+            manifest = await _wait_until(
+                lambda: _registry_manifest(image_ref, f"sha256-{digest}.boot-trace"),
+                "the boot trace was pushed",
+                timeout=180,
+            )
+            assert manifest["artifactType"] == "application/vnd.qarax.erofs.boot-trace.v1"
+            (layer,) = manifest["layers"]
+            assert layer["mediaType"] == "application/vnd.qarax.erofs.boot-trace.v1+json"
+            trace = json.loads(_registry_blob(image_ref, layer["digest"]))
+            assert trace["chunk_size"] == 256 * 1024, trace
+            # The superblock, which the guest reads to mount the image.
+            assert 0 in trace["chunks"], trace
+
+            # The builder's host forgets the image and serves it lazily too.
+            node = await _host_container(c, builder.host_id)
+            await delete_vm.asyncio_detailed(client=c, vm_id=builder.id)
+            vm_ids.remove(builder.id)
+            docker("exec", node, "sh", "-c", f"rm -f /var/lib/qarax/erofs/sha256-{digest}.*")
+            with _registry_delayed(nodes, 2000):
+                second = await _create_image_vm(
+                    c, vm_ids, image_ref, Hypervisor.CLOUD_HV, tag, placement_policy=elsewhere
+                )
+                assert second.host_id == builder.host_id, second.host_id
+                await _boot(c, second.id)
+            log = _node_log(node)
+            assert _served_lazily(node, digest), f"{node} didn't serve {digest} lazily"
+            assert (
+                f"the boot trace of /var/lib/qarax/erofs/sha256-{digest}.erofs names first" in log
+            ), f"{node} didn't fetch the boot trace of {digest}"
         finally:
             for vm_id in vm_ids:
                 await delete_vm.asyncio_detailed(client=c, vm_id=vm_id)

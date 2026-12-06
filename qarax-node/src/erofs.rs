@@ -382,6 +382,15 @@ impl ErofsImages {
         }))
     }
 
+    /// A VM that maps the device of a lazy image starts to boot from the
+    /// image of the manifest `digest`: the first such boot's reads become the
+    /// image's boot trace.
+    pub fn booting(&self, digest: &str) {
+        if let Some(image) = self.lazy.as_ref().and_then(|lazy| lazy.image(digest)) {
+            image.note_boot();
+        }
+    }
+
     /// Wait until the image of the manifest `digest` is whole in its file,
     /// for a hypervisor that can't map a block device: at once, unless the
     /// image is lazy and still filling.
@@ -481,7 +490,8 @@ impl ErofsImages {
             .create_new(true)
             .open(&files.partial)?;
         file.set_len(size)?;
-        let image = Arc::new(LazyImage::empty(file, size));
+        let trace = boot_trace(&source, digest).await;
+        let image = Arc::new(LazyImage::empty(file, size, trace.as_ref()));
         image.fetch_first(&source).await.map_err(ErofsError::Lazy)?;
         let device = ublk::add(
             ublk::Record {
@@ -503,12 +513,19 @@ impl ErofsImages {
             device.path.display(),
             source.reference
         );
+        if let Some(trace) = &trace {
+            info!(
+                "Fetching the {} chunks the boot trace of {} names first",
+                trace.chunks.len(),
+                files.image.display()
+            );
+        }
         lazy.served().push(Served {
             digest: digest.to_string(),
             image: image.clone(),
             device,
         });
-        tokio::spawn(fill(image, source, files.clone()));
+        tokio::spawn(fill(digest.to_string(), image, source, files.clone()));
         Ok(size)
     }
 
@@ -609,18 +626,20 @@ impl ErofsImages {
                 .write(true)
                 .open(&files.partial)?;
             let size = file.metadata()?.len();
-            (Arc::new(LazyImage::empty(file, size)), Some(source))
+            // No boot trace: the VMs that map the device wait for its
+            // recovery, which mustn't wait on the cache.
+            (Arc::new(LazyImage::empty(file, size, None)), Some(source))
         };
         let device = ublk::recover(id, record, image.clone())
             .await
             .map_err(ErofsError::Lazy)?;
         lazy.served().push(Served {
-            digest,
+            digest: digest.clone(),
             image: image.clone(),
             device,
         });
         if let Some(source) = source {
-            tokio::spawn(fill(image, source, files));
+            tokio::spawn(fill(digest, image, source, files));
         }
         Ok(())
     }
@@ -816,11 +835,24 @@ fn erofs_utils_version(version: &str) -> [u32; 3] {
     [0; 3].map(|_| parts.next().unwrap_or(0))
 }
 
-/// Fetch the rest of the lazy image `image` from `source`, check it and
-/// give it its image's name; or, if that fails, remove its files so that the
-/// next import gets the image again, from scratch. The device goes on serving
-/// the VMs that map it, from the file it has open.
-async fn fill(image: Arc<LazyImage>, source: Source, files: Files) {
+/// The boot trace of the image of the manifest `digest` that `source` has,
+/// from beside it in the cache: none if there is none or it can't be got,
+/// and the image is fetched from the start then.
+async fn boot_trace(source: &Source, digest: &str) -> Option<lazy::BootTrace> {
+    cache::boot_trace(&source.client, &source.reference, digest)
+        .await
+        .unwrap_or_else(|e| {
+            warn!("Failed to get the boot trace of {}: {e}", source.reference);
+            None
+        })
+}
+
+/// Fetch the rest of the lazy image `image`, of the manifest `digest`, from
+/// `source`, check it and give it its image's name, then push the boot
+/// trace it noted; or, if that fails, remove its files so that the next
+/// import gets the image again, from scratch. The device goes on serving the
+/// VMs that map it, from the file it has open.
+async fn fill(digest: String, image: Arc<LazyImage>, source: Source, files: Files) {
     let started = Instant::now();
     let filled = async {
         image.fetch_all(&source).await?;
@@ -841,6 +873,18 @@ async fn fill(image: Arc<LazyImage>, source: Source, files: Files) {
                 started.elapsed()
             );
             image.finish(Fill::Complete);
+            if let Some(trace) = image.boot_trace().await {
+                match cache::publish_boot_trace(&source.client, &source.reference, &digest, &trace)
+                    .await
+                {
+                    Ok(()) => info!(
+                        "Pushed the boot trace of {}: {} chunks",
+                        source.reference,
+                        trace.chunks.len()
+                    ),
+                    Err(e) => warn!("Failed to push the boot trace of {}: {e}", source.reference),
+                }
+            }
         }
         Err(e) => {
             error!("Failed to fetch {}: {e}", source.reference);

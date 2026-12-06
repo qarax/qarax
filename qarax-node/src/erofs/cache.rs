@@ -7,6 +7,10 @@
 //! ([`ARTIFACT_TYPE`]) with two layers: the image, padded for virtio-pmem, and
 //! its config. The tag names the source manifest, so an image of one
 //! manifest pulled from two registries is cached once, as it is the same image.
+//!
+//! Beside it, `<cache>/<repository>:sha256-<hex>.boot-trace` is the image's
+//! boot trace ([`BootTrace`]), an artifact ([`BOOT_TRACE_ARTIFACT_TYPE`])
+//! with one layer, which a node that served the image lazily pushes.
 
 use std::fmt;
 use std::path::Path;
@@ -21,6 +25,7 @@ use oci_client::secrets::RegistryAuth;
 use tokio::fs::File;
 use tokio::io::{AsyncReadExt, BufWriter};
 
+use super::lazy::BootTrace;
 use super::{ErofsError, ErofsImage, LAYER_WRITE_BUFFER, PMEM_ALIGN, file_name};
 use crate::oci_config::OciImageConfigDetails;
 use crate::overlaybd::manager::is_not_found;
@@ -32,6 +37,13 @@ const IMAGE_MEDIA_TYPE: &str = "application/vnd.qarax.erofs.image.v1";
 /// The layer that is the image's config: its Env, Entrypoint, Cmd and
 /// WorkingDir, as the node keeps them beside the image.
 const CONFIG_MEDIA_TYPE: &str = "application/vnd.qarax.erofs.config.v1+json";
+/// The artifact type of a cached image's boot trace.
+const BOOT_TRACE_ARTIFACT_TYPE: &str = "application/vnd.qarax.erofs.boot-trace.v1";
+/// The layer that is the boot trace, as JSON.
+const BOOT_TRACE_MEDIA_TYPE: &str = "application/vnd.qarax.erofs.boot-trace.v1+json";
+/// The largest boot trace a node takes: that of a 4 GiB image whose every
+/// chunk the boot read is about 100 KiB.
+const BOOT_TRACE_MAX_BYTES: i64 = 1024 * 1024;
 /// The config of an artifact that needs none, `{}` (OCI image spec 1.1).
 const EMPTY_MEDIA_TYPE: &str = "application/vnd.oci.empty.v1+json";
 
@@ -107,6 +119,22 @@ pub(super) async fn lookup(
     client: &Client,
     reference: &Reference,
 ) -> Result<Option<Artifact>, ErofsError> {
+    let Some(manifest) = manifest(client, reference, ARTIFACT_TYPE).await? else {
+        return Ok(None);
+    };
+    Ok(Some(Artifact {
+        image: layer(reference, &manifest, IMAGE_MEDIA_TYPE)?,
+        config: layer(reference, &manifest, CONFIG_MEDIA_TYPE)?,
+    }))
+}
+
+/// The manifest of the artifact of `artifact_type` that `reference` names,
+/// if the cache has it.
+async fn manifest(
+    client: &Client,
+    reference: &Reference,
+    artifact_type: &str,
+) -> Result<Option<OciImageManifest>, ErofsError> {
     let manifest = match client
         .pull_image_manifest(reference, &RegistryAuth::Anonymous)
         .await
@@ -115,24 +143,96 @@ pub(super) async fn lookup(
         Err(e) if is_not_found(&e) => return Ok(None),
         Err(e) => return Err(registry_error(&format!("look up {reference}"), e)),
     };
-    let layer = |media_type: &str| {
-        manifest
-            .layers
-            .iter()
-            .find(|layer| layer.media_type == media_type)
-            .cloned()
-            .ok_or_else(|| ErofsError::Registry(format!("{reference} has no {media_type} layer")))
-    };
-    if manifest.artifact_type.as_deref() != Some(ARTIFACT_TYPE) {
+    if manifest.artifact_type.as_deref() != Some(artifact_type) {
         return Err(ErofsError::Registry(format!(
-            "{reference} is not a cached EROFS image: its artifact type is {:?}",
+            "{reference} is not a {artifact_type}: its artifact type is {:?}",
             manifest.artifact_type
         )));
     }
-    Ok(Some(Artifact {
-        image: layer(IMAGE_MEDIA_TYPE)?,
-        config: layer(CONFIG_MEDIA_TYPE)?,
-    }))
+    Ok(Some(manifest))
+}
+
+/// The layer of `media_type` in `manifest`, `reference`'s.
+fn layer(
+    reference: &Reference,
+    manifest: &OciImageManifest,
+    media_type: &str,
+) -> Result<OciDescriptor, ErofsError> {
+    manifest
+        .layers
+        .iter()
+        .find(|layer| layer.media_type == media_type)
+        .cloned()
+        .ok_or_else(|| ErofsError::Registry(format!("{reference} has no {media_type} layer")))
+}
+
+/// Where the boot trace of the cached image `image`, of the manifest
+/// `digest`, is kept: beside it.
+fn boot_trace_reference(image: &Reference, digest: &str) -> Result<Reference, ErofsError> {
+    Ok(Reference::with_tag(
+        image.registry().to_string(),
+        image.repository().to_string(),
+        format!("{}.boot-trace", file_name(digest)?),
+    ))
+}
+
+/// The boot trace of the cached image `image`, of the manifest `digest`, if
+/// the cache has one.
+pub(super) async fn boot_trace(
+    client: &Client,
+    image: &Reference,
+    digest: &str,
+) -> Result<Option<BootTrace>, ErofsError> {
+    let reference = boot_trace_reference(image, digest)?;
+    let Some(manifest) = manifest(client, &reference, BOOT_TRACE_ARTIFACT_TYPE).await? else {
+        return Ok(None);
+    };
+    let layer = layer(&reference, &manifest, BOOT_TRACE_MEDIA_TYPE)?;
+    if layer.size > BOOT_TRACE_MAX_BYTES {
+        return Err(ErofsError::Registry(format!(
+            "the boot trace {reference} is {} bytes, more than the {BOOT_TRACE_MAX_BYTES} a node takes",
+            layer.size
+        )));
+    }
+    let mut trace = Vec::new();
+    client
+        .pull_blob(&reference, &layer, &mut trace)
+        .await
+        .map_err(|e| registry_error(&format!("pull {reference}"), e))?;
+    Ok(Some(serde_json::from_slice(&trace)?))
+}
+
+/// Push `trace` to the cache as the boot trace of the cached image `image`,
+/// of the manifest `digest`, in place of any it has.
+pub(super) async fn publish_boot_trace(
+    client: &Client,
+    image: &Reference,
+    digest: &str,
+    trace: &BootTrace,
+) -> Result<(), ErofsError> {
+    let reference = boot_trace_reference(image, digest)?;
+    let empty = push(
+        client,
+        &reference,
+        EMPTY_MEDIA_TYPE,
+        one_chunk(b"{}".to_vec()),
+    )
+    .await?;
+    let layer = push(
+        client,
+        &reference,
+        BOOT_TRACE_MEDIA_TYPE,
+        one_chunk(serde_json::to_vec(trace)?),
+    )
+    .await?;
+    push_manifest(
+        client,
+        &reference,
+        BOOT_TRACE_ARTIFACT_TYPE,
+        empty,
+        vec![layer],
+    )
+    .await
 }
 
 /// Download `artifact` from `reference`: its image to `image`, synced, and
@@ -202,11 +302,30 @@ pub(super) async fn publish(
     .await?;
     let file = File::open(&image.path).await?;
     let image_layer = push(client, reference, IMAGE_MEDIA_TYPE, file_chunks(file)).await?;
+    push_manifest(
+        client,
+        reference,
+        ARTIFACT_TYPE,
+        empty,
+        vec![image_layer, config],
+    )
+    .await
+}
+
+/// Push the manifest of an artifact of `artifact_type` with `config` and
+/// `layers`, pushed before, as `reference`.
+async fn push_manifest(
+    client: &Client,
+    reference: &Reference,
+    artifact_type: &str,
+    config: OciDescriptor,
+    layers: Vec<OciDescriptor>,
+) -> Result<(), ErofsError> {
     let manifest = OciImageManifest {
         media_type: Some(OCI_IMAGE_MEDIA_TYPE.to_string()),
-        config: empty,
-        layers: vec![image_layer, config],
-        artifact_type: Some(ARTIFACT_TYPE.to_string()),
+        config,
+        layers,
+        artifact_type: Some(artifact_type.to_string()),
         ..Default::default()
     };
     client

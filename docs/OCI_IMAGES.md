@@ -271,6 +271,12 @@ which the request's overrides; it defaults to `overlaybd`.)
   VM's pmem; Firecracker can't map a block device, so its VMs start once the image is
   whole. The registry must answer range requests, as the distribution registry
   (registry:2) does; a host whose registry doesn't downloads the whole image first.
+  - The first Cloud Hypervisor VM to boot from an image's device has the chunks it
+    reads in its first 30 s noted, in the order it reads them. Once the host has the
+    whole image, it pushes them beside it in the registry as its boot trace
+    (`<repository>:sha256-<digest>.boot-trace`). A host that serves the image lazily
+    after that fetches those chunks first, after the ones its VMs wait for, and notes
+    no trace of its own; one that can't get the trace fetches the image in order.
   - A qarax-node restart doesn't stop the VMs that map a device: the device holds
     their reads until the next qarax-node takes it over, which refetches an image that
     was still downloading. After a host restart, an image that was still downloading

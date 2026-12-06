@@ -80,5 +80,7 @@ http = { version = "1", optional = true }
 dhat = { version = "0.3", optional = true }
 
 [dev-dependencies]
+# test-util, for tests that skip a lazy image's boot trace window.
+tokio = { version = "1.34.0", features = ["test-util"] }
 tokio-stream = { version = "0.1.14", features = ["net"] }
 tempfile = "3"

@@ -4,8 +4,9 @@
 //! fetched in [`CHUNK`]s with HTTP range requests into a sparse file, from
 //! which a ublk device ([`super::ublk`]) serves it to the VMs that map it. A
 //! read of chunks the file lacks has them fetched ahead of the rest; the rest
-//! are fetched in order, [`FETCHERS`] at a time. Once the file has every
-//! chunk and hashes to the layer's digest, it becomes the image's file.
+//! are fetched in order, [`FETCHERS`] at a time: those of the image's
+//! [`BootTrace`] first, when it has one. Once the file has every chunk and
+//! hashes to the layer's digest, it becomes the image's file.
 //!
 //! Which chunks the file has is known only to the process fetching them: a
 //! node that restarts while an image fills fetches all of it again.
@@ -13,6 +14,7 @@
 use std::collections::VecDeque;
 use std::fs::File;
 use std::io::Read;
+use std::num::NonZeroU64;
 use std::ops::RangeInclusive;
 use std::os::unix::fs::FileExt;
 use std::path::PathBuf;
@@ -24,6 +26,7 @@ use futures::TryStreamExt;
 use oci_client::Reference;
 use oci_client::client::{BlobResponse, Client};
 use oci_client::manifest::OciDescriptor;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tokio::sync::watch;
 use tracing::warn;
@@ -32,6 +35,7 @@ use tracing::warn;
 /// less that the boot doesn't read: booting Python fetched 35 MiB of its
 /// 122 MiB image in 256 KiB chunks, 55 MiB in 1 MiB ones.
 pub(super) const CHUNK: u64 = 256 * 1024;
+const CHUNK_SIZE: NonZeroU64 = NonZeroU64::new(CHUNK).unwrap();
 
 /// How many range requests an image has in flight. Against a registry far
 /// away, the number of requests at once limits a fill, not their size.
@@ -42,6 +46,11 @@ const FETCHERS: usize = 16;
 const FETCH_GIVE_UP: Duration = Duration::from_secs(300);
 const FETCH_FIRST_PAUSE: Duration = Duration::from_millis(100);
 const FETCH_MAX_PAUSE: Duration = Duration::from_secs(10);
+
+/// How long after a VM starts to boot from a lazy image's device the chunks
+/// it reads go into the image's boot trace: its boot, and the start of what
+/// it runs.
+const TRACE_WINDOW: Duration = Duration::from_secs(30);
 
 /// How much of the file its check against the layer's digest reads at once.
 const VERIFY_READ: usize = 1024 * 1024;
@@ -56,6 +65,48 @@ pub(super) struct Source {
     pub(super) client: Client,
     pub(super) reference: Reference,
     pub(super) layer: OciDescriptor,
+}
+
+/// The chunks a VM's boot read from a lazy image, in the order it first read
+/// them. A node notes it from the first boot from an image's device and
+/// keeps it beside the image in the cache ([`super::cache`]); a node that
+/// serves the image lazily after that fetches those chunks first.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(super) struct BootTrace {
+    /// The size of the chunks `chunks` counts in, which needn't be [`CHUNK`].
+    pub(super) chunk_size: NonZeroU64,
+    pub(super) chunks: Vec<u64>,
+}
+
+impl BootTrace {
+    /// The chunks of an image of `size` bytes that the trace names, in its
+    /// order. A trace may name chunks past the end of the image: none.
+    fn chunks_in(&self, size: u64) -> impl Iterator<Item = usize> + '_ {
+        let chunk_size = self.chunk_size.get();
+        self.chunks.iter().flat_map(move |&chunk| {
+            let start = chunk.checked_mul(chunk_size).filter(|&start| start < size);
+            start.into_iter().flat_map(move |start| {
+                let end = start.saturating_add(chunk_size).min(size);
+                (start / CHUNK) as usize..=((end - 1) / CHUNK) as usize
+            })
+        })
+    }
+}
+
+/// How far the noting of a lazy image's boot trace has got.
+enum Noting {
+    /// No VM has started to boot from the device yet.
+    Waiting,
+    /// A VM started to boot from the device: the chunks read until `until`
+    /// are noted, each once.
+    Running {
+        until: tokio::time::Instant,
+        noted: Vec<bool>,
+        chunks: Vec<u64>,
+    },
+    /// Nothing is noted: the image came whole or with a trace, or its trace
+    /// was taken.
+    Off,
 }
 
 /// How far a lazy image has got.
@@ -79,31 +130,55 @@ pub(super) struct LazyImage {
     chunks: Vec<AtomicU8>,
     /// Chunks reads wait for, fetched ahead of the rest.
     wanted: Mutex<VecDeque<usize>>,
-    /// The next chunk to fetch in order, when none is wanted.
+    /// The order the rest are fetched in: those of the boot trace, then the
+    /// others from the start.
+    order: Vec<usize>,
+    /// Where in `order` the next chunk to fetch is, when none is wanted.
     next: AtomicUsize,
     fill: watch::Sender<Fill>,
+    noting: Mutex<Noting>,
 }
 
 impl LazyImage {
-    /// An image of `size` bytes none of whose chunks `file` has yet.
-    pub(super) fn empty(file: File, size: u64) -> Self {
-        Self::new(file, size, QUEUED, Fill::Running)
+    /// An image of `size` bytes none of whose chunks `file` has yet, to be
+    /// fetched in the order of its boot trace `trace` if it has one. One
+    /// without notes its own.
+    pub(super) fn empty(file: File, size: u64, trace: Option<&BootTrace>) -> Self {
+        let chunks = size.div_ceil(CHUNK) as usize;
+        let mut ordered = vec![false; chunks];
+        let order = trace
+            .into_iter()
+            .flat_map(|trace| trace.chunks_in(size))
+            .chain(0..chunks)
+            .filter(|&chunk| !std::mem::replace(&mut ordered[chunk], true))
+            .collect();
+        Self {
+            size,
+            file,
+            chunks: (0..chunks).map(|_| AtomicU8::new(QUEUED)).collect(),
+            wanted: Mutex::default(),
+            order,
+            next: AtomicUsize::new(0),
+            fill: watch::Sender::new(Fill::Running),
+            noting: Mutex::new(match trace {
+                Some(_) => Noting::Off,
+                None => Noting::Waiting,
+            }),
+        }
     }
 
     /// An image of `size` bytes that `file` has all of.
     pub(super) fn complete(file: File, size: u64) -> Self {
-        Self::new(file, size, PRESENT, Fill::Complete)
-    }
-
-    fn new(file: File, size: u64, chunk: u8, fill: Fill) -> Self {
         let chunks = size.div_ceil(CHUNK) as usize;
         Self {
             size,
             file,
-            chunks: (0..chunks).map(|_| AtomicU8::new(chunk)).collect(),
+            chunks: (0..chunks).map(|_| AtomicU8::new(PRESENT)).collect(),
             wanted: Mutex::default(),
-            next: AtomicUsize::new(if chunk == PRESENT { chunks } else { 0 }),
-            fill: watch::Sender::new(fill),
+            order: Vec::new(),
+            next: AtomicUsize::new(0),
+            fill: watch::Sender::new(Fill::Complete),
+            noting: Mutex::new(Noting::Off),
         }
     }
 
@@ -144,6 +219,57 @@ impl LazyImage {
         self.fill.send_replace(fill);
     }
 
+    /// A VM starts to boot from the device: note the chunks reads want for
+    /// [`TRACE_WINDOW`] from now as the image's boot trace, if no boot has
+    /// before.
+    pub(super) fn note_boot(&self) {
+        let mut noting = self.noting.lock().unwrap();
+        if let Noting::Waiting = *noting {
+            *noting = Noting::Running {
+                until: tokio::time::Instant::now() + TRACE_WINDOW,
+                noted: vec![false; self.chunks.len()],
+                chunks: Vec::new(),
+            };
+        }
+    }
+
+    /// Note a read of `chunks` in the boot trace, while it is noted.
+    pub(super) fn note_read(&self, chunks: RangeInclusive<usize>) {
+        if let Noting::Running {
+            until,
+            noted,
+            chunks: trace,
+        } = &mut *self.noting.lock().unwrap()
+            && tokio::time::Instant::now() < *until
+        {
+            trace.extend(
+                chunks
+                    .filter(|&chunk| !std::mem::replace(&mut noted[chunk], true))
+                    .map(|chunk| chunk as u64),
+            );
+        }
+    }
+
+    /// The boot trace noted, once its window is over: none if no VM booted
+    /// from the device, or the boot read nothing from it (it mapped the whole
+    /// file). Nothing is noted after.
+    pub(super) async fn boot_trace(&self) -> Option<BootTrace> {
+        let until = match &*self.noting.lock().unwrap() {
+            Noting::Running { until, .. } => Some(*until),
+            Noting::Waiting | Noting::Off => None,
+        };
+        if let Some(until) = until {
+            tokio::time::sleep_until(until).await;
+        }
+        match std::mem::replace(&mut *self.noting.lock().unwrap(), Noting::Off) {
+            Noting::Running { chunks, .. } if !chunks.is_empty() => Some(BootTrace {
+                chunk_size: CHUNK_SIZE,
+                chunks,
+            }),
+            Noting::Running { .. } | Noting::Waiting | Noting::Off => None,
+        }
+    }
+
     /// The next chunk to fetch, if any is left: a wanted one first. Each
     /// chunk is taken once, though it may be both wanted and next in order.
     fn take(&self) -> Option<usize> {
@@ -151,13 +277,7 @@ impl LazyImage {
             let wanted = self.wanted.lock().unwrap().pop_front();
             let chunk = match wanted {
                 Some(chunk) => chunk,
-                None => {
-                    let chunk = self.next.fetch_add(1, Ordering::AcqRel);
-                    if chunk >= self.chunks.len() {
-                        return None;
-                    }
-                    chunk
-                }
+                None => *self.order.get(self.next.fetch_add(1, Ordering::AcqRel))?,
             };
             if self.chunks[chunk]
                 .compare_exchange(QUEUED, FETCHING, Ordering::AcqRel, Ordering::Acquire)
@@ -168,8 +288,9 @@ impl LazyImage {
         }
     }
 
-    /// Fetch the first chunk now, which also finds out whether the registry
-    /// answers range requests: one that doesn't can't serve an image lazily.
+    /// Fetch the first chunk in order now, which also finds out whether the
+    /// registry answers range requests: one that doesn't can't serve an image
+    /// lazily.
     pub(super) async fn fetch_first(self: &Arc<Self>, source: &Source) -> Result<(), String> {
         let chunk = self.take().expect("an image has a first chunk");
         self.fetch(source, chunk).await
@@ -394,7 +515,7 @@ mod tests {
             .open(&path)
             .unwrap();
         file.set_len(size as u64).unwrap();
-        (path, Arc::new(LazyImage::empty(file, size as u64)))
+        (path, Arc::new(LazyImage::empty(file, size as u64, None)))
     }
 
     #[tokio::test]
@@ -455,5 +576,67 @@ mod tests {
 
         let taken: Vec<_> = std::iter::from_fn(|| image.take()).collect();
         assert_eq!(taken, [4, 2, 3, 0, 1, 5]);
+    }
+
+    /// After the chunks reads wait for, those of the boot trace, in its
+    /// order and in chunks of its size; then the rest from the start.
+    #[test]
+    fn a_boot_trace_orders_the_chunks_no_read_waits_for() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("image.partial");
+        let file = std::fs::File::create(&path).unwrap();
+        let trace = BootTrace {
+            // Chunk 2 of 512 KiB is chunks 4 and 5 of 256 KiB, chunk 9 is
+            // past the end, and a chunk this big would overflow.
+            chunk_size: NonZeroU64::new(2 * CHUNK).unwrap(),
+            chunks: vec![2, 0, 9, u64::MAX],
+        };
+        let image = LazyImage::empty(file, 10 * CHUNK, Some(&trace));
+        image.want(7..=7);
+        image.want(4..=4);
+
+        let taken: Vec<_> = std::iter::from_fn(|| image.take()).collect();
+        assert_eq!(taken, [7, 4, 5, 0, 1, 2, 3, 6, 8, 9]);
+    }
+
+    /// A lazy image's boot trace is what reads want in the window after a
+    /// VM starts to boot from it, each chunk once, in the order first read.
+    #[tokio::test(start_paused = true)]
+    async fn the_reads_of_a_boot_are_its_trace() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_, image) = empty_image(&dir, 8 * CHUNK as usize);
+        // The kernel reads a disk as it adds it, before any VM boots.
+        image.note_read(7..=7);
+        image.note_boot();
+        image.note_read(0..=0);
+        image.note_read(image.chunks(3 * CHUNK - 10, 20));
+        image.note_read(0..=0);
+        let trace = image.clone();
+        let taken = tokio::spawn(async move { trace.boot_trace().await });
+        tokio::time::sleep(TRACE_WINDOW - Duration::from_secs(1)).await;
+        image.note_read(5..=5);
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        image.note_read(6..=6);
+
+        let trace = taken.await.unwrap().unwrap();
+        assert_eq!(trace.chunk_size.get(), CHUNK);
+        assert_eq!(trace.chunks, [0, 2, 3, 5]);
+        assert_eq!(image.boot_trace().await, None);
+    }
+
+    /// An image that came with a boot trace doesn't note another.
+    #[tokio::test(start_paused = true)]
+    async fn an_image_with_a_boot_trace_notes_none() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = std::fs::File::create(dir.path().join("image.partial")).unwrap();
+        let trace = BootTrace {
+            chunk_size: CHUNK_SIZE,
+            chunks: vec![1],
+        };
+        let image = LazyImage::empty(file, 2 * CHUNK, Some(&trace));
+        image.note_boot();
+        image.note_read(0..=1);
+
+        assert_eq!(image.boot_trace().await, None);
     }
 }
