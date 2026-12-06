@@ -98,7 +98,7 @@ impl fmt::Display for CacheRegistry {
 
 /// The layers of a cached image.
 pub(super) struct Artifact {
-    image: OciDescriptor,
+    pub(super) image: OciDescriptor,
     config: OciDescriptor,
 }
 
@@ -143,12 +143,7 @@ pub(super) async fn download(
     artifact: &Artifact,
     image: &Path,
 ) -> Result<OciImageConfigDetails, ErofsError> {
-    let mut config = Vec::new();
-    client
-        .pull_blob(reference, &artifact.config, &mut config)
-        .await
-        .map_err(|e| registry_error(&format!("pull the config of {reference}"), e))?;
-    let config = serde_json::from_slice(&config)?;
+    let config = config(client, reference, artifact).await?;
 
     // pull_blob checks the image against its digest as it writes it.
     let file = File::create(image).await?;
@@ -169,6 +164,20 @@ pub(super) async fn download(
     }
     file.sync_all().await?;
     Ok(config)
+}
+
+/// The config of the cached image `artifact`, from `reference`.
+pub(super) async fn config(
+    client: &Client,
+    reference: &Reference,
+    artifact: &Artifact,
+) -> Result<OciImageConfigDetails, ErofsError> {
+    let mut config = Vec::new();
+    client
+        .pull_blob(reference, &artifact.config, &mut config)
+        .await
+        .map_err(|e| registry_error(&format!("pull the config of {reference}"), e))?;
+    Ok(serde_json::from_slice(&config)?)
 }
 
 /// Push `image` to the cache as `reference`.

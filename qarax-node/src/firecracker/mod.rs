@@ -623,6 +623,7 @@ impl VmmManager for FirecrackerManager {
 
         if let Err(e) = crate::image_boot::prepare(
             self.image_boot.as_deref(),
+            crate::image_boot::PmemBacking::File,
             &mut config,
             &self.initramfs_path(&vm_id),
         )

@@ -5,7 +5,9 @@
 //! image's config. qarax-init mounts the image under an overlay with a tmpfs
 //! upper and switches to it (qarax-init's `mount_overlay_root`). The image
 //! itself is never written, so every VM of an image on a node maps the same
-//! file, and a fork keeps the device of the VM it forks.
+//! file, and a fork keeps the device of the VM it forks. A lazy image
+//! ([`crate::erofs`]) is mapped from its ublk device by a hypervisor that
+//! can map a block device, and waited for by one that can't.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -17,6 +19,16 @@ use crate::rpc::node::{PmemConfig, VmConfig};
 /// The id of the device an image boot adds, which the guest sees as
 /// /dev/pmem0.
 pub const IMAGE_PMEM_ID: &str = "image";
+
+/// What a hypervisor can map as the backing of a pmem device.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PmemBacking {
+    /// Cloud Hypervisor takes the size of its backing from the end of it.
+    FileOrBlockDevice,
+    /// Firecracker takes it from the backing's metadata, which has 0 for a
+    /// block device.
+    File,
+}
 
 #[derive(Debug, thiserror::Error)]
 pub enum ImageBootError {
@@ -47,15 +59,20 @@ impl ImageBoot {
     }
 
     /// Make `config` boot `image_ref`: get its EROFS image (made now when
-    /// this node has none), write the VM's initramfs to `initramfs`, and add
-    /// the device as /dev/pmem0, which the control plane's cmdline mounts.
+    /// this node has none), as `backing` the hypervisor maps, write the VM's
+    /// initramfs to `initramfs`, and add the device as /dev/pmem0, which the
+    /// control plane's cmdline mounts.
     async fn boot(
         &self,
         image_ref: &str,
+        backing: PmemBacking,
         config: &mut VmConfig,
         initramfs: &Path,
     ) -> Result<(), ImageBootError> {
         let image = self.images.import(image_ref, None).await?;
+        if backing == PmemBacking::File {
+            self.images.complete(&image.digest).await?;
+        }
 
         let init =
             tokio::fs::read(&self.qarax_init)
@@ -84,9 +101,11 @@ impl ImageBoot {
 }
 
 /// Make `config` boot the image it names, if it names one, through
-/// `image_boot`, which a node without mkfs.erofs or qarax-init lacks.
+/// `image_boot`, which a node without mkfs.erofs or qarax-init lacks, for a
+/// hypervisor that maps `backing`.
 pub async fn prepare(
     image_boot: Option<&ImageBoot>,
+    backing: PmemBacking,
     config: &mut VmConfig,
     initramfs: &Path,
 ) -> Result<(), ImageBootError> {
@@ -95,7 +114,7 @@ pub async fn prepare(
     };
     image_boot
         .ok_or(ImageBootError::Unavailable)?
-        .boot(&image.image_ref, config, initramfs)
+        .boot(&image.image_ref, backing, config, initramfs)
         .await
 }
 

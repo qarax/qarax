@@ -27,6 +27,8 @@ make webui       # build the web UI (needs pnpm)
 make ci-checks   # run every CI check (make test-deps first)
 ```
 
+Building qarax-node needs libclang: the ublk bindings it uses are generated at build time.
+
 ## Running locally
 
 ```bash

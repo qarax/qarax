@@ -11,7 +11,7 @@ use tracing::{error, info};
 static ALLOC: dhat::Alloc = dhat::Alloc;
 
 use qarax_node::cloud_hypervisor::{MigrationTlsDir, VmManager};
-use qarax_node::erofs::{ErofsImages, check_mkfs_erofs};
+use qarax_node::erofs::{ErofsImages, LazyImages, check_mkfs_erofs};
 use qarax_node::firecracker::FirecrackerManager;
 use qarax_node::image_boot::ImageBoot;
 use qarax_node::overlaybd::OverlayBdManager;
@@ -229,14 +229,27 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 args.mkfs_erofs_binary.display(),
                 args.erofs_image_dir.display()
             );
-            Some(Arc::new(ImageBoot::new(
-                Arc::new(ErofsImages::new(
-                    args.erofs_image_dir.clone(),
-                    args.mkfs_erofs_binary.clone(),
-                    args.insecure_registries.clone(),
-                )),
-                qarax_init.clone(),
-            )))
+            let lazy = match LazyImages::detect() {
+                Ok(lazy) => {
+                    info!(
+                        "Lazy EROFS images enabled: images from the cache registry are served over ublk while they download"
+                    );
+                    Some(lazy)
+                }
+                Err(e) => {
+                    info!("Lazy EROFS images disabled: {e}");
+                    None
+                }
+            };
+            let images = Arc::new(ErofsImages::new(
+                args.erofs_image_dir.clone(),
+                args.mkfs_erofs_binary.clone(),
+                args.insecure_registries.clone(),
+                lazy,
+            ));
+            images.resume_lazy().await;
+            tokio::spawn(images.clone().collect_devices());
+            Some(Arc::new(ImageBoot::new(images, qarax_init.clone())))
         }
         (None, _) => {
             info!("EROFS image boot disabled: it needs qarax-init");

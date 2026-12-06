@@ -260,6 +260,28 @@ which the request's overrides; it defaults to `overlaybd`.)
   take pulls and pushes without credentials, like an OverlayBD pool's. A host that can't
   download the image builds it, and one that can't push it keeps it to itself: both are
   logged, neither fails the import. Unset, every host builds its own.
+- **Lazy loading**: a host with `ublk_drv` loaded (Linux 6.5 or later, or CentOS
+  Stream 10) doesn't wait for an image from the
+  registry to download. It serves the image at once from a read-only ublk device, which
+  `sha256-<digest>.erofs` links to, and fetches it into a sparse file in 256 KiB
+  chunks with HTTP range requests, 16 at a time: the chunks a VM reads first, the rest
+  in order. Once the file has it all and it hashes to the pushed layer's digest, the file
+  takes the link's name, so VMs started after that map the file. The device serves the
+  VMs that map it until none does, then goes. Cloud Hypervisor maps the device as the
+  VM's pmem; Firecracker can't map a block device, so its VMs start once the image is
+  whole. The registry must answer range requests, as the distribution registry
+  (registry:2) does; a host whose registry doesn't downloads the whole image first.
+  - A qarax-node restart doesn't stop the VMs that map a device: the device holds
+    their reads until the next qarax-node takes it over, which refetches an image that
+    was still downloading. After a host restart, an image that was still downloading
+    is fetched again on a new device.
+  - The read of a chunk that doesn't come within 60 s fails with an I/O error in the
+    guest. A chunk that keeps failing for 5 minutes fails the image: the host logs it,
+    and its next import downloads or builds the image instead.
+  - To turn it on, `modprobe ublk_drv` (and add it to `/etc/modules-load.d`) before
+    qarax-node starts; it says in its log whether it serves lazy images. On CentOS
+    Stream 10, ublk_drv is a technology preview and taints the kernel when it loads, so
+    the appliance doesn't load it.
 - **Start**: the node maps the EROFS image into the guest read-only through virtio-pmem
   (`/dev/pmem0`) and boots the VM's kernel with an initramfs it makes for the VM, holding
   qarax-init and the image's config. The kernel command line is

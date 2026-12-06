@@ -20,7 +20,10 @@ qarax uses **bootc** (bootable containers) to deploy VMM hosts. This provides:
 - `vm-network.conf`: sysctl configuration for VM networking
 - `vm-modules.conf`: Kernel modules to load for VM support
 - `io-uring.conf`: sysctl that allows io_uring to privileged processes, which ublk needs
-- `ublk-disks.rules`: udev rule that keeps blkid from probing ublk disks
+- `ublk-disks.rules`: udev rule that keeps blkid from probing ublk disks. The image doesn't load
+  ublk_drv, which CentOS Stream 10 marks a technology preview (it taints the kernel); load it,
+  with a file in `/etc/modules-load.d`, for qarax-node to serve lazy EROFS images
+  ([docs/OCI_IMAGES.md](../docs/OCI_IMAGES.md#booting-from-erofs))
 - `README.md`: This file
 
 ## Building the Image

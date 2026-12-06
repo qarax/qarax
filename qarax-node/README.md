@@ -6,6 +6,8 @@ Data plane gRPC service for the qarax VM management platform. Runs on hypervisor
 
 - Manages Cloud Hypervisor processes (create, start, stop, pause, resume, delete, snapshot, migrate)
 - Handles OverlayBD lazy-pull block devices for OCI images
+- Boots OCI images from EROFS, built here or got from the cluster's image registry, which a host with
+  `ublk_drv` serves over a ublk device while it downloads (see [docs/OCI_IMAGES.md](../docs/OCI_IMAGES.md#booting-from-erofs))
 - Creates and manages Linux bridges, TAP devices, in-process DHCP, and NAT rules
 - Serves file transfers (HTTP download and local copy) into storage pools
 - Reports host info (CPU, memory, disk, GPUs, NUMA topology) to the control plane
