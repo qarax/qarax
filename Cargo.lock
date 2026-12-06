@@ -1606,9 +1606,9 @@ dependencies = [
 
 [[package]]
 name = "edge-dhcp"
-version = "0.8.0"
+version = "0.8.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f7a6f957c944e22c2c1904618863702e8af302953454ac738e6df0c7038c4d88"
+checksum = "72a85abe9cf76f12cd34be0de553f710a70604d05ecff326814bc10dded00db9"
 dependencies = [
  "edge-raw",
  "heapless",
