@@ -1,0 +1,111 @@
+name: E2E
+
+# The E2E suite, on the release binaries (artifact "binaries") the calling
+# workflow's build job uploaded: Rust CI calls it on pushes to master and on
+# updates to PRs labeled run-e2e, PR E2E when a PR gets the label.
+on:
+  workflow_call:
+
+jobs:
+  e2e:
+    name: E2E (${{ matrix.shard }})
+    runs-on: ubuntu-latest
+    # A shard takes about 7 minutes; a hung VM or wait must not hold the
+    # runner for 6 hours.
+    timeout-minutes: 30
+    strategy:
+      # A failing shard says nothing about the others' tests.
+      fail-fast: false
+      matrix:
+        # Each shard runs on a stack of its own (E2E_SHARD in e2e/conftest.py):
+        # bootc runs the tests on the bootc node VM, the only shard that builds
+        # it, and k/n the k-th of n groups of the other modules, balanced by
+        # how long they take.
+        shard: [bootc, 1/4, 2/4, 3/4, 4/4]
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Download binaries
+        uses: actions/download-artifact@v7
+        with:
+          name: binaries
+          path: target/x86_64-unknown-linux-musl/release/
+
+      - name: Make binaries executable
+        run: chmod +x target/x86_64-unknown-linux-musl/release/*
+
+      - name: Enable KVM
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+
+      - name: Check KVM availability
+        run: |
+          if [ -e /dev/kvm ]; then
+            echo "KVM is available"
+            ls -la /dev/kvm
+          else
+            echo "KVM is NOT available - E2E tests will be skipped"
+            exit 1
+          fi
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v4
+        with:
+          use: true
+
+      - name: Expose GitHub runtime for BuildKit cache
+        uses: crazy-max/ghaction-github-runtime@v4
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v10.4.0
+        with:
+          version: "latest"
+          enable-cache: true
+          cache-dependency-glob: |
+            e2e/pyproject.toml
+            e2e/uv.lock
+            python-sdk/pyproject.toml
+            python-sdk/uv.lock
+
+      - name: Install e2e dependencies
+        run: sudo apt-get update && sudo apt-get install -y qemu-utils
+
+      - name: Run E2E tests
+        run: SKIP_BUILD=1 ENABLE_OTEL=1 CLOUD_HYPERVISOR_VERSION=$(cat versions/cloud-hypervisor-version | tr -d '\n') bash e2e/run_e2e_tests.sh
+        env:
+          E2E_SHARD: ${{ matrix.shard }}
+          COMPOSE_FILE: docker-compose.yml:docker-compose.ci.yml
+          DOCKER_BUILDX: 1
+          DOCKER_BUILD_CACHE_FROM: type=gha
+          DOCKER_BUILD_CACHE_TO: type=gha,mode=max
+          # Leave the stack up for the demo smoke step; Cleanup removes it.
+          KEEP: 1
+
+      # Nothing else runs the demos, so a few fast ones run against the e2e
+      # stack (two UP hosts) to catch a demo the code has broken. On one of
+      # the lighter shards: the two longest modules go to 1/4 and 2/4.
+      - name: Demo smoke
+        if: matrix.shard == '4/4'
+        run: |
+          set -e
+          run_demo() {
+            echo "::group::demos/$*"
+            bash "demos/$1/run.sh" "${@:2}"
+            echo "::endgroup::"
+          }
+          run_demo vm-exec
+          run_demo firecracker
+          run_demo sse-events
+          run_demo hooks
+          run_demo network-isolation --cross-host
+        env:
+          SKIP_BUILD: 1
+
+      - name: Cleanup
+        if: always()
+        working-directory: e2e
+        run: docker compose --profile '*' down -v
+        env:
+          COMPOSE_FILE: docker-compose.yml:docker-compose.ci.yml

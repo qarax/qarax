@@ -65,8 +65,8 @@ gh run view --repo qarax/qarax --job <check-job-id> --log | sed -E 's/\x1b\[[0-9
 grep -E 'Summary \[|SLOW|FLAKY|TRY [0-9]' ci.log
 grep -oE 'PASS \[ *[0-9.]+s\].*' ci.log | sed -E 's/PASS \[ *([0-9.]+)s\] *(\([^)]*\) *)?/\1 /' | sort -rn | head -30
 
-# E2E (job "E2E Tests")
-gh run view --repo qarax/qarax --job <e2e-job-id> --log | grep -E ' (SKIPPED|FAILED|ERROR)|[0-9]+ passed'
+# E2E (jobs "E2E Tests / E2E (<shard>)", one per shard: bootc, 1/4 .. 4/4)
+for id in <e2e-job-ids>; do gh run view --repo qarax/qarax --job "$id" --log; done | grep -E ' (SKIPPED|FAILED|ERROR)|[0-9]+ (passed|deselected)'
 ```
 
 ## Candidate evidence
