@@ -178,13 +178,13 @@ build_bootc_vm() {
 	bash build-bootc-node.sh
 
 	# Thin versioned images the tests bootc switch between, built by the
-	# daemon's builder, which sees the base image build-bootc-node.sh loaded.
+	# daemon's builder, which sees the base image build-bootc-node.sh loaded,
+	# and pushed by BuildKit (see build-bootc-node.sh).
 	echo -e "${YELLOW}Pushing versioned bootc node images...${NC}"
 	local version
 	for version in 0.1.0 0.2.0-test; do
 		printf 'FROM localhost:5001/qarax-node-bootc:base\nRUN mkdir -p /etc/qarax-node && printf "QARAX_NODE_VERSION=%s\\n" > /etc/qarax-node/version.env\n' "$version" |
-			docker buildx build --builder default -t "localhost:5001/qarax-node-test:${version}" -
-		docker push "localhost:5001/qarax-node-test:${version}"
+			docker buildx build --builder default --push -t "localhost:5001/qarax-node-test:${version}" -
 	done
 }
 

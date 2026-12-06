@@ -50,11 +50,10 @@ jobs:
             exit 1
           fi
 
-      - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v4
-        with:
-          use: true
-
+      # Images build with the Docker daemon's own builder, not a buildx
+      # container: the runner's Docker keeps images in containerd, so that
+      # builder can use the GHA cache, and builds land in the image store
+      # without exporting a tarball and loading it.
       - name: Expose GitHub runtime for BuildKit cache
         uses: crazy-max/ghaction-github-runtime@v4
 
