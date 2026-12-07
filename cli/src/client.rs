@@ -1,33 +1,56 @@
-use anyhow::{Context, anyhow};
-use serde::{Serialize, de::DeserializeOwned};
+//! The API client. Every request goes through [`Call::call`], which turns an
+//! error status into the API's message, and the collections the CLI manages
+//! share one set of operations: [`list`], [`get`], [`create`], [`delete`]
+//! and [`resolve`].
 
-use crate::api::models::Page;
+use anyhow::Context;
+use qarax_api::{
+    backups::Backup,
+    boot_sources::{BootSource, NewBootSource},
+    hosts::{Host, NewHost},
+    instance_types::{InstanceType, NewInstanceType},
+    lifecycle_hooks::{LifecycleHook, NewLifecycleHook},
+    networks::{Network, NewNetwork},
+    sandboxes::Sandbox,
+    security_groups::{NewSecurityGroup, SecurityGroup},
+    snapshots::Snapshot,
+    storage_objects::{NewStorageObject, StorageObject},
+    storage_pools::{NewStoragePool, StoragePool},
+    vm_templates::{NewVmTemplate, VmTemplate},
+    vms::Vm,
+};
+use reqwest::{Method, RequestBuilder, Response};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use uuid::Uuid;
 
 /// Items per request when following a list's pages: the most the API serves.
 const PAGE_LIMIT: usize = 1000;
 
+/// The query of a request that filters nothing.
+pub const NO_QUERY: [(&str, &str); 0] = [];
+
 pub struct Client {
-    inner: reqwest::Client,
+    http: reqwest::Client,
     base_url: String,
     token: Option<String>,
 }
 
 impl Client {
-    pub fn new(base_url: &str, token: Option<&str>) -> Self {
-        let mut builder = reqwest::Client::builder();
+    pub fn new(base_url: &str, token: Option<&str>) -> anyhow::Result<Self> {
+        let mut headers = reqwest::header::HeaderMap::new();
         if let Some(token) = token {
-            let mut headers = reqwest::header::HeaderMap::new();
-            let mut auth_value = reqwest::header::HeaderValue::from_str(&format!("Bearer {token}"))
-                .expect("API token must be a valid header value");
-            auth_value.set_sensitive(true);
-            headers.insert(reqwest::header::AUTHORIZATION, auth_value);
-            builder = builder.default_headers(headers);
+            let mut auth = reqwest::header::HeaderValue::from_str(&format!("Bearer {token}"))
+                .context("the API token is not a valid header value")?;
+            auth.set_sensitive(true);
+            headers.insert(reqwest::header::AUTHORIZATION, auth);
         }
-        Self {
-            inner: builder.build().expect("failed to build HTTP client"),
+        Ok(Self {
+            http: reqwest::Client::builder()
+                .default_headers(headers)
+                .build()?,
             base_url: base_url.trim_end_matches('/').to_string(),
             token: token.map(str::to_owned),
-        }
+        })
     }
 
     pub fn base_url(&self) -> &str {
@@ -40,274 +63,242 @@ impl Client {
         self.token.as_deref()
     }
 
-    /// `path` on the API, which the server serves under `/v1`.
-    fn url(&self, path: &str) -> String {
-        format!("{}/v1{}", self.base_url, path)
+    /// A request to `path` on the API, which the server serves under `/v1`.
+    pub fn request(&self, method: Method, path: &str) -> RequestBuilder {
+        self.http
+            .request(method, format!("{}/v1{path}", self.base_url))
     }
 
-    /// Checks that the response status is 2xx; on error, extracts the message
-    /// from the response body and returns it as an error. On success, returns
-    /// the response unconsumed so the caller can read the body.
-    pub async fn check_error(resp: reqwest::Response) -> anyhow::Result<reqwest::Response> {
-        if resp.status().is_success() {
-            return Ok(resp);
-        }
-        let _status = resp.status();
-        let body = resp.text().await.unwrap_or_default();
-        if let Ok(json) = serde_json::from_str::<serde_json::Value>(&body)
-            && let Some(msg) = json.get("message").and_then(|v| v.as_str())
-        {
-            return Err(anyhow!("{}", msg));
-        }
-        Err(anyhow!("{}", body.trim()))
+    pub fn get(&self, path: &str) -> RequestBuilder {
+        self.request(Method::GET, path)
     }
 
-    /// GET request, deserializing the response body as JSON.
-    pub async fn get<T: DeserializeOwned>(&self, path: &str) -> anyhow::Result<T> {
-        let resp = self
-            .inner
-            .get(self.url(path))
-            .send()
-            .await
-            .with_context(|| format!("GET {path}"))?;
-        Self::check_error(resp)
-            .await?
-            .json()
-            .await
-            .context("failed to parse response")
+    pub fn post(&self, path: &str) -> RequestBuilder {
+        self.request(Method::POST, path)
     }
 
-    /// GET every item of the paginated list at `path` (which may have a
-    /// query string), following `next_cursor` to the last page.
-    pub async fn get_list<T: DeserializeOwned>(&self, path: &str) -> anyhow::Result<Vec<T>> {
-        self.get_list_up_to(path, usize::MAX).await
+    pub fn put(&self, path: &str) -> RequestBuilder {
+        self.request(Method::PUT, path)
     }
 
-    /// GET the first `max` items of the paginated list at `path`, in the
-    /// list's order, following `next_cursor` until there are that many.
-    pub async fn get_list_up_to<T: DeserializeOwned>(
+    pub fn patch(&self, path: &str) -> RequestBuilder {
+        self.request(Method::PATCH, path)
+    }
+
+    pub fn delete(&self, path: &str) -> RequestBuilder {
+        self.request(Method::DELETE, path)
+    }
+
+    /// The first `max` items of the paginated list at `path`, filtered by
+    /// `query`, following `next_cursor` from page to page.
+    pub async fn list<T: DeserializeOwned>(
         &self,
         path: &str,
+        query: &impl Serialize,
         max: usize,
     ) -> anyhow::Result<Vec<T>> {
+        #[derive(Deserialize)]
+        struct Page<T> {
+            items: Vec<T>,
+            next_cursor: Option<String>,
+        }
+
         let mut items = Vec::new();
-        let mut cursor: Option<String> = None;
+        let mut cursor = None;
         while items.len() < max {
-            let mut query = vec![("limit", PAGE_LIMIT.min(max - items.len()).to_string())];
-            if let Some(cursor) = cursor.take() {
-                query.push(("cursor", cursor));
-            }
-            let resp = self
-                .inner
-                .get(self.url(path))
-                .query(&query)
-                .send()
-                .await
-                .with_context(|| format!("GET {path}"))?;
-            let page: Page<T> = Self::check_error(resp)
-                .await?
-                .json()
-                .await
-                .context("failed to parse response")?;
+            let limit = PAGE_LIMIT.min(max - items.len()).to_string();
+            let page: Page<T> = self
+                .get(path)
+                .query(query)
+                .query(&[("limit", Some(limit)), ("cursor", cursor.take())])
+                .fetch()
+                .await?;
             items.extend(page.items);
-            match page.next_cursor {
-                Some(next) => cursor = Some(next),
-                None => break,
-            }
+            let Some(next) = page.next_cursor else { break };
+            cursor = Some(next);
         }
         Ok(items)
     }
+}
 
-    /// GET request, returning the response once its status is checked, for
-    /// a body to read as it comes.
-    pub async fn get_response(&self, path: &str) -> anyhow::Result<reqwest::Response> {
-        let resp = self
-            .inner
-            .get(self.url(path))
-            .send()
-            .await
-            .with_context(|| format!("GET {path}"))?;
-        Self::check_error(resp).await
+/// Sending a request: the one path every request takes.
+pub trait Call {
+    /// The response, once its status says the request succeeded; the API's
+    /// message otherwise.
+    async fn call(self) -> anyhow::Result<Response>;
+
+    /// The response's JSON body.
+    async fn fetch<T: DeserializeOwned>(self) -> anyhow::Result<T>;
+
+    /// The ID a create answers with, as plain text.
+    async fn id(self) -> anyhow::Result<Uuid>;
+}
+
+impl Call for RequestBuilder {
+    async fn call(self) -> anyhow::Result<Response> {
+        #[derive(Deserialize)]
+        struct ApiError {
+            message: String,
+        }
+
+        let response = self.send().await?;
+        let status = response.status();
+        if status.is_success() {
+            return Ok(response);
+        }
+        let body = response.text().await?;
+        // The API answers an error with its message as JSON; what stands in
+        // front of it (a proxy, say) may answer with text.
+        let message = serde_json::from_str::<ApiError>(&body).map_or(body, |error| error.message);
+        anyhow::bail!("{status}: {}", message.trim())
     }
 
-    /// GET request with `query`, returning the response once its status is
-    /// checked, for a body to read as it comes.
-    pub async fn get_response_query(
-        &self,
-        path: &str,
-        query: &[(&str, &str)],
-    ) -> anyhow::Result<reqwest::Response> {
-        let resp = self
-            .inner
-            .get(self.url(path))
-            .query(query)
-            .send()
-            .await
-            .with_context(|| format!("GET {path}"))?;
-        Self::check_error(resp).await
-    }
-
-    /// PUT request with `query` and a raw body, deserializing the response as
-    /// JSON.
-    pub async fn put_body<T: DeserializeOwned>(
-        &self,
-        path: &str,
-        query: &[(&str, &str)],
-        body: reqwest::Body,
-    ) -> anyhow::Result<T> {
-        let resp = self
-            .inner
-            .put(self.url(path))
-            .query(query)
-            .header(reqwest::header::CONTENT_TYPE, "application/octet-stream")
-            .body(body)
-            .send()
-            .await
-            .with_context(|| format!("PUT {path}"))?;
-        Self::check_error(resp)
+    async fn fetch<T: DeserializeOwned>(self) -> anyhow::Result<T> {
+        self.call()
             .await?
             .json()
             .await
-            .context("failed to parse response")
+            .context("reading the response")
     }
 
-    /// GET request, returning the response body as plain text.
-    pub async fn get_text(&self, path: &str) -> anyhow::Result<String> {
-        let resp = self
-            .inner
-            .get(self.url(path))
-            .send()
-            .await
-            .with_context(|| format!("GET {path}"))?;
-        Self::check_error(resp)
+    async fn id(self) -> anyhow::Result<Uuid> {
+        let body = self
+            .call()
             .await?
             .text()
             .await
-            .context("failed to read response body")
+            .context("reading the response")?;
+        body.parse()
+            .with_context(|| format!("the API answered {body:?}, not an ID"))
     }
+}
 
-    /// POST request with a JSON body; returns the raw (unchecked) response so
-    /// callers can inspect the status code before parsing the body.
-    pub async fn post_response<B: Serialize>(
-        &self,
-        path: &str,
-        body: &B,
-    ) -> anyhow::Result<reqwest::Response> {
-        let resp = self
-            .inner
-            .post(self.url(path))
-            .json(body)
-            .send()
-            .await
-            .with_context(|| format!("POST {path}"))?;
-        Self::check_error(resp).await
-    }
+/// What the API names: each item has an ID and a name.
+pub trait Named: DeserializeOwned {
+    /// What one is called in messages.
+    const KIND: &'static str;
+    fn id(&self) -> Uuid;
+    fn name(&self) -> &str;
+}
 
-    /// POST request with a JSON body, deserializing the response as JSON.
-    pub async fn post<B: Serialize, T: DeserializeOwned>(
-        &self,
-        path: &str,
-        body: &B,
-    ) -> anyhow::Result<T> {
-        self.post_response(path, body)
-            .await?
-            .json()
-            .await
-            .context("failed to parse response")
-    }
+/// One of the API's collections: a paginated list at `PATH`, and each item
+/// at `PATH/{id}`.
+pub trait Resource: Named {
+    const PATH: &'static str;
+}
 
-    /// POST request with a JSON body, returning the response body as plain text.
-    pub async fn post_text<B: Serialize>(&self, path: &str, body: &B) -> anyhow::Result<String> {
-        self.post_response(path, body)
-            .await?
-            .text()
-            .await
-            .context("failed to read response body")
-    }
+/// A collection that makes an item of a `New` POSTed to `PATH`, and answers
+/// with its ID.
+pub trait Create: Resource {
+    type New: Serialize;
+}
 
-    /// POST request with an empty body, discarding the response.
-    pub async fn post_empty(&self, path: &str) -> anyhow::Result<()> {
-        let resp = self
-            .inner
-            .post(self.url(path))
-            .send()
-            .await
-            .with_context(|| format!("POST {path}"))?;
-        Self::check_error(resp).await?;
-        Ok(())
-    }
+macro_rules! named {
+    ($($type:ty => $kind:literal $(at $path:literal)?),* $(,)?) => {$(
+        impl Named for $type {
+            const KIND: &'static str = $kind;
+            fn id(&self) -> Uuid {
+                self.id
+            }
+            fn name(&self) -> &str {
+                &self.name
+            }
+        }
+        $(impl Resource for $type {
+            const PATH: &'static str = $path;
+        })?
+    )*};
+}
 
-    /// POST request with an empty body, deserializing the response as JSON.
-    pub async fn post_empty_json<T: DeserializeOwned>(&self, path: &str) -> anyhow::Result<T> {
-        let resp = self
-            .inner
-            .post(self.url(path))
-            .send()
-            .await
-            .with_context(|| format!("POST {path}"))?;
-        Self::check_error(resp)
-            .await?
-            .json()
-            .await
-            .context("failed to parse response")
-    }
+named! {
+    Backup => "backup" at "/backups",
+    BootSource => "boot source" at "/boot-sources",
+    Host => "host" at "/hosts",
+    InstanceType => "instance type" at "/instance-types",
+    LifecycleHook => "hook" at "/hooks",
+    Network => "network" at "/networks",
+    Sandbox => "sandbox" at "/sandboxes",
+    SecurityGroup => "security group" at "/security-groups",
+    StorageObject => "storage object" at "/storage-objects",
+    StoragePool => "storage pool" at "/storage-pools",
+    Vm => "VM" at "/vms",
+    VmTemplate => "VM template" at "/vm-templates",
+    Snapshot => "snapshot",
+}
 
-    /// PUT request with a JSON body, deserializing the response as JSON.
-    pub async fn put<B: Serialize, T: DeserializeOwned>(
-        &self,
-        path: &str,
-        body: &B,
-    ) -> anyhow::Result<T> {
-        let resp = self
-            .inner
-            .put(self.url(path))
-            .json(body)
-            .send()
-            .await
-            .with_context(|| format!("PUT {path}"))?;
-        Self::check_error(resp)
-            .await?
-            .json()
-            .await
-            .context("failed to parse response")
-    }
+impl Create for BootSource {
+    type New = NewBootSource;
+}
+impl Create for Host {
+    type New = NewHost;
+}
+impl Create for InstanceType {
+    type New = NewInstanceType;
+}
+impl Create for LifecycleHook {
+    type New = NewLifecycleHook;
+}
+impl Create for Network {
+    type New = NewNetwork;
+}
+impl Create for SecurityGroup {
+    type New = NewSecurityGroup;
+}
+impl Create for StorageObject {
+    type New = NewStorageObject;
+}
+impl Create for StoragePool {
+    type New = NewStoragePool;
+}
+impl Create for VmTemplate {
+    type New = NewVmTemplate;
+}
 
-    /// PATCH request with a JSON body, deserializing the response as JSON.
-    pub async fn patch<B: Serialize, T: DeserializeOwned>(
-        &self,
-        path: &str,
-        body: &B,
-    ) -> anyhow::Result<T> {
-        let resp = self
-            .inner
-            .patch(self.url(path))
-            .json(body)
-            .send()
-            .await
-            .with_context(|| format!("PATCH {path}"))?;
-        Self::check_error(resp)
-            .await?
-            .json()
-            .await
-            .context("failed to parse response")
-    }
+pub async fn list<R: Resource>(client: &Client, query: &impl Serialize) -> anyhow::Result<Vec<R>> {
+    client.list(R::PATH, query, usize::MAX).await
+}
 
-    /// DELETE request, discarding the response body.
-    pub async fn delete(&self, path: &str) -> anyhow::Result<()> {
-        self.delete_status(path).await?;
-        Ok(())
-    }
+pub async fn get<R: Resource>(client: &Client, id: Uuid) -> anyhow::Result<R> {
+    client.get(&format!("{}/{id}", R::PATH)).fetch().await
+}
 
-    /// DELETE request retaining the status for asynchronous operations.
-    pub async fn delete_status(&self, path: &str) -> anyhow::Result<reqwest::StatusCode> {
-        let resp = self
-            .inner
-            .delete(self.url(path))
-            .send()
-            .await
-            .with_context(|| format!("DELETE {path}"))?;
-        Ok(Self::check_error(resp).await?.status())
+pub async fn create<R: Create>(client: &Client, new: &R::New) -> anyhow::Result<Uuid> {
+    client.post(R::PATH).json(new).id().await
+}
+
+pub async fn delete<R: Resource>(client: &Client, id: Uuid) -> anyhow::Result<Response> {
+    client.delete(&format!("{}/{id}", R::PATH)).call().await
+}
+
+/// The ID of the `R` that `name_or_id` names: an ID as it is, a name looked
+/// up.
+pub async fn resolve<R: Resource>(client: &Client, name_or_id: &str) -> anyhow::Result<Uuid> {
+    if let Ok(id) = name_or_id.parse() {
+        return Ok(id);
     }
+    let named = list::<R>(client, &[("name", name_or_id)]).await?;
+    Ok(pick(named, name_or_id)?.id())
+}
+
+pub async fn resolve_opt<R: Resource>(
+    client: &Client,
+    name_or_id: Option<&str>,
+) -> anyhow::Result<Option<Uuid>> {
+    match name_or_id {
+        Some(name_or_id) => resolve::<R>(client, name_or_id).await.map(Some),
+        None => Ok(None),
+    }
+}
+
+/// The item of `items` that `name_or_id` names. Lists filter by name on the
+/// server where they can (the sandboxes list can't), so the match is made
+/// here.
+pub fn pick<T: Named>(items: impl IntoIterator<Item = T>, name_or_id: &str) -> anyhow::Result<T> {
+    let id = name_or_id.parse::<Uuid>().ok();
+    items
+        .into_iter()
+        .find(|item| Some(item.id()) == id || item.name() == name_or_id)
+        .with_context(|| format!("no {} named {name_or_id:?}", T::KIND))
 }
 
 #[cfg(test)]
@@ -335,8 +326,8 @@ mod tests {
         let addr = listener.local_addr().unwrap();
         let server = tokio::spawn(capture_request(listener));
 
-        let client = Client::new(&format!("http://{addr}"), Some("my-token"));
-        let _ = client.get_text("/").await;
+        let client = Client::new(&format!("http://{addr}"), Some("my-token")).unwrap();
+        let _ = client.get("/").call().await;
 
         let request = server.await.unwrap();
         assert!(request.starts_with("get /v1/ "), "{request}");
@@ -344,7 +335,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn get_list_follows_next_cursor_to_the_last_page() {
+    async fn list_follows_next_cursor_to_the_last_page() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let server = tokio::spawn(async move {
@@ -367,8 +358,11 @@ mod tests {
             request_lines
         });
 
-        let client = Client::new(&format!("http://{addr}"), None);
-        let items: Vec<u32> = client.get_list("/vms?name=x").await.unwrap();
+        let client = Client::new(&format!("http://{addr}"), None).unwrap();
+        let items: Vec<u32> = client
+            .list("/vms", &[("name", "x")], usize::MAX)
+            .await
+            .unwrap();
 
         assert_eq!(items, [1, 2, 3]);
         assert_eq!(
@@ -381,13 +375,32 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn id_reads_the_plain_text_id_a_create_answers() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let id = Uuid::new_v4();
+        tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut buf = vec![0u8; 4096];
+            let _ = socket.read(&mut buf).await.unwrap();
+            let response = format!(
+                "HTTP/1.1 201 Created\r\ncontent-type: text/plain; charset=utf-8\r\ncontent-length: 36\r\nconnection: close\r\n\r\n{id}"
+            );
+            socket.write_all(response.as_bytes()).await.unwrap();
+        });
+
+        let client = Client::new(&format!("http://{addr}"), None).unwrap();
+        assert_eq!(client.post("/networks").id().await.unwrap(), id);
+    }
+
+    #[tokio::test]
     async fn no_authorization_header_when_token_absent() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let server = tokio::spawn(capture_request(listener));
 
-        let client = Client::new(&format!("http://{addr}"), None);
-        let _ = client.get_text("/").await;
+        let client = Client::new(&format!("http://{addr}"), None).unwrap();
+        let _ = client.get("/").call().await;
 
         let request = server.await.unwrap();
         assert!(!request.contains("authorization:"));

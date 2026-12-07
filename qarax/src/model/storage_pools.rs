@@ -1,12 +1,13 @@
 use std::net::SocketAddr;
 
 use serde::{Deserialize, Serialize};
-use sqlx::{PgPool, Type, types::Json};
-use strum_macros::{Display, EnumString};
-use utoipa::ToSchema;
+use sqlx::{PgPool, types::Json};
 use uuid::Uuid;
 
 use crate::pagination::PageRequest;
+pub use qarax_api::storage_pools::{
+    NewStoragePool, PoolHost, StoragePool, StoragePoolStatus, StoragePoolType,
+};
 
 /// Configuration for an OverlayBD storage pool, extracted from the JSONB `config` column.
 #[derive(Serialize, Deserialize, Debug, Clone)]
@@ -81,17 +82,6 @@ impl BlockPoolConfig {
 /// The iSCSI port, for a BLOCK pool portal given without one.
 const ISCSI_PORT: u16 = 3260;
 
-#[derive(Serialize, Deserialize, Debug, Clone, ToSchema)]
-pub struct StoragePool {
-    pub id: Uuid,
-    pub name: String,
-    pub pool_type: StoragePoolType,
-    pub status: StoragePoolStatus,
-    pub config: serde_json::Value,
-    pub capacity_bytes: Option<i64>,
-    pub allocated_bytes: Option<i64>,
-}
-
 pub struct StoragePoolRow {
     pub id: Uuid,
     pub name: String,
@@ -114,66 +104,6 @@ impl From<StoragePoolRow> for StoragePool {
             allocated_bytes: row.allocated_bytes,
         }
     }
-}
-
-#[derive(
-    Deserialize, Serialize, Debug, Clone, Eq, PartialEq, Type, EnumString, Display, ToSchema,
-)]
-#[sqlx(rename_all = "SCREAMING_SNAKE_CASE")]
-#[sqlx(type_name = "storage_pool_type")]
-#[serde(rename_all = "snake_case")]
-#[strum(serialize_all = "snake_case")]
-pub enum StoragePoolType {
-    Local,
-    Nfs,
-    #[sqlx(rename = "OVERLAYBD")]
-    #[serde(alias = "overlaybd")]
-    OverlayBd,
-    Block,
-}
-
-impl StoragePoolType {
-    /// Whether this pool type represents shared storage accessible from multiple hosts.
-    ///
-    /// NFS pools are accessible from multiple hosts at the same path.
-    /// OverlayBD pools are backed by a shared OCI registry.
-    /// BLOCK pools are iSCSI targets, reachable from any initiator on the network.
-    /// Local pools are host-specific and must be attached explicitly.
-    pub fn is_shared(&self) -> bool {
-        matches!(
-            self,
-            StoragePoolType::Nfs | StoragePoolType::OverlayBd | StoragePoolType::Block
-        )
-    }
-
-    /// Whether VMs using this pool type can be live-migrated.
-    pub fn supports_live_migration(&self) -> bool {
-        self.is_shared()
-    }
-}
-
-#[derive(
-    Deserialize, Serialize, Debug, Clone, Eq, PartialEq, Type, EnumString, Display, ToSchema,
-)]
-#[sqlx(rename_all = "SCREAMING_SNAKE_CASE")]
-#[sqlx(type_name = "storage_pool_status")]
-#[serde(rename_all = "snake_case")]
-#[strum(serialize_all = "snake_case")]
-pub enum StoragePoolStatus {
-    Active,
-    Inactive,
-    Error,
-}
-
-#[derive(Serialize, Deserialize, Debug, Clone, ToSchema)]
-pub struct NewStoragePool {
-    pub name: String,
-    pub pool_type: StoragePoolType,
-
-    #[serde(default)]
-    pub config: serde_json::Value,
-
-    pub capacity_bytes: Option<i64>,
 }
 
 /// Ordered by name.
@@ -447,13 +377,6 @@ pub async fn list_host_ids<'e>(
     .await?;
 
     Ok(rows)
-}
-
-/// A host a storage pool is attached to.
-#[derive(Serialize, Deserialize, Debug, Clone, ToSchema)]
-pub struct PoolHost {
-    pub host_id: Uuid,
-    pub host_name: String,
 }
 
 /// Hosts the storage pool is attached to, by host name.

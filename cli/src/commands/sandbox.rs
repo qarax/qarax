@@ -1,21 +1,20 @@
 use clap::{Args, Subcommand};
-use tabled::{Table, Tabled, settings::Style};
+use qarax_api::{
+    networks::Network,
+    sandbox_pools::{ConfigureSandboxPoolRequest, SandboxPool},
+    sandboxes::{CreateSandboxResponse, ForkSandboxRequest, NewSandbox, Sandbox},
+    vm_templates::VmTemplate,
+};
 use uuid::Uuid;
 
-use crate::{
-    api::{
-        self,
-        models::{ConfigureSandboxPoolRequest, ForkSandboxRequest, NewSandbox, Sandbox},
-    },
-    client::Client,
-};
-
 use super::{
-    OutputFormat,
     files::{self, FileCommand},
-    print_output,
     process::{self, ProcessCommand},
-    resolve_network_id, resolve_vm_template_id,
+};
+use crate::{
+    client::{Call, Client, NO_QUERY, delete, get, list, resolve, resolve_opt},
+    output::{OutputFormat, emit, emit_list, or_dash, row},
+    wait,
 };
 
 #[derive(Args)]
@@ -119,152 +118,32 @@ enum SandboxPoolCommand {
     },
 }
 
-#[derive(Tabled)]
-struct SandboxRow {
-    #[tabled(rename = "ID")]
-    id: String,
-    #[tabled(rename = "Name")]
-    name: String,
-    #[tabled(rename = "Status")]
-    status: String,
-    #[tabled(rename = "VM Status")]
-    vm_status: String,
-    #[tabled(rename = "IP")]
-    ip: String,
-    #[tabled(rename = "Idle Timeout")]
-    idle_timeout: String,
-}
+row!(Sandbox, |sandbox| {
+    "ID": sandbox.id.to_string()[..8],
+    "Name": sandbox.name,
+    "Status": sandbox.status,
+    "VM Status": or_dash(sandbox.vm_status),
+    "IP": or_dash(sandbox.ip_address.as_ref()),
+    "Idle Timeout": format!("{}s", sandbox.idle_timeout_secs),
+});
 
-#[derive(Tabled)]
-struct SandboxPoolRow {
-    #[tabled(rename = "Template")]
-    template: String,
-    #[tabled(rename = "Min Ready")]
-    min_ready: i32,
-    #[tabled(rename = "Fork")]
-    fork: bool,
-    #[tabled(rename = "Seeds")]
-    seeds: usize,
-    #[tabled(rename = "Ready")]
-    ready: i64,
-    #[tabled(rename = "Provisioning")]
-    provisioning: i64,
-    #[tabled(rename = "Error")]
-    error: i64,
-}
+row!(SandboxPool, |pool| {
+    "Template": pool.vm_template_name,
+    "Min Ready": pool.min_ready,
+    "Fork": pool.fork,
+    "Seeds": pool.seeds.len(),
+    "Ready": pool.current_ready,
+    "Provisioning": pool.current_provisioning,
+    "Error": pool.current_error,
+});
 
 pub async fn run(args: SandboxArgs, client: &Client, output: OutputFormat) -> anyhow::Result<()> {
     match args.command {
-        SandboxCommand::List => {
-            let sandboxes = api::sandboxes::list(client).await?;
-            if !matches!(output, OutputFormat::Table) {
-                print_output(&sandboxes, output)?;
-            } else {
-                print_sandbox_table(&sandboxes);
-            }
-        }
-        SandboxCommand::Pool { command } => match command {
-            SandboxPoolCommand::List => {
-                let pools = api::sandbox_pools::list(client).await?;
-                if !matches!(output, OutputFormat::Table) {
-                    print_output(&pools, output)?;
-                } else {
-                    let rows: Vec<SandboxPoolRow> = pools
-                        .iter()
-                        .map(|pool| SandboxPoolRow {
-                            template: pool.vm_template_name.clone(),
-                            min_ready: pool.min_ready,
-                            fork: pool.fork,
-                            seeds: pool.seeds.len(),
-                            ready: pool.current_ready,
-                            provisioning: pool.current_provisioning,
-                            error: pool.current_error,
-                        })
-                        .collect();
-                    println!("{}", Table::new(rows).with(Style::psql()));
-                }
-            }
-            SandboxPoolCommand::Get { template } => {
-                let vm_template_id = resolve_vm_template_id(client, &template).await?;
-                let pool = api::sandbox_pools::get(client, vm_template_id).await?;
-                if !matches!(output, OutputFormat::Table) {
-                    print_output(&pool, output)?;
-                } else {
-                    println!("Template:      {}", pool.vm_template_name);
-                    println!("Template ID:   {}", pool.vm_template_id);
-                    println!("Min Ready:     {}", pool.min_ready);
-                    println!("Fork:          {}", pool.fork);
-                    if pool.fork {
-                        println!("Seed Hosts:    {}", pool.seed_hosts);
-                    }
-                    for seed in &pool.seeds {
-                        let host = seed
-                            .host_id
-                            .map_or_else(|| "no host".to_string(), |host| format!("host {host}"));
-                        println!("Seed:          {} ({}, {host})", seed.vm_id, seed.status);
-                    }
-                    println!("Ready:         {}", pool.current_ready);
-                    println!("Provisioning:  {}", pool.current_provisioning);
-                    println!("Error:         {}", pool.current_error);
-                    println!("Created:       {}", pool.created_at);
-                    println!("Updated:       {}", pool.updated_at);
-                }
-            }
-            SandboxPoolCommand::Set {
-                template,
-                min_ready,
-                fork,
-                seed_hosts,
-            } => {
-                let vm_template_id = resolve_vm_template_id(client, &template).await?;
-                let pool = api::sandbox_pools::put(
-                    client,
-                    vm_template_id,
-                    &ConfigureSandboxPoolRequest {
-                        min_ready,
-                        fork,
-                        seed_hosts,
-                    },
-                )
-                .await?;
-                if !matches!(output, OutputFormat::Table) {
-                    print_output(&pool, output)?;
-                } else {
-                    println!(
-                        "Configured sandbox pool for {}: min_ready={} fork={} seed_hosts={}",
-                        pool.vm_template_name, pool.min_ready, pool.fork, pool.seed_hosts
-                    );
-                }
-            }
-            SandboxPoolCommand::Delete { template } => {
-                let vm_template_id = resolve_vm_template_id(client, &template).await?;
-                api::sandbox_pools::delete(client, vm_template_id).await?;
-                println!("Deleted sandbox pool for template: {template}");
-            }
-        },
+        SandboxCommand::List => emit_list(&list::<Sandbox>(client, &NO_QUERY).await?, output),
+        SandboxCommand::Pool { command } => pool(client, command, output).await,
         SandboxCommand::Get { sandbox } => {
-            let id = resolve_sandbox_id(client, &sandbox).await?;
-            let s = api::sandboxes::get(client, id).await?;
-            if !matches!(output, OutputFormat::Table) {
-                print_output(&s, output)?;
-            } else {
-                println!("ID:           {}", s.id);
-                println!("Name:         {}", s.name);
-                println!("Status:       {}", s.status);
-                if let Some(vm_status) = &s.vm_status {
-                    println!("VM Status:    {vm_status}");
-                }
-                println!("VM ID:        {}", s.vm_id);
-                if let Some(ip) = &s.ip_address {
-                    println!("IP:           {ip}");
-                }
-                println!("Idle Timeout: {}s", s.idle_timeout_secs);
-                println!("Created:      {}", s.created_at);
-                println!("Last Active:  {}", s.last_activity_at);
-                if let Some(err) = &s.error_message {
-                    println!("Error:        {err}");
-                }
-            }
+            let id = resolve::<Sandbox>(client, &sandbox).await?;
+            emit(&get::<Sandbox>(client, id).await?, output)
         }
         SandboxCommand::Create {
             template,
@@ -273,92 +152,109 @@ pub async fn run(args: SandboxArgs, client: &Client, output: OutputFormat) -> an
             network,
             wait,
         } => {
-            let vm_template_id = resolve_vm_template_id(client, &template).await?;
-            let network_id = match network {
-                Some(ref n) => Some(resolve_network_id(client, n).await?),
-                None => None,
-            };
-            let name =
-                name.unwrap_or_else(|| format!("sandbox-{}", &Uuid::new_v4().to_string()[..8]));
-            let req = NewSandbox {
-                name,
-                vm_template_id,
+            let request = NewSandbox {
+                name: name
+                    .unwrap_or_else(|| format!("sandbox-{}", &Uuid::new_v4().to_string()[..8])),
+                vm_template_id: resolve::<VmTemplate>(client, &template).await?,
                 idle_timeout_secs: idle_timeout,
                 instance_type_id: None,
-                network_id,
+                network_id: resolve_opt::<Network>(client, network.as_deref()).await?,
             };
-            let resp = api::sandboxes::create(client, &req).await?;
+            let created: CreateSandboxResponse =
+                client.post("/sandboxes").json(&request).fetch().await?;
             if wait {
-                crate::wait::wait_for_sandbox(client, resp.id).await?;
+                wait::sandbox(client, created.id).await?;
             }
-            if !matches!(output, OutputFormat::Table) {
-                print_output(&resp, output)?;
-            } else {
-                println!("Sandbox created: {}", resp.id);
-                println!("VM ID:          {}", resp.vm_id);
-                println!("Job ID:         {}", resp.job_id);
-                if !wait {
-                    println!("Poll `qarax sandbox get {}` to check status.", resp.id);
+            match output {
+                OutputFormat::Table => {
+                    println!("Sandbox created: {}", created.id);
+                    println!("VM ID:          {}", created.vm_id);
+                    println!("Job ID:         {}", created.job_id);
+                    Ok(())
                 }
+                OutputFormat::Json | OutputFormat::Yaml => emit(&created, output),
             }
         }
         SandboxCommand::Delete { sandbox } => {
-            let id = resolve_sandbox_id(client, &sandbox).await?;
-            api::sandboxes::delete(client, id).await?;
+            let id = resolve::<Sandbox>(client, &sandbox).await?;
+            delete::<Sandbox>(client, id).await?;
             println!("Deleted sandbox: {id}");
+            Ok(())
         }
         SandboxCommand::Keepalive { sandbox } => {
-            let id = resolve_sandbox_id(client, &sandbox).await?;
-            api::sandboxes::keepalive(client, id).await?;
+            let id = resolve::<Sandbox>(client, &sandbox).await?;
+            client
+                .post(&format!("/sandboxes/{id}/keepalive"))
+                .call()
+                .await?;
             println!("Kept sandbox alive: {id}");
+            Ok(())
         }
         SandboxCommand::Fork { sandbox, count } => {
-            let id = resolve_sandbox_id(client, &sandbox).await?;
-            let forks = api::sandboxes::fork(client, id, &ForkSandboxRequest { count }).await?;
-            if !matches!(output, OutputFormat::Table) {
-                print_output(&forks, output)?;
-            } else {
-                print_sandbox_table(&forks);
-            }
+            let id = resolve::<Sandbox>(client, &sandbox).await?;
+            let forks: Vec<Sandbox> = client
+                .post(&format!("/sandboxes/{id}/fork"))
+                .json(&ForkSandboxRequest { count: Some(count) })
+                .fetch()
+                .await?;
+            emit_list(&forks, output)
         }
         SandboxCommand::Process(command) => {
-            let id = resolve_sandbox_id(client, command.target()).await?;
-            process::run(client, &format!("/sandboxes/{id}"), command, output).await?;
+            let id = resolve::<Sandbox>(client, command.target()).await?;
+            process::run(client, &format!("/sandboxes/{id}"), command, output).await
         }
         SandboxCommand::Files(command) => {
             let copy = command.copy()?;
-            let id = resolve_sandbox_id(client, &copy.target).await?;
-            files::run(client, &format!("/sandboxes/{id}"), copy, output).await?;
+            let id = resolve::<Sandbox>(client, &copy.target).await?;
+            files::run(client, &format!("/sandboxes/{id}"), copy, output).await
         }
     }
-
-    Ok(())
 }
 
-fn print_sandbox_table(sandboxes: &[Sandbox]) {
-    let rows: Vec<SandboxRow> = sandboxes
-        .iter()
-        .map(|s| SandboxRow {
-            id: s.id.to_string()[..8].to_string(),
-            name: s.name.clone(),
-            status: s.status.clone(),
-            vm_status: s.vm_status.clone().unwrap_or_else(|| "-".to_string()),
-            ip: s.ip_address.clone().unwrap_or_else(|| "-".to_string()),
-            idle_timeout: format!("{}s", s.idle_timeout_secs),
-        })
-        .collect();
-    println!("{}", Table::new(rows).with(Style::psql()));
-}
-
-/// Resolve a sandbox name or UUID string to a UUID.
-pub async fn resolve_sandbox_id(client: &Client, name_or_id: &str) -> anyhow::Result<Uuid> {
-    if let Ok(id) = Uuid::parse_str(name_or_id) {
-        return Ok(id);
+async fn pool(
+    client: &Client,
+    command: SandboxPoolCommand,
+    output: OutputFormat,
+) -> anyhow::Result<()> {
+    let path = |id: Uuid| format!("/vm-templates/{id}/sandbox-pool");
+    match command {
+        SandboxPoolCommand::List => {
+            let pools: Vec<SandboxPool> =
+                client.list("/sandbox-pools", &NO_QUERY, usize::MAX).await?;
+            emit_list(&pools, output)
+        }
+        SandboxPoolCommand::Get { template } => {
+            let id = resolve::<VmTemplate>(client, &template).await?;
+            emit(&client.get(&path(id)).fetch::<SandboxPool>().await?, output)
+        }
+        SandboxPoolCommand::Set {
+            template,
+            min_ready,
+            fork,
+            seed_hosts,
+        } => {
+            let id = resolve::<VmTemplate>(client, &template).await?;
+            let request = ConfigureSandboxPoolRequest {
+                min_ready,
+                fork,
+                seed_hosts,
+            };
+            emit(
+                &client
+                    .put(&path(id))
+                    .json(&request)
+                    .fetch::<SandboxPool>()
+                    .await?,
+                output,
+            )
+        }
+        SandboxPoolCommand::Delete { template } => {
+            client
+                .delete(&path(resolve::<VmTemplate>(client, &template).await?))
+                .call()
+                .await?;
+            println!("Deleted sandbox pool for template: {template}");
+            Ok(())
+        }
     }
-    let sandboxes = api::sandboxes::list(client).await?;
-    sandboxes
-        .into_iter()
-        .find(|s| s.name == name_or_id)
-        .map(|s| s.id)
-        .ok_or_else(|| anyhow::anyhow!("no sandbox named {:?}", name_or_id))
 }

@@ -1,31 +1,10 @@
 use chrono::NaiveDateTime;
-use serde::{Deserialize, Serialize};
-use sqlx::{PgPool, Type};
-use strum_macros::{Display, EnumString};
-use utoipa::ToSchema;
+use sqlx::PgPool;
 use uuid::Uuid;
 
 use super::storage_objects::StorageObjectType;
 use crate::pagination::PageRequest;
-
-#[derive(Serialize, Deserialize, Debug, Clone, ToSchema)]
-pub struct Transfer {
-    pub id: Uuid,
-    pub name: String,
-    pub transfer_type: TransferType,
-    pub status: TransferStatus,
-    pub source: String,
-    pub storage_pool_id: Uuid,
-    pub object_type: StorageObjectType,
-    pub storage_object_id: Option<Uuid>,
-    pub total_bytes: Option<i64>,
-    pub transferred_bytes: i64,
-    pub error_message: Option<String>,
-    pub created_at: Option<NaiveDateTime>,
-    pub updated_at: Option<NaiveDateTime>,
-    pub started_at: Option<NaiveDateTime>,
-    pub completed_at: Option<NaiveDateTime>,
-}
+pub use qarax_api::transfers::{NewTransfer, Transfer, TransferStatus, TransferType};
 
 pub struct TransferRow {
     pub id: Uuid,
@@ -65,39 +44,6 @@ impl From<TransferRow> for Transfer {
             completed_at: row.completed_at,
         }
     }
-}
-
-#[derive(
-    Deserialize, Serialize, Debug, Clone, Eq, PartialEq, Type, EnumString, Display, ToSchema,
-)]
-#[sqlx(rename_all = "SCREAMING_SNAKE_CASE")]
-#[sqlx(type_name = "transfer_type")]
-#[serde(rename_all = "snake_case")]
-#[strum(serialize_all = "snake_case")]
-pub enum TransferType {
-    Download,
-    LocalCopy,
-}
-
-#[derive(
-    Deserialize, Serialize, Debug, Clone, Eq, PartialEq, Type, EnumString, Display, ToSchema,
-)]
-#[sqlx(rename_all = "SCREAMING_SNAKE_CASE")]
-#[sqlx(type_name = "transfer_status")]
-#[serde(rename_all = "snake_case")]
-#[strum(serialize_all = "snake_case")]
-pub enum TransferStatus {
-    Pending,
-    Running,
-    Completed,
-    Failed,
-}
-
-#[derive(Serialize, Deserialize, Debug, Clone, ToSchema)]
-pub struct NewTransfer {
-    pub name: String,
-    pub source: String,
-    pub object_type: StorageObjectType,
 }
 
 pub async fn create(

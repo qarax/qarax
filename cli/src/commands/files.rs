@@ -8,9 +8,12 @@ use anyhow::{Context, bail};
 use clap::Subcommand;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 
-use crate::{api, client::Client};
+use qarax_api::files::FileInfo;
 
-use super::{OutputFormat, print_output};
+use crate::{
+    client::{Call, Client},
+    output::{OutputFormat, emit},
+};
 
 /// How much of a local file one chunk of an upload carries.
 const CHUNK: usize = 256 * 1024;
@@ -156,12 +159,22 @@ async fn copy_in(
     } else {
         to
     };
-    let info = api::files::write(client, base, &to, mode, body).await?;
-    if matches!(output, OutputFormat::Table) {
-        println!("Wrote {to} ({} bytes, mode {})", info.size, info.mode);
-        Ok(())
-    } else {
-        print_output(&info, output)
+    let info: FileInfo = client
+        .put(&format!("{base}/files"))
+        .query(&[
+            ("path", Some(to.clone())),
+            ("mode", mode.map(|mode| format!("{mode:o}"))),
+        ])
+        .header(reqwest::header::CONTENT_TYPE, "application/octet-stream")
+        .body(body)
+        .fetch()
+        .await?;
+    match output {
+        OutputFormat::Table => {
+            println!("Wrote {to} ({} bytes, mode {})", info.size, info.mode);
+            Ok(())
+        }
+        OutputFormat::Json | OutputFormat::Yaml => emit(&info, output),
     }
 }
 
@@ -189,7 +202,11 @@ async fn copy_out(
     to: Local,
     output: OutputFormat,
 ) -> anyhow::Result<()> {
-    let mut response = api::files::read(client, base, from).await?;
+    let mut response = client
+        .get(&format!("{base}/files"))
+        .query(&[("path", from)])
+        .call()
+        .await?;
     let path = match to {
         Local::Stdio => {
             let mut stdout = tokio::io::stdout();
@@ -232,10 +249,16 @@ async fn copy_out(
     tokio::fs::rename(&part, &path)
         .await
         .with_context(|| format!("moving the copy to {}", path.display()))?;
-    if matches!(output, OutputFormat::Table) {
-        println!("Wrote {} ({size} bytes, mode {mode:04o})", path.display());
+    match output {
+        OutputFormat::Table => {
+            println!("Wrote {} ({size} bytes, mode {mode:04o})", path.display());
+            Ok(())
+        }
+        OutputFormat::Json | OutputFormat::Yaml => emit(
+            &serde_json::json!({ "path": path, "size": size, "mode": format!("{mode:04o}") }),
+            output,
+        ),
     }
-    Ok(())
 }
 
 /// Write the response's body to `path`, with `mode`, and return its size.

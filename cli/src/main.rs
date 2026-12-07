@@ -1,37 +1,30 @@
 use anyhow::Result;
 use clap::{Parser, Subcommand};
-use commands::OutputFormat;
 
-mod api;
 mod client;
 mod commands;
 mod config;
 mod console;
+mod output;
 mod wait;
+
+use commands::*;
+use output::OutputFormat;
 
 const DEFAULT_SERVER: &str = "http://127.0.0.1:8000";
 
-pub fn resolve_server(flag: Option<String>, cfg: &config::Config) -> String {
-    flag.or_else(|| cfg.server.clone())
-        .unwrap_or_else(|| DEFAULT_SERVER.to_string())
-}
-
-pub fn resolve_token(flag: Option<String>, cfg: &config::Config) -> Option<String> {
-    flag.or_else(|| cfg.token.clone())
-}
-
 #[derive(Parser)]
 #[command(name = "qarax", about = "CLI for the qarax VM management API", version)]
-pub struct Cli {
+struct Cli {
     /// Server base URL (overrides config file and QARAX_SERVER env var)
     #[arg(long, env = "QARAX_SERVER", global = true)]
-    pub server: Option<String>,
+    server: Option<String>,
 
     /// API token for authentication (overrides config file and QARAX_TOKEN env var)
     #[arg(long, env = "QARAX_TOKEN", global = true)]
-    pub token: Option<String>,
+    token: Option<String>,
 
-    /// Output format (table, json, yaml)
+    /// Output format: table (YAML for a single item), json or yaml
     #[arg(
         short = 'o',
         long = "output",
@@ -39,154 +32,106 @@ pub struct Cli {
         default_value = "table",
         value_name = "FORMAT"
     )]
-    pub output: OutputFormat,
+    output: OutputFormat,
 
     #[command(subcommand)]
-    pub command: Commands,
+    command: Command,
 }
 
 #[derive(Subcommand)]
 #[allow(clippy::large_enum_variant)]
-pub enum Commands {
-    /// Backup operations
-    Backup(commands::backup::BackupArgs),
-    /// Virtual machine operations
-    Vm(commands::vm::VmArgs),
-    /// Hypervisor host operations
-    Host(commands::host::HostArgs),
-    /// Storage pool operations
-    StoragePool(commands::storage::StoragePoolArgs),
-    /// Storage object operations
-    StorageObject(commands::storage::StorageObjectArgs),
-    /// File transfer operations
-    Transfer(commands::transfer::TransferArgs),
-    /// Boot source operations
-    BootSource(commands::boot_source::BootSourceArgs),
-    /// Lifecycle hook operations
-    Hook(commands::hook::HookArgs),
-    /// Instance type operations
-    InstanceType(commands::instance_type::InstanceTypeArgs),
-    /// VM template operations
-    VmTemplate(commands::vm_template::VmTemplateArgs),
-    /// Network operations
-    Network(commands::network::NetworkArgs),
-    /// Security group operations
-    SecurityGroup(commands::security_group::SecurityGroupArgs),
-    /// Async job operations
-    Job(commands::job::JobArgs),
-    /// Sandbox operations (ephemeral microVM environments for AI agents)
-    Sandbox(commands::sandbox::SandboxArgs),
+enum Command {
     /// Configure the CLI (server URL, etc.)
-    Configure(commands::configure::ConfigureArgs),
+    Configure(configure::ConfigureArgs),
+    #[command(flatten)]
+    Api(ApiCommand),
+}
+
+/// The commands that talk to the API.
+#[derive(Subcommand)]
+#[allow(clippy::large_enum_variant)]
+enum ApiCommand {
+    /// Backup operations
+    Backup(backup::BackupArgs),
+    /// Virtual machine operations
+    Vm(vm::VmArgs),
+    /// Hypervisor host operations
+    Host(host::HostArgs),
+    /// Storage pool operations
+    StoragePool(storage::StoragePoolArgs),
+    /// Storage object operations
+    StorageObject(storage::StorageObjectArgs),
+    /// File transfer operations
+    Transfer(transfer::TransferArgs),
+    /// Boot source operations
+    BootSource(boot_source::BootSourceArgs),
+    /// Lifecycle hook operations
+    Hook(hook::HookArgs),
+    /// Instance type operations
+    InstanceType(instance_type::InstanceTypeArgs),
+    /// VM template operations
+    VmTemplate(vm_template::VmTemplateArgs),
+    /// Network operations
+    Network(network::NetworkArgs),
+    /// Security group operations
+    SecurityGroup(security_group::SecurityGroupArgs),
+    /// Async job operations
+    Job(job::JobArgs),
+    /// Sandbox operations (ephemeral microVM environments for AI agents)
+    Sandbox(sandbox::SandboxArgs),
     /// Audit log operations
-    AuditLog(commands::audit_log::AuditLogArgs),
+    AuditLog(audit_log::AuditLogArgs),
 }
 
 #[tokio::main]
 async fn main() -> Result<()> {
     // The console's WebSocket uses rustls's process-wide crypto provider. Built
     // with the rest of the workspace, rustls has both aws-lc-rs and ring (qarax
-    // and qarax-node enable ring) and cannot pick one, so pick reqwest's.
+    // and qarax-node enable ring) and cannot pick one, so pick reqwest's. It
+    // fails only when one is installed already, which is as good.
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
 
     let cli = Cli::parse();
-
-    if let Commands::Configure(args) = cli.command {
-        return commands::configure::run(args).await;
-    }
-
-    let cfg = config::load();
-    let server = resolve_server(cli.server, &cfg);
-    let token = resolve_token(cli.token, &cfg);
-
-    let client = client::Client::new(&server, token.as_deref());
-
-    match cli.command {
-        Commands::Backup(args) => commands::backup::run(args, &client, cli.output).await,
-        Commands::Vm(args) => commands::vm::run(args, &client, cli.output).await,
-        Commands::Host(args) => commands::host::run(args, &client, cli.output).await,
-        Commands::InstanceType(args) => {
-            commands::instance_type::run(args, &client, cli.output).await
-        }
-        Commands::StoragePool(args) => commands::storage::run_pool(args, &client, cli.output).await,
-        Commands::StorageObject(args) => {
-            commands::storage::run_object(args, &client, cli.output).await
-        }
-        Commands::Network(args) => commands::network::run(args, &client, cli.output).await,
-        Commands::SecurityGroup(args) => {
-            commands::security_group::run(args, &client, cli.output).await
-        }
-        Commands::Transfer(args) => commands::transfer::run(args, &client, cli.output).await,
-        Commands::BootSource(args) => commands::boot_source::run(args, &client, cli.output).await,
-        Commands::VmTemplate(args) => commands::vm_template::run(args, &client, cli.output).await,
-        Commands::Hook(args) => commands::hook::run(args, &client, cli.output).await,
-        Commands::Job(args) => commands::job::run(args, &client, cli.output).await,
-        Commands::Sandbox(args) => commands::sandbox::run(args, &client, cli.output).await,
-        Commands::AuditLog(args) => commands::audit_log::run(args, &client, cli.output).await,
-        Commands::Configure(_) => unreachable!(),
+    let command = match cli.command {
+        // It reads and writes the settings file itself.
+        Command::Configure(args) => return configure::run(args),
+        Command::Api(command) => command,
+    };
+    let cfg = config::load()?;
+    let server = cli.server.or(cfg.server);
+    let token = cli.token.or(cfg.token);
+    let client = &client::Client::new(
+        server.as_deref().unwrap_or(DEFAULT_SERVER),
+        token.as_deref(),
+    )?;
+    let output = cli.output;
+    match command {
+        ApiCommand::Backup(args) => backup::run(args, client, output).await,
+        ApiCommand::Vm(args) => vm::run(args, client, output).await,
+        ApiCommand::Host(args) => host::run(args, client, output).await,
+        ApiCommand::InstanceType(args) => instance_type::run(args, client, output).await,
+        ApiCommand::StoragePool(args) => storage::run_pool(args, client, output).await,
+        ApiCommand::StorageObject(args) => storage::run_object(args, client, output).await,
+        ApiCommand::Network(args) => network::run(args, client, output).await,
+        ApiCommand::SecurityGroup(args) => security_group::run(args, client, output).await,
+        ApiCommand::Transfer(args) => transfer::run(args, client, output).await,
+        ApiCommand::BootSource(args) => boot_source::run(args, client, output).await,
+        ApiCommand::VmTemplate(args) => vm_template::run(args, client, output).await,
+        ApiCommand::Hook(args) => hook::run(args, client, output).await,
+        ApiCommand::Job(args) => job::run(args, client, output).await,
+        ApiCommand::Sandbox(args) => sandbox::run(args, client, output).await,
+        ApiCommand::AuditLog(args) => audit_log::run(args, client, output).await,
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-    use config::Config;
+    use clap::CommandFactory;
 
-    fn cfg(server: Option<&str>) -> Config {
-        Config {
-            server: server.map(str::to_string),
-            token: None,
-        }
-    }
-
+    /// Clap checks the arguments of the subcommand it parses; this checks all
+    /// of them, such as groups and conflicts naming arguments that exist.
     #[test]
-    fn flag_beats_config_and_default() {
-        let server = resolve_server(
-            Some("http://flag:8000".to_string()),
-            &cfg(Some("http://config:8000")),
-        );
-        assert_eq!(server, "http://flag:8000");
-    }
-
-    #[test]
-    fn config_beats_default() {
-        let server = resolve_server(None, &cfg(Some("http://config:8000")));
-        assert_eq!(server, "http://config:8000");
-    }
-
-    #[test]
-    fn falls_back_to_default() {
-        let server = resolve_server(None, &cfg(None));
-        assert_eq!(server, DEFAULT_SERVER);
-    }
-
-    #[test]
-    fn token_flag_beats_config() {
-        let cfg = Config {
-            server: None,
-            token: Some("config-token".to_string()),
-        };
-        let token = resolve_token(Some("flag-token".to_string()), &cfg);
-        assert_eq!(token, Some("flag-token".to_string()));
-    }
-
-    #[test]
-    fn token_falls_back_to_config() {
-        let cfg = Config {
-            server: None,
-            token: Some("config-token".to_string()),
-        };
-        let token = resolve_token(None, &cfg);
-        assert_eq!(token, Some("config-token".to_string()));
-    }
-
-    #[test]
-    fn token_none_when_unset() {
-        let cfg = Config {
-            server: None,
-            token: None,
-        };
-        let token = resolve_token(None, &cfg);
-        assert_eq!(token, None);
+    fn commands_are_well_formed() {
+        super::Cli::command().debug_assert();
     }
 }

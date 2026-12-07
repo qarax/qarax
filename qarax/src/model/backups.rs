@@ -1,50 +1,9 @@
 use chrono::{DateTime, Utc};
-use serde::{Deserialize, Serialize};
-use sqlx::{PgPool, Type};
-use strum_macros::{Display, EnumString};
-use utoipa::ToSchema;
+use sqlx::PgPool;
 use uuid::Uuid;
 
 use crate::pagination::PageRequest;
-
-#[derive(
-    Deserialize, Serialize, Debug, Clone, Eq, PartialEq, Type, EnumString, Display, ToSchema,
-)]
-#[sqlx(rename_all = "SCREAMING_SNAKE_CASE")]
-#[sqlx(type_name = "backup_type")]
-#[serde(rename_all = "snake_case")]
-#[strum(serialize_all = "snake_case")]
-pub enum BackupType {
-    Vm,
-    Database,
-}
-
-#[derive(
-    Deserialize, Serialize, Debug, Clone, Eq, PartialEq, Type, EnumString, Display, ToSchema,
-)]
-#[sqlx(rename_all = "SCREAMING_SNAKE_CASE")]
-#[sqlx(type_name = "backup_status")]
-#[serde(rename_all = "snake_case")]
-#[strum(serialize_all = "snake_case")]
-pub enum BackupStatus {
-    Creating,
-    Ready,
-    Failed,
-}
-
-#[derive(Serialize, Deserialize, Debug, Clone, ToSchema)]
-pub struct Backup {
-    pub id: Uuid,
-    pub name: String,
-    pub backup_type: BackupType,
-    pub status: BackupStatus,
-    pub vm_id: Option<Uuid>,
-    pub snapshot_id: Option<Uuid>,
-    pub storage_object_id: Uuid,
-    pub error_message: Option<String>,
-    pub created_at: DateTime<Utc>,
-    pub updated_at: DateTime<Utc>,
-}
+pub use qarax_api::backups::{Backup, BackupStatus, BackupType};
 
 struct BackupRow {
     pub id: Uuid,

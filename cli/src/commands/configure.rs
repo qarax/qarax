@@ -1,6 +1,7 @@
-use anyhow::Result;
-use clap::Args;
 use std::io::{self, Write};
+
+use anyhow::Context;
+use clap::Args;
 
 use crate::config;
 
@@ -8,67 +9,57 @@ use crate::config;
 pub struct ConfigureArgs {
     /// Server URL to save (skips interactive prompt)
     #[arg(long)]
-    pub server: Option<String>,
+    server: Option<String>,
 
     /// API token to save (skips interactive prompt)
     #[arg(long)]
-    pub token: Option<String>,
+    token: Option<String>,
 }
 
-pub async fn run(args: ConfigureArgs) -> Result<()> {
-    let mut cfg = config::load();
+pub fn run(args: ConfigureArgs) -> anyhow::Result<()> {
+    let path = config::path().context("no config directory: is HOME set?")?;
+    let mut cfg = config::load_from(&path)?;
 
     let server = match args.server {
-        Some(s) => s,
+        Some(server) => server,
         None => {
-            let current = cfg.server.as_deref().unwrap_or(crate::DEFAULT_SERVER);
-            print!("Server URL [{}]: ", current);
-            io::stdout().flush()?;
-            let mut input = String::new();
-            io::stdin().read_line(&mut input)?;
-            let input = input.trim();
-            if input.is_empty() {
-                current.to_string()
-            } else {
-                input.to_string()
-            }
+            let current = cfg
+                .server
+                .unwrap_or_else(|| crate::DEFAULT_SERVER.to_string());
+            prompt(&format!("Server URL [{current}]: "))?.unwrap_or(current)
         }
     };
-
     let token = match args.token {
-        Some(t) => Some(t),
+        Some(token) => Some(token),
         None => {
-            let prompt = match &cfg.token {
+            let question = match cfg.token {
                 Some(_) => "API token [unchanged, leave blank to keep]: ",
                 None => "API token [none, leave blank to skip]: ",
             };
-            print!("{prompt}");
-            io::stdout().flush()?;
-            let mut input = String::new();
-            io::stdin().read_line(&mut input)?;
-            let input = input.trim();
-            if input.is_empty() {
-                cfg.token.clone()
-            } else {
-                Some(input.to_string())
-            }
+            prompt(question)?.or(cfg.token)
         }
     };
 
     cfg.server = Some(server.clone());
     cfg.token = token;
-    config::save(&cfg)?;
+    config::save_to(&path, &cfg)?;
 
-    println!("Saved to {}", config::path_display());
+    println!("Saved to {}", path.display());
     println!("  server = {server}");
-    println!(
-        "  token = {}",
-        if cfg.token.is_some() {
-            "<set>"
-        } else {
-            "<none>"
-        }
-    );
-
+    let token = match cfg.token {
+        Some(_) => "<set>",
+        None => "<none>",
+    };
+    println!("  token = {token}");
     Ok(())
+}
+
+/// What the user answers to `question`; none for a blank line.
+fn prompt(question: &str) -> anyhow::Result<Option<String>> {
+    print!("{question}");
+    io::stdout().flush()?;
+    let mut input = String::new();
+    io::stdin().read_line(&mut input)?;
+    let input = input.trim();
+    Ok((!input.is_empty()).then(|| input.to_string()))
 }

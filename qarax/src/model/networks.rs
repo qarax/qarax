@@ -1,23 +1,8 @@
-use serde::{Deserialize, Serialize};
-use sqlx::{PgPool, Postgres, Transaction, Type};
-use strum_macros::{Display, EnumString};
-use utoipa::ToSchema;
+use sqlx::{PgPool, Postgres, Transaction};
 use uuid::Uuid;
 
 use crate::pagination::PageRequest;
-
-#[derive(Serialize, Deserialize, Debug, Clone, ToSchema)]
-pub struct Network {
-    pub id: Uuid,
-    pub name: String,
-    pub subnet: String,
-    pub gateway: Option<String>,
-    pub dns: Option<String>,
-    pub vpc_name: Option<String>,
-    #[serde(rename = "type")]
-    pub network_type: Option<String>,
-    pub status: NetworkStatus,
-}
+pub use qarax_api::networks::{IpAllocation, Network, NetworkHost, NetworkStatus, NewNetwork};
 
 struct NetworkRow {
     id: Uuid,
@@ -47,49 +32,6 @@ impl From<NetworkRow> for Network {
             status: row.status,
         }
     }
-}
-
-#[derive(
-    Deserialize, Serialize, Debug, Clone, Eq, PartialEq, Type, EnumString, Display, ToSchema,
-)]
-#[sqlx(rename_all = "SCREAMING_SNAKE_CASE")]
-#[sqlx(type_name = "network_status")]
-#[serde(rename_all = "snake_case")]
-#[strum(serialize_all = "snake_case")]
-pub enum NetworkStatus {
-    Active,
-    Inactive,
-}
-
-#[derive(Serialize, Deserialize, Debug, Clone, ToSchema)]
-pub struct NewNetwork {
-    pub name: String,
-    pub subnet: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub gateway: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub dns: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub vpc_name: Option<String>,
-    #[serde(rename = "type", skip_serializing_if = "Option::is_none")]
-    pub network_type: Option<String>,
-}
-
-#[derive(Serialize, Deserialize, Debug, Clone, ToSchema)]
-pub struct IpAllocation {
-    pub id: Uuid,
-    pub network_id: Uuid,
-    pub ip_address: String,
-    pub vm_id: Option<Uuid>,
-    pub allocated_at: chrono::DateTime<chrono::Utc>,
-}
-
-/// A host a network is attached to, and the bridge carrying it there.
-#[derive(Serialize, Deserialize, Debug, Clone, ToSchema)]
-pub struct NetworkHost {
-    pub host_id: Uuid,
-    pub host_name: String,
-    pub bridge_name: String,
 }
 
 #[derive(Debug, Clone)]

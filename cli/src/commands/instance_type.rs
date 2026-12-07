@@ -1,13 +1,10 @@
 use clap::{Args, Subcommand};
-use tabled::{Table, Tabled, settings::Style};
+use qarax_api::instance_types::{InstanceType, NewInstanceType};
 
+use super::{Gpus, parse_size};
 use crate::{
-    api::{self, models::NewInstanceType},
-    client::Client,
-};
-
-use super::{
-    OutputFormat, build_accelerator_config, format_bytes, print_output, resolve_instance_type_id,
+    client::{Client, NO_QUERY, create, delete, get, list, resolve},
+    output::{OutputFormat, bytes, created, emit, emit_list, or_dash, row},
 };
 
 #[derive(Args)]
@@ -33,11 +30,11 @@ enum InstanceTypeCommand {
         /// Number of vCPUs at boot
         #[arg(long)]
         vcpus: i32,
-        /// Maximum vCPUs (defaults to --vcpus)
+        /// Maximum vCPUs (default: --vcpus)
         #[arg(long)]
         max_vcpus: Option<i32>,
-        /// Memory size in bytes
-        #[arg(long)]
+        /// Memory size (e.g. 2GiB, or bytes)
+        #[arg(long, value_parser = parse_size)]
         memory: i64,
         /// Description
         #[arg(long)]
@@ -45,21 +42,8 @@ enum InstanceTypeCommand {
         /// Target architecture (e.g. x86_64, aarch64, riscv64)
         #[arg(long)]
         architecture: Option<String>,
-        /// Number of GPUs to request
-        #[arg(long)]
-        gpu_count: Option<i32>,
-        /// Filter GPUs by vendor (e.g. "nvidia")
-        #[arg(long, requires = "gpu_count")]
-        gpu_vendor: Option<String>,
-        /// Filter GPUs by model (e.g. "NVIDIA A100")
-        #[arg(long, requires = "gpu_count")]
-        gpu_model: Option<String>,
-        /// Minimum GPU VRAM in bytes
-        #[arg(long, requires = "gpu_count")]
-        min_vram: Option<i64>,
-        /// Pin VMs of this type to the NUMA node local to their allocated GPU (default: true when gpu_count > 0)
-        #[arg(long, requires = "gpu_count")]
-        prefer_local_numa: Option<bool>,
+        #[command(flatten)]
+        gpus: Option<Gpus>,
     },
     /// Delete an instance type
     Delete {
@@ -68,17 +52,13 @@ enum InstanceTypeCommand {
     },
 }
 
-#[derive(Tabled)]
-struct InstanceTypeRow {
-    #[tabled(rename = "ID")]
-    id: String,
-    #[tabled(rename = "Name")]
-    name: String,
-    #[tabled(rename = "vCPUs")]
-    vcpus: String,
-    #[tabled(rename = "Memory")]
-    memory: String,
-}
+row!(InstanceType, |instance_type| {
+    "ID": instance_type.id,
+    "Name": instance_type.name,
+    "vCPUs": format!("{}/{}", instance_type.boot_vcpus, instance_type.max_vcpus),
+    "Memory": bytes(instance_type.memory_size),
+    "Arch": or_dash(instance_type.architecture.as_ref()),
+});
 
 pub async fn run(
     args: InstanceTypeArgs,
@@ -87,39 +67,11 @@ pub async fn run(
 ) -> anyhow::Result<()> {
     match args.command {
         InstanceTypeCommand::List => {
-            let instance_types = api::instance_types::list(client, None).await?;
-            if !matches!(output, OutputFormat::Table) {
-                print_output(&instance_types, output)?;
-            } else {
-                let rows: Vec<InstanceTypeRow> = instance_types
-                    .iter()
-                    .map(|instance_type| InstanceTypeRow {
-                        id: instance_type.id.to_string(),
-                        name: instance_type.name.clone(),
-                        vcpus: format!("{}/{}", instance_type.boot_vcpus, instance_type.max_vcpus),
-                        memory: format_bytes(instance_type.memory_size),
-                    })
-                    .collect();
-                println!("{}", Table::new(rows).with(Style::psql()));
-            }
+            emit_list(&list::<InstanceType>(client, &NO_QUERY).await?, output)
         }
         InstanceTypeCommand::Get { instance_type } => {
-            let id = resolve_instance_type_id(client, &instance_type).await?;
-            let instance_type = api::instance_types::get(client, id).await?;
-            if !matches!(output, OutputFormat::Table) {
-                print_output(&instance_type, output)?;
-            } else {
-                println!("ID:          {}", instance_type.id);
-                println!("Name:        {}", instance_type.name);
-                if let Some(description) = &instance_type.description {
-                    println!("Description: {description}");
-                }
-                println!(
-                    "vCPUs:       {}/{}",
-                    instance_type.boot_vcpus, instance_type.max_vcpus
-                );
-                println!("Memory:      {}", format_bytes(instance_type.memory_size));
-            }
+            let id = resolve::<InstanceType>(client, &instance_type).await?;
+            emit(&get::<InstanceType>(client, id).await?, output)
         }
         InstanceTypeCommand::Create {
             name,
@@ -128,50 +80,30 @@ pub async fn run(
             memory,
             description,
             architecture,
-            gpu_count,
-            gpu_vendor,
-            gpu_model,
-            min_vram,
-            prefer_local_numa,
+            gpus,
         } => {
-            let accelerator_config =
-                build_accelerator_config(gpu_count, &gpu_vendor, &gpu_model, min_vram);
-            // Embed prefer_local_numa into accelerator_config if provided
-            let accelerator_config = match (accelerator_config, prefer_local_numa) {
-                (Some(mut ac), Some(pln)) => {
-                    if let serde_json::Value::Object(ref mut map) = ac {
-                        map.insert(
-                            "prefer_local_numa".to_string(),
-                            serde_json::Value::Bool(pln),
-                        );
-                    }
-                    Some(ac)
-                }
-                (ac, _) => ac,
-            };
-            let new_instance_type = NewInstanceType {
+            let new = NewInstanceType {
                 name,
                 description,
                 architecture,
                 boot_vcpus: vcpus,
+                // The API requires it; a type that can't grow has as many as it boots with.
                 max_vcpus: max_vcpus.unwrap_or(vcpus),
                 memory_size: memory,
-                accelerator_config,
-                numa_config: None,
+                accelerator_config: serde_json::to_value(gpus)?,
+                ..NewInstanceType::default()
             };
-            let id = api::instance_types::create(client, &new_instance_type).await?;
-            if !matches!(output, OutputFormat::Table) {
-                print_output(&serde_json::json!({ "instance_type_id": id }), output)?;
-            } else {
-                println!("Created instance type: {id}");
-            }
+            created(
+                "instance type",
+                create::<InstanceType>(client, &new).await?,
+                output,
+            )
         }
         InstanceTypeCommand::Delete { instance_type } => {
-            let id = resolve_instance_type_id(client, &instance_type).await?;
-            api::instance_types::delete(client, id).await?;
+            let id = resolve::<InstanceType>(client, &instance_type).await?;
+            delete::<InstanceType>(client, id).await?;
             println!("Deleted instance type: {id}");
+            Ok(())
         }
     }
-
-    Ok(())
 }
