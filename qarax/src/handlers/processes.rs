@@ -22,19 +22,19 @@ use crate::{
     guest::Guest,
     handlers::{ApiResponse, Result},
     model::processes::{
-        ExecRequest, GetProcessQuery, ListProcessesQuery, Process, ProcessOutputQuery, ProcessPage,
-        SignalProcessRequest,
+        self, ExecRequest, GetProcessQuery, ListProcessesQuery, Process, ProcessOutputQuery,
+        ProcessPage, SignalProcessRequest,
     },
 };
 
 const DEFAULT_LIST_LIMIT: u32 = 100;
 
 async fn exec(guest: &Guest, req: ExecRequest) -> Result<ApiResponse<Process>> {
-    let exec = proto::Exec::try_from(req)?;
+    let exec = processes::exec_command(req)?;
     let wait = Duration::from_secs(exec.wait_secs.into());
     let process: proto::Process = guest.call(proto::Op::Exec(exec), wait).await?;
     Ok(ApiResponse {
-        data: process.into(),
+        data: processes::process(process),
         code: StatusCode::OK,
     })
 }
@@ -53,7 +53,7 @@ async fn get(guest: &Guest, id: u64, query: GetProcessQuery) -> Result<ApiRespon
     let wait = Duration::from_secs(get.wait_secs.into());
     let process: proto::Process = guest.call(proto::Op::Get(get), wait).await?;
     Ok(ApiResponse {
-        data: process.into(),
+        data: processes::process(process),
         code: StatusCode::OK,
     })
 }
@@ -91,7 +91,7 @@ async fn list(guest: &Guest, query: ListProcessesQuery) -> Result<ApiResponse<Pr
     };
     Ok(ApiResponse {
         data: ProcessPage {
-            items: processes.into_iter().map(Process::from).collect(),
+            items: processes.into_iter().map(processes::process).collect(),
             next_cursor,
         },
         code: StatusCode::OK,
@@ -101,13 +101,13 @@ async fn list(guest: &Guest, query: ListProcessesQuery) -> Result<ApiResponse<Pr
 async fn signal(guest: &Guest, id: u64, req: SignalProcessRequest) -> Result<ApiResponse<Process>> {
     let signal = proto::SignalProcess {
         id,
-        signal: req.signal.into(),
+        signal: processes::signal(req.signal),
     };
     let process: proto::Process = guest
         .call(proto::Op::Signal(signal), Duration::ZERO)
         .await?;
     Ok(ApiResponse {
-        data: process.into(),
+        data: processes::process(process),
         code: StatusCode::OK,
     })
 }

@@ -21,7 +21,7 @@ use crate::{
     errors::Error,
     guest::Guest,
     handlers::{ApiResponse, Result},
-    model::files::{FileBytes, FileInfo, FileQuery, WriteFileQuery},
+    model::files::{self, FileBytes, FileInfo, FileQuery, WriteFileQuery},
 };
 
 /// The file's bytes; with `activity`, which lasts until they are sent.
@@ -52,14 +52,14 @@ async fn write(guest: &Guest, query: WriteFileQuery, body: Body) -> Result<ApiRe
     let write = proto::WriteFile::try_from(query)?;
     let info = guest.write_file(write, body.into_data_stream()).await?;
     Ok(ApiResponse {
-        data: info.into(),
+        data: files::file_info(info),
         code: StatusCode::OK,
     })
 }
 
 /// `response` with the headers that say what a file is.
 fn described(response: Builder, info: &proto::FileInfo) -> Builder {
-    let file = FileInfo::from(info.clone());
+    let file = files::file_info(info.clone());
     response
         .status(StatusCode::OK)
         .header("x-qarax-file-kind", file.kind.as_str())

@@ -4046,6 +4046,7 @@ dependencies = [
  "hyper-util",
  "opentelemetry",
  "prost 0.13.5",
+ "qarax-api",
  "reqwest",
  "russh",
  "rustls",
@@ -4070,6 +4071,23 @@ dependencies = [
  "tracing-opentelemetry",
  "utoipa",
  "utoipa-swagger-ui",
+ "uuid",
+ "validator",
+]
+
+[[package]]
+name = "qarax-api"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "clap",
+ "serde",
+ "serde_json",
+ "serde_with",
+ "sqlx",
+ "strum 0.25.0",
+ "strum_macros 0.25.3",
+ "utoipa",
  "uuid",
  "validator",
 ]

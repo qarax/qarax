@@ -1,45 +1,17 @@
 //! Files in a VM's guest, which its guest agent reads and writes (see
 //! [`crate::guest`]).
 
-use chrono::{DateTime, Utc};
+use chrono::DateTime;
 use guest_protocol as proto;
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use utoipa::{IntoParams, ToSchema};
 
 use crate::errors::Error;
+pub use qarax_api::files::{FileInfo, FileKind};
 
-/// What is at a path in the guest.
-#[derive(Serialize, Deserialize, Debug, ToSchema)]
-pub struct FileInfo {
-    pub kind: FileKind,
-    pub size: u64,
-    /// Its permission bits in octal, as chmod takes them, such as "0644".
-    pub mode: String,
-    /// When it last changed, by the guest's clock.
-    pub modified: DateTime<Utc>,
-}
-
-#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, ToSchema)]
-#[serde(rename_all = "snake_case")]
-pub enum FileKind {
-    File,
-    Directory,
-    /// A device, socket or FIFO.
-    Other,
-}
-
-impl FileKind {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            FileKind::File => "file",
-            FileKind::Directory => "directory",
-            FileKind::Other => "other",
-        }
-    }
-}
-
-impl From<proto::FileInfo> for FileInfo {
-    fn from(info: proto::FileInfo) -> Self {
+/// The API's view of what the guest agent reports is at a path.
+pub fn file_info(info: proto::FileInfo) -> FileInfo {
+    {
         FileInfo {
             kind: match info.kind {
                 proto::FileKind::File => FileKind::File,

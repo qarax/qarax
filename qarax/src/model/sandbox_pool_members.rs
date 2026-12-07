@@ -1,25 +1,9 @@
 use chrono::{DateTime, Utc};
-use serde::{Deserialize, Serialize};
-use sqlx::{PgPool, Postgres, Transaction, Type};
-use strum_macros::{Display, EnumString};
-use utoipa::ToSchema;
+use sqlx::{PgPool, Postgres, Transaction};
 use uuid::Uuid;
 
 use crate::model::vms::VmStatus;
-
-#[derive(
-    Deserialize, Serialize, Debug, Clone, Eq, PartialEq, Type, EnumString, Display, ToSchema,
-)]
-#[sqlx(rename_all = "SCREAMING_SNAKE_CASE")]
-#[sqlx(type_name = "sandbox_pool_member_status")]
-#[serde(rename_all = "snake_case")]
-#[strum(serialize_all = "snake_case")]
-pub enum SandboxPoolMemberStatus {
-    Provisioning,
-    Ready,
-    Error,
-    Destroying,
-}
+pub use qarax_api::sandbox_pools::SandboxPoolMemberStatus;
 
 #[derive(Debug, Clone)]
 pub struct SandboxPoolMember {

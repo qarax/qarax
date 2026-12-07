@@ -1,0 +1,223 @@
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use strum_macros::{Display, EnumString};
+use utoipa::ToSchema;
+use uuid::Uuid;
+use validator::Validate;
+
+#[derive(Serialize, Deserialize, Clone, ToSchema)]
+pub struct Host {
+    pub id: Uuid,
+    pub name: String,
+    pub address: String,
+    pub port: i32,
+    pub status: HostStatus,
+    pub host_user: String,
+
+    #[serde(skip)]
+    #[schema(ignore)]
+    pub credential_ref: Option<String>,
+
+    pub cloud_hypervisor_version: Option<String>,
+    pub firecracker_version: Option<String>,
+    pub kernel_version: Option<String>,
+    /// Version of the qarax-node agent running on this host.
+    pub node_version: Option<String>,
+    /// Whether the host's node boots OCI images from EROFS (`image_boot:
+    /// erofs`): it has mkfs.erofs from erofs-utils 1.9.4 or later, and
+    /// qarax-init. Only such hosts get EROFS VMs.
+    pub erofs_image_boot: bool,
+    /// Last bootc image deployed to this host via the `/deploy` endpoint.
+    pub last_deployed_image: Option<String>,
+    /// True when `node_version` differs from the control-plane version.
+    pub update_available: bool,
+    /// Optional reservation class used by policy-based placement.
+    pub reservation_class: Option<String>,
+    /// Arbitrary placement labels used by policy-based placement.
+    #[serde(default)]
+    pub placement_labels: BTreeMap<String, String>,
+    pub architecture: Option<String>,
+
+    // Resource metrics
+    pub total_cpus: Option<i32>,
+    pub total_memory_bytes: Option<i64>,
+    pub available_memory_bytes: Option<i64>,
+    pub load_average: Option<f64>,
+    pub disk_total_bytes: Option<i64>,
+    pub disk_available_bytes: Option<i64>,
+    pub resources_updated_at: Option<chrono::DateTime<chrono::Utc>>,
+    /// Why the last deploy or upgrade failed. Set only while the status is
+    /// `installation_failed`.
+    pub installation_error: Option<String>,
+}
+
+impl std::fmt::Debug for Host {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("Host")
+            .field("id", &self.id)
+            .field("name", &self.name)
+            .field("address", &self.address)
+            .field("status", &self.status)
+            .finish_non_exhaustive()
+    }
+}
+
+#[derive(Deserialize, Serialize, Debug, Clone, Eq, PartialEq, EnumString, Display, ToSchema)]
+#[cfg_attr(feature = "sqlx", derive(sqlx::Type))]
+#[cfg_attr(feature = "sqlx", sqlx(rename_all = "SCREAMING_SNAKE_CASE"))]
+#[cfg_attr(feature = "sqlx", sqlx(type_name = "host_status"))]
+#[serde(rename_all = "snake_case")]
+#[strum(serialize_all = "snake_case")]
+pub enum HostStatus {
+    /// Not written by this version; kept for rows and clients that have it.
+    Unknown,
+    /// Registered but not probed yet, or a probe of an `Up` host failed.
+    Down,
+    /// A deploy or upgrade is running. Only that deploy moves the host on,
+    /// to `Up` or `InstallationFailed`.
+    Installing,
+    /// The last deploy or upgrade failed; `installation_error` says why.
+    InstallationFailed,
+    /// Not written by this version; kept for rows and clients that have it.
+    Initializing,
+    Maintenance,
+    Up,
+}
+
+impl HostStatus {
+    /// Every status but `Installing`: what any writer other than the running
+    /// deploy may move a host from.
+    pub const NOT_INSTALLING: &[HostStatus] = &[
+        HostStatus::Unknown,
+        HostStatus::Down,
+        HostStatus::InstallationFailed,
+        HostStatus::Initializing,
+        HostStatus::Maintenance,
+        HostStatus::Up,
+    ];
+
+    /// Whether an operator may set this status with `PATCH /hosts/{id}`.
+    /// The others record what qarax itself did to the host.
+    pub fn operator_settable(&self) -> bool {
+        match self {
+            HostStatus::Up | HostStatus::Down | HostStatus::Maintenance => true,
+            HostStatus::Unknown
+            | HostStatus::Installing
+            | HostStatus::InstallationFailed
+            | HostStatus::Initializing => false,
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, ToSchema)]
+pub struct UpdateHostRequest {
+    pub status: HostStatus,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, Default, ToSchema)]
+pub struct UpdateHostPlacementRequest {
+    /// Optional reservation class this host belongs to.
+    pub reservation_class: Option<String>,
+    /// Arbitrary placement labels for scheduler filters and preferences.
+    #[serde(default)]
+    pub placement_labels: BTreeMap<String, String>,
+}
+
+#[derive(Serialize, Deserialize, Clone, ToSchema)]
+pub struct DeployHostRequest {
+    /// Fully-qualified bootc image reference to deploy on the host.
+    pub image: String,
+    /// SSH port used to reach the host. Defaults to 22.
+    pub ssh_port: Option<u16>,
+    /// SSH user override. Defaults to the host's registered `host_user`.
+    pub ssh_user: Option<String>,
+    /// Optional SSH password override for this deployment request.
+    pub ssh_password: Option<String>,
+    /// Optional SSH private key path on the qarax control-plane host.
+    pub ssh_private_key_path: Option<String>,
+    /// Install bootc before switching image. Defaults to true.
+    pub install_bootc: Option<bool>,
+    /// Reboot after `bootc switch`. Defaults to true.
+    pub reboot: Option<bool>,
+}
+
+impl std::fmt::Debug for DeployHostRequest {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("DeployHostRequest")
+            .field("image", &self.image)
+            .field("ssh_port", &self.ssh_port)
+            .field("install_bootc", &self.install_bootc)
+            .field("reboot", &self.reboot)
+            .finish_non_exhaustive()
+    }
+}
+
+impl DeployHostRequest {
+    pub fn ssh_port(&self) -> u16 {
+        self.ssh_port.unwrap_or(22)
+    }
+
+    pub fn install_bootc(&self) -> bool {
+        self.install_bootc.unwrap_or(true)
+    }
+
+    pub fn reboot(&self) -> bool {
+        self.reboot.unwrap_or(true)
+    }
+}
+
+#[derive(Serialize, Deserialize, Clone, Validate, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct NewHost {
+    #[validate(length(min = 1, max = 255))]
+    pub name: String,
+    pub address: String,
+
+    #[validate(range(min = 1, max = 65535))]
+    pub port: i32,
+
+    pub host_user: String,
+    /// External SSH password reference (`env://NAME` or `file:///absolute/path`).
+    /// Accepted on input but never returned by host APIs.
+    pub credential_ref: Option<String>,
+    /// Optional reservation class this host belongs to.
+    pub reservation_class: Option<String>,
+    /// Arbitrary placement labels for scheduler filters and preferences.
+    #[serde(default)]
+    pub placement_labels: BTreeMap<String, String>,
+}
+
+impl std::fmt::Debug for NewHost {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("NewHost")
+            .field("name", &self.name)
+            .field("address", &self.address)
+            .field("port", &self.port)
+            .field("host_user", &self.host_user)
+            .finish_non_exhaustive()
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct HostResourceCapacity {
+    pub host_id: Uuid,
+    pub architecture: Option<String>,
+    pub total_cpus: Option<i32>,
+    pub allocated_vcpus: i64,
+    pub total_memory_bytes: Option<i64>,
+    /// The memory of the host's VMs that aren't shut down: each one's memory
+    /// size, a fork's the memory it holds of its own plus headroom (see
+    /// `scheduling.fork_memory_headroom_ratio`).
+    pub allocated_memory_bytes: i64,
+    pub available_memory_bytes: Option<i64>,
+    pub disk_total_bytes: Option<i64>,
+    pub disk_available_bytes: Option<i64>,
+}
+
+#[derive(Deserialize, Serialize, ToSchema)]
+pub struct HostEvacuateResponse {
+    pub job_id: Uuid,
+}

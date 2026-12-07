@@ -6,7 +6,13 @@ use futures::{SinkExt, StreamExt};
 use http::StatusCode;
 #[cfg(feature = "otel")]
 use opentelemetry::KeyValue;
-use serde::{Deserialize, Serialize};
+pub use qarax_api::vms::{
+    AttachDiskRequest, AttachSecurityGroupRequest, CommitVmRequest, CommitVmResponse,
+    CreateSnapshotRequest, CreateVmResponse, DiskResizeRequest, RestoreRequest,
+    VmImagePreflightCheck, VmImagePreflightRequest, VmImagePreflightResponse, VmMigrateRequest,
+    VmMigrateResponse, VmResizeRequest, VmStartResponse,
+};
+use serde::Serialize;
 use sqlx::PgPool;
 #[cfg(feature = "otel")]
 use std::time::Instant;
@@ -36,7 +42,7 @@ use crate::{
         hosts::{Host, HostStatus},
         jobs::{self, JobType, NewJob},
         lifecycle_hooks,
-        network_interfaces::{self, NetworkInterface, RateLimiterConfig},
+        network_interfaces::{self, NetworkInterface},
         networks,
         sandboxes::{self, SandboxStatus},
         security_groups, snapshots,
@@ -59,47 +65,11 @@ use crate::{
 use super::{ApiResponse, Result};
 
 #[derive(Serialize, ToSchema)]
-pub struct CreateVmResponse {
-    pub vm_id: Uuid,
-    pub job_id: Uuid,
-}
-
-#[derive(Serialize, ToSchema)]
-pub struct VmStartResponse {
-    pub job_id: Uuid,
-}
-
-#[derive(Serialize, ToSchema)]
 pub struct VmMetrics {
     pub vm_id: Uuid,
     pub status: VmStatus,
     pub memory_actual_size: Option<i64>,
     pub counters: HashMap<String, HashMap<String, i64>>,
-}
-
-#[derive(Debug, Deserialize, ToSchema)]
-pub struct VmImagePreflightRequest {
-    pub image_ref: String,
-    pub host_id: Option<Uuid>,
-    pub architecture: Option<String>,
-    pub boot_mode: Option<BootMode>,
-}
-
-#[derive(Debug, Serialize, Deserialize, ToSchema)]
-pub struct VmImagePreflightCheck {
-    pub name: String,
-    pub ok: bool,
-    pub detail: String,
-}
-
-#[derive(Debug, Serialize, Deserialize, ToSchema)]
-pub struct VmImagePreflightResponse {
-    pub bootable: bool,
-    pub host_id: Uuid,
-    pub host_name: String,
-    pub resolved_image_ref: String,
-    pub architecture: String,
-    pub checks: Vec<VmImagePreflightCheck>,
 }
 
 fn resolved_vm_architecture(env: &App, architecture: Option<&str>) -> String {
@@ -1901,15 +1871,6 @@ pub async fn list_snapshots(
     })
 }
 
-#[derive(Debug, Deserialize, ToSchema)]
-pub struct CreateSnapshotRequest {
-    /// Human-readable name for the snapshot (auto-generated if omitted).
-    pub name: Option<String>,
-    /// Storage pool to place the snapshot in. Defaults to the pool of the
-    /// VM's primary disk, or any active non-OverlayBD pool.
-    pub storage_pool_id: Option<Uuid>,
-}
-
 async fn record_ready_vm_backup(pool: &PgPool, snapshot: &Snapshot) -> Result<Backup> {
     backups::create(
         pool,
@@ -2075,11 +2036,6 @@ pub async fn create_snapshot(
         data: snapshot,
         code: StatusCode::CREATED,
     })
-}
-
-#[derive(Debug, Deserialize, ToSchema)]
-pub struct RestoreRequest {
-    pub snapshot_id: Uuid,
 }
 
 pub(crate) async fn restore_vm_from_snapshot(
@@ -3135,18 +3091,6 @@ fn next_disk_id(existing: &[vm_disks::VmDisk]) -> String {
     unreachable!()
 }
 
-#[derive(Debug, Deserialize, ToSchema)]
-pub struct AttachDiskRequest {
-    /// Storage object ID (any type: disk, oci_image, iso, etc.).
-    pub storage_object_id: Uuid,
-    /// Logical device name inside the VM (e.g. "vda"); auto-generated if omitted.
-    pub logical_name: Option<String>,
-    /// Boot priority — lower is higher priority (default: `0`).
-    pub boot_order: Option<i32>,
-    /// Bandwidth and operation limits for the disk.
-    pub rate_limiter: Option<RateLimiterConfig>,
-}
-
 /// A VM's disks, in boot order, then by device path.
 #[utoipa::path(
     get,
@@ -3855,11 +3799,6 @@ pub async fn remove_nic(
     })
 }
 
-#[derive(Debug, Deserialize, ToSchema)]
-pub struct AttachSecurityGroupRequest {
-    pub security_group_id: Uuid,
-}
-
 #[utoipa::path(
     get,
     path = "/v1/vms/{vm_id}/security-groups",
@@ -3945,21 +3884,6 @@ pub async fn detach_security_group(
 
     network_policy::sync_vm_firewall(&env, vm_id).await?;
     Ok(StatusCode::NO_CONTENT)
-}
-
-/// Request body for `POST /vms/{vm_id}/migrate`.
-#[derive(Debug, Deserialize, ToSchema)]
-pub struct VmMigrateRequest {
-    /// UUID of the destination host to migrate the VM to.
-    pub target_host_id: Uuid,
-    #[serde(flatten)]
-    pub options: MigrationOptions,
-}
-
-/// Response body for `POST /vms/{vm_id}/migrate`.
-#[derive(Serialize, ToSchema)]
-pub struct VmMigrateResponse {
-    pub job_id: Uuid,
 }
 
 pub(crate) struct PlannedVmMigration {
@@ -4430,20 +4354,6 @@ pub async fn migrate(
     .into_response())
 }
 
-/// Request body for `PUT /vms/{vm_id}/resize`.
-///
-/// At least one of `desired_vcpus` or `desired_ram` must be provided.
-/// - `desired_vcpus` must be in the range `[boot_vcpus, max_vcpus]`.
-/// - `desired_ram` must be in the range `[memory_size, memory_size + memory_hotplug_size]`.
-/// - On x86_64, Cloud Hypervisor ACPI memory hotplug only supports 128 MiB increments.
-#[derive(Debug, Deserialize, ToSchema)]
-pub struct VmResizeRequest {
-    /// Target vCPU count
-    pub desired_vcpus: Option<i32>,
-    /// Target memory size in bytes
-    pub desired_ram: Option<i64>,
-}
-
 #[utoipa::path(
     put,
     path = "/v1/vms/{vm_id}/resize",
@@ -4535,13 +4445,6 @@ pub async fn resize_vm(
         code: StatusCode::OK,
     }
     .into_response())
-}
-
-/// Request body for `PUT /vms/{vm_id}/disks/{disk_id}/resize`.
-#[derive(Debug, Deserialize, ToSchema)]
-pub struct DiskResizeRequest {
-    /// New disk size in bytes. Must be larger than the current size and a multiple of 1 MiB.
-    pub new_size_bytes: i64,
 }
 
 /// Grow a disk. A running VM's disk grows live and the guest sees the new size
@@ -4652,20 +4555,6 @@ pub async fn resize_disk(
 // ============================================================================
 // VM Commit (convert OCI image VM to raw disk)
 // ============================================================================
-
-#[derive(Debug, Deserialize, ToSchema)]
-pub struct CommitVmRequest {
-    /// Storage pool to create the raw disk on (must be Local or NFS, attached to the VM's host).
-    pub storage_pool_id: Uuid,
-    /// Size of the committed disk in bytes.
-    pub size_bytes: i64,
-}
-
-#[derive(Serialize, ToSchema)]
-pub struct CommitVmResponse {
-    pub vm_id: Uuid,
-    pub job_id: Uuid,
-}
 
 #[utoipa::path(
     post,

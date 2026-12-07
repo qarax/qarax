@@ -12,9 +12,11 @@ use crate::{
 };
 use axum::{Extension, Json, extract::Path};
 use http::StatusCode;
-use serde::{Deserialize, Serialize};
+pub use qarax_api::storage_pools::{
+    AttachPoolHostRequest, CreateDiskRequest, CreateDiskResponse, ImportToPoolRequest,
+    ImportToPoolResponse, RegisterLunRequest,
+};
 use tracing::{instrument, warn};
-use utoipa::ToSchema;
 use uuid::Uuid;
 
 #[utoipa::path(
@@ -155,11 +157,6 @@ pub async fn delete(
     Ok(StatusCode::NO_CONTENT)
 }
 
-#[derive(Debug, Deserialize, ToSchema)]
-pub struct AttachPoolHostRequest {
-    pub host_id: Uuid,
-}
-
 #[utoipa::path(
     get,
     path = "/v1/storage-pools/{pool_id}/hosts",
@@ -270,44 +267,6 @@ pub async fn detach_host(
     // Remove the DB record.
     storage_pools::detach_host(env.pool(), pool_id, host_id).await?;
     Ok(StatusCode::NO_CONTENT)
-}
-
-#[derive(Debug, Deserialize, ToSchema)]
-pub struct ImportToPoolRequest {
-    /// Human-readable name for the resulting storage object.
-    pub name: String,
-    /// OCI image reference (e.g. `public.ecr.aws/docker/library/alpine:latest`).
-    pub image_ref: String,
-}
-
-#[derive(Serialize, ToSchema)]
-pub struct ImportToPoolResponse {
-    pub job_id: Uuid,
-    pub storage_object_id: Uuid,
-}
-
-#[derive(Debug, Deserialize, ToSchema)]
-pub struct CreateDiskRequest {
-    /// Human-readable name for the resulting storage object.
-    pub name: String,
-    /// Logical size of the disk in bytes. Required when no source_url is given.
-    /// When source_url is provided, this is optional and, if set, is used as the
-    /// initial reported size until the download completes and the actual size is known.
-    pub size_bytes: Option<i64>,
-    /// Optional URL to populate the disk from (e.g. a cloud image). When set the
-    /// operation becomes async and returns 202 with a job_id.
-    pub source_url: Option<String>,
-    /// If true, use fallocate to reserve blocks upfront (default: sparse).
-    #[serde(default)]
-    pub preallocate: bool,
-}
-
-#[derive(Serialize, ToSchema)]
-pub struct CreateDiskResponse {
-    pub storage_object_id: Uuid,
-    /// Only present when source_url was supplied and the operation is async.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub job_id: Option<Uuid>,
 }
 
 /// Create a disk in the pool: blank (sparse or preallocated) or populated from a source URL.
@@ -647,16 +606,6 @@ pub async fn import_to_pool(
         code: StatusCode::ACCEPTED,
     }
     .into_response())
-}
-
-#[derive(Debug, Deserialize, ToSchema)]
-pub struct RegisterLunRequest {
-    /// Human-readable name for the resulting storage object.
-    pub name: String,
-    /// LUN number exported by the iSCSI target for this disk.
-    pub lun: u32,
-    /// Logical size of the LUN in bytes. Informational (reported back to clients).
-    pub size_bytes: i64,
 }
 
 /// Register a pre-existing LUN on an iSCSI (BLOCK) storage pool as a disk object.

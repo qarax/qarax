@@ -1,59 +1,6 @@
-use chrono::{DateTime, Utc};
-use serde::{Deserialize, Serialize};
-use sqlx::{PgPool, Postgres, Transaction, Type};
-use strum_macros::{Display, EnumString};
-use utoipa::ToSchema;
+pub use qarax_api::jobs::{Job, JobStatus, JobType};
+use sqlx::{PgPool, Postgres, Transaction};
 use uuid::Uuid;
-
-#[derive(Serialize, Deserialize, Debug, Clone, ToSchema)]
-pub struct Job {
-    pub id: Uuid,
-    pub job_type: JobType,
-    pub status: JobStatus,
-    pub description: Option<String>,
-    pub resource_id: Option<Uuid>,
-    pub resource_type: Option<String>,
-    pub progress: Option<i32>,
-    pub result: Option<serde_json::Value>,
-    pub error: Option<String>,
-    pub created_at: DateTime<Utc>,
-    pub updated_at: DateTime<Utc>,
-    pub started_at: Option<DateTime<Utc>>,
-    pub completed_at: Option<DateTime<Utc>>,
-}
-
-#[derive(
-    Deserialize, Serialize, Debug, Clone, Eq, PartialEq, Type, EnumString, Display, ToSchema,
-)]
-#[sqlx(rename_all = "SCREAMING_SNAKE_CASE")]
-#[sqlx(type_name = "job_type")]
-#[serde(rename_all = "snake_case")]
-#[strum(serialize_all = "snake_case")]
-pub enum JobType {
-    ImagePull,
-    SandboxClaim,
-    VmStart,
-    VmMigrate,
-    VmFailover,
-    HostEvacuate,
-    DiskCreate,
-    VmCommit,
-    BackupCopy,
-}
-
-#[derive(
-    Deserialize, Serialize, Debug, Clone, Eq, PartialEq, Type, EnumString, Display, ToSchema,
-)]
-#[sqlx(rename_all = "SCREAMING_SNAKE_CASE")]
-#[sqlx(type_name = "job_status")]
-#[serde(rename_all = "snake_case")]
-#[strum(serialize_all = "snake_case")]
-pub enum JobStatus {
-    Pending,
-    Running,
-    Completed,
-    Failed,
-}
 
 /// Well-known resource type values for the `resource_type` column.
 pub mod resource_types {

@@ -23,8 +23,8 @@ use crate::{
 };
 use axum::{Extension, Json, extract::Path};
 use http::StatusCode;
+pub use qarax_api::hosts::HostEvacuateResponse;
 use secrecy::ExposeSecret;
-use serde::Serialize;
 use sqlx::PgPool;
 use std::sync::Arc;
 use tracing::{error, info, instrument, warn};
@@ -79,11 +79,6 @@ fn spawn_deploy(
             }
         }
     });
-}
-
-#[derive(Serialize, utoipa::ToSchema)]
-pub struct HostEvacuateResponse {
-    pub job_id: Uuid,
 }
 
 fn persisted_vm_architecture(vm: &Vm) -> Option<String> {
@@ -297,9 +292,9 @@ pub async fn add(
     Extension(env): Extension<App>,
     Json(host): Json<NewHost>,
 ) -> Result<axum::response::Response> {
-    host.validate_unique_name(env.pool()).await?;
-    host.validate_placement()?;
-    host.validate_credentials()?;
+    hosts::validate_unique_name(&host, env.pool()).await?;
+    hosts::validate_new_host_placement(&host)?;
+    hosts::validate_credentials(&host)?;
     let host_name = host.name.clone();
     let id = hosts::add(env.pool(), &host).await?;
 
@@ -405,7 +400,7 @@ pub async fn update_placement(
     Path(host_id): Path<Uuid>,
     Json(body): Json<UpdateHostPlacementRequest>,
 ) -> Result<ApiResponse<()>> {
-    body.validate()?;
+    hosts::validate_placement(&body)?;
     hosts::require_by_id(env.pool(), host_id).await?;
     hosts::update_placement(env.pool(), host_id, &body).await?;
     Ok(ApiResponse {
@@ -616,7 +611,7 @@ pub async fn deploy(
     Path(host_id): Path<Uuid>,
     Json(mut body): Json<DeployHostRequest>,
 ) -> Result<axum::response::Response> {
-    body.validate()?;
+    hosts::validate_deploy_request(&body)?;
 
     let mut host = hosts::require_by_id(env.pool(), host_id).await?;
     if body.ssh_password.is_none() && body.ssh_private_key_path.is_none() {
