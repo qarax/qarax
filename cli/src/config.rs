@@ -1,47 +1,47 @@
-use anyhow::{Context, Result};
-use serde::{Deserialize, Serialize};
+//! The CLI's settings, which `qarax configure` saves in
+//! `~/.config/qarax/config.toml`.
+
 use std::path::{Path, PathBuf};
+
+use anyhow::Context;
+use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Default, Deserialize, Serialize)]
 pub struct Config {
     pub server: Option<String>,
-    #[serde(default)]
     pub token: Option<String>,
 }
 
-fn config_path() -> Option<PathBuf> {
-    dirs::config_dir().map(|d| d.join("qarax").join("config.toml"))
+/// Where the settings are kept: nowhere without a home directory.
+pub fn path() -> Option<PathBuf> {
+    dirs::config_dir().map(|dir| dir.join("qarax").join("config.toml"))
 }
 
-pub fn load_from(path: &Path) -> Config {
-    let Ok(contents) = std::fs::read_to_string(path) else {
-        return Config::default();
-    };
-    toml::from_str(&contents).unwrap_or_default()
-}
-
-pub fn save_to(path: &Path, config: &Config) -> Result<()> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).with_context(|| format!("create {}", parent.display()))?;
+pub fn load() -> anyhow::Result<Config> {
+    match path() {
+        Some(path) => load_from(&path),
+        None => Ok(Config::default()),
     }
-    let contents = toml::to_string_pretty(config).context("serialize config")?;
-    std::fs::write(path, &contents).with_context(|| format!("write {}", path.display()))?;
-    Ok(())
 }
 
-pub fn load() -> Config {
-    config_path().map(|p| load_from(&p)).unwrap_or_default()
+/// The settings saved in `path`: none when there is no file there, and an
+/// error when the file can't be read.
+pub fn load_from(path: &Path) -> anyhow::Result<Config> {
+    let contents = match std::fs::read_to_string(path) {
+        Ok(contents) => contents,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Config::default()),
+        Err(error) => return Err(error).with_context(|| format!("reading {}", path.display())),
+    };
+    toml::from_str(&contents).with_context(|| format!("reading {}", path.display()))
 }
 
-pub fn save(config: &Config) -> Result<()> {
-    let path = config_path().context("could not determine config directory")?;
-    save_to(&path, config)
-}
-
-pub fn path_display() -> String {
-    config_path()
-        .map(|p| p.display().to_string())
-        .unwrap_or_else(|| "<unknown>".to_string())
+pub fn save_to(path: &Path, config: &Config) -> anyhow::Result<()> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)
+            .with_context(|| format!("creating {}", parent.display()))?;
+    }
+    std::fs::write(path, toml::to_string_pretty(config)?)
+        .with_context(|| format!("writing {}", path.display()))
 }
 
 #[cfg(test)]
@@ -60,7 +60,7 @@ mod tests {
             "server = \"http://example.com:8000\"\ntoken = \"secret-token\"\n",
         )
         .unwrap();
-        let loaded = load_from(&path);
+        let loaded = load_from(&path).unwrap();
         assert_eq!(loaded.server.as_deref(), Some("http://example.com:8000"));
         assert_eq!(loaded.token.as_deref(), Some("secret-token"));
 
@@ -71,22 +71,20 @@ mod tests {
     }
 
     #[test]
-    fn returns_default_when_file_missing() {
+    fn nothing_saved_without_a_file() {
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("nonexistent.toml");
-
-        let cfg = load_from(&path);
+        let cfg = load_from(&dir.path().join("nonexistent.toml")).unwrap();
         assert!(cfg.server.is_none());
     }
 
     #[test]
-    fn returns_default_on_invalid_toml() {
+    fn an_invalid_file_is_an_error() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("config.toml");
         fs::write(&path, "not [ valid toml !!!").unwrap();
 
-        let cfg = load_from(&path);
-        assert!(cfg.server.is_none());
+        let error = load_from(&path).unwrap_err();
+        assert!(format!("{error:#}").contains("config.toml"), "{error:#}");
     }
 
     #[test]

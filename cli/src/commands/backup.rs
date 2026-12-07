@@ -1,15 +1,21 @@
-use clap::{Args, Subcommand, ValueEnum};
-use tabled::{Table, Tabled, settings::Style};
+use anyhow::Context;
+use clap::{Args, Subcommand};
+use qarax_api::{
+    backups::{
+        Backup, BackupType, CopyBackupRequest, CopyBackupResponse, CreateBackupRequest,
+        RestoreBackupResponse,
+    },
+    storage_pools::StoragePool,
+    vms::Vm,
+};
+use serde::Deserialize;
+use uuid::Uuid;
 
 use crate::{
-    api::{
-        self,
-        models::{CopyBackupRequest, CreateBackupRequest},
-    },
-    client::Client,
+    client::{Call, Client, delete, get, list, resolve, resolve_opt},
+    output::{OutputFormat, emit, emit_list, or_dash, row},
+    wait,
 };
-
-use super::{OutputFormat, print_output, resolve_backup_id, resolve_pool_id, resolve_vm_id};
 
 #[derive(Args)]
 pub struct BackupArgs {
@@ -21,12 +27,12 @@ pub struct BackupArgs {
 enum BackupCommand {
     /// List backups
     List {
-        /// Optional exact backup name filter
+        /// Only the backup with this name
         #[arg(long)]
         name: Option<String>,
-        /// Optional backup type filter
+        /// Only backups of this type
         #[arg(long = "type", value_enum)]
-        backup_type: Option<BackupKind>,
+        backup_type: Option<BackupType>,
     },
     /// Get details of a backup
     Get {
@@ -69,202 +75,100 @@ enum CreateBackupCommand {
         /// VM name or ID
         #[arg(long)]
         vm: String,
-        /// Optional backup name
-        #[arg(long)]
-        name: Option<String>,
-        /// Optional storage pool name or ID
-        #[arg(long)]
-        pool: Option<String>,
+        #[command(flatten)]
+        backup: NewBackup,
     },
     /// Create a control-plane database backup
     Database {
-        /// Optional backup name
-        #[arg(long)]
-        name: Option<String>,
-        /// Optional storage pool name or ID
-        #[arg(long)]
-        pool: Option<String>,
+        #[command(flatten)]
+        backup: NewBackup,
     },
 }
 
-#[derive(Clone, Copy, Debug, ValueEnum)]
-enum BackupKind {
-    Vm,
-    Database,
+#[derive(Args)]
+struct NewBackup {
+    /// Backup name (default: a generated one)
+    #[arg(long)]
+    name: Option<String>,
+    /// Storage pool name or ID (default: one the server picks)
+    #[arg(long)]
+    pool: Option<String>,
 }
 
-impl BackupKind {
-    fn as_api_str(self) -> &'static str {
-        match self {
-            Self::Vm => "vm",
-            Self::Database => "database",
-        }
-    }
+/// What a finished copy job reports.
+#[derive(Deserialize)]
+struct Copied {
+    backup_id: Uuid,
 }
 
-#[derive(Tabled)]
-struct BackupRow {
-    #[tabled(rename = "ID")]
-    id: String,
-    #[tabled(rename = "Name")]
-    name: String,
-    #[tabled(rename = "Type")]
-    backup_type: String,
-    #[tabled(rename = "Status")]
-    status: String,
-    #[tabled(rename = "Target")]
-    target: String,
-    #[tabled(rename = "Created")]
-    created_at: String,
-}
-
-fn backup_target(backup: &api::models::Backup) -> String {
-    match backup.backup_type.as_str() {
-        "vm" => backup
-            .vm_id
-            .map(|id| id.to_string())
-            .unwrap_or_else(|| "-".to_string()),
-        _ => backup
-            .database_name
-            .clone()
-            .unwrap_or_else(|| "control-plane-db".to_string()),
-    }
-}
+row!(Backup, |backup| {
+    "ID": backup.id,
+    "Name": backup.name,
+    "Type": backup.backup_type,
+    "Status": backup.status,
+    "VM": or_dash(backup.vm_id),
+    "Created": backup.created_at,
+});
 
 pub async fn run(args: BackupArgs, client: &Client, output: OutputFormat) -> anyhow::Result<()> {
+    let backup_id = |backup: String| async move { resolve::<Backup>(client, &backup).await };
     match args.command {
         BackupCommand::List { name, backup_type } => {
-            let backups = api::backups::list(
-                client,
-                name.as_deref(),
-                backup_type.map(BackupKind::as_api_str),
-            )
-            .await?;
-            if !matches!(output, OutputFormat::Table) {
-                print_output(&backups, output)?;
-            } else {
-                let rows: Vec<BackupRow> = backups
-                    .iter()
-                    .map(|backup| BackupRow {
-                        id: backup.id.to_string(),
-                        name: backup.name.clone(),
-                        backup_type: backup.backup_type.clone(),
-                        status: backup.status.clone(),
-                        target: backup_target(backup),
-                        created_at: backup.created_at.clone(),
-                    })
-                    .collect();
-                println!("{}", Table::new(rows).with(Style::psql()));
-            }
+            let query = [
+                ("name", name),
+                ("backup_type", backup_type.map(|kind| kind.to_string())),
+            ];
+            emit_list(&list::<Backup>(client, &query).await?, output)
         }
-        BackupCommand::Delete { backup } => {
-            let backup_id = resolve_backup_id(client, &backup).await?;
-            api::backups::delete(client, backup_id).await?;
-            println!("Deleted backup: {backup_id}");
-        }
-        BackupCommand::Get { backup } => {
-            let backup_id = resolve_backup_id(client, &backup).await?;
-            let backup = api::backups::get(client, backup_id).await?;
-            if !matches!(output, OutputFormat::Table) {
-                print_output(&backup, output)?;
-            } else {
-                println!("ID:          {}", backup.id);
-                println!("Name:        {}", backup.name);
-                println!("Type:        {}", backup.backup_type);
-                println!("Status:      {}", backup.status);
-                println!("Target:      {}", backup_target(&backup));
-                println!("Object:      {}", backup.storage_object_id);
-                if let Some(snapshot_id) = backup.snapshot_id {
-                    println!("Snapshot:    {snapshot_id}");
-                }
-                if let Some(error) = &backup.error_message {
-                    println!("Error:       {error}");
-                }
-                println!("Created:     {}", backup.created_at);
-                println!("Updated:     {}", backup.updated_at);
-            }
-        }
+        BackupCommand::Get { backup } => emit(
+            &get::<Backup>(client, backup_id(backup).await?).await?,
+            output,
+        ),
         BackupCommand::Create { command } => {
-            let request = match command {
-                CreateBackupCommand::Vm { vm, name, pool } => {
-                    let vm_id = resolve_vm_id(client, &vm).await?;
-                    let storage_pool_id = match pool {
-                        Some(pool) => Some(resolve_pool_id(client, &pool).await?),
-                        None => None,
-                    };
-                    CreateBackupRequest {
-                        name,
-                        storage_pool_id,
-                        backup_type: "vm".to_string(),
-                        vm_id: Some(vm_id),
-                    }
-                }
-                CreateBackupCommand::Database { name, pool } => {
-                    let storage_pool_id = match pool {
-                        Some(pool) => Some(resolve_pool_id(client, &pool).await?),
-                        None => None,
-                    };
-                    CreateBackupRequest {
-                        name,
-                        storage_pool_id,
-                        backup_type: "database".to_string(),
-                        vm_id: None,
-                    }
-                }
+            let (backup_type, vm, backup) = match command {
+                CreateBackupCommand::Vm { vm, backup } => (BackupType::Vm, Some(vm), backup),
+                CreateBackupCommand::Database { backup } => (BackupType::Database, None, backup),
             };
-
-            let backup = api::backups::create(client, &request).await?;
-            if !matches!(output, OutputFormat::Table) {
-                print_output(&backup, output)?;
-            } else {
-                println!("Backup:      {}", backup.id);
-                println!("Name:        {}", backup.name);
-                println!("Type:        {}", backup.backup_type);
-                println!("Status:      {}", backup.status);
-                println!("Target:      {}", backup_target(&backup));
-            }
+            let request = CreateBackupRequest {
+                name: backup.name,
+                storage_pool_id: resolve_opt::<StoragePool>(client, backup.pool.as_deref()).await?,
+                backup_type,
+                vm_id: resolve_opt::<Vm>(client, vm.as_deref()).await?,
+            };
+            let backup: Backup = client.post("/backups").json(&request).fetch().await?;
+            emit(&backup, output)
         }
         BackupCommand::Copy { backup, pool, name } => {
-            let backup_id = resolve_backup_id(client, &backup).await?;
-            let storage_pool_id = resolve_pool_id(client, &pool).await?;
+            let id = backup_id(backup).await?;
             let request = CopyBackupRequest {
-                storage_pool_id,
+                storage_pool_id: resolve::<StoragePool>(client, &pool).await?,
                 name,
             };
-            let accepted = api::backups::copy(client, backup_id, &request).await?;
-            eprintln!("Job:         {}", accepted.job_id);
-            crate::wait::wait_for_job(client, accepted.job_id).await?;
-            let job = api::jobs::get(client, accepted.job_id).await?;
-            let copy_id = job
+            let accepted: CopyBackupResponse = client
+                .post(&format!("/backups/{id}/copy"))
+                .json(&request)
+                .fetch()
+                .await?;
+            let job = wait::job(client, accepted.job_id).await?;
+            let result = job
                 .result
-                .as_ref()
-                .and_then(|result| result.get("backup_id"))
-                .and_then(|id| id.as_str())
-                .ok_or_else(|| anyhow::anyhow!("job {} names no copy", accepted.job_id))?
-                .to_string();
-            if !matches!(output, OutputFormat::Table) {
-                print_output(&api::backups::get(client, copy_id.parse()?).await?, output)?;
-            } else {
-                println!("Copy:        {copy_id}");
-            }
+                .with_context(|| format!("job {} reports no copy", accepted.job_id))?;
+            let copied: Copied = serde_json::from_value(result)?;
+            emit(&get::<Backup>(client, copied.backup_id).await?, output)
         }
         BackupCommand::Restore { backup } => {
-            let backup_id = resolve_backup_id(client, &backup).await?;
-            let restored = api::backups::restore(client, backup_id).await?;
-            if !matches!(output, OutputFormat::Table) {
-                print_output(&restored, output)?;
-            } else {
-                println!("Backup:      {}", restored.backup_id);
-                println!("Type:        {}", restored.backup_type);
-                if let Some(vm_id) = restored.vm_id {
-                    println!("VM:          {vm_id}");
-                }
-                if let Some(database_name) = restored.database_name {
-                    println!("Database:    {database_name}");
-                }
-            }
+            let id = backup_id(backup).await?;
+            let restored: RestoreBackupResponse = client
+                .post(&format!("/backups/{id}/restore"))
+                .fetch()
+                .await?;
+            emit(&restored, output)
+        }
+        BackupCommand::Delete { backup } => {
+            let id = backup_id(backup).await?;
+            delete::<Backup>(client, id).await?;
+            println!("Deleted backup: {id}");
+            Ok(())
         }
     }
-
-    Ok(())
 }

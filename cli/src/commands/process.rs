@@ -5,17 +5,14 @@ use std::io::{Read, Write};
 
 use anyhow::Context;
 use clap::{Args, Subcommand};
-use tabled::{Table, Tabled, settings::Style};
-
-use crate::{
-    api::{
-        self,
-        models::{ExecRequest, Process, ProcessState},
-    },
-    client::Client,
+use qarax_api::processes::{
+    ExecRequest, Process, ProcessSignal, ProcessState, SignalProcessRequest,
 };
 
-use super::{OutputFormat, print_output};
+use crate::{
+    client::{Call, Client},
+    output::{OutputFormat, emit, emit_list, row},
+};
 
 /// The longest one request waits for a process: the API's limit.
 const MAX_WAIT_SECS: u32 = 300;
@@ -25,10 +22,6 @@ const FIRST_WAIT_SECS: u32 = 2;
 const MAX_OUTPUT_BYTES: u32 = 1 << 20;
 /// The least: for replies whose output isn't printed.
 const MIN_OUTPUT_BYTES: u32 = 1024;
-
-const SIGNALS: [&str; 9] = [
-    "SIGHUP", "SIGINT", "SIGQUIT", "SIGKILL", "SIGUSR1", "SIGUSR2", "SIGTERM", "SIGCONT", "SIGSTOP",
-];
 
 #[derive(Subcommand)]
 pub enum ProcessCommand {
@@ -72,9 +65,9 @@ pub enum ProcessCommand {
         target: String,
         /// The process's ID
         process: u64,
-        /// The signal, such as SIGKILL or KILL
-        #[arg(long, short, default_value = "SIGTERM", value_parser = parse_signal)]
-        signal: String,
+        /// The signal
+        #[arg(long, short, value_enum, ignore_case = true, default_value_t)]
+        signal: ProcessSignal,
     },
 }
 
@@ -109,20 +102,6 @@ fn parse_env(s: &str) -> Result<(String, String), String> {
         .ok_or_else(|| format!("{s:?} is not NAME=VALUE"))
 }
 
-fn parse_signal(s: &str) -> Result<String, String> {
-    let upper = s.to_ascii_uppercase();
-    let signal = if upper.starts_with("SIG") {
-        upper
-    } else {
-        format!("SIG{upper}")
-    };
-    if SIGNALS.contains(&signal.as_str()) {
-        Ok(signal)
-    } else {
-        Err(format!("one of {}", SIGNALS.join(", ")))
-    }
-}
-
 impl ProcessCommand {
     /// The VM or sandbox it is for.
     pub fn target(&self) -> &str {
@@ -135,6 +114,14 @@ impl ProcessCommand {
     }
 }
 
+row!(Process, |process| {
+    "ID": process.id,
+    "State": state(process),
+    "Started": process.started_at,
+    "Duration": format!("{:.1}s", process.duration_ms as f64 / 1000.0),
+    "Command": shorten(&process.argv.join(" "), 60),
+});
+
 /// Run `command` on the guest whose API path is `base`.
 pub async fn run(
     client: &Client,
@@ -145,13 +132,10 @@ pub async fn run(
     match command {
         ProcessCommand::Exec { args, .. } => exec(client, base, args, output).await,
         ProcessCommand::Ps { running, limit, .. } => {
-            let processes = api::processes::list(client, base, running, limit).await?;
-            if matches!(output, OutputFormat::Table) {
-                print_processes(&processes);
-                Ok(())
-            } else {
-                print_output(&processes, output)
-            }
+            let processes: Vec<Process> = client
+                .list(&format!("{base}/processes"), &[("running", running)], limit)
+                .await?;
+            emit_list(&processes, output)
         }
         ProcessCommand::Logs {
             process,
@@ -165,12 +149,21 @@ pub async fn run(
         ProcessCommand::Kill {
             process, signal, ..
         } => {
-            let process = api::processes::signal(client, base, process, &signal).await?;
-            if matches!(output, OutputFormat::Table) {
-                println!("Sent {signal} to process {}", process.id);
-                Ok(())
-            } else {
-                print_output(&process, output)
+            let process: Process = client
+                .post(&format!("{base}/processes/{process}/signal"))
+                .json(&SignalProcessRequest { signal })
+                .fetch()
+                .await?;
+            match output {
+                OutputFormat::Table => {
+                    println!(
+                        "Sent {} to process {}",
+                        format!("{signal:?}").to_uppercase(),
+                        process.id
+                    );
+                    Ok(())
+                }
+                OutputFormat::Json | OutputFormat::Yaml => emit(&process, output),
             }
         }
     }
@@ -195,39 +188,44 @@ async fn exec(
             Some(std::fs::read_to_string(path).with_context(|| format!("reading {path}"))?)
         }
     };
-    let (command, argv) = if args.shell {
-        (Some(args.command.join(" ")), None)
-    } else {
-        (None, Some(args.command))
+    let (command, argv) = match args.shell {
+        true => (Some(args.command.join(" ")), None),
+        false => (None, Some(args.command)),
     };
     let table = matches!(output, OutputFormat::Table);
-    let req = ExecRequest {
+    let request = ExecRequest {
         command,
         argv,
         cwd: args.cwd,
         env: args.env.into_iter().collect(),
         stdin,
-        wait_secs: match (args.detach, table) {
+        wait_secs: Some(match (args.detach, table) {
             (true, _) => 0,
             // Briefly, to stream the output of a command that runs on.
             (false, true) => FIRST_WAIT_SECS,
             (false, false) => MAX_WAIT_SECS,
-        },
+        }),
         kill_after_secs: args.timeout,
-        max_output_bytes: MAX_OUTPUT_BYTES,
+        max_output_bytes: Some(MAX_OUTPUT_BYTES),
     };
-    let process = api::processes::exec(client, base, &req).await?;
-    if args.detach {
-        return if table {
+    let process: Process = client
+        .post(&format!("{base}/exec"))
+        .json(&request)
+        .fetch()
+        .await?;
+    match (args.detach, output) {
+        (true, OutputFormat::Table) => {
             println!("{}", process.id);
-            Ok(())
-        } else {
-            print_output(&process, output)
-        };
-    }
-    if !table {
-        let process = wait(client, base, process, MAX_OUTPUT_BYTES).await?;
-        return print_output(&process, output);
+            return Ok(());
+        }
+        (true, OutputFormat::Json | OutputFormat::Yaml) => return emit(&process, output),
+        (false, OutputFormat::Json | OutputFormat::Yaml) => {
+            return emit(
+                &wait(client, base, process, MAX_OUTPUT_BYTES).await?,
+                output,
+            );
+        }
+        (false, OutputFormat::Table) => {}
     }
 
     let whole = process
@@ -239,7 +237,8 @@ async fn exec(
             print!("{}", quoted.text);
             process
         }
-        _ => {
+        // Still running, or exited with more output than the reply quotes.
+        (ProcessState::Running, _) | (ProcessState::Exited, None) => {
             print_log(client, base, process.id, 0, true).await?;
             wait(client, base, process, MIN_OUTPUT_BYTES).await?
         }
@@ -263,14 +262,20 @@ async fn wait(
     max_output_bytes: u32,
 ) -> anyhow::Result<Process> {
     while process.state == ProcessState::Running {
-        process =
-            api::processes::get(client, base, process.id, MAX_WAIT_SECS, max_output_bytes).await?;
+        process = client
+            .get(&format!("{base}/processes/{}", process.id))
+            .query(&[
+                ("wait_secs", MAX_WAIT_SECS),
+                ("max_output_bytes", max_output_bytes),
+            ])
+            .fetch()
+            .await?;
     }
     Ok(process)
 }
 
-/// Copy a process's output to stdout, from `offset` and, with `follow`, until
-/// it exits.
+/// Copy a process's output to stdout, from `offset` (from the end when
+/// negative) and, with `follow`, until it exits.
 async fn print_log(
     client: &Client,
     base: &str,
@@ -278,7 +283,14 @@ async fn print_log(
     offset: i64,
     follow: bool,
 ) -> anyhow::Result<()> {
-    let mut response = api::processes::output(client, base, process, offset, follow).await?;
+    let mut response = client
+        .get(&format!("{base}/processes/{process}/output"))
+        .query(&[
+            ("offset", offset.to_string()),
+            ("follow", follow.to_string()),
+        ])
+        .call()
+        .await?;
     let mut stdout = std::io::stdout();
     while let Some(chunk) = response
         .chunk()
@@ -289,34 +301,6 @@ async fn print_log(
         stdout.flush()?;
     }
     Ok(())
-}
-
-#[derive(Tabled)]
-struct ProcessRow {
-    #[tabled(rename = "ID")]
-    id: u64,
-    #[tabled(rename = "STATE")]
-    state: String,
-    #[tabled(rename = "STARTED")]
-    started: String,
-    #[tabled(rename = "DURATION")]
-    duration: String,
-    #[tabled(rename = "COMMAND")]
-    command: String,
-}
-
-fn print_processes(processes: &[Process]) {
-    let rows: Vec<ProcessRow> = processes
-        .iter()
-        .map(|process| ProcessRow {
-            id: process.id,
-            state: state(process),
-            started: process.started_at.clone(),
-            duration: format!("{:.1}s", process.duration_ms as f64 / 1000.0),
-            command: shorten(&process.argv.join(" "), 60),
-        })
-        .collect();
-    println!("{}", Table::new(rows).with(Style::rounded()));
 }
 
 fn state(process: &Process) -> String {

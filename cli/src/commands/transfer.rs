@@ -1,13 +1,16 @@
 use clap::{Args, Subcommand};
-use tabled::{Table, Tabled, settings::Style};
+use qarax_api::{
+    storage_objects::StorageObjectType,
+    storage_pools::StoragePool,
+    transfers::{NewTransfer, Transfer},
+};
 use uuid::Uuid;
 
 use crate::{
-    api::{self, models::NewTransfer},
-    client::Client,
+    client::{Call, Client, NO_QUERY, resolve},
+    output::{OutputFormat, bytes, emit, emit_list, or_dash, row},
+    wait,
 };
-
-use super::{OutputFormat, format_bytes, print_output, resolve_pool_id};
 
 #[derive(Args)]
 pub struct TransferArgs {
@@ -42,76 +45,44 @@ enum TransferCommand {
         /// Source URL (http/https) or local path
         #[arg(long)]
         source: String,
-        /// Object type (disk, kernel, initrd, iso, snapshot, oci_image)
-        #[arg(long, value_name = "TYPE")]
-        object_type: String,
+        /// Object type
+        #[arg(long, value_enum)]
+        object_type: StorageObjectType,
         /// Block until the transfer completes
         #[arg(short, long)]
         wait: bool,
     },
 }
 
-#[derive(Tabled)]
-struct TransferRow {
-    #[tabled(rename = "ID")]
-    id: String,
-    #[tabled(rename = "Name")]
-    name: String,
-    #[tabled(rename = "Type")]
-    transfer_type: String,
-    #[tabled(rename = "Status")]
-    status: String,
-    #[tabled(rename = "Source")]
-    source: String,
-    #[tabled(rename = "Transferred")]
-    transferred: String,
-}
+row!(Transfer, |transfer| {
+    "ID": transfer.id,
+    "Name": transfer.name,
+    "Status": transfer.status,
+    "Type": transfer.object_type,
+    "Progress": match transfer.total_bytes {
+        Some(total) => format!("{}/{}", bytes(transfer.transferred_bytes), bytes(total)),
+        None => bytes(transfer.transferred_bytes),
+    },
+    "Object": or_dash(transfer.storage_object_id),
+});
 
 pub async fn run(args: TransferArgs, client: &Client, output: OutputFormat) -> anyhow::Result<()> {
+    let transfers = |pool: Uuid| format!("/storage-pools/{pool}/transfers");
     match args.command {
         TransferCommand::List { pool } => {
-            let pool_id = resolve_pool_id(client, &pool).await?;
-            let transfers = api::transfers::list(client, pool_id, None).await?;
-            if !matches!(output, OutputFormat::Table) {
-                print_output(&transfers, output)?;
-            } else {
-                let rows: Vec<TransferRow> = transfers
-                    .iter()
-                    .map(|t| TransferRow {
-                        id: t.id.to_string(),
-                        name: t.name.clone(),
-                        transfer_type: t.transfer_type.clone(),
-                        status: t.status.clone(),
-                        source: t.source.clone(),
-                        transferred: format_bytes(t.transferred_bytes),
-                    })
-                    .collect();
-                println!("{}", Table::new(rows).with(Style::psql()));
-            }
+            let pool = resolve::<StoragePool>(client, &pool).await?;
+            let transfers: Vec<Transfer> =
+                client.list(&transfers(pool), &NO_QUERY, usize::MAX).await?;
+            emit_list(&transfers, output)
         }
-
         TransferCommand::Get { pool, id } => {
-            let pool_id = resolve_pool_id(client, &pool).await?;
-            let transfer = api::transfers::get(client, pool_id, id).await?;
-            if !matches!(output, OutputFormat::Table) {
-                print_output(&transfer, output)?;
-            } else {
-                println!("ID:          {}", transfer.id);
-                println!("Name:        {}", transfer.name);
-                println!("Type:        {}", transfer.transfer_type);
-                println!("Status:      {}", transfer.status);
-                println!("Source:      {}", transfer.source);
-                println!("Pool:        {}", transfer.storage_pool_id);
-                println!("Transferred: {}", format_bytes(transfer.transferred_bytes));
-                if let Some(total) = transfer.total_bytes {
-                    println!("Total:       {}", format_bytes(total));
-                }
-                if let Some(err) = &transfer.error_message {
-                    println!("Error:       {err}");
-                }
-            }
+            let pool = resolve::<StoragePool>(client, &pool).await?;
+            let transfer: Transfer = client
+                .get(&format!("{}/{id}", transfers(pool)))
+                .fetch()
+                .await?;
+            emit(&transfer, output)
         }
-
         TransferCommand::Create {
             pool,
             name,
@@ -119,26 +90,18 @@ pub async fn run(args: TransferArgs, client: &Client, output: OutputFormat) -> a
             object_type,
             wait,
         } => {
-            let pool_id = resolve_pool_id(client, &pool).await?;
-            let new_transfer = NewTransfer {
+            let pool = resolve::<StoragePool>(client, &pool).await?;
+            let new = NewTransfer {
                 name,
                 source,
                 object_type,
             };
-            let transfer = api::transfers::create(client, pool_id, &new_transfer).await?;
-            let transfer = if wait {
-                crate::wait::wait_for_transfer(client, pool_id, transfer.id).await?
-            } else {
-                transfer
+            let transfer: Transfer = client.post(&transfers(pool)).json(&new).fetch().await?;
+            let transfer = match wait {
+                true => wait::transfer(client, pool, transfer.id).await?,
+                false => transfer,
             };
-            if !matches!(output, OutputFormat::Table) {
-                print_output(&transfer, output)?;
-            } else {
-                println!("Transfer started: {}", transfer.id);
-                println!("Status: {}", transfer.status);
-            }
+            emit(&transfer, output)
         }
     }
-
-    Ok(())
 }

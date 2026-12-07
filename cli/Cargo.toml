@@ -8,6 +8,7 @@ name = "qarax"
 path = "src/main.rs"
 
 [dependencies]
+qarax-api = { path = "../qarax-api", features = ["clap"] }
 clap = { version = "4", features = ["derive", "env"] }
 reqwest = { version = "0.13", default-features = false, features = ["json", "query", "rustls", "stream"] }
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std"] }
@@ -23,8 +24,6 @@ tokio-tungstenite = { version = "0.30", features = ["rustls-tls-webpki-roots"] }
 crossterm = "0.29"
 uuid = { version = "1", features = ["v4", "serde"] }
 futures-util = "0.3"
-serde_with = "3.4.0"
-urlencoding = "2"
 
 [dev-dependencies]
 tempfile = "3"

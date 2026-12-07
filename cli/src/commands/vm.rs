@@ -1,29 +1,41 @@
-use anyhow::anyhow;
+use std::path::PathBuf;
+
+use anyhow::Context;
 use clap::{Args, Subcommand};
-use tabled::{Table, Tabled, settings::Style};
+use qarax_api::{
+    boot_sources::BootSource,
+    hosts::Host,
+    instance_types::InstanceType,
+    network_interfaces::{NetworkInterface, RateLimiterConfig, TokenBucket},
+    networks::Network,
+    security_groups::SecurityGroup,
+    snapshots::Snapshot,
+    storage_objects::StorageObject,
+    storage_pools::StoragePool,
+    vm_disks::VmDisk,
+    vm_templates::VmTemplate,
+    vms::{
+        AttachDiskRequest, AttachSecurityGroupRequest, BootMode, CommitVmRequest, CommitVmResponse,
+        CreateSnapshotRequest, CreateVmResponse, DiskResizeRequest, Hypervisor, ImageBoot,
+        MigrationMemoryMode, MigrationOptions, MigrationTimeoutAction, NewVm, NewVmNetwork,
+        RestoreRequest, Vm, VmImagePreflightRequest, VmImagePreflightResponse, VmMigrateRequest,
+        VmMigrateResponse, VmResizeRequest, VmStartResponse, VmStatus,
+    },
+};
+use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use crate::{
-    api::{
-        self,
-        models::{
-            AttachDiskRequest, CommitVmRequest, CreateSnapshotRequest, CreateVmResult,
-            DiskResizeRequest, HotplugNicRequest, NewVm, NewVmNetwork, RateLimiterConfig,
-            RestoreRequest, VmImagePreflightRequest, VmMigrateRequest, VmResizeRequest,
-        },
-    },
-    client::Client,
-    console,
-};
-
 use super::{
-    OutputFormat, build_accelerator_config,
+    Gpus, Placement,
     files::{self, FileCommand},
-    format_bytes, parse_key_value_pairs, print_output,
+    parse_size,
     process::{self, ProcessCommand},
-    resolve_boot_source_id, resolve_host_id, resolve_instance_type_id, resolve_network_id,
-    resolve_object_id, resolve_pool_id, resolve_security_group_id, resolve_vm_id,
-    resolve_vm_template_id,
+};
+use crate::{
+    client::{Call, Client, delete, get, list, pick, resolve, resolve_opt},
+    console,
+    output::{OutputFormat, bytes, created, emit, emit_list, or_dash, row},
+    wait,
 };
 
 #[derive(Args)]
@@ -41,145 +53,13 @@ enum VmCommand {
         #[arg(long = "tag")]
         tags: Vec<String>,
     },
-    /// Get details of a specific VM
+    /// Get a VM, with its disks and NICs
     Get {
         /// VM name or ID
         vm: String,
     },
     /// Create a new VM
-    Create {
-        /// VM name
-        #[arg(long)]
-        name: String,
-        /// VM tag to attach. Repeat to set multiple tags.
-        #[arg(long = "tag")]
-        tags: Vec<String>,
-        /// Number of vCPUs at boot
-        #[arg(long)]
-        vcpus: Option<i32>,
-        /// Maximum vCPUs (defaults to --vcpus)
-        #[arg(long)]
-        max_vcpus: Option<i32>,
-        /// Memory size (e.g. 2GiB, 512MiB, 1073741824)
-        #[arg(long, value_parser = super::parse_size)]
-        memory: Option<i64>,
-        /// VM template name or ID
-        #[arg(long)]
-        template: Option<String>,
-        /// Instance type name or ID
-        #[arg(long)]
-        instance_type: Option<String>,
-        /// Hypervisor type
-        #[arg(long)]
-        hypervisor: Option<String>,
-        /// Target architecture (e.g. x86_64, aarch64, riscv64)
-        #[arg(long)]
-        architecture: Option<String>,
-        /// Boot source name or ID
-        #[arg(long)]
-        boot_source: Option<String>,
-        /// Root disk storage object name or ID
-        #[arg(long)]
-        root_disk: Option<String>,
-        /// Description
-        #[arg(long)]
-        description: Option<String>,
-        /// OCI image reference (triggers async creation)
-        #[arg(long)]
-        image_ref: Option<String>,
-        /// How to boot the image (the --image-ref or the template's):
-        /// 'overlaybd' (default; needs an OverlayBD pool on the host) or
-        /// 'erofs' (the host flattens the image into a read-only EROFS image
-        /// mapped into the guest; the root's writes live in guest memory and
-        /// are lost when the VM stops)
-        #[arg(long, value_parser = ["overlaybd", "erofs"])]
-        image_boot: Option<String>,
-        /// Boot mode: 'kernel' (direct Linux boot via kernel+initramfs, default) or
-        /// 'firmware' (UEFI/EDK2 — required for cloud images, Windows, or any disk
-        /// with its own EFI bootloader; use with --root-disk pointing to a UEFI image).
-        #[arg(long, default_value = "kernel")]
-        boot_mode: String,
-        /// Network name or ID to attach the VM to (allocates an IP automatically)
-        #[arg(long)]
-        network: Option<String>,
-        /// Static IP address to assign to the VM (requires --network)
-        #[arg(long, requires = "network")]
-        ip: Option<String>,
-        /// Security group name or ID to bind to the VM. Repeat to attach multiple groups.
-        #[arg(long = "security-group")]
-        security_groups: Vec<String>,
-        /// Enable TCP Segmentation Offload for the primary NIC
-        #[arg(long, requires = "network")]
-        offload_tso: Option<bool>,
-        /// Enable UDP Fragmentation Offload for the primary NIC
-        #[arg(long, requires = "network")]
-        offload_ufo: Option<bool>,
-        /// Enable checksum offload for the primary NIC
-        #[arg(long, requires = "network")]
-        offload_csum: Option<bool>,
-        /// Path to cloud-init user-data file (triggers NoCloud seed disk attachment)
-        #[arg(long, value_name = "FILE")]
-        cloud_init_user_data: Option<std::path::PathBuf>,
-        /// Path to cloud-init meta-data file (auto-generated from VM name/id if omitted)
-        #[arg(long, value_name = "FILE", requires = "cloud_init_user_data")]
-        cloud_init_meta_data: Option<std::path::PathBuf>,
-        /// Path to cloud-init network-config file (suppresses kernel ip= params when set)
-        #[arg(long, value_name = "FILE", requires = "cloud_init_user_data")]
-        cloud_init_network_config: Option<std::path::PathBuf>,
-        /// Enable the guest agent used by `qarax vm exec`
-        #[arg(long)]
-        guest_agent: bool,
-        /// Enable high availability: restart the VM on another host if its
-        /// host fails. Requires all VM disks to be on shared storage pools.
-        #[arg(long)]
-        ha: bool,
-        /// Limit the VM's disks together to this many bytes per second (e.g.
-        /// 200MiB); disks attached with a limit of their own keep theirs
-        #[arg(long, value_parser = super::parse_size)]
-        disk_bandwidth_limit: Option<i64>,
-        /// Limit the VM's disks together to this many I/O operations per second
-        #[arg(long)]
-        disk_ops_limit: Option<i64>,
-        /// Number of GPUs to request (enables GPU-aware scheduling)
-        #[arg(long)]
-        gpu_count: Option<i32>,
-        /// Filter GPUs by vendor (e.g. "nvidia")
-        #[arg(long, requires = "gpu_count")]
-        gpu_vendor: Option<String>,
-        /// Filter GPUs by model (e.g. "NVIDIA A100")
-        #[arg(long, requires = "gpu_count")]
-        gpu_model: Option<String>,
-        /// Minimum GPU VRAM in bytes
-        #[arg(long, requires = "gpu_count")]
-        min_vram: Option<i64>,
-        /// Pin VM to a specific host NUMA node (0-indexed). Ignored when --gpu-count is set
-        /// (GPU-local NUMA is used automatically in that case).
-        #[arg(long)]
-        numa_node: Option<i32>,
-        /// Storage pool name or ID for persistent OverlayBD upper layer (requires --image-ref).
-        /// When set, writes to the OCI-booted root disk survive VM deletion.
-        /// Pool must be Local or NFS and attached to the host running the VM.
-        #[arg(long, requires = "image_ref")]
-        persistent_upper_pool: Option<String>,
-        /// Require a host from this reservation class
-        #[arg(long)]
-        reservation_class: Option<String>,
-        /// Require a host label in key=value form. Repeat to require multiple labels.
-        #[arg(long = "require-host-label")]
-        required_host_labels: Vec<String>,
-        /// Prefer hosts with this label set in key=value form. Repeat for multiple labels.
-        #[arg(long = "prefer-host-label")]
-        preferred_host_labels: Vec<String>,
-        /// Prefer hosts already running VMs with this tag. Repeat to match a tag set.
-        #[arg(long = "affinity-tag")]
-        affinity_tags: Vec<String>,
-        /// Exclude hosts already running VMs with this tag. Repeat to add more tags.
-        #[arg(long = "anti-affinity-tag")]
-        anti_affinity_tags: Vec<String>,
-        /// Prefer hosts with fewer VMs carrying this tag. Repeat to match a tag set.
-        #[arg(long = "spread-tag")]
-        spread_tags: Vec<String>,
-    },
+    Create(CreateArgs),
     /// Delete a VM
     Delete {
         /// VM name or ID
@@ -195,49 +75,25 @@ enum VmCommand {
         /// OCI image reference
         #[arg(long)]
         image_ref: String,
-        /// Optional host name or ID to force preflight on
+        /// Host name or ID to check on (default: one the scheduler picks)
         #[arg(long)]
         host: Option<String>,
-        /// Optional target architecture
+        /// Target architecture
         #[arg(long)]
         architecture: Option<String>,
-        /// Boot mode: 'kernel' (direct Linux boot, default) or 'firmware' (UEFI/EDK2).
-        #[arg(long, default_value = "kernel")]
-        boot_mode: String,
+        /// Boot mode (default: kernel)
+        #[arg(long, value_enum)]
+        boot_mode: Option<BootMode>,
     },
     /// Stop a VM, letting the guest shut down first (forced off after the
     /// node's graceful stop timeout)
-    Stop {
-        /// VM name or ID
-        vm: String,
-        /// Block until the VM successfully stops
-        #[arg(short, long)]
-        wait: bool,
-    },
+    Stop(Power),
     /// Force stop (hard power-off) a VM
-    ForceStop {
-        /// VM name or ID
-        vm: String,
-        /// Block until the VM successfully stops
-        #[arg(short, long)]
-        wait: bool,
-    },
+    ForceStop(Power),
     /// Pause a VM
-    Pause {
-        /// VM name or ID
-        vm: String,
-        /// Block until the VM successfully pauses
-        #[arg(short, long)]
-        wait: bool,
-    },
+    Pause(Power),
     /// Resume a paused VM
-    Resume {
-        /// VM name or ID
-        vm: String,
-        /// Block until the VM successfully resumes
-        #[arg(short, long)]
-        wait: bool,
-    },
+    Resume(Power),
     /// Print the VM's console log
     Console {
         /// VM name or ID
@@ -266,7 +122,7 @@ enum VmCommand {
         #[arg(long)]
         boot_order: Option<i32>,
         /// Limit the disk to this many bytes per second (e.g. 50MiB)
-        #[arg(long, value_parser = super::parse_size)]
+        #[arg(long, value_parser = parse_size)]
         bandwidth_limit: Option<i64>,
         /// Limit the disk to this many I/O operations per second
         #[arg(long)]
@@ -312,7 +168,7 @@ enum VmCommand {
         #[arg(long)]
         offload_csum: Option<bool>,
         /// Limit the NIC to this many bytes per second each way (e.g. 10MiB)
-        #[arg(long, value_parser = super::parse_size)]
+        #[arg(long, value_parser = parse_size)]
         bandwidth_limit: Option<i64>,
         /// Limit the NIC to this many packets per second each way
         #[arg(long)]
@@ -354,8 +210,8 @@ enum VmCommand {
         /// Logical disk name (e.g. "rootfs" or "disk0")
         #[arg(long)]
         disk: String,
-        /// New size in bytes (must be larger than current size and a multiple of 1 MiB)
-        #[arg(long)]
+        /// New size (e.g. 20GiB; larger than the current size, a multiple of 1 MiB)
+        #[arg(long, value_parser = parse_size)]
         size: i64,
     },
     /// Resize vCPUs and/or memory of a running VM (hotplug)
@@ -363,10 +219,10 @@ enum VmCommand {
         /// VM name or ID
         vm: String,
         /// Target vCPU count (must be within [boot_vcpus, max_vcpus])
-        #[arg(long)]
+        #[arg(long, required_unless_present = "ram")]
         vcpus: Option<i32>,
         /// Target memory size (e.g. 4GiB; must be within [memory_size, memory_size + hotplug_size])
-        #[arg(long, value_parser = super::parse_size)]
+        #[arg(long, value_parser = parse_size)]
         ram: Option<i64>,
     },
     /// Live-migrate a running VM to another host (NFS-backed storage only)
@@ -383,18 +239,18 @@ enum VmCommand {
         /// Give up after this many seconds (default 3600)
         #[arg(long)]
         timeout_secs: Option<i64>,
-        /// At the timeout, switch over with a longer pause instead of cancelling
-        #[arg(long)]
-        finish_on_timeout: bool,
+        /// At the timeout, cancel, or switch over with a longer pause
+        #[arg(long, value_enum, default_value_t)]
+        on_timeout: MigrationTimeoutAction,
         /// Parallel TCP connections for the memory transfer (1-128, default 1;
         /// precopy only)
         #[arg(long)]
         connections: Option<i32>,
-        /// Switch over first and move memory afterwards: always finishes, but
-        /// the VM is lost if the source host or network fails before it has
-        /// all moved
-        #[arg(long)]
-        postcopy: bool,
+        /// Move memory before switching over (precopy), or after (postcopy:
+        /// always finishes, but the VM is lost if the source host or network
+        /// fails before all of it has moved)
+        #[arg(long, value_enum, default_value_t)]
+        memory_mode: MigrationMemoryMode,
     },
     /// Convert an OCI image VM to a standalone raw disk (like docker commit)
     Commit {
@@ -403,8 +259,8 @@ enum VmCommand {
         /// Storage pool name or ID for the committed raw disk (Local or NFS)
         #[arg(long)]
         storage_pool: String,
-        /// Size of the committed disk in bytes
-        #[arg(long)]
+        /// Size of the committed disk (e.g. 10GiB, or bytes)
+        #[arg(long, value_parser = parse_size)]
         size: i64,
     },
     /// Manage VM snapshots
@@ -414,34 +270,123 @@ enum VmCommand {
     },
 }
 
-fn build_placement_policy(
-    reservation_class: Option<String>,
-    required_host_labels: &[String],
-    preferred_host_labels: &[String],
-    affinity_tags: &[String],
-    anti_affinity_tags: &[String],
-    spread_tags: &[String],
-) -> anyhow::Result<Option<serde_json::Value>> {
-    let required_host_labels = parse_key_value_pairs(required_host_labels)?;
-    let preferred_host_labels = parse_key_value_pairs(preferred_host_labels)?;
-    if reservation_class.is_none()
-        && required_host_labels.is_empty()
-        && preferred_host_labels.is_empty()
-        && affinity_tags.is_empty()
-        && anti_affinity_tags.is_empty()
-        && spread_tags.is_empty()
-    {
-        return Ok(None);
-    }
+#[derive(Args)]
+struct CreateArgs {
+    /// VM name
+    #[arg(long)]
+    name: String,
+    /// VM tag to attach. Repeat to set multiple tags.
+    #[arg(long = "tag")]
+    tags: Vec<String>,
+    /// Number of vCPUs at boot
+    #[arg(long)]
+    vcpus: Option<i32>,
+    /// Maximum vCPUs (default: the instance type's or template's, else --vcpus)
+    #[arg(long)]
+    max_vcpus: Option<i32>,
+    /// Memory size (e.g. 2GiB, 512MiB, 1073741824)
+    #[arg(long, value_parser = parse_size)]
+    memory: Option<i64>,
+    /// VM template name or ID
+    #[arg(long)]
+    template: Option<String>,
+    /// Instance type name or ID
+    #[arg(long)]
+    instance_type: Option<String>,
+    /// Hypervisor (default: the template's, else cloud_hv)
+    #[arg(long, value_enum)]
+    hypervisor: Option<Hypervisor>,
+    /// Target architecture (e.g. x86_64, aarch64, riscv64)
+    #[arg(long)]
+    architecture: Option<String>,
+    /// Boot source name or ID
+    #[arg(long)]
+    boot_source: Option<String>,
+    /// Root disk storage object name or ID
+    #[arg(long)]
+    root_disk: Option<String>,
+    /// Description
+    #[arg(long)]
+    description: Option<String>,
+    /// OCI image reference (triggers async creation)
+    #[arg(long)]
+    image_ref: Option<String>,
+    /// How to boot the image (the --image-ref or the template's):
+    /// overlaybd (default; needs an OverlayBD pool on the host) or erofs (the
+    /// host flattens the image into a read-only EROFS image mapped into the
+    /// guest; the root's writes live in guest memory and are lost when the VM
+    /// stops)
+    #[arg(long, value_enum)]
+    image_boot: Option<ImageBoot>,
+    /// Boot mode: kernel (direct Linux boot via kernel+initramfs, default) or
+    /// firmware (UEFI/EDK2: for cloud images, Windows, or any disk with its
+    /// own EFI bootloader; use with --root-disk pointing to a UEFI image)
+    #[arg(long, value_enum)]
+    boot_mode: Option<BootMode>,
+    /// Network name or ID to attach the VM to (allocates an IP automatically)
+    #[arg(long)]
+    network: Option<String>,
+    /// Static IP address to assign to the VM (requires --network)
+    #[arg(long, requires = "network")]
+    ip: Option<String>,
+    /// Security group name or ID to bind to the VM. Repeat to attach multiple groups.
+    #[arg(long = "security-group")]
+    security_groups: Vec<String>,
+    /// Enable TCP Segmentation Offload for the primary NIC (requires --ip)
+    #[arg(long, requires = "ip")]
+    offload_tso: Option<bool>,
+    /// Enable UDP Fragmentation Offload for the primary NIC (requires --ip)
+    #[arg(long, requires = "ip")]
+    offload_ufo: Option<bool>,
+    /// Enable checksum offload for the primary NIC (requires --ip)
+    #[arg(long, requires = "ip")]
+    offload_csum: Option<bool>,
+    /// Path to cloud-init user-data file (triggers NoCloud seed disk attachment)
+    #[arg(long, value_name = "FILE")]
+    cloud_init_user_data: Option<PathBuf>,
+    /// Path to cloud-init meta-data file (auto-generated from VM name/id if omitted)
+    #[arg(long, value_name = "FILE", requires = "cloud_init_user_data")]
+    cloud_init_meta_data: Option<PathBuf>,
+    /// Path to cloud-init network-config file (suppresses kernel ip= params when set)
+    #[arg(long, value_name = "FILE", requires = "cloud_init_user_data")]
+    cloud_init_network_config: Option<PathBuf>,
+    /// Enable the guest agent used by `qarax vm exec`
+    #[arg(long)]
+    guest_agent: bool,
+    /// Enable high availability: restart the VM on another host if its
+    /// host fails. Requires all VM disks to be on shared storage pools.
+    #[arg(long)]
+    ha: bool,
+    /// Limit the VM's disks together to this many bytes per second (e.g.
+    /// 200MiB); disks attached with a limit of their own keep theirs
+    #[arg(long, value_parser = parse_size)]
+    disk_bandwidth_limit: Option<i64>,
+    /// Limit the VM's disks together to this many I/O operations per second
+    #[arg(long)]
+    disk_ops_limit: Option<i64>,
+    #[command(flatten)]
+    gpus: Option<Gpus>,
+    /// Pin VM to a specific host NUMA node (0-indexed). Ignored when --gpu-count is set
+    /// (GPU-local NUMA is used automatically in that case).
+    #[arg(long)]
+    numa_node: Option<i32>,
+    /// Storage pool name or ID for persistent OverlayBD upper layer (requires --image-ref).
+    /// When set, writes to the OCI-booted root disk survive VM deletion.
+    /// Pool must be Local or NFS and attached to the host running the VM.
+    #[arg(long, requires = "image_ref")]
+    persistent_upper_pool: Option<String>,
+    #[command(flatten)]
+    placement: Option<Placement>,
+}
 
-    Ok(Some(serde_json::json!({
-        "reservation_class": reservation_class,
-        "required_host_labels": required_host_labels,
-        "preferred_host_labels": preferred_host_labels,
-        "affinity_tags": affinity_tags,
-        "anti_affinity_tags": anti_affinity_tags,
-        "spread_tags": spread_tags,
-    })))
+/// A change of a VM's power state, which `--wait` waits out.
+#[derive(Args)]
+struct Power {
+    /// VM name or ID
+    vm: String,
+    /// Block until the VM is in the state the command puts it in
+    #[arg(short, long)]
+    wait: bool,
 }
 
 #[derive(Subcommand)]
@@ -450,12 +395,12 @@ enum SnapshotCommand {
     Create {
         /// VM name or ID
         vm: String,
-        /// Optional name for the snapshot (auto-generated if omitted)
+        /// Name for the snapshot (auto-generated if omitted)
         #[arg(long)]
         name: Option<String>,
-        /// Storage pool ID to store the snapshot in (auto-selected if omitted)
+        /// Storage pool name or ID to store the snapshot in (auto-selected if omitted)
         #[arg(long)]
-        pool: Option<Uuid>,
+        pool: Option<String>,
     },
     /// List snapshots for a VM
     List {
@@ -480,443 +425,140 @@ enum SnapshotCommand {
     },
 }
 
-#[derive(Tabled)]
-struct SnapshotRow {
-    #[tabled(rename = "ID")]
-    id: String,
-    #[tabled(rename = "Name")]
-    name: String,
-    #[tabled(rename = "Status")]
-    status: String,
-    #[tabled(rename = "Created")]
-    created_at: String,
+/// A VM with its disks and NICs, as `vm get` shows it.
+#[derive(Serialize)]
+struct VmDetail {
+    #[serde(flatten)]
+    vm: Vm,
+    disks: Vec<VmDisk>,
+    nics: Vec<NetworkInterface>,
 }
 
-#[derive(Tabled)]
-struct VmRow {
-    #[tabled(rename = "ID")]
-    id: String,
-    #[tabled(rename = "Name")]
-    name: String,
-    #[tabled(rename = "Status")]
-    status: String,
-    #[tabled(rename = "Host")]
-    host_id: String,
-    #[tabled(rename = "vCPUs")]
-    vcpus: String,
-    #[tabled(rename = "Memory")]
-    memory: String,
-    #[tabled(rename = "Image")]
-    image_ref: String,
-    #[tabled(rename = "Tags")]
-    tags: String,
+/// What creating a VM answers: its ID, or, for one that pulls an image first,
+/// the job that makes it.
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum Created {
+    Accepted(CreateVmResponse),
+    Id(Uuid),
 }
+
+row!(Vm, |vm| {
+    "ID": vm.id,
+    "Name": vm.name,
+    "Status": vm.status,
+    "Host": or_dash(vm.host_id),
+    "vCPUs": format!("{}/{}", vm.boot_vcpus, vm.max_vcpus),
+    "Memory": bytes(vm.memory_size),
+    "Image": or_dash(vm.image_ref.as_ref().map(|image| match vm.image_boot {
+        Some(boot) => format!("{image} ({boot})"),
+        None => image.clone(),
+    })),
+    "Tags": vm.tags.join(","),
+});
+
+row!(Snapshot, |snapshot| {
+    "ID": snapshot.id,
+    "Name": snapshot.name,
+    "Status": snapshot.status,
+    "Created": snapshot.created_at,
+});
 
 pub async fn run(args: VmArgs, client: &Client, output: OutputFormat) -> anyhow::Result<()> {
     match args.command {
         VmCommand::List { tags } => {
-            let vms = api::vms::list(client, None, &tags).await?;
-            if !matches!(output, OutputFormat::Table) {
-                print_output(&vms, output)?;
-            } else {
-                let rows: Vec<VmRow> = vms
-                    .iter()
-                    .map(|vm| VmRow {
-                        id: vm.id.to_string(),
-                        name: vm.name.clone(),
-                        status: vm.status.clone(),
-                        host_id: vm
-                            .host_id
-                            .map(|h| h.to_string())
-                            .unwrap_or_else(|| "-".to_string()),
-                        vcpus: format!("{}/{}", vm.boot_vcpus, vm.max_vcpus),
-                        memory: format_bytes(vm.memory_size),
-                        image_ref: vm.image().unwrap_or_else(|| "-".to_string()),
-                        tags: if vm.tags.is_empty() {
-                            "-".to_string()
-                        } else {
-                            vm.tags.join(",")
-                        },
-                    })
-                    .collect();
-                println!("{}", Table::new(rows).with(Style::psql()));
-            }
+            let tags = (!tags.is_empty()).then(|| tags.join(","));
+            emit_list(&list::<Vm>(client, &[("tags", tags)]).await?, output)
         }
-
         VmCommand::Get { vm } => {
-            let id = resolve_vm_id(client, &vm).await?;
-            let vm = api::vms::get(client, id).await?;
-            if !matches!(output, OutputFormat::Table) {
-                print_output(&vm, output)?;
-            } else {
-                println!("ID:          {}", vm.id);
-                println!("Name:        {}", vm.name);
-                println!("Status:      {}", vm.status);
-                println!("Hypervisor:  {}", vm.hypervisor);
-                println!(
-                    "Host:        {}",
-                    vm.host_id
-                        .map(|h| h.to_string())
-                        .unwrap_or_else(|| "-".to_string())
-                );
-                println!(
-                    "Guest agent: {}",
-                    if vm.guest_agent {
-                        "enabled"
-                    } else {
-                        "disabled"
-                    }
-                );
-                println!(
-                    "HA:          {}",
-                    if vm.ha_enabled { "enabled" } else { "disabled" }
-                );
-                println!("Boot mode:   {}", vm.boot_mode);
-                println!("vCPUs:       {}/{}", vm.boot_vcpus, vm.max_vcpus);
-                println!("Memory:      {}", format_bytes(vm.memory_size));
-                if let Some(bs) = vm.boot_source_id {
-                    println!("Boot source: {bs}");
-                }
-                if let Some(desc) = &vm.description {
-                    println!("Description: {desc}");
-                }
-                if let Some(image) = vm.image() {
-                    println!("Image:       {image}");
-                }
-                if let Some(pinned) = &vm.image_resolved_ref {
-                    println!("Pinned:      {pinned}");
-                }
-                if !vm.tags.is_empty() {
-                    println!("Tags:        {}", vm.tags.join(", "));
-                }
-                for disk in api::vms::list_disks(client, id).await? {
-                    let object = disk
-                        .storage_object_id
-                        .map_or_else(|| "-".to_string(), |id| id.to_string());
-                    let access = if disk.read_only { " read-only" } else { "" };
-                    println!(
-                        "Disk:        {} {} object={object}{access}",
-                        disk.logical_name, disk.device_path
-                    );
-                }
-                let nics = api::vms::list_nics(client, id).await.unwrap_or_default();
-                for nic in &nics {
-                    let ip = nic.ip_address.as_deref().unwrap_or("-");
-                    println!("NIC:         {} ip={}", nic.device_id, ip);
-                }
-            }
+            let id = resolve::<Vm>(client, &vm).await?;
+            let detail = VmDetail {
+                vm: get(client, id).await?,
+                disks: client.get(&format!("/vms/{id}/disks")).fetch().await?,
+                nics: client.get(&format!("/vms/{id}/nics")).fetch().await?,
+            };
+            emit(&detail, output)
         }
-
-        VmCommand::Create {
-            name,
-            tags,
-            vcpus,
-            max_vcpus,
-            memory,
-            template,
-            instance_type,
-            hypervisor,
-            architecture,
-            boot_source,
-            root_disk,
-            description,
-            image_ref,
-            image_boot,
-            boot_mode,
-            network,
-            ip,
-            security_groups,
-            offload_tso,
-            offload_ufo,
-            offload_csum,
-            cloud_init_user_data,
-            cloud_init_meta_data,
-            cloud_init_network_config,
-            guest_agent,
-            ha,
-            disk_bandwidth_limit,
-            disk_ops_limit,
-            gpu_count,
-            gpu_vendor,
-            gpu_model,
-            min_vram,
-            numa_node,
-            persistent_upper_pool,
-            reservation_class,
-            required_host_labels,
-            preferred_host_labels,
-            affinity_tags,
-            anti_affinity_tags,
-            spread_tags,
-        } => {
-            let vm_template_id = match template {
-                Some(ref template) => Some(resolve_vm_template_id(client, template).await?),
-                None => None,
-            };
-            let instance_type_id = match instance_type {
-                Some(ref instance_type) => {
-                    Some(resolve_instance_type_id(client, instance_type).await?)
-                }
-                None => None,
-            };
-            let boot_source_id = match boot_source {
-                Some(ref s) => Some(resolve_boot_source_id(client, s).await?),
-                None => None,
-            };
-            let root_disk_object_id = match root_disk {
-                Some(ref s) => Some(resolve_object_id(client, s).await?),
-                None => None,
-            };
-            let boot_mode_opt = if boot_mode == "kernel" {
-                None
-            } else {
-                Some(boot_mode)
-            };
-            // When --ip is given we pass an explicit networks entry so the server
-            // uses that IP instead of auto-allocating one.
-            let explicit_nic = ip.is_some()
-                || offload_tso.is_some()
-                || offload_ufo.is_some()
-                || offload_csum.is_some();
-            let (network_id, networks) = match network {
-                None => (None, None),
-                Some(ref s) => {
-                    let nid = resolve_network_id(client, s).await?;
-                    if explicit_nic {
-                        let iface = NewVmNetwork {
-                            id: "net0".to_string(),
-                            network_id: Some(nid),
-                            ip,
-                            offload_tso,
-                            offload_ufo,
-                            offload_csum,
-                        };
-                        (None, Some(vec![iface]))
-                    } else {
-                        (Some(nid), None)
-                    }
-                }
-            };
-            let read_file = |path: Option<std::path::PathBuf>| -> anyhow::Result<Option<String>> {
-                path.map(|p| {
-                    std::fs::read_to_string(&p)
-                        .map_err(|e| anyhow::anyhow!("Failed to read {}: {}", p.display(), e))
-                })
-                .transpose()
-            };
-            let ci_user_data = read_file(cloud_init_user_data)?;
-            let ci_meta_data = read_file(cloud_init_meta_data)?;
-            let ci_network_config = read_file(cloud_init_network_config)?;
-            let hypervisor = hypervisor.or_else(|| {
-                if vm_template_id.is_none() {
-                    Some("cloud_hv".to_string())
-                } else {
-                    None
-                }
-            });
-            let max_vcpus = match (max_vcpus, vcpus) {
-                (Some(max_vcpus), _) => Some(max_vcpus),
-                (None, Some(vcpus)) => Some(vcpus),
-                (None, None) => None,
-            };
-
-            let accelerator_config =
-                build_accelerator_config(gpu_count, &gpu_vendor, &gpu_model, min_vram);
-
-            let numa_config = numa_node.map(|n| serde_json::json!({ "numa_node": n }));
-
-            let persistent_upper_pool_id = match persistent_upper_pool {
-                Some(ref p) => Some(resolve_pool_id(client, p).await?),
-                None => None,
-            };
-            let placement_policy = build_placement_policy(
-                reservation_class,
-                &required_host_labels,
-                &preferred_host_labels,
-                &affinity_tags,
-                &anti_affinity_tags,
-                &spread_tags,
-            )?;
-            let security_group_ids = if security_groups.is_empty() {
-                None
-            } else {
-                let mut ids = Vec::with_capacity(security_groups.len());
-                for group in &security_groups {
-                    ids.push(resolve_security_group_id(client, group).await?);
-                }
-                Some(ids)
-            };
-
-            let new_vm = NewVm {
-                name,
-                tags: (!tags.is_empty()).then_some(tags),
-                vm_template_id,
-                instance_type_id,
-                hypervisor,
-                architecture,
-                boot_vcpus: vcpus,
-                max_vcpus,
-                memory_size: memory,
-                boot_source_id,
-                root_disk_object_id,
-                boot_mode: boot_mode_opt,
-                description,
-                image_ref: image_ref.clone(),
-                network_id,
-                networks,
-                security_group_ids,
-                cloud_init_user_data: ci_user_data,
-                cloud_init_meta_data: ci_meta_data,
-                cloud_init_network_config: ci_network_config,
-                config: Some(serde_json::json!({})),
-                accelerator_config,
-                numa_config,
-                persistent_upper_pool_id,
-                image_boot,
-                placement_policy,
-                guest_agent: guest_agent.then_some(true),
-                ha_enabled: ha.then_some(true),
-                disk_rate_limiter: RateLimiterConfig::per_second(
-                    disk_bandwidth_limit,
-                    disk_ops_limit,
-                ),
-            };
-
-            let result = api::vms::create(client, &new_vm).await?;
-            match result {
-                CreateVmResult::Created(vm_id) => {
-                    if !matches!(output, OutputFormat::Table) {
-                        print_output(&serde_json::json!({ "vm_id": vm_id }), output)?;
-                    } else {
-                        println!("Created VM: {}", new_vm.name);
-                    }
-                }
-                CreateVmResult::Accepted { vm_id, job_id } => {
-                    if !matches!(output, OutputFormat::Table) {
-                        print_output(
-                            &serde_json::json!({ "vm_id": vm_id, "job_id": job_id }),
-                            output,
-                        )?;
-                    } else {
-                        println!("Creating VM: {}", new_vm.name);
-                        println!("Job:         {job_id}");
-                        crate::wait::wait_for_job(client, job_id).await?;
-                    }
-                }
-            }
-        }
-
+        VmCommand::Create(args) => create(client, args, output).await,
         VmCommand::Delete { vm } => {
-            let id = resolve_vm_id(client, &vm).await?;
-            api::vms::delete(client, id).await?;
+            delete::<Vm>(client, resolve::<Vm>(client, &vm).await?).await?;
             println!("Deleted VM: {vm}");
+            Ok(())
         }
-
         VmCommand::Start { vm } => {
-            let id = resolve_vm_id(client, &vm).await?;
-            let resp = api::vms::start(client, id).await?;
-            if !matches!(output, OutputFormat::Table) {
-                print_output(&resp, output)?;
-            } else {
-                println!("Starting VM: {vm}");
-                println!("Job:         {}", resp.job_id);
-                crate::wait::wait_for_job(client, resp.job_id).await?;
-            }
+            let id = resolve::<Vm>(client, &vm).await?;
+            let started: VmStartResponse = client.post(&format!("/vms/{id}/start")).fetch().await?;
+            wait::follow(
+                client,
+                &format!("Starting VM: {vm}"),
+                started.job_id,
+                &started,
+                output,
+            )
+            .await
         }
-
         VmCommand::Preflight {
             image_ref,
             host,
             architecture,
             boot_mode,
         } => {
-            let host_id = match host {
-                Some(ref host) => Some(resolve_host_id(client, host).await?),
-                None => None,
-            };
             let request = VmImagePreflightRequest {
                 image_ref,
-                host_id,
+                host_id: resolve_opt::<Host>(client, host.as_deref()).await?,
                 architecture,
-                boot_mode: if boot_mode == "kernel" {
-                    None
-                } else {
-                    Some(boot_mode)
-                },
+                boot_mode,
             };
-            let response = api::vms::preflight_image(client, &request).await?;
-            if !matches!(output, OutputFormat::Table) {
-                print_output(&response, output)?;
-            } else {
-                println!("Bootable:   {}", response.bootable);
-                println!("Host:       {} ({})", response.host_name, response.host_id);
-                println!("Resolved:   {}", response.resolved_image_ref);
-                println!("Arch:       {}", response.architecture);
-                println!();
-                for check in response.checks {
-                    let status = if check.ok { "ok" } else { "fail" };
-                    println!("[{status}] {}: {}", check.name, check.detail);
-                }
-            }
+            let response: VmImagePreflightResponse =
+                client.post("/vms/preflight").json(&request).fetch().await?;
+            emit(&response, output)
         }
-
-        VmCommand::Stop { vm, wait } => {
-            let id = resolve_vm_id(client, &vm).await?;
-            api::vms::stop(client, id).await?;
-            if wait {
-                crate::wait::wait_for_vm_status(client, id, "shutdown").await?;
-            }
-            println!("Stopped VM: {vm}");
+        VmCommand::Stop(power) => {
+            power
+                .run(client, "stop", VmStatus::Shutdown, "Stopped")
+                .await
         }
-
-        VmCommand::ForceStop { vm, wait } => {
-            let id = resolve_vm_id(client, &vm).await?;
-            api::vms::force_stop(client, id).await?;
-            if wait {
-                crate::wait::wait_for_vm_status(client, id, "shutdown").await?;
-            }
-            println!("Force stopped VM: {vm}");
+        VmCommand::ForceStop(power) => {
+            power
+                .run(client, "force-stop", VmStatus::Shutdown, "Force stopped")
+                .await
         }
-
-        VmCommand::Pause { vm, wait } => {
-            let id = resolve_vm_id(client, &vm).await?;
-            api::vms::pause(client, id).await?;
-            if wait {
-                crate::wait::wait_for_vm_status(client, id, "paused").await?;
-            }
-            println!("Paused VM: {vm}");
+        VmCommand::Pause(power) => power.run(client, "pause", VmStatus::Paused, "Paused").await,
+        VmCommand::Resume(power) => {
+            power
+                .run(client, "resume", VmStatus::Running, "Resumed")
+                .await
         }
-
-        VmCommand::Resume { vm, wait } => {
-            let id = resolve_vm_id(client, &vm).await?;
-            api::vms::resume(client, id).await?;
-            if wait {
-                crate::wait::wait_for_vm_status(client, id, "running").await?;
-            }
-            println!("Resumed VM: {vm}");
-        }
-
         VmCommand::Console { vm } => {
-            let id = resolve_vm_id(client, &vm).await?;
-            let log = api::vms::console_log(client, id).await?;
-            print!("{log}");
+            let id = resolve::<Vm>(client, &vm).await?;
+            print!(
+                "{}",
+                client
+                    .get(&format!("/vms/{id}/console"))
+                    .call()
+                    .await?
+                    .text()
+                    .await?
+            );
+            Ok(())
         }
-
         VmCommand::Attach { vm } => {
-            let id = resolve_vm_id(client, &vm).await?;
-            console::attach(client.base_url(), client.token(), id).await?;
+            console::attach(
+                client.base_url(),
+                client.token(),
+                resolve::<Vm>(client, &vm).await?,
+            )
+            .await
         }
-
         VmCommand::Process(command) => {
-            let id = resolve_vm_id(client, command.target()).await?;
-            process::run(client, &format!("/vms/{id}"), command, output).await?;
+            let id = resolve::<Vm>(client, command.target()).await?;
+            process::run(client, &format!("/vms/{id}"), command, output).await
         }
         VmCommand::Files(command) => {
             let copy = command.copy()?;
-            let id = resolve_vm_id(client, &copy.target).await?;
-            files::run(client, &format!("/vms/{id}"), copy, output).await?;
+            let id = resolve::<Vm>(client, &copy.target).await?;
+            files::run(client, &format!("/vms/{id}"), copy, output).await
         }
-
         VmCommand::AttachDisk {
             vm,
             object,
@@ -925,31 +567,29 @@ pub async fn run(args: VmArgs, client: &Client, output: OutputFormat) -> anyhow:
             bandwidth_limit,
             ops_limit,
         } => {
-            let vm_id = resolve_vm_id(client, &vm).await?;
-            let object_id = resolve_object_id(client, &object).await?;
-            let req = AttachDiskRequest {
-                storage_object_id: object_id,
+            let id = resolve::<Vm>(client, &vm).await?;
+            let request = AttachDiskRequest {
+                storage_object_id: resolve::<StorageObject>(client, &object).await?,
                 logical_name,
                 boot_order,
-                rate_limiter: RateLimiterConfig::per_second(bandwidth_limit, ops_limit),
+                rate_limiter: per_second(bandwidth_limit, ops_limit),
             };
-            let disk = api::vms::attach_disk(client, vm_id, &req).await?;
-            if !matches!(output, OutputFormat::Table) {
-                print_output(&disk, output)?;
-            } else {
-                println!(
-                    "Attached disk {} (object={}, name={}) to VM {}",
-                    disk.id, object_id, disk.logical_name, vm_id
-                );
-            }
+            let disk: VmDisk = client
+                .post(&format!("/vms/{id}/disks"))
+                .json(&request)
+                .fetch()
+                .await?;
+            emit(&disk, output)
         }
-
         VmCommand::RemoveDisk { vm, device_id } => {
-            let vm_id = resolve_vm_id(client, &vm).await?;
-            api::vms::remove_disk(client, vm_id, &device_id).await?;
+            let id = resolve::<Vm>(client, &vm).await?;
+            client
+                .delete(&format!("/vms/{id}/disks/{device_id}"))
+                .call()
+                .await?;
             println!("Removed disk {device_id} from VM {vm}");
+            Ok(())
         }
-
         VmCommand::AddNic {
             vm,
             device_id,
@@ -964,14 +604,10 @@ pub async fn run(args: VmArgs, client: &Client, output: OutputFormat) -> anyhow:
             bandwidth_limit,
             ops_limit,
         } => {
-            let vm_id = resolve_vm_id(client, &vm).await?;
-            let network_id = match network {
-                Some(ref s) => Some(resolve_network_id(client, s).await?),
-                None => None,
-            };
-            let req = HotplugNicRequest {
+            let id = resolve::<Vm>(client, &vm).await?;
+            let request = NewVmNetwork {
                 id: device_id,
-                network_id,
+                network_id: resolve_opt::<Network>(client, network.as_deref()).await?,
                 ip,
                 mac,
                 tap,
@@ -979,202 +615,307 @@ pub async fn run(args: VmArgs, client: &Client, output: OutputFormat) -> anyhow:
                 offload_tso,
                 offload_ufo,
                 offload_csum,
-                rate_limiter: RateLimiterConfig::per_second(bandwidth_limit, ops_limit),
+                rate_limiter: per_second(bandwidth_limit, ops_limit),
+                ..NewVmNetwork::default()
             };
-            let nic = api::vms::add_nic(client, vm_id, &req).await?;
-            if !matches!(output, OutputFormat::Table) {
-                print_output(&nic, output)?;
-            } else {
-                println!("Added NIC {} to VM {vm}", nic.device_id);
-                if let Some(ip) = &nic.ip_address {
-                    println!("IP: {ip}");
-                }
-            }
+            let nic: NetworkInterface = client
+                .post(&format!("/vms/{id}/nics"))
+                .json(&request)
+                .fetch()
+                .await?;
+            emit(&nic, output)
         }
-
         VmCommand::RemoveNic { vm, device_id } => {
-            let vm_id = resolve_vm_id(client, &vm).await?;
-            api::vms::remove_nic(client, vm_id, &device_id).await?;
+            let id = resolve::<Vm>(client, &vm).await?;
+            client
+                .delete(&format!("/vms/{id}/nics/{device_id}"))
+                .call()
+                .await?;
             println!("Removed NIC {device_id} from VM {vm}");
+            Ok(())
         }
-
         VmCommand::ListSecurityGroups { vm } => {
-            let vm_id = resolve_vm_id(client, &vm).await?;
-            let groups = api::vms::list_security_groups(client, vm_id).await?;
-            if !matches!(output, OutputFormat::Table) {
-                print_output(&groups, output)?;
-            } else if groups.is_empty() {
-                println!("No security groups bound to VM {vm}");
-            } else {
-                for group in groups {
-                    println!(
-                        "{}\t{}\t{}",
-                        group.id,
-                        group.name,
-                        group.description.unwrap_or_else(|| "-".to_string())
-                    );
-                }
-            }
+            let id = resolve::<Vm>(client, &vm).await?;
+            let groups: Vec<SecurityGroup> = client
+                .get(&format!("/vms/{id}/security-groups"))
+                .fetch()
+                .await?;
+            emit_list(&groups, output)
         }
-
         VmCommand::AttachSecurityGroup { vm, security_group } => {
-            let vm_id = resolve_vm_id(client, &vm).await?;
-            let security_group_id = resolve_security_group_id(client, &security_group).await?;
-            api::security_groups::attach_to_vm(client, vm_id, security_group_id).await?;
-            println!("Attached security group {security_group} to VM {vm}");
-        }
-
-        VmCommand::DetachSecurityGroup { vm, security_group } => {
-            let vm_id = resolve_vm_id(client, &vm).await?;
-            let security_group_id = resolve_security_group_id(client, &security_group).await?;
-            api::security_groups::detach_from_vm(client, vm_id, security_group_id).await?;
-            println!("Detached security group {security_group} from VM {vm}");
-        }
-
-        VmCommand::ResizeDisk { vm, disk, size } => {
-            let vm_id = resolve_vm_id(client, &vm).await?;
-            let req = DiskResizeRequest {
-                new_size_bytes: size,
+            let id = resolve::<Vm>(client, &vm).await?;
+            let request = AttachSecurityGroupRequest {
+                security_group_id: resolve::<SecurityGroup>(client, &security_group).await?,
             };
-            let updated = api::vms::resize_disk(client, vm_id, &disk, &req).await?;
-            if !matches!(output, OutputFormat::Table) {
-                print_output(&updated, output)?;
-            } else {
-                println!(
-                    "Resized disk {disk} on VM {vm}: new size = {}",
-                    format_bytes(updated.size_bytes)
-                );
-            }
+            client
+                .post(&format!("/vms/{id}/security-groups"))
+                .json(&request)
+                .call()
+                .await?;
+            println!("Attached security group {security_group} to VM {vm}");
+            Ok(())
         }
-
+        VmCommand::DetachSecurityGroup { vm, security_group } => {
+            let id = resolve::<Vm>(client, &vm).await?;
+            let group_id = resolve::<SecurityGroup>(client, &security_group).await?;
+            client
+                .delete(&format!("/vms/{id}/security-groups/{group_id}"))
+                .call()
+                .await?;
+            println!("Detached security group {security_group} from VM {vm}");
+            Ok(())
+        }
+        VmCommand::ResizeDisk { vm, disk, size } => {
+            let id = resolve::<Vm>(client, &vm).await?;
+            let resized: StorageObject = client
+                .put(&format!("/vms/{id}/disks/{disk}/resize"))
+                .json(&DiskResizeRequest {
+                    new_size_bytes: size,
+                })
+                .fetch()
+                .await?;
+            emit(&resized, output)
+        }
         VmCommand::Resize { vm, vcpus, ram } => {
-            if vcpus.is_none() && ram.is_none() {
-                return Err(anyhow!("At least one of --vcpus or --ram must be provided"));
-            }
-            let vm_id = resolve_vm_id(client, &vm).await?;
-            let req = VmResizeRequest {
+            let id = resolve::<Vm>(client, &vm).await?;
+            let request = VmResizeRequest {
                 desired_vcpus: vcpus,
                 desired_ram: ram,
             };
-            let updated = api::vms::resize(client, vm_id, &req).await?;
-            if !matches!(output, OutputFormat::Table) {
-                print_output(&updated, output)?;
-            } else {
-                println!(
-                    "Resized VM {vm}: vcpus={}, memory={}",
-                    updated.boot_vcpus, updated.memory_size
-                );
-            }
+            let resized: Vm = client
+                .put(&format!("/vms/{id}/resize"))
+                .json(&request)
+                .fetch()
+                .await?;
+            emit(&resized, output)
         }
-
         VmCommand::Migrate {
             vm,
             host,
             max_downtime_ms,
             timeout_secs,
-            finish_on_timeout,
+            on_timeout,
             connections,
-            postcopy,
+            memory_mode,
         } => {
-            let vm_id = resolve_vm_id(client, &vm).await?;
-            let host_id = resolve_host_id(client, &host).await?;
-            let req = VmMigrateRequest {
-                target_host_id: host_id,
-                max_downtime_ms,
-                timeout_secs,
-                on_timeout: finish_on_timeout.then_some("finish"),
-                connections,
-                memory_mode: postcopy.then_some("postcopy"),
+            let id = resolve::<Vm>(client, &vm).await?;
+            let request = VmMigrateRequest {
+                target_host_id: resolve::<Host>(client, &host).await?,
+                options: MigrationOptions {
+                    max_downtime_ms,
+                    timeout_secs,
+                    on_timeout,
+                    connections,
+                    memory_mode,
+                },
             };
-            let resp = api::vms::migrate(client, vm_id, &req).await?;
-            if !matches!(output, OutputFormat::Table) {
-                print_output(&resp, output)?;
-            } else {
-                println!("Migrating VM: {vm}");
-                println!("Job:          {}", resp.job_id);
-                crate::wait::wait_for_job(client, resp.job_id).await?;
-            }
+            let accepted: VmMigrateResponse = client
+                .post(&format!("/vms/{id}/migrate"))
+                .json(&request)
+                .fetch()
+                .await?;
+            wait::follow(
+                client,
+                &format!("Migrating VM: {vm}"),
+                accepted.job_id,
+                &accepted,
+                output,
+            )
+            .await
         }
-
         VmCommand::Commit {
             vm,
             storage_pool,
             size,
         } => {
-            let vm_id = resolve_vm_id(client, &vm).await?;
-            let pool_id = resolve_pool_id(client, &storage_pool).await?;
-            let req = CommitVmRequest {
-                storage_pool_id: pool_id,
+            let id = resolve::<Vm>(client, &vm).await?;
+            let request = CommitVmRequest {
+                storage_pool_id: resolve::<StoragePool>(client, &storage_pool).await?,
                 size_bytes: size,
             };
-            let resp = api::vms::commit(client, vm_id, &req).await?;
-            if !matches!(output, OutputFormat::Table) {
-                print_output(&resp, output)?;
-            } else {
-                println!("Committing VM: {vm}");
-                println!("Job:           {}", resp.job_id);
-                crate::wait::wait_for_job(client, resp.job_id).await?;
+            let accepted: CommitVmResponse = client
+                .post(&format!("/vms/{id}/commit"))
+                .json(&request)
+                .fetch()
+                .await?;
+            wait::follow(
+                client,
+                &format!("Committing VM: {vm}"),
+                accepted.job_id,
+                &accepted,
+                output,
+            )
+            .await
+        }
+        VmCommand::Snapshot { command } => snapshot(client, command, output).await,
+    }
+}
+
+async fn create(client: &Client, args: CreateArgs, output: OutputFormat) -> anyhow::Result<()> {
+    let read = |path: Option<PathBuf>| {
+        path.map(|path| {
+            std::fs::read_to_string(&path).with_context(|| format!("reading {}", path.display()))
+        })
+        .transpose()
+    };
+    // --network alone has the server allocate the NIC's address; a NIC with a
+    // static one is spelled out (the server allocates only for the former).
+    let (network_id, networks) = match args.network {
+        None => (None, None),
+        Some(network) => {
+            let network_id = resolve::<Network>(client, &network).await?;
+            match args.ip {
+                None => (Some(network_id), None),
+                Some(ip) => {
+                    let nic = NewVmNetwork {
+                        id: "net0".to_string(),
+                        network_id: Some(network_id),
+                        ip: Some(ip),
+                        offload_tso: args.offload_tso,
+                        offload_ufo: args.offload_ufo,
+                        offload_csum: args.offload_csum,
+                        ..NewVmNetwork::default()
+                    };
+                    (None, Some(vec![nic]))
+                }
             }
         }
-
-        VmCommand::Snapshot { command } => match command {
-            SnapshotCommand::Create { vm, name, pool } => {
-                let id = resolve_vm_id(client, &vm).await?;
-                let req = CreateSnapshotRequest {
-                    name,
-                    storage_pool_id: pool,
-                };
-                let snapshot = api::vms::create_snapshot(client, id, &req).await?;
-                if !matches!(output, OutputFormat::Table) {
-                    print_output(&snapshot, output)?;
-                } else {
-                    println!("Snapshot: {}", snapshot.id);
-                    println!("Name:     {}", snapshot.name);
-                    println!("Status:   {}", snapshot.status);
-                    println!("Created:  {}", snapshot.created_at);
-                }
-            }
-
-            SnapshotCommand::List { vm } => {
-                let id = resolve_vm_id(client, &vm).await?;
-                let snapshots = api::vms::list_snapshots(client, id, None).await?;
-                if !matches!(output, OutputFormat::Table) {
-                    print_output(&snapshots, output)?;
-                } else {
-                    let rows: Vec<SnapshotRow> = snapshots
-                        .iter()
-                        .map(|s| SnapshotRow {
-                            id: s.id.to_string(),
-                            name: s.name.clone(),
-                            status: s.status.clone(),
-                            created_at: s.created_at.clone(),
-                        })
-                        .collect();
-                    println!("{}", Table::new(rows).with(Style::psql()));
-                }
-            }
-
-            SnapshotCommand::Restore { vm, snapshot } => {
-                let id = resolve_vm_id(client, &vm).await?;
-                let snapshot_id = super::resolve_snapshot_id(client, id, &snapshot).await?;
-                let req = RestoreRequest { snapshot_id };
-                let restored = api::vms::restore(client, id, &req).await?;
-                if !matches!(output, OutputFormat::Table) {
-                    print_output(&restored, output)?;
-                } else {
-                    println!("Restored VM: {}", restored.name);
-                    println!("Status:      {}", restored.status);
-                }
-            }
-
-            SnapshotCommand::Delete { vm, snapshot } => {
-                let id = resolve_vm_id(client, &vm).await?;
-                let snapshot_id = super::resolve_snapshot_id(client, id, &snapshot).await?;
-                api::vms::delete_snapshot(client, id, snapshot_id).await?;
-                println!("Deleted snapshot: {snapshot_id}");
-            }
-        },
+    };
+    let mut security_group_ids = Vec::new();
+    for group in &args.security_groups {
+        security_group_ids.push(resolve::<SecurityGroup>(client, group).await?);
     }
+    let new = NewVm {
+        name: args.name,
+        tags: Some(args.tags),
+        vm_template_id: resolve_opt::<VmTemplate>(client, args.template.as_deref()).await?,
+        instance_type_id: resolve_opt::<InstanceType>(client, args.instance_type.as_deref())
+            .await?,
+        hypervisor: args.hypervisor,
+        architecture: args.architecture,
+        boot_vcpus: args.vcpus,
+        max_vcpus: args.max_vcpus,
+        memory_size: args.memory,
+        boot_source_id: resolve_opt::<BootSource>(client, args.boot_source.as_deref()).await?,
+        root_disk_object_id: resolve_opt::<StorageObject>(client, args.root_disk.as_deref())
+            .await?,
+        boot_mode: args.boot_mode,
+        description: args.description,
+        image_ref: args.image_ref,
+        image_boot: args.image_boot,
+        network_id,
+        networks,
+        security_group_ids: Some(security_group_ids),
+        cloud_init_user_data: read(args.cloud_init_user_data)?,
+        cloud_init_meta_data: read(args.cloud_init_meta_data)?,
+        cloud_init_network_config: read(args.cloud_init_network_config)?,
+        accelerator_config: args.gpus.map(serde_json::to_value).transpose()?,
+        numa_config: args
+            .numa_node
+            .map(|node| serde_json::json!({ "numa_node": node })),
+        persistent_upper_pool_id: resolve_opt::<StoragePool>(
+            client,
+            args.persistent_upper_pool.as_deref(),
+        )
+        .await?,
+        placement_policy: args.placement.map(Into::into),
+        guest_agent: args.guest_agent.then_some(true),
+        ha_enabled: args.ha.then_some(true),
+        disk_rate_limiter: per_second(args.disk_bandwidth_limit, args.disk_ops_limit),
+        ..NewVm::default()
+    };
+    match client.post("/vms").json(&new).fetch().await? {
+        Created::Id(id) => created("VM", id, output),
+        Created::Accepted(accepted) => {
+            let what = format!("Creating VM: {}", accepted.vm_id);
+            wait::follow(client, &what, accepted.job_id, &accepted, output).await
+        }
+    }
+}
 
-    Ok(())
+impl Power {
+    /// POST `action` to the VM, and with `--wait` wait for it to be `settled`.
+    async fn run(
+        self,
+        client: &Client,
+        action: &str,
+        settled: VmStatus,
+        done: &str,
+    ) -> anyhow::Result<()> {
+        let id = resolve::<Vm>(client, &self.vm).await?;
+        client.post(&format!("/vms/{id}/{action}")).call().await?;
+        if self.wait {
+            wait::vm(client, id, settled).await?;
+        }
+        println!("{done} VM: {}", self.vm);
+        Ok(())
+    }
+}
+
+async fn snapshot(
+    client: &Client,
+    command: SnapshotCommand,
+    output: OutputFormat,
+) -> anyhow::Result<()> {
+    match command {
+        SnapshotCommand::Create { vm, name, pool } => {
+            let id = resolve::<Vm>(client, &vm).await?;
+            let request = CreateSnapshotRequest {
+                name,
+                storage_pool_id: resolve_opt::<StoragePool>(client, pool.as_deref()).await?,
+            };
+            let snapshot: Snapshot = client
+                .post(&format!("/vms/{id}/snapshots"))
+                .json(&request)
+                .fetch()
+                .await?;
+            emit(&snapshot, output)
+        }
+        SnapshotCommand::List { vm } => emit_list(&snapshots(client, &vm).await?.1, output),
+        SnapshotCommand::Restore { vm, snapshot } => {
+            let (id, snapshots) = snapshots(client, &vm).await?;
+            let request = RestoreRequest {
+                snapshot_id: pick(snapshots, &snapshot)?.id,
+            };
+            let restored: Vm = client
+                .post(&format!("/vms/{id}/restore"))
+                .json(&request)
+                .fetch()
+                .await?;
+            emit(&restored, output)
+        }
+        SnapshotCommand::Delete { vm, snapshot } => {
+            let (id, snapshots) = snapshots(client, &vm).await?;
+            let snapshot_id = pick(snapshots, &snapshot)?.id;
+            client
+                .delete(&format!("/vms/{id}/snapshots/{snapshot_id}"))
+                .call()
+                .await?;
+            println!("Deleted snapshot: {snapshot_id}");
+            Ok(())
+        }
+    }
+}
+
+/// The ID of the VM `vm` names, and its snapshots.
+async fn snapshots(client: &Client, vm: &str) -> anyhow::Result<(Uuid, Vec<Snapshot>)> {
+    let id = resolve::<Vm>(client, vm).await?;
+    Ok((
+        id,
+        client.get(&format!("/vms/{id}/snapshots")).fetch().await?,
+    ))
+}
+
+/// A limit of `bandwidth` bytes and `ops` operations a second, if either is
+/// set.
+fn per_second(bandwidth: Option<i64>, ops: Option<i64>) -> Option<RateLimiterConfig> {
+    let bucket = |size| TokenBucket {
+        size,
+        refill_time: 1000,
+        one_time_burst: None,
+    };
+    (bandwidth.is_some() || ops.is_some()).then(|| RateLimiterConfig {
+        bandwidth: bandwidth.map(bucket),
+        ops: ops.map(bucket),
+    })
 }
