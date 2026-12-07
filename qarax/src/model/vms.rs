@@ -495,11 +495,7 @@ pub async fn resolve_create_request(pool: &PgPool, request: NewVm) -> Result<Res
         .or(vm_template
             .as_ref()
             .and_then(|template| template.hypervisor.clone()))
-        .ok_or_else(|| {
-            Error::UnprocessableEntity(
-                "hypervisor is required unless provided by the selected VM template".into(),
-            )
-        })?;
+        .unwrap_or(Hypervisor::CloudHv);
 
     let memory_size = memory_size
         .or(instance_type.as_ref().map(|it| it.memory_size))
