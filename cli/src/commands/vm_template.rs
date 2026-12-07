@@ -120,7 +120,7 @@ pub async fn run(
             let id = client
                 .post(&format!("/vms/{vm}/template"))
                 .json(&request)
-                .fetch()
+                .id()
                 .await?;
             created("VM template", id, output)
         }

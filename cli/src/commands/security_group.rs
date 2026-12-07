@@ -154,12 +154,12 @@ pub async fn run(
                 port_end,
                 description,
             };
-            let rule: SecurityGroupRule = client
+            let rule_id = client
                 .post(&format!("/security-groups/{id}/rules"))
                 .json(&rule)
-                .fetch()
+                .id()
                 .await?;
-            created("security group rule", rule.id, output)
+            created("security group rule", rule_id, output)
         }
         SecurityGroupCommand::DeleteRule {
             security_group,

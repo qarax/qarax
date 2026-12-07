@@ -129,6 +129,9 @@ pub trait Call {
 
     /// The response's JSON body.
     async fn fetch<T: DeserializeOwned>(self) -> anyhow::Result<T>;
+
+    /// The ID a create answers with, as plain text.
+    async fn id(self) -> anyhow::Result<Uuid>;
 }
 
 impl Call for RequestBuilder {
@@ -156,6 +159,17 @@ impl Call for RequestBuilder {
             .json()
             .await
             .context("reading the response")
+    }
+
+    async fn id(self) -> anyhow::Result<Uuid> {
+        let body = self
+            .call()
+            .await?
+            .text()
+            .await
+            .context("reading the response")?;
+        body.parse()
+            .with_context(|| format!("the API answered {body:?}, not an ID"))
     }
 }
 
@@ -249,7 +263,7 @@ pub async fn get<R: Resource>(client: &Client, id: Uuid) -> anyhow::Result<R> {
 }
 
 pub async fn create<R: Create>(client: &Client, new: &R::New) -> anyhow::Result<Uuid> {
-    client.post(R::PATH).json(new).fetch().await
+    client.post(R::PATH).json(new).id().await
 }
 
 pub async fn delete<R: Resource>(client: &Client, id: Uuid) -> anyhow::Result<Response> {
@@ -358,6 +372,25 @@ mod tests {
                 "GET /v1/vms?name=x&limit=1000&cursor=abc HTTP/1.1",
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn id_reads_the_plain_text_id_a_create_answers() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let id = Uuid::new_v4();
+        tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut buf = vec![0u8; 4096];
+            let _ = socket.read(&mut buf).await.unwrap();
+            let response = format!(
+                "HTTP/1.1 201 Created\r\ncontent-type: text/plain; charset=utf-8\r\ncontent-length: 36\r\nconnection: close\r\n\r\n{id}"
+            );
+            socket.write_all(response.as_bytes()).await.unwrap();
+        });
+
+        let client = Client::new(&format!("http://{addr}"), None).unwrap();
+        assert_eq!(client.post("/networks").id().await.unwrap(), id);
     }
 
     #[tokio::test]
