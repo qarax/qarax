@@ -1,62 +1,19 @@
-"""
-E2E tests for VM lifecycle using qarax-api-client SDK
-
-These tests verify the full VM lifecycle with real Cloud Hypervisor VMs:
-- Creating a VM
-- Starting the VM (boots with test kernel/initramfs)
-- Pausing the VM
-- Resuming the VM
-- Stopping the VM
-- Deleting the VM
-"""
+"""VM lifecycle on Cloud Hypervisor (create, start, pause, resume, stop,
+delete), exec in the guest, and the status changes GET /events streams."""
 
 import asyncio
+import contextlib
+import json
 import time
-
-import pytest
-from qarax_api_client import Client
-from qarax_api_client.api.hosts import list_ as list_hosts
-from qarax_api_client.api.hosts import update as update_host
-from qarax_api_client.api.vms import (
-    create as create_vm,
-)
-from qarax_api_client.api.vms import (
-    delete as delete_vm,
-)
-from qarax_api_client.api.vms import (
-    force_stop as force_stop_vm,
-)
-from qarax_api_client.api.vms import (
-    get as get_vm,
-)
-from qarax_api_client.api.vms import (
-    pause as pause_vm,
-)
-from qarax_api_client.api.vms import (
-    resume as resume_vm,
-)
-from qarax_api_client.api.vms import (
-    start as start_vm,
-)
-from qarax_api_client.api.vms import (
-    stop as stop_vm,
-)
-from qarax_api_client.models import (
-    HostStatus,
-    Hypervisor,
-    NewVm,
-    UpdateHostRequest,
-    VmStatus,
-)
-
-VM_OPERATION_TIMEOUT = 30
+import uuid
 
 from helpers import (
-    AUTH_HEADERS,
-    QARAX_URL,
-    call_api,
-    call_api_detailed,
+    VM_OPERATION_TIMEOUT,
+    create_vm,
     exec_when_ready,
+    start_vm,
+    up_hosts,
+    vm_status,
     wait_for_status,
 )
 from test_sandboxes import (
@@ -64,159 +21,86 @@ from test_sandboxes import (
     create_bootable_sandbox_template,
 )
 
-
-@pytest.fixture
-def client():
-    """Create a qarax API client."""
-    return Client(base_url=QARAX_URL, headers=AUTH_HEADERS)
-
-
-@pytest.mark.asyncio
-async def test_vm_full_lifecycle(client):
-    """Test the complete VM lifecycle with real Cloud Hypervisor VMs."""
-    async with client as c:
-        # 1. Create VM
-        new_vm = NewVm(
-            name="test-vm-e2e-lifecycle",
-            hypervisor=Hypervisor.CLOUD_HV,
-            boot_vcpus=1,
-            max_vcpus=1,
-            memory_size=256 * 1024 * 1024,  # 256MB
-        )
-
-        vm_id = await call_api(create_vm, client=c, body=new_vm)
-        assert vm_id is not None
-        vm_id_str = str(vm_id)
-
-        try:
-            # Verify initial status
-            vm = await call_api(get_vm, client=c, vm_id=vm_id_str)
-            assert vm.status == VmStatus.CREATED
-
-            # 2. Start VM (async — returns 202 with job_id, VM reaches RUNNING in background)
-            await call_api(start_vm, client=c, vm_id=vm_id_str)
-            vm = await wait_for_status(c, vm_id_str, VmStatus.RUNNING)
-
-            # 3. Pause VM
-            await call_api(pause_vm, client=c, vm_id=vm_id_str)
-            vm = await call_api(get_vm, client=c, vm_id=vm_id_str)
-            assert vm.status == VmStatus.PAUSED
-
-            # 4. Resume VM
-            await call_api(resume_vm, client=c, vm_id=vm_id_str)
-            vm = await call_api(get_vm, client=c, vm_id=vm_id_str)
-            assert vm.status == VmStatus.RUNNING
-
-            # 5. Stop VM
-            await call_api(stop_vm, client=c, vm_id=vm_id_str)
-            vm = await call_api(get_vm, client=c, vm_id=vm_id_str)
-            assert vm.status == VmStatus.SHUTDOWN
-
-        finally:
-            # 6. Delete VM (also the cleanup path)
-            await call_api(delete_vm, client=c, vm_id=vm_id_str)
-
-        resp = await call_api_detailed(get_vm, client=c, vm_id=vm_id_str)
-        assert resp.status_code == 404, (
-            f"Expected deleted VM to return 404, got {resp.status_code}: {resp.content}"
-        )
-
-
 # vm_monitor ticks every 30s (qarax/src/vm_monitor.rs).
 VM_MONITOR_TICK_SECS = 30
-
-
-@pytest.mark.asyncio
-async def test_created_vm_survives_monitor_tick_and_starts(client):
-    """A never-started VM is not defined on its node yet; the monitor must not
-    mark it unknown (which made start fail with NotFound)."""
-    async with client as c:
-        new_vm = NewVm(
-            name=f"test-vm-e2e-idle-created-{int(time.time())}",
-            hypervisor=Hypervisor.CLOUD_HV,
-            boot_vcpus=1,
-            max_vcpus=1,
-            memory_size=256 * 1024 * 1024,
-        )
-        vm_id_str = str(await call_api(create_vm, client=c, body=new_vm))
-        try:
-            await asyncio.sleep(VM_MONITOR_TICK_SECS + 5)
-            vm = await call_api(get_vm, client=c, vm_id=vm_id_str)
-            assert vm.status == VmStatus.CREATED, f"expected created, got {vm.status}"
-
-            await call_api(start_vm, client=c, vm_id=vm_id_str)
-            await wait_for_status(c, vm_id_str, VmStatus.RUNNING)
-        finally:
-            await call_api(force_stop_vm, client=c, vm_id=vm_id_str)
-            await call_api(delete_vm, client=c, vm_id=vm_id_str)
-
-
-@pytest.mark.asyncio
-async def test_vm_exec_runs_command(client):
-    """VM exec runs a command inside a guest-agent-enabled VM."""
-    async with client as c:
-        up_hosts = [
-            host
-            for host in (await list_hosts.asyncio(client=c)).items
-            if host.status == HostStatus.UP
-        ]
-        assert up_hosts, "Expected at least one UP host"
-        parked_hosts = up_hosts[1:]
-        resources = None
-        vm_id_str = None
-
-        try:
-            for host in parked_hosts:
-                resp = await update_host.asyncio_detailed(
-                    client=c,
-                    host_id=host.id,
-                    body=UpdateHostRequest(status=HostStatus.MAINTENANCE),
-                )
-                assert resp.status_code == 200, (
-                    f"Failed to set host {host.id} to maintenance: "
-                    f"HTTP {resp.status_code} {resp.content}"
-                )
-
-            template_id, resources = await create_bootable_sandbox_template(c, "cloud_hv")
-            new_vm = NewVm(
-                name="test-vm-e2e-exec",
-                vm_template_id=template_id,
-                guest_agent=True,
-            )
-
-            vm_id = await call_api(create_vm, client=c, body=new_vm)
-            assert vm_id is not None
-            vm_id_str = str(vm_id)
-
-            await call_api(start_vm, client=c, vm_id=vm_id_str)
-            vm = await wait_for_status(c, vm_id_str, VmStatus.RUNNING)
-            assert vm.guest_agent is True
-
-            result = await exec_when_ready(
-                c, vm_id_str, "printf vm-exec && uname -s", timeout=VM_OPERATION_TIMEOUT
-            )
-            assert result.exit_code == 0, result.output.text
-            assert result.timed_out is False
-            assert result.output.text == "vm-execLinux\n"
-        finally:
-            if vm_id_str is not None:
-                await call_api(delete_vm, client=c, vm_id=vm_id_str)
-            if resources is not None:
-                await cleanup_bootable_sandbox_template(c, resources)
-            for host in parked_hosts:
-                await update_host.asyncio_detailed(
-                    client=c,
-                    host_id=host.id,
-                    body=UpdateHostRequest(status=HostStatus.UP),
-                )
-
-
 # qarax-node's --graceful-stop-timeout-secs default: how long a stop waits for
 # the guest to power off after its power button before forcing it off.
 GRACEFUL_STOP_TIMEOUT_SECS = 30
 
 
-@pytest.mark.asyncio
+async def test_vm_full_lifecycle(client):
+    """Test the complete VM lifecycle with real Cloud Hypervisor VMs."""
+    vm_id = await create_vm(client, "test-vm-e2e-lifecycle")
+    try:
+        assert await vm_status(client, vm_id) == "created"
+        # Start is async: 202 with a job, and the VM reaches running after.
+        await start_vm(client, vm_id)
+        await client.post(f"/vms/{vm_id}/pause")
+        assert await vm_status(client, vm_id) == "paused"
+        await client.post(f"/vms/{vm_id}/resume")
+        assert await vm_status(client, vm_id) == "running"
+        await client.post(f"/vms/{vm_id}/stop")
+        assert await vm_status(client, vm_id) == "shutdown"
+    finally:
+        # Delete (also the cleanup path)
+        await client.delete(f"/vms/{vm_id}")
+    await client.get(f"/vms/{vm_id}", expect=404)
+
+
+async def test_created_vm_survives_monitor_tick_and_starts(client):
+    """A never-started VM is not defined on its node yet; the monitor must not
+    mark it unknown (which made start fail with NotFound)."""
+    vm_id = await create_vm(client, f"test-vm-e2e-idle-created-{int(time.time())}")
+    try:
+        await asyncio.sleep(VM_MONITOR_TICK_SECS + 5)
+        assert await vm_status(client, vm_id) == "created"
+        await start_vm(client, vm_id)
+    finally:
+        await client.post(f"/vms/{vm_id}/force-stop")
+        await client.delete(f"/vms/{vm_id}")
+
+
+async def test_vm_exec_runs_command(client):
+    """VM exec runs a command inside a guest-agent-enabled VM."""
+    hosts = await up_hosts(client)
+    assert hosts, "Expected at least one UP host"
+    parked_hosts = hosts[1:]
+    resources = None
+    vm_id = None
+    try:
+        for host in parked_hosts:
+            await client.patch(f"/hosts/{host['id']}", json={"status": "maintenance"})
+
+        template_id, resources = await create_bootable_sandbox_template(
+            client, "cloud_hv"
+        )
+        vm_id = await client.post(
+            "/vms",
+            json={
+                "name": "test-vm-e2e-exec",
+                "vm_template_id": template_id,
+                "guest_agent": True,
+            },
+            expect=201,
+        )
+        vm = await start_vm(client, vm_id)
+        assert vm["guest_agent"] is True
+
+        result = await exec_when_ready(
+            client, vm_id, "printf vm-exec && uname -s", timeout=VM_OPERATION_TIMEOUT
+        )
+        assert result["exit_code"] == 0, result["output"]["text"]
+        assert result["timed_out"] is False
+        assert result["output"]["text"] == "vm-execLinux\n"
+    finally:
+        if vm_id is not None:
+            await client.delete(f"/vms/{vm_id}")
+        if resources is not None:
+            await cleanup_bootable_sandbox_template(client, resources)
+        for host in parked_hosts:
+            await client.patch(f"/hosts/{host['id']}", json={"status": "up"})
+
+
 async def test_vm_start_stop_cycle(client):
     """Stop lets the guest power itself off, and the VM starts again after it.
 
@@ -224,104 +108,113 @@ async def test_vm_start_stop_cycle(client):
     stop presses. A guest that ignored it would hold the stop for the whole
     graceful stop timeout before being forced off.
     """
-    async with client as c:
-        # Create VM
-        new_vm = NewVm(
-            name="test-vm-e2e-start-stop",
-            hypervisor=Hypervisor.CLOUD_HV,
-            boot_vcpus=1,
-            max_vcpus=1,
-            memory_size=256 * 1024 * 1024,
-        )
-
-        vm_id = await call_api(create_vm, client=c, body=new_vm)
-        vm_id_str = str(vm_id)
-
-        try:
-            # Start/stop cycle
-            for i in range(2):
-                # Start (async — polls until RUNNING)
-                await call_api(start_vm, client=c, vm_id=vm_id_str)
-                await wait_for_status(c, vm_id_str, VmStatus.RUNNING)
-
-                # Stop
-                started = time.monotonic()
-                await call_api(stop_vm, client=c, vm_id=vm_id_str)
-                elapsed = time.monotonic() - started
-                assert elapsed < GRACEFUL_STOP_TIMEOUT_SECS - 10, (
-                    f"Cycle {i}: stop took {elapsed:.1f}s; the guest did not power "
-                    "off on its power button"
-                )
-                vm = await call_api(get_vm, client=c, vm_id=vm_id_str)
-                assert vm.status == VmStatus.SHUTDOWN, (
-                    f"Cycle {i}: Expected SHUTDOWN after stop"
-                )
-
-        finally:
-            await call_api(delete_vm, client=c, vm_id=vm_id_str)
+    vm_id = await create_vm(client, "test-vm-e2e-start-stop")
+    try:
+        for i in range(2):
+            await start_vm(client, vm_id)
+            started = time.monotonic()
+            await client.post(f"/vms/{vm_id}/stop")
+            elapsed = time.monotonic() - started
+            assert elapsed < GRACEFUL_STOP_TIMEOUT_SECS - 10, (
+                f"Cycle {i}: stop took {elapsed:.1f}s; the guest did not power "
+                "off on its power button"
+            )
+            assert await vm_status(client, vm_id) == "shutdown", (
+                f"Cycle {i}: Expected SHUTDOWN after stop"
+            )
+    finally:
+        await client.delete(f"/vms/{vm_id}")
 
 
-@pytest.mark.asyncio
 async def test_guest_power_off_leaves_vm_restartable(client):
     """A guest that powers itself off reads as SHUTDOWN and starts again.
 
     Cloud Hypervisor used to exit with such a guest, which left the VM
     reported as RUNNING and unable to start.
     """
-    async with client as c:
-        new_vm = NewVm(
-            name=f"test-vm-e2e-guest-power-off-{int(time.time())}",
-            hypervisor=Hypervisor.CLOUD_HV,
-            boot_vcpus=1,
-            max_vcpus=1,
-            memory_size=256 * 1024 * 1024,
-            guest_agent=True,
+    vm_id = await create_vm(
+        client, f"test-vm-e2e-guest-power-off-{int(time.time())}", guest_agent=True
+    )
+    try:
+        await start_vm(client, vm_id)
+        # Detached, so the exec call returns before the guest is gone.
+        await exec_when_ready(
+            client, vm_id, "(sleep 1; echo o > /proc/sysrq-trigger) >/dev/null 2>&1 &"
         )
-        vm_id_str = str(await call_api(create_vm, client=c, body=new_vm))
-        try:
-            await call_api(start_vm, client=c, vm_id=vm_id_str)
-            await wait_for_status(c, vm_id_str, VmStatus.RUNNING)
-
-            # Detached, so the exec call returns before the guest is gone.
-            await exec_when_ready(
-                c, vm_id_str, "(sleep 1; echo o > /proc/sysrq-trigger) >/dev/null 2>&1 &"
-            )
-            # Only the VM monitor notices a guest-initiated power-off.
-            await wait_for_status(
-                c, vm_id_str, VmStatus.SHUTDOWN, timeout=VM_MONITOR_TICK_SECS + 15
-            )
-
-            await call_api(start_vm, client=c, vm_id=vm_id_str)
-            await wait_for_status(c, vm_id_str, VmStatus.RUNNING)
-        finally:
-            await call_api(delete_vm, client=c, vm_id=vm_id_str)
+        # Only the VM monitor notices a guest-initiated power-off.
+        await wait_for_status(
+            client, vm_id, "shutdown", timeout=VM_MONITOR_TICK_SECS + 15
+        )
+        await start_vm(client, vm_id)
+    finally:
+        await client.delete(f"/vms/{vm_id}")
 
 
-@pytest.mark.asyncio
 async def test_vm_force_stop(client):
     """Test force stopping (hard power-off) a running VM."""
-    async with client as c:
-        # Create VM
-        new_vm = NewVm(
-            name="test-vm-e2e-force-stop",
-            hypervisor=Hypervisor.CLOUD_HV,
-            boot_vcpus=1,
-            max_vcpus=1,
-            memory_size=256 * 1024 * 1024,
-        )
+    vm_id = await create_vm(client, "test-vm-e2e-force-stop")
+    try:
+        await start_vm(client, vm_id)
+        await client.post(f"/vms/{vm_id}/force-stop")
+        assert await vm_status(client, vm_id) == "shutdown"
+    finally:
+        await client.delete(f"/vms/{vm_id}")
 
-        vm_id = await call_api(create_vm, client=c, body=new_vm)
-        vm_id_str = str(vm_id)
 
+@contextlib.asynccontextmanager
+async def streamed_transitions(client, vm_name, query=""):
+    """The status changes of the VM named vm_name, as "previous→new", that
+    GET /events{query} streams, appended as they arrive. The server subscribes
+    the client before it answers, so every later change arrives."""
+    transitions = []
+    async with client.http.stream("GET", f"/events{query}") as response:
+        assert response.status_code == 200
+
+        async def read():
+            async for line in response.aiter_lines():
+                if line.startswith("data:"):
+                    event = json.loads(line.removeprefix("data:"))
+                    if event["vm_name"] == vm_name:
+                        transitions.append(
+                            f"{event['previous_status']}→{event['new_status']}"
+                        )
+
+        reader = asyncio.create_task(read())
         try:
-            # Start VM and wait for it to be running
-            await call_api(start_vm, client=c, vm_id=vm_id_str)
-            await wait_for_status(c, vm_id_str, VmStatus.RUNNING)
-
-            # Force stop the VM
-            await call_api(force_stop_vm, client=c, vm_id=vm_id_str)
-            vm = await call_api(get_vm, client=c, vm_id=vm_id_str)
-            assert vm.status == VmStatus.SHUTDOWN
-
+            yield transitions
         finally:
-            await call_api(delete_vm, client=c, vm_id=vm_id_str)
+            reader.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await reader
+
+
+async def test_events_stream_each_status_change(client):
+    """GET /events streams each status change of a VM as a server-sent event,
+    and ?status=running only the changes to running. Creating a VM is not a
+    status change."""
+    name = f"e2e-events-{uuid.uuid4().hex[:8]}"
+    async with (
+        streamed_transitions(client, name) as every,
+        streamed_transitions(client, name, "?status=running") as to_running,
+    ):
+        vm_id = await create_vm(client, name)
+        try:
+            expected = []
+            for action, status, transitions in (
+                ("start", 202, ["created→pending", "pending→running"]),
+                ("pause", 200, ["running→paused"]),
+                ("resume", 200, ["paused→running"]),
+                ("stop", 200, ["running→shutdown"]),
+            ):
+                await client.post(f"/vms/{vm_id}/{action}", expect=status)
+                expected += transitions
+                expected_running = [t for t in expected if t.endswith("→running")]
+                deadline = time.monotonic() + VM_OPERATION_TIMEOUT
+                while (every, to_running) != (expected, expected_running):
+                    assert time.monotonic() < deadline, (
+                        f"after {action}: streamed {every} and, to running, {to_running}; "
+                        f"expected {expected}"
+                    )
+                    await asyncio.sleep(0.2)
+        finally:
+            await client.delete(f"/vms/{vm_id}")

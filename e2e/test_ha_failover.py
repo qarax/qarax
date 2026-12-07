@@ -19,32 +19,10 @@ service), so it must run against the standard e2e compose project.
 """
 
 import asyncio
-import os
 import time
 import uuid
-from uuid import UUID
 
-import httpx2
-import pytest
-from qarax_api_client import Client
-from qarax_api_client.api.hosts import update as update_host
-from qarax_api_client.api.vms import delete as delete_vm
-from qarax_api_client.api.vms import get as get_vm
-from qarax_api_client.api.vms import start as start_vm
-from qarax_api_client.models import HostStatus, UpdateHostRequest
-from qarax_api_client.models.vm_status import VmStatus
-
-from helpers import (
-    AUTH_HEADERS,
-    call_api,
-    compose,
-    reinit_host,
-    wait_for_host_status,
-    wait_for_status,
-)
-
-QARAX_URL = os.getenv("QARAX_URL", "http://localhost:8000")
-
+from helpers import compose, create_vm, init_host, start_vm, wait_for_host_status
 
 VM_OPERATION_TIMEOUT = 60
 # Host-down detection (resource monitor tick, 30s) + HA grace + HA tick + boot
@@ -54,45 +32,21 @@ FAILOVER_TIMEOUT = 180
 HOST_DOWN_TIMEOUT = 60
 
 
-@pytest.fixture
-def client():
-    return Client(base_url=QARAX_URL, headers=AUTH_HEADERS)
-
-
-async def _wait_for_failover(c, vm_id, source_host_id, timeout=FAILOVER_TIMEOUT):
+async def _wait_for_failover(client, vm_id, source_host_id, timeout=FAILOVER_TIMEOUT):
     """Wait until the VM is RUNNING on a host other than source_host_id."""
-    deadline = time.time() + timeout
+    deadline = time.monotonic() + timeout
     while True:
-        vm = await call_api(get_vm, client=c, vm_id=vm_id)
-        if vm.status == VmStatus.RUNNING and vm.host_id != source_host_id:
+        vm = await client.get(f"/vms/{vm_id}")
+        if vm["status"] == "running" and vm["host_id"] != source_host_id:
             return vm
-        if time.time() >= deadline:
+        if time.monotonic() >= deadline:
             raise TimeoutError(
                 f"VM {vm_id} did not fail over within {timeout}s. "
-                f"Current: status={vm.status} host_id={vm.host_id}"
+                f"Current: status={vm['status']} host_id={vm['host_id']}"
             )
         await asyncio.sleep(2)
 
 
-async def _create_vm_raw(http_client, *, name, ha_enabled):
-    resp = await http_client.post(
-        "/vms",
-        json={
-            "name": name,
-            "hypervisor": "cloud_hv",
-            "boot_vcpus": 1,
-            "max_vcpus": 1,
-            "memory_size": 256 * 1024 * 1024,
-            "ha_enabled": ha_enabled,
-        },
-    )
-    assert resp.status_code == 201, (
-        f"Failed to create VM {name}: HTTP {resp.status_code} {resp.text}"
-    )
-    return UUID(resp.text.strip('"'))
-
-
-@pytest.mark.asyncio
 async def test_ha_failover_on_host_failure(client, two_hosts):
     """
     Full HA failover lifecycle:
@@ -101,91 +55,56 @@ async def test_ha_failover_on_host_failure(client, two_hosts):
     - Assert the HA VM is restarted RUNNING on host B
     - Assert the non-HA VM is not rescheduled
     """
+    # host1 is the qarax-node service, host2 qarax-node-2.
     host1_id, host2_id = two_hosts
-    node_service_by_host = {host1_id: "qarax-node", host2_id: "qarax-node-2"}
-
-    ha_vm_id = None
-    plain_vm_id = None
+    vm_ids = []
     host2_in_maintenance = False
-    dead_host_id = None
-    stopped_service = None
+    host1_stopped = False
+    try:
+        # Pin both VMs to host1 by putting host2 in maintenance.
+        await client.patch(f"/hosts/{host2_id}", json={"status": "maintenance"})
+        host2_in_maintenance = True
+        await wait_for_host_status(client, host2_id, "maintenance")
 
-    async with client as c, httpx2.AsyncClient(base_url=f"{QARAX_URL}/v1", headers=AUTH_HEADERS) as http_client:
-        try:
-            # Pin both VMs to host1 by putting host2 in maintenance.
-            await call_api(
-                update_host,
-                client=c,
-                host_id=host2_id,
-                body=UpdateHostRequest(status=HostStatus.MAINTENANCE),
+        for name, ha_enabled in (("failover", True), ("plain", False)):
+            vm_id = await create_vm(
+                client, f"e2e-ha-{name}-{uuid.uuid4().hex[:6]}", ha_enabled=ha_enabled
             )
-            host2_in_maintenance = True
-            await wait_for_host_status(c, host2_id, HostStatus.MAINTENANCE)
-
-            ha_vm_id = await _create_vm_raw(
-                http_client,
-                name=f"e2e-ha-failover-{uuid.uuid4().hex[:6]}",
-                ha_enabled=True,
+            vm_ids.append(vm_id)
+            vm = await start_vm(client, vm_id, timeout=VM_OPERATION_TIMEOUT)
+            assert vm["host_id"] == host1_id, (
+                f"VM {vm_id} should be pinned to host1, got {vm['host_id']}"
             )
-            plain_vm_id = await _create_vm_raw(
-                http_client,
-                name=f"e2e-ha-plain-{uuid.uuid4().hex[:6]}",
-                ha_enabled=False,
-            )
+        ha_vm_id, plain_vm_id = vm_ids
 
-            for vm_id in (ha_vm_id, plain_vm_id):
-                await call_api(start_vm, client=c, vm_id=vm_id)
-                vm = await wait_for_status(
-                    c, vm_id, VmStatus.RUNNING, timeout=VM_OPERATION_TIMEOUT
-                )
-                assert vm.host_id == host1_id, (
-                    f"VM {vm_id} should be pinned to host1, got {vm.host_id}"
-                )
+        # Make host2 schedulable again so failover has a destination.
+        await client.patch(f"/hosts/{host2_id}", json={"status": "up"})
+        host2_in_maintenance = False
+        await wait_for_host_status(client, host2_id, "up")
 
-            # Make host2 schedulable again so failover has a destination.
-            await call_api(
-                update_host,
-                client=c,
-                host_id=host2_id,
-                body=UpdateHostRequest(status=HostStatus.UP),
-            )
-            host2_in_maintenance = False
-            await wait_for_host_status(c, host2_id, HostStatus.UP)
+        # Kill host1's node.
+        host1_stopped = True
+        compose("stop", "qarax-node")
 
-            # Kill host1's node.
-            dead_host_id = host1_id
-            stopped_service = node_service_by_host[host1_id]
-            compose("stop", stopped_service)
+        # The dead host must be marked DOWN before failover can start.
+        await wait_for_host_status(client, host1_id, "down", timeout=HOST_DOWN_TIMEOUT)
 
-            # The dead host must be marked DOWN before failover can start.
-            await wait_for_host_status(
-                c, dead_host_id, HostStatus.DOWN, timeout=HOST_DOWN_TIMEOUT
-            )
+        # The HA VM must come back RUNNING on the surviving host.
+        vm = await _wait_for_failover(client, ha_vm_id, host1_id)
+        assert vm["host_id"] == host2_id, (
+            f"Expected HA VM on host2 after failover, got {vm['host_id']}"
+        )
 
-            # The HA VM must come back RUNNING on the surviving host.
-            vm = await _wait_for_failover(c, ha_vm_id, dead_host_id)
-            assert vm.host_id == host2_id, (
-                f"Expected HA VM on host2 after failover, got {vm.host_id}"
-            )
-
-            # The non-HA VM must not have been rescheduled.
-            plain_vm = await call_api(get_vm, client=c, vm_id=plain_vm_id)
-            assert plain_vm.host_id == dead_host_id, (
-                "non-HA VM should not be failed over"
-            )
-        finally:
-            if host2_in_maintenance:
-                await call_api(
-                    update_host,
-                    client=c,
-                    host_id=host2_id,
-                    body=UpdateHostRequest(status=HostStatus.UP),
-                )
-            if stopped_service is not None:
-                compose("start", stopped_service)
-                await reinit_host(c, dead_host_id)
-            # Delete tolerates node errors, so it also cleans up the VM left
-            # on the restarted node.
-            for vm_id in (ha_vm_id, plain_vm_id):
-                if vm_id is not None:
-                    await call_api(delete_vm, client=c, vm_id=vm_id)
+        # The non-HA VM must not have been rescheduled.
+        plain_vm = await client.get(f"/vms/{plain_vm_id}")
+        assert plain_vm["host_id"] == host1_id, "non-HA VM should not be failed over"
+    finally:
+        if host2_in_maintenance:
+            await client.patch(f"/hosts/{host2_id}", json={"status": "up"})
+        if host1_stopped:
+            compose("start", "qarax-node")
+            await init_host(client, host1_id)
+        # Delete tolerates node errors, so it also cleans up the VM left
+        # on the restarted node.
+        for vm_id in vm_ids:
+            await client.delete(f"/vms/{vm_id}")

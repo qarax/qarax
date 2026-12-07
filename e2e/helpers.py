@@ -8,46 +8,14 @@ import subprocess
 import time
 import uuid
 from pathlib import Path
-from uuid import UUID
 
-from qarax_api_client.api.hosts import init as init_host
-from qarax_api_client.api.hosts import list_ as list_hosts
-from qarax_api_client.api.networks import attach_host as attach_network_host
-from qarax_api_client.api.networks import create as create_network
-from qarax_api_client.api.networks import delete as delete_network
-from qarax_api_client.api.networks import detach_host as detach_network_host
-from qarax_api_client.api.storage_objects import create as create_storage_object
-from qarax_api_client.api.storage_objects import delete as delete_storage_object
-from qarax_api_client.api.storage_pools import attach_host as attach_pool_host
-from qarax_api_client.api.storage_pools import create as create_pool
-from qarax_api_client.api.storage_pools import delete as delete_pool
-from qarax_api_client.api.jobs import get as get_job
-from qarax_api_client.api.vms import attach_disk
-from qarax_api_client.api.vms import create as create_vm
-from qarax_api_client.api.vms import delete as delete_vm
-from qarax_api_client.api.vms import exec_ as exec_vm
-from qarax_api_client.api.vms import get as get_vm
-from qarax_api_client.api.vms import start as start_vm
-from qarax_api_client.models import (
-    ExecRequest,
-    HostStatus,
-    JobStatus,
-    NewNetwork,
-    NewStoragePool,
-    NewVm,
-    StoragePoolType,
-    VmStatus,
-)
-from qarax_api_client.models.attach_disk_request import AttachDiskRequest
-from qarax_api_client.models.attach_host_request import AttachHostRequest
-from qarax_api_client.models.attach_pool_host_request import AttachPoolHostRequest
-from qarax_api_client.models.new_storage_object import NewStorageObject
-from qarax_api_client.models.storage_object_type import StorageObjectType
+import httpx2
 
 QARAX_URL = os.getenv("QARAX_URL", "http://localhost:8000")
 QARAX_TEST_TOKEN = os.getenv("QARAX_TEST_TOKEN", "e2e-test-token")
 AUTH_HEADERS = {"Authorization": f"Bearer {QARAX_TEST_TOKEN}"}
 VM_OPERATION_TIMEOUT = 30
+MIB = 1024 * 1024
 
 COMPOSE_PROJECT = os.getenv("QARAX_COMPOSE_PROJECT", "e2e")
 # Every qarax-node container of the compose project (qarax-node, qarax-node-2).
@@ -78,55 +46,151 @@ BOOTC_NODE_BOOT_TIMEOUT_SECONDS = 600
 BOOTC_NODE_LABEL = {"e2e-node": "bootc-vm"}
 
 
-async def call_api(endpoint_module, **kwargs):
-    """Call a generated SDK endpoint and return its parsed body.
+class Api:
+    """The qarax REST API under /v1, for `async with`.
 
-    Raises AssertionError with the HTTP status and body on any status >= 400.
-    Use call_api_detailed when the test expects an error status.
+    Each call asserts the response status, showing the body when it differs,
+    and returns the decoded body: JSON, the plain-text id most creates return,
+    or bytes (a file, a process's output, an empty body). `http` is the
+    underlying client, for a status a test waits through (503 until a guest
+    agent answers), headers, streams and raw bodies.
     """
-    response = await endpoint_module.asyncio_detailed(**kwargs)
-    if response.status_code >= 400:
-        raise AssertionError(
-            f"{endpoint_module.__name__} failed with HTTP {response.status_code.value}: "
-            f"{response.content.decode(errors='replace')}"
+
+    def __init__(self):
+        # No timeout, as with the generated client before it: a graceful stop
+        # or a migration holds its call for many seconds, and pytest-timeout
+        # bounds each test.
+        self.http = httpx2.AsyncClient(
+            base_url=f"{QARAX_URL}/v1", headers=AUTH_HEADERS, timeout=None
         )
-    return response.parsed
 
+    async def __aenter__(self):
+        return self
 
-async def call_api_detailed(endpoint_module, **kwargs):
-    """Call a generated SDK endpoint and return the full response, whatever its status."""
-    return await endpoint_module.asyncio_detailed(**kwargs)
+    async def __aexit__(self, *exc_info):
+        await self.http.aclose()
+
+    async def call(self, method, path, json=None, expect=200):
+        response = await self.http.request(method, path, json=json)
+        assert response.status_code == expect, (
+            f"{method} {path}: HTTP {response.status_code}, expected {expect}: {response.text}"
+        )
+        # A 204 has no body, though some handlers label it application/json.
+        if response.status_code == 204:
+            return None
+        content_type = response.headers.get("content-type", "")
+        if content_type.startswith("application/json"):
+            return response.json()
+        if content_type.startswith("text/"):
+            return response.text
+        return response.content
+
+    async def get(self, path, expect=200):
+        return await self.call("GET", path, expect=expect)
+
+    async def post(self, path, json=None, expect=200):
+        return await self.call("POST", path, json, expect)
+
+    async def put(self, path, json=None, expect=200):
+        return await self.call("PUT", path, json, expect)
+
+    async def patch(self, path, json=None, expect=200):
+        return await self.call("PATCH", path, json, expect)
+
+    async def delete(self, path, expect=204):
+        return await self.call("DELETE", path, expect=expect)
 
 
 def shell(script, timeout=15):
     """An exec request for a /bin/sh script, which waits for it and stops it
     after timeout seconds."""
-    return ExecRequest(command=script, wait_secs=timeout + 5, kill_after_secs=timeout)
+    return {"command": script, "wait_secs": timeout + 5, "kill_after_secs": timeout}
 
 
 def program(*argv, timeout=15):
     """An exec request for a program and its arguments, which waits for it and
     stops it after timeout seconds."""
-    return ExecRequest(argv=list(argv), wait_secs=timeout + 5, kill_after_secs=timeout)
+    return {"argv": list(argv), "wait_secs": timeout + 5, "kill_after_secs": timeout}
 
 
 async def exec_when_ready(client, vm_id, script, timeout=60):
     """Run a shell script in the guest once its agent answers, within timeout
-    seconds, and return the process, with its output in output.text."""
+    seconds, and return the process, with its output in ["output"]["text"]."""
     deadline = time.monotonic() + timeout
     while True:
-        response = await call_api_detailed(
-            exec_vm, client=client, vm_id=vm_id, body=shell(script, timeout=20)
+        response = await client.http.post(
+            f"/vms/{vm_id}/exec", json=shell(script, timeout=20)
         )
         if response.status_code == 200:
-            return response.parsed
+            return response.json()
         # 503 until the guest agent is up.
-        assert response.status_code == 503, response.content.decode()
+        assert response.status_code == 503, response.text
         assert time.monotonic() < deadline, "the guest agent never answered"
         await asyncio.sleep(1)
 
 
-async def attach_overlaybd_pool(c, hosts, pool_id):
+async def up_hosts(client):
+    """The hosts in UP state."""
+    return [h for h in (await client.get("/hosts"))["items"] if h["status"] == "up"]
+
+
+async def get_host(client, host_id):
+    """Host host_id, from the host list: the API has no GET for one host."""
+    [host] = [h for h in (await client.get("/hosts"))["items"] if h["id"] == host_id]
+    return host
+
+
+async def init_host(client, host_id, timeout=NODE_RESTART_TIMEOUT):
+    """Initialize a host, retrying until its node answers gRPC (it may still be
+    booting, or restarting).
+
+    Init probes the node and only then marks the host UP; a status PATCH would
+    only write the database.
+    """
+    deadline = time.monotonic() + timeout
+    while (
+        response := await client.http.post(f"/hosts/{host_id}/init")
+    ).status_code != 200:
+        assert time.monotonic() < deadline, (
+            f"init of host {host_id} still failing after {timeout}s: "
+            f"HTTP {response.status_code} {response.text}"
+        )
+        await asyncio.sleep(2)
+
+
+async def register_host(client, name, address, port):
+    """The id of the host at address, registered as name unless a host has
+    that address already, once initialized."""
+    hosts = (await client.get("/hosts"))["items"]
+    host_id = next((h["id"] for h in hosts if h["address"] == address), None)
+    if host_id is None:
+        host_id = await client.post(
+            "/hosts",
+            json={"name": name, "address": address, "port": port, "host_user": "root"},
+            expect=201,
+        )
+    await init_host(client, host_id)
+    return host_id
+
+
+async def wait_for_host_status(client, host_id, status, timeout=120):
+    """Poll until a host reaches status, failing at once if its install failed."""
+    deadline = time.monotonic() + timeout
+    while (host := await get_host(client, host_id))["status"] != status:
+        assert host["status"] != "installation_failed", (
+            f"Host {host_id} reached installation_failed (expected {status}): "
+            f"{host.get('installation_error')}"
+        )
+        if time.monotonic() >= deadline:
+            raise TimeoutError(
+                f"Host {host_id} did not reach {status} within {timeout}s. "
+                f"Current: {host['status']}"
+            )
+        await asyncio.sleep(1)
+    return host
+
+
+async def attach_overlaybd_pool(client, pool_id):
     """Attach an OverlayBD pool to every UP host whose node accepts it.
 
     A node refuses OverlayBD without an overlaybd-tcmu daemon, which the
@@ -134,116 +198,130 @@ async def attach_overlaybd_pool(c, hosts, pool_id):
     TCMU handler). The scheduler then places image VMs on a host that has it.
     """
     accepted = []
-    for host in up_hosts(hosts):
-        resp = await call_api_detailed(
-            attach_pool_host,
-            client=c,
-            pool_id=pool_id,
-            body=AttachPoolHostRequest(host_id=host.id),
+    for host in await up_hosts(client):
+        response = await client.http.post(
+            f"/storage-pools/{pool_id}/hosts", json={"host_id": host["id"]}
         )
-        if resp.status_code == 204:
-            accepted.append(host.name)
+        if response.status_code == 204:
+            accepted.append(host["name"])
         else:
-            assert resp.status_code == 422 and b"overlaybd-tcmu" in resp.content, (
-                f"attaching OverlayBD pool to {host.name}: {resp.status_code} {resp.content}"
+            assert response.status_code == 422 and "overlaybd-tcmu" in response.text, (
+                f"attaching OverlayBD pool to {host['name']}: {response.status_code} {response.text}"
             )
     assert accepted, "no host accepted the OverlayBD pool"
 
 
 @contextlib.asynccontextmanager
-async def isolated_network(c, test_id, hosts, octet):
+async def isolated_network(client, test_id, hosts, octet):
     """An isolated 10.<octet>.0.0/24 network, gateway .1, on every one of
-    `hosts`, since a VM may land on any of them. Yields its UUID; deleted on
+    `hosts`, since a VM may land on any of them. Yields its id; deleted on
     exit, once the test has deleted the VMs on it."""
-    net_id_raw = await call_api(
-        create_network,
-        client=c,
-        body=NewNetwork(
-            name=f"e2e-net-{octet}-{test_id}",
-            subnet=f"10.{octet}.0.0/24",
-            gateway=f"10.{octet}.0.1",
-            type_="isolated",
-        ),
+    net_id = await client.post(
+        "/networks",
+        json={
+            "name": f"e2e-net-{octet}-{test_id}",
+            "subnet": f"10.{octet}.0.0/24",
+            "gateway": f"10.{octet}.0.1",
+            "type": "isolated",
+        },
+        expect=201,
     )
-    net_id = UUID(str(net_id_raw).strip('"'))
     attached_host_ids = []
     try:
         for host in hosts:
-            await call_api(
-                attach_network_host,
-                client=c,
-                network_id=net_id,
-                body=AttachHostRequest(
-                    host_id=host.id,
-                    bridge_name=f"br-10-{octet}-{test_id[:4]}",
-                ),
+            await client.post(
+                f"/networks/{net_id}/hosts",
+                json={
+                    "host_id": host["id"],
+                    "bridge_name": f"br-10-{octet}-{test_id[:4]}",
+                },
+                expect=204,
             )
-            attached_host_ids.append(host.id)
+            attached_host_ids.append(host["id"])
         yield net_id
     finally:
         for host_id in attached_host_ids:
-            await call_api(
-                detach_network_host, client=c, network_id=net_id, host_id=host_id
-            )
-        await call_api(delete_network, client=c, network_id=net_id)
+            await client.delete(f"/networks/{net_id}/hosts/{host_id}")
+        await client.delete(f"/networks/{net_id}")
 
 
-def up_hosts(hosts):
-    """Return only hosts in UP state."""
-    return [h for h in (hosts or []) if h.status == HostStatus.UP]
+async def create_vm(client, name, **fields):
+    """Create a VM, 1 vCPU and 256 MiB on Cloud Hypervisor unless fields say
+    otherwise, and return its id."""
+    vm = {
+        "hypervisor": "cloud_hv",
+        "boot_vcpus": 1,
+        "max_vcpus": 1,
+        "memory_size": 256 * MIB,
+    }
+    return await client.post("/vms", json={"name": name, **vm, **fields}, expect=201)
 
 
-async def wait_for_status(
-    client,
-    vm_id,
-    expected_status: VmStatus,
-    timeout: int = VM_OPERATION_TIMEOUT,
-):
-    """Poll until a VM reaches the expected status or the timeout expires."""
-    deadline = time.time() + timeout
-    while time.time() < deadline:
-        vm = await call_api(get_vm, client=client, vm_id=vm_id)
-        if vm.status == expected_status:
-            return vm
-        await asyncio.sleep(0.5)
-
-    vm = await call_api(get_vm, client=client, vm_id=vm_id)
-    raise TimeoutError(
-        f"VM {vm_id} did not reach {expected_status} within {timeout}s. Current: {vm.status}"
-    )
-
-
-async def wait_for_start(
-    client, vm_id, start_job_id, timeout: int = VM_OPERATION_TIMEOUT
-):
-    """Wait for a started VM to reach RUNNING; on timeout, say how its start job ended."""
-    try:
-        return await wait_for_status(client, vm_id, VmStatus.RUNNING, timeout)
-    except TimeoutError as e:
-        job = await call_api(get_job, client=client, job_id=start_job_id)
-        raise TimeoutError(f"{e}. Start job {job.status}: {job.error}") from e
-
-
-async def wait_for_host_status(
-    client,
-    host_id,
-    expected_status: HostStatus,
-    timeout: int = 120,
-):
-    """Poll until a host reaches the expected status or the timeout expires."""
-    deadline = time.time() + timeout
-    while True:
-        hosts = (await call_api(list_hosts, client=client)).items
-        host = next((h for h in hosts if h.id == host_id), None)
-        assert host is not None, f"Host {host_id} is not registered"
-        if host.status == expected_status:
-            return host
-        if time.time() >= deadline:
+async def wait_for_status(client, vm_id, status, timeout=VM_OPERATION_TIMEOUT):
+    """Poll until a VM reaches status; return the VM."""
+    deadline = time.monotonic() + timeout
+    while (vm := await client.get(f"/vms/{vm_id}"))["status"] != status:
+        if time.monotonic() >= deadline:
             raise TimeoutError(
-                f"Host {host_id} did not reach {expected_status} within {timeout}s. "
-                f"Current: {host.status}"
+                f"VM {vm_id} did not reach {status} within {timeout}s. Current: {vm['status']}"
             )
-        await asyncio.sleep(1)
+        await asyncio.sleep(0.5)
+    return vm
+
+
+async def vm_status(client, vm_id):
+    return (await client.get(f"/vms/{vm_id}"))["status"]
+
+
+async def start_vm(client, vm_id, timeout=VM_OPERATION_TIMEOUT):
+    """Start a VM and wait until it runs; on timeout, say how its start job
+    ended. Returns the VM."""
+    job_id = (await client.post(f"/vms/{vm_id}/start", expect=202))["job_id"]
+    try:
+        return await wait_for_status(client, vm_id, "running", timeout)
+    except TimeoutError as e:
+        job = await client.get(f"/jobs/{job_id}")
+        raise TimeoutError(f"{e}. Start job {job['status']}: {job.get('error')}") from e
+
+
+async def wait_for_job(client, job_id, timeout=300):
+    """Wait for a job to complete, failing the test if it fails or takes
+    longer than timeout seconds. Returns the job."""
+    deadline = time.monotonic() + timeout
+    while (job := await client.get(f"/jobs/{job_id}"))["status"] != "completed":
+        assert job["status"] != "failed", f"job {job_id} failed: {job.get('error')}"
+        assert time.monotonic() < deadline, f"job {job_id} didn't finish in {timeout}s"
+        await asyncio.sleep(2)
+    return job
+
+
+async def local_pool(client, name, path, host_ids):
+    """A Local storage pool at path, attached to each of host_ids."""
+    pool_id = await client.post(
+        "/storage-pools",
+        json={"name": name, "pool_type": "local", "config": {"path": path}},
+        expect=201,
+    )
+    for host_id in host_ids:
+        await client.post(
+            f"/storage-pools/{pool_id}/hosts", json={"host_id": host_id}, expect=204
+        )
+    return pool_id
+
+
+async def create_disk(client, name, pool_id, path, size_bytes):
+    """A disk storage object for the image at path in pool_id; returns its id."""
+    return await client.post(
+        "/storage-objects",
+        json={
+            "name": name,
+            "storage_pool_id": pool_id,
+            "object_type": "disk",
+            "size_bytes": size_bytes,
+            "config": {"path": path},
+        },
+        expect=201,
+    )
 
 
 def qarax_cli(*args, timeout=60) -> subprocess.CompletedProcess:
@@ -283,25 +361,6 @@ def compose(*args):
     )
 
 
-async def reinit_host(c, host_id, timeout=NODE_RESTART_TIMEOUT):
-    """Initialize a host whose node was restarted, retrying until its gRPC port is back.
-
-    Init probes the node and only then marks the host UP; a status PATCH would
-    only write the database.
-    """
-    deadline = time.time() + timeout
-    while True:
-        resp = await call_api_detailed(init_host, client=c, host_id=host_id)
-        if resp.status_code == 200:
-            return
-        if time.time() >= deadline:
-            raise TimeoutError(
-                f"init of host {host_id} still failing after {timeout}s: "
-                f"HTTP {resp.status_code.value} {resp.content.decode(errors='replace')}"
-            )
-        await asyncio.sleep(2)
-
-
 def containers(prefix):
     """Names of the running containers whose name starts with prefix."""
     names = docker("ps", "--format", "{{.Names}}").stdout.splitlines()
@@ -334,7 +393,12 @@ def vm_diagnostics(vm_id, max_bytes=6000):
     for container in containers(NODE_CONTAINER_PREFIX):
         for name in (f"{vm_id}.console.log", f"{vm_id}.fc.log"):
             console = docker(
-                "exec", container, "tail", "-c", str(max_bytes), f"/var/lib/qarax/vms/{name}",
+                "exec",
+                container,
+                "tail",
+                "-c",
+                str(max_bytes),
+                f"/var/lib/qarax/vms/{name}",
                 check=False,
             )
             if console.returncode == 0:
@@ -346,7 +410,8 @@ def vm_diagnostics(vm_id, max_bytes=6000):
                 ]
                 return (
                     f"--- {name} on {container} ---\n{console.stdout}\n"
-                    f"--- {container} log lines for the VM ---\n" + "\n".join(mentions[-40:])
+                    f"--- {container} log lines for the VM ---\n"
+                    + "\n".join(mentions[-40:])
                 )
     return f"(no console log for VM {vm_id} on any node)"
 
@@ -359,10 +424,11 @@ def node_storage_diagnostics(max_lines=80):
         f"echo '--- overlaybd.log'; tail -n {max_lines} /var/log/overlaybd.log 2>&1; "
         f"echo '--- dmesg'; dmesg 2>&1 | tail -n {max_lines}; "
         "echo '--- disks'; for d in /sys/block/sd*; do [ -e \"$d\" ] || continue; "
-        "echo \"$d wwid=$(cat $d/device/wwid 2>/dev/null) holders=$(ls $d/holders)\"; done"
+        'echo "$d wwid=$(cat $d/device/wwid 2>/dev/null) holders=$(ls $d/holders)"; done'
     )
     return "\n".join(
-        f"=== {container} ===\n" + docker("exec", container, "sh", "-c", script, check=False).stdout
+        f"=== {container} ===\n"
+        + docker("exec", container, "sh", "-c", script, check=False).stdout
         for container in containers(NODE_CONTAINER_PREFIX)
     )
 
@@ -419,41 +485,6 @@ def remove_file_from_nodes(path):
         docker("exec", container, "rm", "-f", path)
 
 
-MIB = 1024 * 1024
-
-
-async def wait_for_job(client, job_id, timeout=300):
-    """Wait for a job to complete, failing the test if it fails or takes longer than timeout seconds."""
-    deadline = time.monotonic() + timeout
-    while True:
-        job = await call_api(get_job, client=client, job_id=UUID(str(job_id)))
-        if job.status == JobStatus.COMPLETED:
-            return job
-        assert job.status != JobStatus.FAILED, f"job {job_id} failed: {job.error}"
-        assert time.monotonic() < deadline, f"job {job_id} didn't finish in {timeout}s"
-        await asyncio.sleep(2)
-
-
-async def local_pool(client, name, path, host_id):
-    """A Local storage pool at path, attached to host_id."""
-    pool_id = UUID(
-        str(
-            await call_api(
-                create_pool,
-                client=client,
-                body=NewStoragePool(name=name, pool_type=StoragePoolType.LOCAL, config={"path": path}),
-            )
-        ).strip('"')
-    )
-    await call_api(
-        attach_pool_host,
-        client=client,
-        pool_id=pool_id,
-        body=AttachPoolHostRequest(host_id=host_id),
-    )
-    return pool_id
-
-
 @contextlib.asynccontextmanager
 async def running_vm_with_disk(client, hypervisor, image_format):
     """A running VM with the guest agent and a 64 MiB image of its own
@@ -464,57 +495,30 @@ async def running_vm_with_disk(client, hypervisor, image_format):
     disk_path = f"{pool_path}/disk.img"
     vm_id = pool_id = disk_id = None
     try:
-        vm_id = UUID(
-            str(
-                await call_api(
-                    create_vm,
-                    client=client,
-                    body=NewVm(
-                        name=f"e2e-vmdisk-{test_id}",
-                        hypervisor=hypervisor,
-                        boot_vcpus=1,
-                        max_vcpus=1,
-                        memory_size=256 * MIB,
-                        guest_agent=True,
-                    ),
-                )
-            ).strip('"')
+        vm_id = await create_vm(
+            client, f"e2e-vmdisk-{test_id}", hypervisor=hypervisor, guest_agent=True
         )
-        vm = await call_api(get_vm, client=client, vm_id=vm_id)
-        pool_id = await local_pool(client, f"e2e-vmdisk-{test_id}", pool_path, vm.host_id)
+        vm = await client.get(f"/vms/{vm_id}")
+        pool_id = await local_pool(
+            client, f"e2e-vmdisk-{test_id}", pool_path, [vm["host_id"]]
+        )
         create_image_on_nodes(disk_path, 64 * MIB, image_format)
-        disk_id = UUID(
-            str(
-                await call_api(
-                    create_storage_object,
-                    client=client,
-                    body=NewStorageObject(
-                        name=f"e2e-vmdisk-{test_id}",
-                        storage_pool_id=str(pool_id),
-                        object_type=StorageObjectType.DISK,
-                        size_bytes=64 * MIB,
-                        config={"path": disk_path},
-                    ),
-                )
-            ).strip('"')
+        disk_id = await create_disk(
+            client, f"e2e-vmdisk-{test_id}", pool_id, disk_path, 64 * MIB
         )
         # Before the start: Firecracker drives can't be hotplugged.
-        await call_api(
-            attach_disk,
-            client=client,
-            vm_id=vm_id,
-            body=AttachDiskRequest(storage_object_id=disk_id),
+        await client.post(
+            f"/vms/{vm_id}/disks", json={"storage_object_id": disk_id}, expect=201
         )
-        await call_api(start_vm, client=client, vm_id=vm_id)
-        await wait_for_status(client, vm_id, VmStatus.RUNNING, timeout=60)
+        await start_vm(client, vm_id, timeout=60)
         yield vm_id
     finally:
         if vm_id:
-            await call_api(delete_vm, client=client, vm_id=vm_id)
+            await client.delete(f"/vms/{vm_id}")
         if disk_id:
-            await call_api(delete_storage_object, client=client, object_id=disk_id)
+            await client.delete(f"/storage-objects/{disk_id}")
         if pool_id:
-            await call_api(delete_pool, client=client, pool_id=pool_id)
+            await client.delete(f"/storage-pools/{pool_id}")
         remove_file_from_nodes(disk_path)
 
 

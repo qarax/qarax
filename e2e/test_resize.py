@@ -12,169 +12,64 @@ Prerequisites for running-VM tests:
 """
 
 import uuid
-from uuid import UUID
 
-import pytest
-from qarax_api_client import Client
-from qarax_api_client.api.vms import (
-    create as create_vm,
-)
-from qarax_api_client.api.vms import (
-    delete as delete_vm,
-)
-from qarax_api_client.api.vms import (
-    get as get_vm,
-)
-from qarax_api_client.api.vms import (
-    resize_vm,
-)
-from qarax_api_client.api.vms import (
-    start as start_vm,
-)
-from qarax_api_client.models import Hypervisor, NewVm, VmStatus
-from qarax_api_client.models.vm_resize_request import VmResizeRequest
-
-from helpers import AUTH_HEADERS, QARAX_URL, call_api, wait_for_status
-
-VM_OPERATION_TIMEOUT = 30
+from helpers import MIB, create_vm, start_vm
 
 # VM config for resize tests: 1 boot vCPU, 4 max vCPUs, 256 MiB base + 256 MiB hotplug
-BOOT_VCPUS = 1
 MAX_VCPUS = 4
-MEMORY_SIZE = 256 * 1024 * 1024
-MEMORY_HOTPLUG_SIZE = 256 * 1024 * 1024
+MEMORY_SIZE = 256 * MIB
+MEMORY_HOTPLUG_SIZE = 256 * MIB
 
 
-@pytest.fixture
-def client():
-    return Client(base_url=QARAX_URL, headers=AUTH_HEADERS)
-
-
-async def _make_resize_vm(c, test_id):
-    """Create a VM with hotplug capacity and return its UUID."""
-    vm_id_raw = await call_api(
-        create_vm,
-        client=c,
-        body=NewVm(
-            name=f"e2e-resize-vm-{test_id}",
-            hypervisor=Hypervisor.CLOUD_HV,
-            boot_vcpus=BOOT_VCPUS,
-            max_vcpus=MAX_VCPUS,
-            memory_size=MEMORY_SIZE,
-            memory_hotplug_size=MEMORY_HOTPLUG_SIZE,
-        ),
+async def resize_running_vm(client, request, expected):
+    """Resize a running VM that has hotplug capacity by request: the response
+    and the VM then have the expected fields, and the VM is still running."""
+    vm_id = await create_vm(
+        client,
+        f"e2e-resize-vm-{uuid.uuid4().hex[:8]}",
+        max_vcpus=MAX_VCPUS,
+        memory_size=MEMORY_SIZE,
+        memory_hotplug_size=MEMORY_HOTPLUG_SIZE,
     )
-    return UUID(str(vm_id_raw).strip('"'))
+    try:
+        await start_vm(client, vm_id)
+        updated = await client.put(f"/vms/{vm_id}/resize", json=request)
+        assert {field: updated[field] for field in expected} == expected
+
+        vm = await client.get(f"/vms/{vm_id}")
+        assert vm["status"] == "running", f"VM should still be running after {request}"
+        assert {field: vm[field] for field in expected} == expected
+    finally:
+        await client.delete(f"/vms/{vm_id}")
 
 
 # Running-VM resize tests (require real Cloud Hypervisor)
 
 
-@pytest.mark.asyncio
 async def test_resize_vcpus_running_vm(client):
     """
     Hotplug 2 additional vCPUs into a running VM, verify the response reflects
     the new count and the VM stays Running.
     """
-    test_id = uuid.uuid4().hex[:8]
-    async with client as c:
-        vm_id = None
-        try:
-            vm_id = await _make_resize_vm(c, test_id)
-            await call_api(start_vm, client=c, vm_id=vm_id)
-            await wait_for_status(c, vm_id, VmStatus.RUNNING)
-
-            resp = await resize_vm.asyncio_detailed(
-                client=c,
-                vm_id=vm_id,
-                body=VmResizeRequest(desired_vcpus=2),
-            )
-            assert resp.status_code == 200, (
-                f"CPU resize failed: {resp.status_code} {resp.content.decode()}"
-            )
-            updated = resp.parsed
-            assert updated.boot_vcpus == 2, (
-                f"Expected boot_vcpus=2, got {updated.boot_vcpus}"
-            )
-
-            vm = await call_api(get_vm, client=c, vm_id=vm_id)
-            assert vm.status == VmStatus.RUNNING, (
-                "VM should still be running after CPU resize"
-            )
-            assert vm.boot_vcpus == 2
-        finally:
-            if vm_id:
-                await call_api(delete_vm, client=c, vm_id=vm_id)
+    await resize_running_vm(client, {"desired_vcpus": 2}, {"boot_vcpus": 2})
 
 
-@pytest.mark.asyncio
 async def test_resize_memory_running_vm(client):
     """
     Hotplug additional memory into a running VM, verify the response reflects
     the new size and the VM stays Running.
     """
-    test_id = uuid.uuid4().hex[:8]
-    async with client as c:
-        vm_id = None
-        try:
-            vm_id = await _make_resize_vm(c, test_id)
-            await call_api(start_vm, client=c, vm_id=vm_id)
-            await wait_for_status(c, vm_id, VmStatus.RUNNING)
-
-            new_ram = MEMORY_SIZE + 128 * 1024 * 1024  # +128 MiB
-            resp = await resize_vm.asyncio_detailed(
-                client=c,
-                vm_id=vm_id,
-                body=VmResizeRequest(desired_ram=new_ram),
-            )
-            assert resp.status_code == 200, (
-                f"Memory resize failed: {resp.status_code} {resp.content.decode()}"
-            )
-            updated = resp.parsed
-            assert updated.memory_size == new_ram, (
-                f"Expected memory_size={new_ram}, got {updated.memory_size}"
-            )
-
-            vm = await call_api(get_vm, client=c, vm_id=vm_id)
-            assert vm.status == VmStatus.RUNNING, (
-                "VM should still be running after memory resize"
-            )
-            assert vm.memory_size == new_ram
-        finally:
-            if vm_id:
-                await call_api(delete_vm, client=c, vm_id=vm_id)
+    new_ram = MEMORY_SIZE + 128 * MIB
+    await resize_running_vm(client, {"desired_ram": new_ram}, {"memory_size": new_ram})
 
 
-@pytest.mark.asyncio
 async def test_resize_vcpus_and_memory_running_vm(client):
     """
     Resize both vCPUs and memory in a single call; verify both fields are updated.
     """
-    test_id = uuid.uuid4().hex[:8]
-    async with client as c:
-        vm_id = None
-        try:
-            vm_id = await _make_resize_vm(c, test_id)
-            await call_api(start_vm, client=c, vm_id=vm_id)
-            await wait_for_status(c, vm_id, VmStatus.RUNNING)
-
-            new_ram = MEMORY_SIZE + 128 * 1024 * 1024  # +128 MiB
-            resp = await resize_vm.asyncio_detailed(
-                client=c,
-                vm_id=vm_id,
-                body=VmResizeRequest(desired_vcpus=3, desired_ram=new_ram),
-            )
-            assert resp.status_code == 200, (
-                f"Combined resize failed: {resp.status_code} {resp.content.decode()}"
-            )
-            updated = resp.parsed
-            assert updated.boot_vcpus == 3
-            assert updated.memory_size == new_ram
-
-            vm = await call_api(get_vm, client=c, vm_id=vm_id)
-            assert vm.status == VmStatus.RUNNING
-            assert vm.boot_vcpus == 3
-            assert vm.memory_size == new_ram
-        finally:
-            if vm_id:
-                await call_api(delete_vm, client=c, vm_id=vm_id)
+    new_ram = MEMORY_SIZE + 128 * MIB
+    await resize_running_vm(
+        client,
+        {"desired_vcpus": 3, "desired_ram": new_ram},
+        {"boot_vcpus": 3, "memory_size": new_ram},
+    )

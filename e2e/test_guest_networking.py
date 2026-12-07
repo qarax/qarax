@@ -1,5 +1,5 @@
-"""Guest networking on one node: DHCP, DNS, and filtering between VMs on the
-same network.
+"""Guest networking on one node: DHCP, DNS, filtering between VMs, and
+isolation between VPCs.
 
 The guests boot the test initramfs; commands run in them over SSH from the
 node that hosts them (guest-ssh), since guest subnets are only routable there.
@@ -11,10 +11,9 @@ import subprocess
 import time
 import uuid
 
-import httpx2
 import pytest
 
-from helpers import AUTH_HEADERS, QARAX_URL, compose_container
+from helpers import compose_container, create_vm, start_vm
 
 GUEST_READY_TIMEOUT = 60
 
@@ -24,22 +23,25 @@ def _result(cmd, output, returncode):
 
 
 class GuestNetwork:
-    """An isolated network on one UP host, with the VMs and security groups a
-    test makes on it. Everything is deleted when the test ends."""
+    """An isolated network on one UP host, in VPC vpc if given, with the VMs
+    and security groups a test makes on it. Everything is deleted when the
+    test ends."""
 
-    def __init__(self, api, subnet, gateway):
-        self.api = api
+    def __init__(self, client, subnet, gateway, vpc):
+        self.client = client
         self.subnet = subnet
         self.gateway = gateway
+        self.vpc = vpc
         self.name = f"e2e-guestnet-{uuid.uuid4().hex[:8]}"
         self.network_id = None
+        # Set once the network is attached to the host.
         self.host_id = None
         self.node = None
         self.vm_ids = []
         self.sg_ids = []
 
     async def create(self):
-        hosts = (await self.api.get("/hosts")).json()["items"]
+        hosts = (await self.client.get("/hosts"))["items"]
         host = next(
             (
                 h
@@ -49,28 +51,29 @@ class GuestNetwork:
             None,
         )
         assert host, "needs an UP qarax-node host"
-        self.host_id = host["id"]
         self.node = compose_container(host["address"])
 
-        resp = await self.api.post(
+        self.network_id = await self.client.post(
             "/networks",
             json={
                 "name": self.name,
                 "subnet": self.subnet,
                 "gateway": self.gateway,
+                "vpc_name": self.vpc,
                 "type": "isolated",
             },
+            expect=201,
         )
-        assert resp.status_code == 201, resp.text
-        self.network_id = resp.text.strip('"')
-        resp = await self.api.post(
+        await self.client.post(
             f"/networks/{self.network_id}/hosts",
-            json={"host_id": self.host_id, "bridge_name": f"qgn{uuid.uuid4().hex[:8]}"},
+            json={"host_id": host["id"], "bridge_name": f"qgn{uuid.uuid4().hex[:8]}"},
+            expect=204,
         )
-        assert resp.status_code in (200, 201, 204), resp.text
+        self.host_id = host["id"]
 
     async def vm(self, ip=None):
-        """Create and start a VM with a NIC on the network; return its address."""
+        """Create and start a VM with a NIC on the network; return its id and
+        address."""
         # A NIC with a requested address, or the network's next free one.
         if ip:
             nics = {
@@ -78,29 +81,13 @@ class GuestNetwork:
             }
         else:
             nics = {"network_id": self.network_id}
-        resp = await self.api.post(
-            "/vms",
-            json={
-                "name": f"{self.name}-vm{len(self.vm_ids)}",
-                "hypervisor": "cloud_hv",
-                "boot_vcpus": 1,
-                "max_vcpus": 1,
-                "memory_size": 256 * 1024 * 1024,
-                **nics,
-            },
+        vm_id = await create_vm(
+            self.client, f"{self.name}-vm{len(self.vm_ids)}", **nics
         )
-        assert resp.status_code == 201, resp.text
-        vm_id = str(resp.json())
         self.vm_ids.append(vm_id)
+        await start_vm(self.client, vm_id, timeout=GUEST_READY_TIMEOUT)
 
-        resp = await self.api.post(f"/vms/{vm_id}/start")
-        assert resp.status_code in (200, 202), resp.text
-        deadline = time.monotonic() + GUEST_READY_TIMEOUT
-        while (await self.api.get(f"/vms/{vm_id}")).json()["status"] != "running":
-            assert time.monotonic() < deadline, f"VM {vm_id} did not reach running"
-            await asyncio.sleep(1)
-
-        nics = (await self.api.get(f"/vms/{vm_id}/nics")).json()
+        nics = await self.client.get(f"/vms/{vm_id}/nics")
         address = nics[0]["ip_address"].split("/")[0]
         await self.wait_for_ssh(address)
         return vm_id, address
@@ -142,58 +129,44 @@ class GuestNetwork:
         )
 
     async def security_group(self, vm_id, rules=()):
-        resp = await self.api.post(
-            "/security-groups", json={"name": f"{self.name}-sg{len(self.sg_ids)}"}
+        sg_id = await self.client.post(
+            "/security-groups",
+            json={"name": f"{self.name}-sg{len(self.sg_ids)}"},
+            expect=201,
         )
-        assert resp.status_code == 201, resp.text
-        sg_id = resp.text.strip('"')
         self.sg_ids.append(sg_id)
         for rule in rules:
             await self.add_rule(sg_id, rule)
-        resp = await self.api.post(
-            f"/vms/{vm_id}/security-groups", json={"security_group_id": sg_id}
+        await self.client.post(
+            f"/vms/{vm_id}/security-groups",
+            json={"security_group_id": sg_id},
+            expect=204,
         )
-        assert resp.status_code == 204, resp.text
         return sg_id
 
     async def add_rule(self, sg_id, rule):
-        resp = await self.api.post(f"/security-groups/{sg_id}/rules", json=rule)
-        assert resp.status_code == 201, resp.text
+        await self.client.post(f"/security-groups/{sg_id}/rules", json=rule, expect=201)
 
     async def delete(self):
-        failures = []
-        for path in [f"/vms/{vm_id}" for vm_id in self.vm_ids] + [
-            f"/security-groups/{sg_id}" for sg_id in self.sg_ids
-        ]:
-            resp = await self.api.delete(path)
-            if resp.status_code not in (200, 202, 204, 404):
-                failures.append(f"DELETE {path}: {resp.status_code} {resp.text}")
+        for vm_id in self.vm_ids:
+            await self.client.delete(f"/vms/{vm_id}")
+        for sg_id in self.sg_ids:
+            await self.client.delete(f"/security-groups/{sg_id}")
+        if self.host_id:
+            await self.client.delete(
+                f"/networks/{self.network_id}/hosts/{self.host_id}"
+            )
         if self.network_id:
-            for path in (
-                f"/networks/{self.network_id}/hosts/{self.host_id}",
-                f"/networks/{self.network_id}",
-            ):
-                resp = await self.api.delete(path)
-                if resp.status_code not in (200, 204, 404):
-                    failures.append(f"DELETE {path}: {resp.status_code} {resp.text}")
-        assert not failures, failures
+            await self.client.delete(f"/networks/{self.network_id}")
 
 
 @pytest.fixture
-async def api():
-    async with httpx2.AsyncClient(
-        base_url=f"{QARAX_URL}/v1", headers=AUTH_HEADERS, timeout=60
-    ) as client:
-        yield client
-
-
-@pytest.fixture
-async def guest_network(api):
+async def guest_network(client):
     """Factory for GuestNetwork, cleaned up after the test."""
     made = []
 
-    async def make(subnet, gateway):
-        network = GuestNetwork(api, subnet, gateway)
+    async def make(subnet, gateway, vpc=None):
+        network = GuestNetwork(client, subnet, gateway, vpc)
         made.append(network)
         await network.create()
         return network
@@ -203,7 +176,6 @@ async def guest_network(api):
         await network.delete()
 
 
-@pytest.mark.asyncio
 async def test_dhcp_answers_each_nic_with_its_ipam_address_and_mask(guest_network):
     # A /23 and an address that isn't the first free one: a server handing
     # out leases from a pool, or assuming /24, gets both wrong.
@@ -231,7 +203,6 @@ async def test_dhcp_answers_each_nic_with_its_ipam_address_and_mask(guest_networ
     ), f"rc={result.returncode} stdout={result.stdout!r} stderr={result.stderr!r}"
 
 
-@pytest.mark.asyncio
 async def test_guests_resolve_names_through_their_gateway(guest_network):
     net = await guest_network("10.142.0.0/24", "10.142.0.1")
     _, address = await net.vm()
@@ -250,7 +221,6 @@ async def test_guests_resolve_names_through_their_gateway(guest_network):
     ), f"rc={result.returncode} stdout={result.stdout!r} stderr={result.stderr!r}"
 
 
-@pytest.mark.asyncio
 async def test_security_groups_filter_traffic_between_vms_on_one_network(guest_network):
     net = await guest_network("10.143.0.0/24", "10.143.0.1")
     _, a = await net.vm()
@@ -269,7 +239,6 @@ async def test_security_groups_filter_traffic_between_vms_on_one_network(guest_n
     await net.expect_ping_loss(a, b, 0)
 
 
-@pytest.mark.asyncio
 async def test_a_vm_cannot_send_from_an_address_it_was_not_given(guest_network):
     net = await guest_network("10.144.0.0/24", "10.144.0.1")
     _, a = await net.vm()
@@ -281,7 +250,6 @@ async def test_a_vm_cannot_send_from_an_address_it_was_not_given(guest_network):
     await net.expect_ping_loss(a, b, 0)
 
 
-@pytest.mark.asyncio
 async def test_security_groups_see_through_the_hosts_masquerade(guest_network):
     # Networks without a VPC route to each other through the host, which
     # masquerades a's traffic to b's gateway address. b's security group must
@@ -299,3 +267,18 @@ async def test_security_groups_see_through_the_hosts_masquerade(guest_network):
         sg_id, {"direction": "ingress", "protocol": "icmp", "cidr": "10.145.0.0/24"}
     )
     await net_a.expect_ping_loss(a, b, 0)
+
+
+async def test_vpc_networks_drop_traffic_from_other_vpcs(guest_network):
+    # A network in a VPC drops traffic to and from the subnets of networks
+    # outside it, also on the same host. c answers SSH from its node (vm()
+    # waits for that), so the lost pings are the VPCs' doing.
+    net_a = await guest_network(
+        "10.147.0.0/24", "10.147.0.1", vpc=f"e2e-vpc-{uuid.uuid4().hex[:8]}"
+    )
+    net_c = await guest_network(
+        "10.148.0.0/24", "10.148.0.1", vpc=f"e2e-vpc-{uuid.uuid4().hex[:8]}"
+    )
+    _, a = await net_a.vm()
+    _, c = await net_c.vm()
+    await net_a.expect_ping_loss(a, c, 100)

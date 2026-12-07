@@ -1,7 +1,7 @@
 # Qarax E2E Tests
 
-End-to-end tests for the Qarax VM management platform, run with pytest and
-the generated Python SDK (`qarax-api-client`) against a Docker Compose stack.
+End-to-end tests for the Qarax VM management platform, run with pytest against
+a Docker Compose stack.
 
 They own what the Rust suites cannot prove: real Cloud Hypervisor and
 Firecracker VMs under KVM, guest networking, storage on real nodes, and the
@@ -90,8 +90,9 @@ locally: `E2E_SHARD=2/5 ./run_e2e_tests.sh`.
 | `test_firecracker.py` | Firecracker lifecycle, force stop, cloud-init, snapshot/restore, unsupported disk hotplug, host versions |
 | `test_gpu_scheduling.py` | A VM requesting a GPU is rejected when no host has one |
 | `test_ha_failover.py` | HA VMs restart on the surviving host when a node dies; non-HA VMs stay |
+| `test_guest_networking.py` | DHCP, DNS, security groups between guests, and isolation between VPCs |
 | `test_hotplug.py` | Disk and NIC hotplug on running and Shutdown VMs |
-| `test_lifecycle_hooks.py` | Webhooks fire for a VM's status transitions |
+| `test_lifecycle_hooks.py` | Webhooks fire for a VM's status transitions; tag-scoped hooks sign each one, deletion included |
 | `test_live_migration.py` | Live migration with a shared NFS disk, host evacuation, placement policies |
 | `test_network.py` | Isolated networks, guest connectivity, cross-host VPC routing and security groups |
 | `test_node_upgrade.py` | bootc deploy and upgrade of the appliance as a Cloud Hypervisor microVM node (`ENABLE_BOOTC_UPGRADE_E2E=1`; CI's `bootc` shard) |
@@ -103,19 +104,21 @@ locally: `E2E_SHARD=2/5 ./run_e2e_tests.sh`.
 | `test_storage_types.py` | OCI images via OverlayBD: create, preflight, persistent upper layer, commit |
 | `test_telemetry.py` | OTLP trace propagation and metrics (needs `ENABLE_OTEL=1`) |
 | `test_transfers.py` | Local copy transfer into a storage pool |
-| `test_vm_lifecycle.py` | VM lifecycle, start/stop cycles, force stop, guest exec, monitor tick |
+| `test_vm_lifecycle.py` | VM lifecycle, start/stop cycles, force stop, guest exec, monitor tick, the `/v1/events` stream of status changes |
 | `test_webui.py` | The image serves the web UI, its console connection reaches a VM's serial console, and in headless Chromium the UI signs in, loads each section and a host's page, and creates, starts and deletes a VM |
 
 ## Writing Tests
 
-- Use `helpers.call_api` for calls that must succeed (it raises on any HTTP
-  error) and `helpers.call_api_detailed` when the test checks an error status.
+- Call the API through the `client` fixture (`helpers.Api`): `get`, `post`,
+  `put`, `patch` and `delete` assert the status given as `expect` (200, or 204
+  for a delete) and return the decoded body. `client.http` is the plain httpx
+  client, for a status a test waits through, headers and streams.
 - Wait for states with `helpers.wait_for_status` / `wait_for_host_status`,
   never a fixed sleep. Never `pytest.skip` on a product failure.
-- Async fixtures that open a client must create their own `Client`; an httpx
-  client can only be opened once.
+- A module-scoped fixture opens its own `Api()` (`async with Api() as client:`)
+  on a module-scoped event loop (`loop_scope="module"`).
 - Run `docker compose` commands from `e2e/`.
-- Lint with `uv run --with ruff ruff check .`.
+- Lint and check formatting with `make check-e2e-lint`.
 
 ## Debugging
 

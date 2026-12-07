@@ -25,24 +25,14 @@ Prerequisites (handled by run_e2e_tests.sh):
   - registry:5000/qarax-node-test:0.2.0-test pushed to local registry
 """
 
-import os
-import time
-import uuid
-
 import pytest
-from qarax_api_client import Client
-from qarax_api_client.api.hosts import deploy as deploy_host
-from qarax_api_client.api.hosts import init as init_host
-from qarax_api_client.api.hosts import list_ as list_hosts
-from qarax_api_client.api.hosts import node_upgrade
-from qarax_api_client.models import (
-    DeployHostRequest,
-    HostStatus,
+
+from helpers import (
+    BOOTC_NODE_BOOT_TIMEOUT_SECONDS,
+    get_host,
+    init_host,
+    wait_for_host_status,
 )
-
-from helpers import AUTH_HEADERS, BOOTC_NODE_BOOT_TIMEOUT_SECONDS
-
-QARAX_URL = os.getenv("QARAX_URL", "http://localhost:8000")
 
 # Registry address as seen from inside the VM (its gateway, where socat
 # proxies the compose registry)
@@ -54,7 +44,6 @@ EXPECTED_V2_VERSION = "0.2.0-test"
 # Real VM operations (bootc switch + reboot) take significantly longer than
 # the fake simulation — allow up to 10 minutes per status transition.
 DEPLOY_TIMEOUT_SECONDS = 600
-HOST_POLL_INTERVAL_SECONDS = 5
 
 # A test may wait for the VM to boot and then for up to two deploy/upgrade
 # cycles, well past the suite-wide pytest-timeout.
@@ -63,42 +52,34 @@ pytestmark = pytest.mark.timeout(
 )
 
 
-def get_host(client: Client, host_id: uuid.UUID):
-    """Fetch a single host by ID via the list endpoint."""
-    page = list_hosts.sync(client=client)
-    assert page is not None, "Failed to list hosts"
-    match = next((h for h in page.items if h.id == host_id), None)
-    assert match is not None, f"Host {host_id} not found"
-    return match
-
-
-def wait_for_host_status(
-    client: Client,
-    host_id: uuid.UUID,
-    expected_status: HostStatus,
-    timeout: int = DEPLOY_TIMEOUT_SECONDS,
-):
-    """Poll until the host reaches expected_status or timeout expires."""
-    deadline = time.time() + timeout
-    while time.time() < deadline:
-        host = get_host(client, host_id)
-        if host.status == expected_status:
-            return host
-        if host.status == HostStatus.INSTALLATION_FAILED:
-            raise AssertionError(
-                f"Host {host_id} reached installation_failed "
-                f"(expected {expected_status}): {host.installation_error}"
-            )
-        time.sleep(HOST_POLL_INTERVAL_SECONDS)
-
-    host = get_host(client, host_id)
-    raise TimeoutError(
-        f"Host {host_id} did not reach {expected_status} within {timeout}s. "
-        f"Current status: {host.status}"
+async def _deploy(client, host_id, image):
+    """Deploy image to the bootc VM over SSH, rebooting into it, and wait
+    until the host is UP again; return the host."""
+    await client.post(
+        f"/hosts/{host_id}/deploy",
+        json={
+            "image": image,
+            "ssh_port": 22,
+            "ssh_user": "root",
+            "ssh_password": "testpassword",
+            "install_bootc": False,  # real bootc is already present in the VM
+            "reboot": True,
+        },
+        expect=202,
+    )
+    # Wait for the real reboot cycle to complete
+    return await wait_for_host_status(
+        client, host_id, "up", timeout=DEPLOY_TIMEOUT_SECONDS
     )
 
 
-def test_deploy_sets_last_deployed_image_and_node_version(bootc_host_id):
+async def _reinit(client, host_id):
+    """Re-init the host to capture the restarted node's version; return the host."""
+    await init_host(client, host_id)
+    return await get_host(client, host_id)
+
+
+async def test_deploy_sets_last_deployed_image_and_node_version(client, bootc_host_id):
     """
     Full deploy flow with v1 image using real bootc switch + systemctl reboot:
       - POST /hosts/{id}/deploy → 202 Accepted
@@ -109,44 +90,23 @@ def test_deploy_sets_last_deployed_image_and_node_version(bootc_host_id):
       - last_deployed_image is recorded
       - After re-init, node_version == "0.1.0"
     """
-    client = Client(base_url=QARAX_URL, headers=AUTH_HEADERS)
-
-    result = deploy_host.sync_detailed(
-        host_id=bootc_host_id,
-        client=client,
-        body=DeployHostRequest(
-            image=NODE_IMAGE_V1,
-            ssh_port=22,
-            ssh_user="root",
-            ssh_password="testpassword",
-            install_bootc=False,  # real bootc is already present in the VM
-            reboot=True,
-        ),
-    )
-    assert result.status_code.value == 202, (
-        f"Expected 202 Accepted, got {result.status_code}"
+    host = await _deploy(client, bootc_host_id, NODE_IMAGE_V1)
+    assert host["last_deployed_image"] == NODE_IMAGE_V1, (
+        f"Expected last_deployed_image={NODE_IMAGE_V1!r}, got {host['last_deployed_image']!r}"
     )
 
-    # Wait for the real reboot cycle to complete
-    wait_for_host_status(client, bootc_host_id, HostStatus.UP)
-
-    host = get_host(client, bootc_host_id)
-    assert host.last_deployed_image == NODE_IMAGE_V1, (
-        f"Expected last_deployed_image={NODE_IMAGE_V1!r}, got {host.last_deployed_image!r}"
+    host = await _reinit(client, bootc_host_id)
+    assert host["node_version"] == "0.1.0", (
+        f"Expected node_version=0.1.0 after v1 deploy, got {host['node_version']!r}"
     )
-
-    # Re-init to capture fresh node_version from the restarted node
-    init_host.sync_detailed(host_id=bootc_host_id, client=client)
-    host = get_host(client, bootc_host_id)
-    assert host.node_version == "0.1.0", (
-        f"Expected node_version=0.1.0 after v1 deploy, got {host.node_version!r}"
-    )
-    assert not host.update_available, (
+    assert not host["update_available"], (
         "update_available should be False when node matches control plane version"
     )
 
 
-def test_upgrade_uses_stored_credentials_and_updates_version(bootc_host_id):
+async def test_upgrade_uses_stored_credentials_and_updates_version(
+    client, bootc_host_id
+):
     """
     Full upgrade flow with real bootc switch + systemctl reboot:
       - Deploy v2 image to set last_deployed_image
@@ -155,53 +115,30 @@ def test_upgrade_uses_stored_credentials_and_updates_version(bootc_host_id):
       - Host: installing → up (real VM reboot occurs)
       - Re-init: node_version still "0.2.0-test" (same image re-deployed)
     """
-    client = Client(base_url=QARAX_URL, headers=AUTH_HEADERS)
+    await _deploy(client, bootc_host_id, NODE_IMAGE_V2)
 
-    # Deploy v2 to set last_deployed_image
-    result = deploy_host.sync_detailed(
-        host_id=bootc_host_id,
-        client=client,
-        body=DeployHostRequest(
-            image=NODE_IMAGE_V2,
-            ssh_port=22,
-            ssh_user="root",
-            ssh_password="testpassword",
-            install_bootc=False,
-            reboot=True,
-        ),
-    )
-    assert result.status_code.value == 202
-    wait_for_host_status(client, bootc_host_id, HostStatus.UP)
-
-    # Init to capture the v2 node_version
-    init_host.sync_detailed(host_id=bootc_host_id, client=client)
-    host = get_host(client, bootc_host_id)
-    assert host.node_version == EXPECTED_V2_VERSION, (
+    host = await _reinit(client, bootc_host_id)
+    assert host["node_version"] == EXPECTED_V2_VERSION, (
         f"Expected node_version={EXPECTED_V2_VERSION!r} after v2 deploy, "
-        f"got {host.node_version!r}"
+        f"got {host['node_version']!r}"
     )
-    assert host.update_available, (
+    assert host["update_available"], (
         "update_available should be True: node is 0.2.0-test, CP is 0.1.0"
     )
-    assert host.last_deployed_image == NODE_IMAGE_V2
+    assert host["last_deployed_image"] == NODE_IMAGE_V2
 
     # Upgrade — no explicit credentials; uses password stored in DB
-    result = node_upgrade.sync_detailed(host_id=bootc_host_id, client=client)
-    assert result.status_code.value == 202, (
-        f"Expected 202 Accepted from /upgrade, got {result.status_code}"
-    )
+    await client.post(f"/hosts/{bootc_host_id}/upgrade", expect=202)
 
     # Wait for the real reboot cycle to complete
-    wait_for_host_status(client, bootc_host_id, HostStatus.UP)
-
+    host = await wait_for_host_status(
+        client, bootc_host_id, "up", timeout=DEPLOY_TIMEOUT_SECONDS
+    )
     # last_deployed_image unchanged (same image re-deployed)
-    host = get_host(client, bootc_host_id)
-    assert host.last_deployed_image == NODE_IMAGE_V2
+    assert host["last_deployed_image"] == NODE_IMAGE_V2
 
-    # Re-init to capture version after upgrade
-    init_host.sync_detailed(host_id=bootc_host_id, client=client)
-    host = get_host(client, bootc_host_id)
-    assert host.node_version == EXPECTED_V2_VERSION, (
+    host = await _reinit(client, bootc_host_id)
+    assert host["node_version"] == EXPECTED_V2_VERSION, (
         f"node_version should still be {EXPECTED_V2_VERSION!r} after upgrade, "
-        f"got {host.node_version!r}"
+        f"got {host['node_version']!r}"
     )

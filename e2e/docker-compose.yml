@@ -1,10 +1,9 @@
 # Profiles keep `make run-local` light: it starts registry, postgres, qarax-node
 # and qarax. The e2e runner names the rest explicitly, which enables them.
 #   e2e         nfs-server (NFS storage-pool tests)
-#   multi-node  qarax-node-2 (two-host tests and demos; demos/lib.sh
-#               ensure_up_hosts starts it on demand)
+#   multi-node  qarax-node-2 (two-host tests)
 #   bootc       bootc-vm (node upgrade and BLOCK storage tests)
-#   block       iscsi-target (BLOCK storage tests, demos/block-storage)
+#   block       iscsi-target (BLOCK storage tests)
 # Tear everything down with: docker compose --profile '*' down -v
 services:
   nfs-server:
