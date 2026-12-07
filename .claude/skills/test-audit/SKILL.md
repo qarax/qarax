@@ -24,8 +24,7 @@ Every contract has one primary owner: the strongest boundary that runs on every 
 | E2E | `e2e/test_*.py` via `e2e/run_e2e_tests.sh` | push to master, and PRs labelled `run-e2e` | anything needing KVM, a real hypervisor, guest networking or control plane to node gRPC |
 
 - A contract proven only in e2e has no PR-time proof. Moving proof from Rust into e2e trades PR coverage for realism; say so.
-- A second layer earns a test only for a distinct risk: transport (gRPC, HTTP, generated SDK), lifecycle (real process, real VM) or persistence.
-- `demos/` are not tests; CI never runs them.
+- A second layer earns a test only for a distinct risk: transport (gRPC, HTTP), lifecycle (real process, real VM) or persistence.
 
 ## Authoring gate
 
@@ -56,7 +55,7 @@ Full checklist with Rust and pytest examples: [references/audit.md](references/a
 
 Keep these even when slow or static:
 
-- REST status codes and error shapes (the CLI and Python SDK depend on them), auth, credential handling (`credential_ref`).
+- REST status codes and error shapes (the CLI and the web UI depend on them), auth, credential handling (`credential_ref`).
 - Migrations, persisted enum strings, data written by older versions.
 - `proto/node.proto` semantics: control plane and nodes upgrade separately.
 - Config defaults in `configuration/*.yaml`, CLI flags and output that scripts parse.

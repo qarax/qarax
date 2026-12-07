@@ -3,8 +3,6 @@
 python3 scripts/check-conventions.py
 
 - Markdown refers only to files, directories and make targets that exist.
-- Each demo sources demos/lib.sh, reuses its helpers instead of redefining
-  them, has a README.md and is listed in demos/README.md.
 - Raw calls to the control plane go to /v1; only /, /ui, /swagger-ui and
   /api-docs are served at the root.
 - versions/cloud-hypervisor-version is the release the Cloud Hypervisor SDK
@@ -78,28 +76,10 @@ def check_markdown_references():
                     errors.append(f"{rel}:{n}: link target {link} does not exist")
 
 
-def check_demos():
-    function = re.compile(r"^([a-z_][a-z0-9_]*)\(\)", re.M)
-    helpers = set(function.findall((ROOT / "demos/lib.sh").read_text()))
-    index = (ROOT / "demos/README.md").read_text()
-    for run in sorted(ROOT.glob("demos/*/run.sh")):
-        demo = run.parent.name
-        rel = run.relative_to(ROOT)
-        text = run.read_text()
-        if not (run.parent / "README.md").exists():
-            errors.append(f"demos/{demo}: no README.md")
-        if not re.search(r"^\s*(source|\.) .*demos/lib\.sh", text, re.M):
-            errors.append(f"{rel}: does not source demos/lib.sh")
-        for name in sorted(set(function.findall(text)) & helpers):
-            errors.append(f"{rel}: redefines {name}() from demos/lib.sh")
-        if f"({demo}/" not in index and f"`{demo}`" not in index:
-            errors.append(f"demos/README.md does not list {demo}")
-
-
 def check_api_prefix():
     url = re.compile(r"(?:\$\{|\$|\{)(?:QARAX_URL|SERVER)\}?/([A-Za-z0-9_-]*)|(?:localhost|127\.0\.0\.1):8000/([A-Za-z0-9_-]*)")
     at_root = {"", "v1", "ui", "swagger-ui", "api-docs"}
-    for f in tracked("demos", "hack", "scripts", "e2e"):
+    for f in tracked("hack", "scripts", "e2e"):
         if f.suffix not in (".sh", ".py"):
             continue
         for n, line in enumerate(f.read_text().splitlines(), 1):
@@ -125,7 +105,6 @@ def check_hypervisor_sdk():
 
 
 check_markdown_references()
-check_demos()
 check_api_prefix()
 check_hypervisor_sdk()
 for e in errors:

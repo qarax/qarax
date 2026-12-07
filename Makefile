@@ -1,4 +1,4 @@
-.PHONY: build build-release test test-deps clean openapi sdk help lint fmt shfmt shellcheck ruff-check ruff-fmt ci-checks sqlx-prepare check-fmt check-clippy check-test check-sqlx check-openapi check-sdk check-e2e-lint check-audit check-shell check-conventions check-webui webui appliance-build appliance-push run-local stop-local
+.PHONY: build build-release test test-deps clean openapi help lint fmt shfmt shellcheck ruff-fmt ci-checks sqlx-prepare check-fmt check-clippy check-test check-sqlx check-openapi check-e2e-lint check-audit check-shell check-conventions check-webui webui appliance-build appliance-push run-local stop-local
 
 # On macOS, override default musl target (linker fails cross-compiling from Mac)
 UNAME_S := $(shell uname -s)
@@ -21,7 +21,6 @@ help:
 	@echo "Available targets:"
 	@echo "  make build      - Build all packages and generate OpenAPI spec"
 	@echo "  make openapi    - Generate OpenAPI spec only"
-	@echo "  make sdk        - Regenerate Python SDK from OpenAPI"
 	@echo "  make sqlx-prepare - Regenerate .sqlx, the offline query cache, after changing a query"
 	@echo "  make test       - Run all tests (requires Postgres, see test-deps)"
 	@echo "  make test-deps  - Start Postgres in Docker for tests"
@@ -29,9 +28,8 @@ help:
 	@echo "  make lint       - Run cargo clippy (lint)"
 	@echo "  make fmt        - Run cargo fmt + shfmt (format)"
 	@echo "  make ci-checks  - Run every CI check (CI jobs run the check-* targets; needs make test-deps)"
-	@echo "  make ruff-check - Run ruff check on Python SDK and e2e tests"
 	@echo "  make webui      - Build the web UI (webui/build, served at /ui with UI_DIR=webui/build)"
-	@echo "  make ruff-fmt   - Run ruff format on Python SDK"
+	@echo "  make ruff-fmt   - Run ruff format on the e2e tests"
 	@echo "  make appliance-build - Build bootc appliance image locally"
 	@echo "  make appliance-push  - Push appliance image to registry"
 	@echo "  make run-local       - Run full stack locally (qarax + qarax-node + Postgres) via Docker"
@@ -52,12 +50,6 @@ build-release:
 
 openapi:
 	$(GENERATE_OPENAPI)
-
-sdk: openapi
-	cd python-sdk && uv run openapi-python-client generate --path ../openapi.yaml --meta setup --overwrite
-	cd python-sdk && uv run ruff format .
-	cd python-sdk && uv run ruff check --fix .
-	cd python-sdk && uvx ty check .
 
 # Database env vars point config to localhost (overrides local.yaml's host: postgres)
 # Credentials match both the standalone start_db.sh postgres and the E2E compose postgres.
@@ -85,7 +77,7 @@ clean:
 	cargo clean
 
 # Linting and formatting
-lint: ruff-check
+lint: check-e2e-lint
 	cargo clippy --workspace -- -D warnings
 
 fmt: ruff-fmt shfmt
@@ -96,7 +88,7 @@ fmt: ruff-fmt shfmt
 # Postgres (make test-deps). CI builds with the OpenTelemetry features.
 OTEL_FEATURES = --features qarax/otel,qarax-node/otel
 
-ci-checks: check-conventions check-fmt check-clippy check-test check-openapi check-sdk check-sqlx check-e2e-lint check-audit check-shell check-webui
+ci-checks: check-conventions check-fmt check-clippy check-test check-openapi check-sqlx check-e2e-lint check-audit check-shell check-webui
 
 check-fmt:
 	cargo +nightly fmt --all -- --check
@@ -107,17 +99,13 @@ check-clippy:
 check-test:
 	SQLX_OFFLINE=true $(DB_ENV) cargo nextest run --workspace $(OTEL_FEATURES) $(CARGO_TARGET)
 
-# The committed spec and Python SDK are what the source generates. The
-# generator is the one check-test built, so these run right after it.
-check-openapi check-sdk: OPENAPI_FEATURES = $(OTEL_FEATURES)
+# The committed spec is what the source generates. The generator is the one
+# check-test built, so this runs right after it.
+check-openapi: OPENAPI_FEATURES = $(OTEL_FEATURES)
 
 check-openapi: openapi
 	@git diff --exit-code -- openapi.yaml || \
 		(echo "openapi.yaml is out of date: run 'make openapi' and commit it"; exit 1)
-
-check-sdk: sdk
-	@git diff --exit-code -- python-sdk || \
-		(echo "python-sdk is out of date: run 'make sdk' and commit it"; exit 1)
 
 # The committed offline query cache (.sqlx) matches the queries in the source.
 # Last of the checks that build: it makes cargo rebuild every crate with
@@ -141,18 +129,18 @@ define sqlx_prepare
 	cargo sqlx prepare --workspace $(1) -D "$$url"
 endef
 
-# Pyflakes over the e2e tests (rules in e2e/pyproject.toml), with the SDK's
-# pinned ruff. E2E only runs on master and labelled PRs, so without this an
-# undefined name first fails after merging.
+# Ruff over the e2e tests, with the version and lint rules (Pyflakes) that
+# e2e/pyproject.toml pins, plus its format check. E2E only runs on master and
+# labelled PRs, so without this an undefined name first fails after merging.
 check-e2e-lint:
-	cd python-sdk && uv run ruff check ../e2e
+	cd e2e && uv run ruff check . && uv run ruff format --check .
 
 check-audit:
 	cargo audit
 
-# Rules no compiler checks: docs name files and make targets that exist, demos
-# reuse demos/lib.sh, raw API calls go to /v1, and the Cloud Hypervisor SDK
-# tag matches versions/. See the script's docstring.
+# Rules no compiler checks: docs name files and make targets that exist, raw
+# API calls go to /v1, and the Cloud Hypervisor SDK tag matches versions/. See
+# the script's docstring.
 check-conventions:
 	python3 scripts/check-conventions.py
 
@@ -180,11 +168,8 @@ shfmt:
 shellcheck:
 	shellcheck -x $(SHELL_SCRIPTS)
 
-ruff-check: check-e2e-lint
-	@cd python-sdk && uv run ruff check .
-
 ruff-fmt:
-	@cd python-sdk && uv run ruff format .
+	@cd e2e && uv run ruff format .
 
 appliance-build:
 	cargo build --release -p qarax-node -p qarax-init --target $(APPLIANCE_TARGET)

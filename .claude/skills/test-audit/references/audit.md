@@ -17,7 +17,7 @@ Reject new matches unless the [retention bar](../SKILL.md#retention-bar) names a
 
 - A shared helper tested again in each crate that calls it (e.g. `common::cpu_list` replayed in `qarax` and `qarax-node`). The owner crate keeps the table; callers keep one test only if they add behaviour.
 - Private helper or call-shape tests duplicating an HTTP integration or e2e test of the same contract.
-- The same contract in `qarax/tests/api/*.rs` and in `e2e/` with no distinct transport or lifecycle risk. The Rust test usually owns REST semantics; e2e owns the real VM, gRPC and SDK path.
+- The same contract in `qarax/tests/api/*.rs` and in `e2e/` with no distinct transport or lifecycle risk. The Rust test usually owns REST semantics; e2e owns the real VM and gRPC path.
 - Copied setup: `spawn_app`, `configure_database`, `TestDatabase` and `Drop` cleanup duplicated per file. Consolidate into one shared module.
 
 **Couples to implementation**
@@ -99,7 +99,7 @@ git diff --check && git diff --numstat
 
 - CI tests with `--features qarax/otel,qarax-node/otel`; add them when timing or tracing matters.
 - Clippy flags private dead code after a deletion, not `pub` items: grep for remaining callers of anything a deleted test used. Check `[dev-dependencies]` (`once_cell`, `tempfile`) and `e2e/helpers.py` / `conftest.py` fixtures for orphans.
-- E2E changes: `cd e2e && uv run --with ruff ruff check .`, then `./run_e2e_tests.sh -k <expr>` only with the user's go-ahead (Docker, KVM). Release binaries are reused if present; rebuild after code changes.
+- E2E changes: `cd e2e && uv run ruff check .`, then `./run_e2e_tests.sh -k <expr>` only with the user's go-ahead (Docker, KVM). Release binaries are reused if present; rebuild after code changes.
 - For each keeper that absorbed coverage, mutate the production owner once, confirm the keeper goes red, then restore it byte for byte.
-- Changed SQL: `cargo sqlx prepare --workspace`. Never edit `openapi.yaml` or `python-sdk/` by hand.
+- Changed SQL: `cargo sqlx prepare --workspace`. Never edit `openapi.yaml` by hand.
 - Finish with `/code-review` on the diff.
