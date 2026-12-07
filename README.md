@@ -168,20 +168,3 @@ vm_defaults:
   initramfs: "/var/lib/qarax/images/initramfs.gz"
   cmdline: "console=ttyS0 console=hvc0 root=/dev/vda1"
 ```
-
-## Demos
-
-Working demo setups in `demos/`:
-
-| Demo | Description |
-|------|-------------|
-| `oci/` | OverlayBD lazy-pull disk workflow |
-| `boot-source/` | Direct kernel + initramfs boot |
-| `hooks/` | Lifecycle webhooks |
-| `etcd-cluster/` | 3-node etcd cluster on VMs |
-| `k8s-cluster/` | 3-node kubeadm Kubernetes cluster |
-| `gpu-passthrough/` | VFIO GPU passthrough |
-| `firecracker/` | Firecracker backend lifecycle demo |
-| `hyperconverged/` | Single-VM control plane + node |
-| `sandbox/` | Ephemeral auto-reaping VMs with prewarmed pool claims |
-| `sse-events/` | Server-Sent Events stream |

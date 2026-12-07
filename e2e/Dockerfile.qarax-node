@@ -151,8 +151,8 @@ COPY target/x86_64-unknown-linux-musl/release/qarax-node /usr/local/bin/qarax-no
 COPY target/x86_64-unknown-linux-musl/release/qarax-init /usr/local/bin/qarax-init
 RUN chmod +x /usr/local/bin/qarax-node /usr/local/bin/qarax-init
 
-# The test initramfs and the key its dropbear trusts (e2e tests and demos SSH
-# into guests from here). guest-ssh is the same command on the bootc test node.
+# The test initramfs and the key its dropbear trusts (e2e tests SSH into
+# guests from here). guest-ssh is the same command on the bootc test node.
 COPY --from=test-initramfs /test-initramfs.gz /var/lib/qarax/images/test-initramfs.gz
 COPY --from=test-initramfs /root/.ssh/id_rsa /root/.ssh/id_rsa
 COPY <<'EOF' /usr/local/bin/guest-ssh

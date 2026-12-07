@@ -135,9 +135,6 @@ qarax vm create --name hello --vcpus 1 --memory 512MiB --image-ref public.ecr.aw
 qarax vm start hello
 ```
 
-The demos in [demos/](../demos/) walk through the main features against a
-running stack.
-
 ## Upgrading
 
 Read the new release's section of [CHANGELOG.md](../CHANGELOG.md) first:

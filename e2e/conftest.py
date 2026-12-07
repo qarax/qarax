@@ -13,52 +13,33 @@ import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import pytest
+import pytest_asyncio
 from opentelemetry.proto.collector.metrics.v1.metrics_service_pb2 import (
     ExportMetricsServiceRequest,
 )
 from opentelemetry.proto.collector.trace.v1.trace_service_pb2 import (
     ExportTraceServiceRequest,
 )
-from qarax_api_client import Client
-from qarax_api_client.api.hosts import add as add_host
-from qarax_api_client.api.hosts import delete as delete_host
-from qarax_api_client.api.hosts import init as init_host
-from qarax_api_client.api.hosts import list_ as list_hosts
-from qarax_api_client.models.new_host import NewHost
-from qarax_api_client.models.new_host_placement_labels import NewHostPlacementLabels
 
 from helpers import (
-    AUTH_HEADERS,
     BOOTC_NODE_BOOT_TIMEOUT_SECONDS,
     BOOTC_NODE_HOST,
     BOOTC_NODE_LABEL,
     BOOTC_NODE_PORT,
     REGISTRY_INTERNAL_URL,
     REGISTRY_PUSH_URL,
+    Api,
     docker,
+    init_host,
+    register_host,
 )
 
-QARAX_URL = os.getenv("QARAX_URL", "http://localhost:8000")
 # Address of qarax-node as seen from the qarax control plane (inside docker network)
 QARAX_NODE_HOST = os.getenv("QARAX_NODE_HOST", "qarax-node")
 QARAX_NODE_PORT = int(os.getenv("QARAX_NODE_PORT", "50051"))
 QARAX_NODE_2_HOST = os.getenv("QARAX_NODE_2_HOST", "qarax-node-2")
 QARAX_NODE_2_PORT = int(os.getenv("QARAX_NODE_2_PORT", "50051"))
 OTEL_TEST_PORT = int(os.getenv("OTEL_TEST_PORT", "14318"))
-
-
-def _candidate_node_hosts() -> list[str]:
-    configured = [QARAX_NODE_HOST]
-    fallbacks = os.getenv("QARAX_NODE_HOST_FALLBACKS", "127.0.0.1,localhost")
-    configured.extend(host.strip() for host in fallbacks.split(",") if host.strip())
-
-    seen: set[str] = set()
-    ordered: list[str] = []
-    for host in configured:
-        if host not in seen:
-            seen.add(host)
-            ordered.append(host)
-    return ordered
 
 
 def _is_truthy(value: str | None) -> bool:
@@ -248,116 +229,46 @@ def telemetry_collector(_telemetry_store: _TelemetryStore) -> _TelemetryStore:
     return _telemetry_store
 
 
-@pytest.fixture(scope="session", autouse=True)
-def ensure_host_registered():
+@pytest.fixture
+async def client():
+    """The qarax API, for one test."""
+    async with Api() as client:
+        yield client
+
+
+@pytest_asyncio.fixture(scope="session", loop_scope="session", autouse=True)
+async def ensure_host_registered():
     """Register the qarax-node host and initialize it before tests run.
 
     Returns the host's id. Tests that need a real node should use it instead
-    of picking from list_hosts(): other tests register hosts with unreachable
+    of picking from the host list: other tests register hosts with unreachable
     addresses (the API has no host delete), and the list is ordered by name,
     not by reachability.
     """
-    client = Client(base_url=QARAX_URL, headers=AUTH_HEADERS)
-
-    page = list_hosts.sync(client=client)
-    if page is None:
-        raise RuntimeError("Failed to list hosts")
-    hosts = page.items
-
-    last_error: str | None = None
-    for address in _candidate_node_hosts():
-        selected_host = next((h for h in hosts if h.address == address), None)
-        host_id = selected_host.id if selected_host is not None else None
-
-        if host_id is None:
-            new_host = NewHost(
-                name=f"e2e-node-{address.replace('.', '-').replace(':', '-')}",
-                address=address,
-                port=QARAX_NODE_PORT,
-                host_user="root",
-            )
-            result = add_host.sync_detailed(client=client, body=new_host)
-            if result.status_code.value == 201:
-                host_id = uuid.UUID(result.parsed.strip())
-            else:
-                page = list_hosts.sync(client=client)
-                if page is None:
-                    raise RuntimeError(
-                        "Failed to list hosts after registration attempt"
-                    )
-                hosts = page.items
-                selected_host = next((h for h in hosts if h.address == address), None)
-                host_id = selected_host.id if selected_host is not None else None
-
-        if host_id is None:
-            last_error = (
-                f"Could not register or find a host at {address}:{QARAX_NODE_PORT}"
-            )
-            continue
-
-        result = init_host.sync_detailed(host_id=host_id, client=client)
-        if result.status_code.value == 200:
-            return host_id
-
-        last_error = (
-            f"Failed to initialize host {host_id} at {address}:{QARAX_NODE_PORT}: "
-            f"HTTP {result.status_code}"
+    async with Api() as client:
+        return await register_host(
+            client, "e2e-node-1", QARAX_NODE_HOST, QARAX_NODE_PORT
         )
 
-    raise RuntimeError(
-        last_error or "Failed to initialize any candidate qarax-node host"
-    )
 
-
-def _register_and_init_host(client, address, port, name):
-    """Register a host if not already present and initialize it. Returns host_id."""
-    page = list_hosts.sync(client=client)
-    if page is None:
-        raise RuntimeError("Failed to list hosts")
-    hosts = page.items
-
-    existing = next((h for h in hosts if h.address == address), None)
-    if existing is not None:
-        host_id = existing.id
-    else:
-        new_host = NewHost(name=name, address=address, port=port, host_user="root")
-        result = add_host.sync_detailed(client=client, body=new_host)
-        if result.status_code.value == 201:
-            host_id = uuid.UUID(result.parsed.strip())
-        else:
-            hosts = list_hosts.sync(client=client).items
-            existing = next((h for h in hosts if h.address == address), None)
-            if existing is None:
-                raise RuntimeError(f"Could not register host at {address}:{port}")
-            host_id = existing.id
-
-    result = init_host.sync_detailed(host_id=host_id, client=client)
-    if result.status_code.value != 200:
-        raise RuntimeError(
-            f"Failed to initialize host {host_id}: HTTP {result.status_code}"
-        )
-    return host_id
-
-
-@pytest.fixture(scope="module")
-def two_hosts():
+@pytest_asyncio.fixture(scope="module", loop_scope="module")
+async def two_hosts():
     """Ensure both qarax-node instances are registered and initialized.
 
     Returns (host1_id, host2_id): host1 is the qarax-node service, host2 is
     qarax-node-2.
     """
-    c = Client(base_url=QARAX_URL, headers=AUTH_HEADERS)
-    host1_id = _register_and_init_host(
-        c, QARAX_NODE_HOST, QARAX_NODE_PORT, "e2e-node-1"
-    )
-    host2_id = _register_and_init_host(
-        c, QARAX_NODE_2_HOST, QARAX_NODE_2_PORT, "e2e-node-2"
-    )
-    return host1_id, host2_id
+    async with Api() as client:
+        return (
+            await register_host(client, "e2e-node-1", QARAX_NODE_HOST, QARAX_NODE_PORT),
+            await register_host(
+                client, "e2e-node-2", QARAX_NODE_2_HOST, QARAX_NODE_2_PORT
+            ),
+        )
 
 
-@pytest.fixture(scope="module")
-def bootc_host_id():
+@pytest_asyncio.fixture(scope="module", loop_scope="module")
+async def bootc_host_id():
     """
     Register a host for the bootc node VM, with BOOTC_NODE_LABEL and the SSH
     credentials deploys use, and remove it after the module so later tests
@@ -371,38 +282,22 @@ def bootc_host_id():
     if not _is_truthy(os.getenv("ENABLE_BOOTC_UPGRADE_E2E")):
         pytest.skip("bootc node e2e disabled (set ENABLE_BOOTC_UPGRADE_E2E=1 to run)")
 
-    client = Client(base_url=QARAX_URL, headers=AUTH_HEADERS)
-    result = add_host.sync_detailed(
-        client=client,
-        body=NewHost(
-            name=f"bootc-vm-{uuid.uuid4().hex[:8]}",
-            address=BOOTC_NODE_HOST,
-            port=BOOTC_NODE_PORT,
-            host_user="root",
-            credential_ref="env://E2E_UPGRADE_SSH_PASSWORD",
-            placement_labels=NewHostPlacementLabels.from_dict(BOOTC_NODE_LABEL),
-        ),
-    )
-    assert result.status_code.value == 201, (
-        f"Failed to register the bootc node host: HTTP {result.status_code}"
-    )
-    host_id = uuid.UUID(result.parsed.strip())
-
-    # The VM may still be booting — retry init until gRPC is reachable.
-    deadline = time.time() + BOOTC_NODE_BOOT_TIMEOUT_SECONDS
-    while True:
-        init_result = init_host.sync_detailed(host_id=host_id, client=client)
-        if init_result.status_code.value == 200:
-            break
-        if time.time() >= deadline:
-            pytest.fail(
-                f"bootc-vm gRPC port did not become reachable within "
-                f"{BOOTC_NODE_BOOT_TIMEOUT_SECONDS}s"
-            )
-        time.sleep(10)
-
-    yield host_id
-    delete_host.sync_detailed(host_id=host_id, client=client)
+    async with Api() as client:
+        host_id = await client.post(
+            "/hosts",
+            json={
+                "name": f"bootc-vm-{uuid.uuid4().hex[:8]}",
+                "address": BOOTC_NODE_HOST,
+                "port": BOOTC_NODE_PORT,
+                "host_user": "root",
+                "credential_ref": "env://E2E_UPGRADE_SSH_PASSWORD",
+                "placement_labels": BOOTC_NODE_LABEL,
+            },
+            expect=201,
+        )
+        await init_host(client, host_id, timeout=BOOTC_NODE_BOOT_TIMEOUT_SECONDS)
+        yield host_id
+        await client.delete(f"/hosts/{host_id}")
 
 
 # Seconds each shard unit's tests took on a CI runner (Rust CI run

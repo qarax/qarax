@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # LIO iSCSI target bootstrap for BLOCK storage pools (compose service
-# iscsi-target, used by the e2e BLOCK tests and demos/block-storage).
+# iscsi-target, used by the e2e BLOCK tests).
 #
 # Exports one fileio-backed LUN (default: 1 GiB) over iSCSI with a wide-open
 # ACL (demo_mode enabled). IQN and LUN size are configurable via env vars:

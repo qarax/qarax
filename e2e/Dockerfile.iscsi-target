@@ -1,5 +1,5 @@
 # LIO iSCSI target for BLOCK storage pools (compose service iscsi-target): the
-# e2e BLOCK tests and demos/block-storage use it.
+# e2e BLOCK tests use it.
 #
 # Provisions a fileio-backed LUN via targetcli at container start (see
 # iscsi-target-entrypoint.sh) and listens on port 3260. The LIO objects live in

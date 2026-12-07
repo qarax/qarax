@@ -16,17 +16,16 @@ Re-running `make run-local` is cheap: cargo and the image builds are no-ops when
 nothing changed, and Compose only recreates containers whose image or config
 changed, so running VMs survive.
 
-Then try the CLI or a demo (`demos/README.md`):
+Then try the CLI (`cli/README.md`):
 
 ```bash
 export QARAX_TOKEN=e2e-test-token
 qarax vm create --name alpine --image-ref public.ecr.aws/docker/library/alpine:latest
 qarax vm start alpine
-./demos/vm-exec/run.sh
 ```
 
-The default stack runs one node. Two-host demos start the second node
-container (`qarax-node-2`, compose profile `multi-node`) themselves.
+The default stack runs one node. The e2e runner adds the second node container
+(`qarax-node-2`, compose profile `multi-node`) for the two-host tests.
 
 ## Environment Variables
 

@@ -5,9 +5,6 @@
     "customManagers:githubActionsVersions"
   ],
   "minimumReleaseAge": "7 days",
-  "ignorePaths": [
-    "python-sdk/qarax-api-client/**"
-  ],
   "lockFileMaintenance": {
     "enabled": true,
     "minimumReleaseAge": null,

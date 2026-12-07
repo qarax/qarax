@@ -4,87 +4,74 @@ import asyncio
 import os
 import uuid
 
-import httpx2
 import pytest
 
-from helpers import AUTH_HEADERS, QARAX_URL, compose_container, docker, qarax_cli
+from helpers import (
+    MIB,
+    compose_container,
+    create_disk,
+    create_vm,
+    docker,
+    qarax_cli,
+    start_vm,
+    up_hosts,
+)
 
 
-@pytest.mark.asyncio
 @pytest.mark.parametrize("pool_type", ["local", "nfs"])
-async def test_pool_capacity_accounts_for_create_resize_and_delete(pool_type):
-    mib = 1024 * 1024
+async def test_pool_capacity_accounts_for_create_resize_and_delete(client, pool_type):
     name = f"e2e-capacity-{uuid.uuid4().hex[:8]}"
-    async with httpx2.AsyncClient(base_url=f"{QARAX_URL}/v1", headers=AUTH_HEADERS, timeout=30) as client:
-        hosts = (await client.get("/hosts")).json()["items"]
-        host = next(h for h in hosts if h["status"] == "up")
-        response = await client.post("/storage-pools", json={
-            "name": name, "pool_type": pool_type, "capacity_bytes": 2 * mib,
-            "config": ({"path": f"/var/lib/qarax/{name}"} if pool_type == "local" else {
-                "url": f"{os.getenv('NFS_SERVER_HOST', 'nfs-server')}:{os.getenv('NFS_EXPORT_PATH', '/nfs-export')}",
-            }),
-        })
-        assert response.status_code == 201, response.text
-        pool_id = response.text.strip('"')
-        object_id = vm_id = None
-        try:
-            response = await client.post(f"/storage-pools/{pool_id}/hosts", json={"host_id": host["id"]})
-            assert response.status_code == 204, response.text
-            response = await client.post(f"/storage-pools/{pool_id}/disks", json={
-                "name": "disk", "size_bytes": mib, "preallocate": True,
-            })
-            assert response.status_code == 201, response.text
-            object_id = response.json()["storage_object_id"]
-            disk = (await client.get(f"/storage-objects/{object_id}")).json()
-            container = compose_container(host["address"])
-            disk_path = disk["config"]["path"]
-            docker("exec", container, "test", "-f", disk_path)
-            # An externally registered alias must never remove the actual file.
-            response = await client.post("/storage-objects", json={
-                "name": "external-alias", "storage_pool_id": pool_id, "object_type": "disk",
-                "size_bytes": 0, "config": {"path": disk_path},
-            })
-            assert response.status_code == 201, response.text
-            alias_id = response.text.strip('"')
-            assert (await client.delete(f"/storage-objects/{alias_id}")).status_code == 204
-            docker("exec", container, "test", "-f", disk_path)
-            response = await client.post("/vms", json={
-                "name": name, "hypervisor": "cloud_hv", "boot_vcpus": 1,
-                "max_vcpus": 1, "memory_size": 256 * mib, "root_disk_object_id": object_id,
-            })
-            assert response.status_code == 201, response.text
-            vm_id = response.json()
-            # The node must have created the VM before it can route a resize.
-            response = await client.post(f"/vms/{vm_id}/start")
-            assert response.status_code in (200, 202), response.text
-            for _ in range(300):
-                vm = (await client.get(f"/vms/{vm_id}")).json()
-                if vm["status"] == "running":
-                    break
-                await asyncio.sleep(0.1)
-            assert vm["status"] == "running", vm
-            response = await client.post(f"/vms/{vm_id}/stop")
-            assert response.status_code == 200, response.text
-            resize_url = f"/vms/{vm_id}/disks/rootfs/resize"
-            response = await client.put(resize_url, json={"new_size_bytes": 3 * mib})
-            assert response.status_code == 422, response.text
-            response = await client.put(resize_url, json={"new_size_bytes": 2 * mib})
-            assert response.status_code == 200, response.text
-            assert (await client.get(f"/storage-pools/{pool_id}")).json()["allocated_bytes"] == 2 * mib
-            response = await client.post(f"/storage-pools/{pool_id}/disks", json={
-                "name": "over-capacity", "size_bytes": mib,
-            })
-            assert response.status_code == 422, response.text
-            assert (await client.delete(f"/vms/{vm_id}")).status_code == 204
-            vm_id = None
-            result = await asyncio.to_thread(qarax_cli, "storage-object", "delete", object_id)
-            assert "Deleted storage object" in result.stdout
-            docker("exec", container, "test", "!", "-e", disk_path)
-            object_id = None
-            assert (await client.get(f"/storage-pools/{pool_id}")).json()["allocated_bytes"] == 0
-        finally:
-            if vm_id:
-                await client.delete(f"/vms/{vm_id}")
-            if object_id:
-                await client.delete(f"/storage-objects/{object_id}")
-            await client.delete(f"/storage-pools/{pool_id}")
+    host = (await up_hosts(client))[0]
+    nfs_export = f"{os.getenv('NFS_SERVER_HOST', 'nfs-server')}:{os.getenv('NFS_EXPORT_PATH', '/nfs-export')}"
+    pool_id = await client.post(
+        "/storage-pools",
+        json={
+            "name": name,
+            "pool_type": pool_type,
+            "capacity_bytes": 2 * MIB,
+            "config": {"path": f"/var/lib/qarax/{name}"}
+            if pool_type == "local"
+            else {"url": nfs_export},
+        },
+        expect=201,
+    )
+    pool = f"/storage-pools/{pool_id}"
+    object_id = vm_id = None
+    try:
+        await client.post(f"{pool}/hosts", json={"host_id": host["id"]}, expect=204)
+        new_disk = {"name": "disk", "size_bytes": MIB, "preallocate": True}
+        created = await client.post(f"{pool}/disks", json=new_disk, expect=201)
+        object_id = created["storage_object_id"]
+        disk = await client.get(f"/storage-objects/{object_id}")
+        disk_path = disk["config"]["path"]
+        container = compose_container(host["address"])
+        docker("exec", container, "test", "-f", disk_path)
+        # An externally registered alias must never remove the actual file.
+        alias_id = await create_disk(client, "external-alias", pool_id, disk_path, 0)
+        await client.delete(f"/storage-objects/{alias_id}")
+        docker("exec", container, "test", "-f", disk_path)
+        vm_id = await create_vm(client, name, root_disk_object_id=object_id)
+        # The node must have created the VM before it can route a resize.
+        await start_vm(client, vm_id)
+        await client.post(f"/vms/{vm_id}/stop")
+        resize_url = f"/vms/{vm_id}/disks/rootfs/resize"
+        await client.put(resize_url, json={"new_size_bytes": 3 * MIB}, expect=422)
+        await client.put(resize_url, json={"new_size_bytes": 2 * MIB})
+        assert (await client.get(pool))["allocated_bytes"] == 2 * MIB
+        over_capacity = {"name": "over-capacity", "size_bytes": MIB}
+        await client.post(f"{pool}/disks", json=over_capacity, expect=422)
+        await client.delete(f"/vms/{vm_id}")
+        vm_id = None
+        result = await asyncio.to_thread(
+            qarax_cli, "storage-object", "delete", object_id
+        )
+        assert "Deleted storage object" in result.stdout
+        docker("exec", container, "test", "!", "-e", disk_path)
+        object_id = None
+        assert (await client.get(pool))["allocated_bytes"] == 0
+    finally:
+        if vm_id:
+            await client.delete(f"/vms/{vm_id}")
+        if object_id:
+            await client.delete(f"/storage-objects/{object_id}")
+        await client.delete(pool)
