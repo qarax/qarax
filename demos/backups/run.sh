@@ -100,9 +100,8 @@ ensure_backup_pool() {
 
 	if [[ -z "$pool_json" ]]; then
 		host=$(first_up_host)
-		run qarax storage-pool create \
+		run qarax storage-pool create local \
 			--name "$POOL_NAME" \
-			--pool-type local \
 			--path "$POOL_PATH" \
 			--host "$host"
 	else

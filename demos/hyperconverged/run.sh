@@ -559,7 +559,7 @@ else
 fi
 
 step "Booting an OCI VM from the OverlayBD pool (backed by the host's registry)"
-run qarax storage-pool create --name overlaybd-pool --pool-type overlaybd \
+run qarax storage-pool create overlaybd --name overlaybd-pool \
 	--url "http://${CP_GW_IP}:${REGISTRY_PORT}"
 run qarax storage-pool import --pool overlaybd-pool --image-ref "$DEMO_IMAGE" --name alpine-obd
 run qarax vm create --name "$DEMO_VM_NAME" --vcpus 1 --memory 256MiB --network default
@@ -571,13 +571,13 @@ qarax vm console "$DEMO_VM_NAME" | tail -n 5 | sed 's/^/    /'
 
 if [[ "$WITH_LOCAL" -eq 1 ]]; then
 	step "Creating a local storage pool"
-	run qarax storage-pool create --name local-pool --pool-type local \
+	run qarax storage-pool create local --name local-pool \
 		--path "$LOCAL_POOL_PATH" --host local-node
 fi
 
 if [[ "$WITH_NFS" -eq 1 ]]; then
 	step "Creating an NFS storage pool"
-	run qarax storage-pool create --name nfs-pool --pool-type nfs --url "$NFS_URL"
+	run qarax storage-pool create nfs --name nfs-pool --url "$NFS_URL"
 fi
 
 if [[ "$WITH_LOCAL_VM" -eq 1 ]]; then

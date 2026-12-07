@@ -187,7 +187,7 @@ ensure_overlaybd_pool() {
 	existing_url=$(qarax storage-pool list -o json |
 		jq -r '.[] | select(.name == "overlaybd-pool") | .config.url')
 	if [[ -z "$existing_url" ]]; then
-		qarax storage-pool create --name overlaybd-pool --pool-type overlaybd --url "$registry_url" >/dev/null
+		qarax storage-pool create overlaybd --name overlaybd-pool --url "$registry_url" >/dev/null
 	elif [[ "$existing_url" != "$registry_url" ]]; then
 		warn "overlaybd-pool points at ${existing_url}, not ${registry_url}."
 		warn "It was created for the other node mode; run 'make stop-local' to start fresh."

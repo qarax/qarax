@@ -245,7 +245,7 @@ ensure_pool() {
 	if exists storage-pool "$POOL_NAME"; then
 		ok "Pool exists"
 	else
-		run qarax storage-pool create --name "$POOL_NAME" --pool-type local --path "$POOL_PATH" --host "$HOST_NAME"
+		run qarax storage-pool create local --name "$POOL_NAME" --path "$POOL_PATH" --host "$HOST_NAME"
 	fi
 }
 

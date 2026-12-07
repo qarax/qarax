@@ -262,7 +262,7 @@ else
 		info "${POOL_NAME} is on a host that isn't up; replacing it"
 		remove_pool
 	fi
-	run qarax storage-pool create --name "$POOL_NAME" --pool-type local \
+	run qarax storage-pool create local --name "$POOL_NAME" \
 		--path "$POOL_PATH" --host "$HOST_NAME"
 fi
 

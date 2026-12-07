@@ -167,7 +167,7 @@ if exists storage-pool "$POOL_NAME"; then
 	ok "${POOL_NAME} exists, reusing it"
 else
 	[[ -n "$HOST_NAME" ]] || HOST_NAME="$(first_up_host)"
-	run qarax storage-pool create --name "$POOL_NAME" --pool-type local \
+	run qarax storage-pool create local --name "$POOL_NAME" \
 		--path "$POOL_PATH" --host "$HOST_NAME"
 fi
 

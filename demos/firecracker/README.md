@@ -6,7 +6,7 @@ create → start → pause → resume → stop.
 The demo shows:
 
 - each UP host's Firecracker version (it fails if none has Firecracker)
-- `qarax vm get`, whose `Hypervisor:` line reads `firecracker`
+- `qarax vm get`, whose `hypervisor:` line reads `firecracker`
 - the guest's boot output (the kernel's `Linux version` line and `qarax-init`
   starting), read from Firecracker's log on the node, which carries the guest
   serial console. `qarax vm console` only reads Cloud Hypervisor's console log,

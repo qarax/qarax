@@ -136,7 +136,7 @@ if exists storage-pool "$LOCAL_POOL_NAME"; then
 	ok "${LOCAL_POOL_NAME} exists, reusing it"
 	run qarax storage-pool attach-host "$LOCAL_POOL_NAME" "$HOST_NAME"
 else
-	run qarax storage-pool create --name "$LOCAL_POOL_NAME" --pool-type local \
+	run qarax storage-pool create local --name "$LOCAL_POOL_NAME" \
 		--path "$LOCAL_POOL_PATH" --host "$HOST_NAME"
 fi
 

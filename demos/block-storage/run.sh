@@ -147,7 +147,7 @@ PORTAL="${target_ip}:3260"
 ok "iSCSI target ${TARGET_IQN} listening on ${PORTAL}"
 
 step "Creating the BLOCK storage pool"
-run qarax storage-pool create --name "$POOL" --pool-type block \
+run qarax storage-pool create block --name "$POOL" \
 	--portal "$PORTAL" --iqn "$TARGET_IQN" --capacity "$LUN_SIZE_BYTES"
 run qarax storage-pool get "$POOL"
 info "Shared pools auto-attach to every UP host in the background (iscsiadm discovery + login)."
