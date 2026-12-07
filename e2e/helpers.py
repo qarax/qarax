@@ -75,6 +75,9 @@ class Api:
         assert response.status_code == expect, (
             f"{method} {path}: HTTP {response.status_code}, expected {expect}: {response.text}"
         )
+        # A 204 has no body, though some handlers label it application/json.
+        if response.status_code == 204:
+            return None
         content_type = response.headers.get("content-type", "")
         if content_type.startswith("application/json"):
             return response.json()
