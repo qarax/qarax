@@ -26,7 +26,7 @@ serde_yaml = "0.9"
 utoipa = { version = "6.0.0", features = ["axum_extras", "uuid", "chrono"] }
 utoipa-swagger-ui = { version = "10.0.2", features = ["axum"] }
 chrono = { version = "0.4", features = ["serde"] }
-sqlx = { version = "0.8.6", features = ["postgres", "uuid", "json", "chrono", "ipnetwork", "macros", "runtime-tokio-rustls", "mac_address"] }
+sqlx = { version = "0.9.0", features = ["postgres", "uuid", "json", "chrono", "ipnetwork", "macros", "runtime-tokio-rustls", "mac_address"] }
 thiserror = "1.0.50"
 tokio = { version = "1.34.0", features = ["full", "tracing"] }
 tower-http = { version = "0.7.1", features = ["trace", "uuid", "cors", "request-id", "fs"] }
