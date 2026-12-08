@@ -36,8 +36,8 @@ guest-protocol = { path = "../guest-protocol" }
 tracing = "0.1.40"
 http = "1.0.0"
 tower = { version = "0.5.0", features = ["util"] }
-strum = "0.25.0"
-strum_macros = "0.25.3"
+strum = "0.28.0"
+strum_macros = "0.28.0"
 uuid = { version = "1.6.1", features = ["serde", "v4", "v5"] }
 validator = { version = "0.21.0", features = ["derive"] }
 serde_with = "3.4.0"
