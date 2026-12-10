@@ -60,21 +60,4 @@ impl VmManager {
 
         Ok(pty_path)
     }
-
-    /// Get the console device PTY path if available
-    pub async fn get_console_pty_path(
-        &self,
-        vm_id: &str,
-    ) -> Result<Option<String>, VmManagerError> {
-        let instance = self.lock_vm(vm_id).await?;
-
-        // Check if console is configured in PTY mode
-        if let Some(console) = &instance.config().console
-            && console.mode == ProtoConsoleMode::Pty as i32
-        {
-            return Ok(instance.console_pty_path.clone());
-        }
-
-        Ok(None)
-    }
 }

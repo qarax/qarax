@@ -12,8 +12,7 @@ use async_trait::async_trait;
 
 use crate::rpc::node::{
     DiskConfig as ProtoDiskConfig, Fork, ImageFormat, NetConfig as ProtoNetConfig,
-    SendMigrationRequest, VfioDeviceConfig as ProtoVfioDeviceConfig, VmConfig as ProtoVmConfig,
-    VmState,
+    SendMigrationRequest, VmConfig as ProtoVmConfig, VmState,
 };
 
 pub mod fork;
@@ -173,18 +172,6 @@ pub trait VmmManager: Send + Sync + 'static {
 
     async fn remove_disk_device(&self, _vm_id: &str, _device_id: &str) -> Result<(), VmmError> {
         Err(VmmError::Unsupported("remove_disk_device"))
-    }
-
-    async fn add_device(
-        &self,
-        _vm_id: &str,
-        _config: &ProtoVfioDeviceConfig,
-    ) -> Result<(), VmmError> {
-        Err(VmmError::Unsupported("add_device"))
-    }
-
-    async fn remove_device(&self, _vm_id: &str, _device_id: &str) -> Result<(), VmmError> {
-        Err(VmmError::Unsupported("remove_device"))
     }
 
     async fn resize_vm(

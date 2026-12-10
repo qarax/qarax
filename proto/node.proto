@@ -11,10 +11,6 @@ message VmID {
   string id = 1;
 }
 
-message VmList {
-  repeated VmState vms = 1;
-}
-
 // Cloud-init NoCloud seed data. When present the node generates a VFAT "cidata"
 // seed image and attaches it as a read-only disk to the VM.
 message CloudInitConfig {
@@ -343,11 +339,6 @@ message ConsoleOutput {
   string error_message = 3; // Error description (if error=true)
 }
 
-message ConsolePtyPathResponse {
-  string pty_path = 1;    // Path to PTY device
-  bool available = 2;     // Whether PTY console is available
-}
-
 // A call to a VM's guest agent. The first message opens it; the others
 // carry the call's bytes, which qarax-node passes to the agent, and the
 // agent's back, without reading them.
@@ -599,7 +590,6 @@ service VmService {
 
   // VM information
   rpc GetVmInfo(VmID) returns (VmState) {}
-  rpc ListVms(google.protobuf.Empty) returns (VmList) {}
   rpc GetVmCounters(VmID) returns (VmCounters) {}
   rpc ReadConsoleLog(VmID) returns (ConsoleLogResponse) {}
   // Returns once the VM's guest agent answers. Fails if it hasn't within
@@ -612,17 +602,12 @@ service VmService {
 
   // Console streaming (for PTY/interactive console access)
   rpc AttachConsole(stream ConsoleInput) returns (stream ConsoleOutput) {}
-  rpc GetConsolePtyPath(VmID) returns (ConsolePtyPathResponse) {}
 
   // Hot-attach operations (for future use)
   rpc AddNetworkDevice(AddNetworkDeviceRequest) returns (google.protobuf.Empty) {}
   rpc RemoveNetworkDevice(RemoveDeviceRequest) returns (google.protobuf.Empty) {}
   rpc AddDiskDevice(AddDiskDeviceRequest) returns (google.protobuf.Empty) {}
   rpc RemoveDiskDevice(RemoveDeviceRequest) returns (google.protobuf.Empty) {}
-
-  // VFIO device hot-attach operations (GPU passthrough)
-  rpc AddDevice(AddDeviceRequest) returns (google.protobuf.Empty) {}
-  rpc RemoveVfioDevice(RemoveDeviceRequest) returns (google.protobuf.Empty) {}
 
   // CPU and memory hotplug (resize running VM)
   rpc ResizeVm(ResizeVmRequest) returns (google.protobuf.Empty) {}
@@ -738,11 +723,6 @@ message AddNetworkDeviceRequest {
 message AddDiskDeviceRequest {
   string vm_id = 1;
   DiskConfig config = 2;
-}
-
-message AddDeviceRequest {
-  string vm_id = 1;
-  VfioDeviceConfig config = 2;
 }
 
 message RemoveDeviceRequest {
