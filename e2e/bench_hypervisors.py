@@ -50,7 +50,9 @@ async def boot(client, sandbox_ids, template_id):
 def vmm_memory(vm_id):
     """What the kernel counts for a VM's VMM process, in MiB: all it has
     mapped in (rss), that with shared pages split between their users (pss),
-    and the pages only it has (private)."""
+    and the pages only it has: those it wrote (written), which nothing else
+    can use, and those it only read from a file (read), which stay in the
+    page cache for the next reader of that file."""
     # Both VMMs are started with a socket path that has the VM's id.
     script = f"""
 for dir in /proc/[0-9]*; do
@@ -72,7 +74,8 @@ done
             return {
                 "rss": kib["Rss"] / 1024,
                 "pss": kib["Pss"] / 1024,
-                "private": (kib["Private_Clean"] + kib["Private_Dirty"]) / 1024,
+                "written": kib["Private_Dirty"] / 1024,
+                "read": kib["Private_Clean"] / 1024,
             }
     raise AssertionError(f"no VMM process for VM {vm_id} on any node")
 
@@ -154,10 +157,12 @@ def table(results):
         (f"{BATCH} forks in one call, ms per fork", lambda r: f"{r['batch'][0]:.0f}"),
         ("Booted VM, MiB: rss", lambda r: memory([r["booted"]], "rss")),
         ("Booted VM, MiB: pss", lambda r: memory([r["booted"]], "pss")),
-        ("Booted VM, MiB: private", lambda r: memory([r["booted"]], "private")),
+        ("Booted VM, MiB: written", lambda r: memory([r["booted"]], "written")),
+        ("Booted VM, MiB: only read", lambda r: memory([r["booted"]], "read")),
         ("Fork, MiB: rss, median", lambda r: memory(r["forked"], "rss")),
         ("Fork, MiB: pss, median", lambda r: memory(r["forked"], "pss")),
-        ("Fork, MiB: private, median", lambda r: memory(r["forked"], "private")),
+        ("Fork, MiB: written, median", lambda r: memory(r["forked"], "written")),
+        ("Fork, MiB: only read, median", lambda r: memory(r["forked"], "read")),
     ]
     lines = [
         "| 1 vCPU, 256 MiB sandbox | " + " | ".join(results) + " |",
