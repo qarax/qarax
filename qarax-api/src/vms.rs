@@ -28,6 +28,32 @@ pub struct PlacementPolicy {
     pub spread_tags: Vec<String>,
 }
 
+/// How a VM's vCPUs appear to its guest: as `packages` sockets, each of
+/// `dies_per_package` dies, each of `cores_per_die` cores, each of
+/// `threads_per_core` threads. The four multiply to the VM's `max_vcpus`.
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, ToSchema)]
+pub struct CpuTopology {
+    pub threads_per_core: u8,
+    pub cores_per_die: u8,
+    pub dies_per_package: u8,
+    pub packages: u8,
+}
+
+impl CpuTopology {
+    /// The vCPUs the topology describes.
+    pub fn vcpus(&self) -> u32 {
+        [
+            self.threads_per_core,
+            self.cores_per_die,
+            self.dies_per_package,
+            self.packages,
+        ]
+        .into_iter()
+        .map(u32::from)
+        .product()
+    }
+}
+
 #[derive(Serialize, Deserialize, Debug, Clone, ToSchema)]
 pub struct Vm {
     pub id: Uuid,
@@ -48,7 +74,7 @@ pub struct Vm {
     // CPU configuration
     pub boot_vcpus: i32,
     pub max_vcpus: i32,
-    pub cpu_topology: Option<serde_json::Value>,
+    pub cpu_topology: Option<CpuTopology>,
     pub kvm_hyperv: bool,
 
     // Memory configuration (in bytes)
@@ -274,17 +300,25 @@ pub struct NewVm {
     // CPU
     pub boot_vcpus: Option<i32>,
     pub max_vcpus: Option<i32>,
-    pub cpu_topology: Option<serde_json::Value>,
+    /// Cloud Hypervisor only, as are `kvm_hyperv`, `memory_mergeable`,
+    /// `memory_hugepage_size`, `memory_prefault` and `memory_thp`.
+    pub cpu_topology: Option<CpuTopology>,
+    /// Hyper-V enlightenments, for Windows guests.
     pub kvm_hyperv: Option<bool>,
 
     // Memory
     pub memory_size: Option<i64>,
     pub memory_hotplug_size: Option<i64>,
+    /// Let the host merge the VM's identical memory pages with other VMs' (KSM).
     pub memory_mergeable: Option<bool>,
     pub memory_shared: Option<bool>,
     pub memory_hugepages: Option<bool>,
+    /// The size of the huge pages, in bytes: a power of two, and only with
+    /// `memory_hugepages`. The host's default huge page size when unset.
     pub memory_hugepage_size: Option<i64>,
+    /// Allocate all of the VM's memory before it boots.
     pub memory_prefault: Option<bool>,
+    /// Back the VM's memory with transparent huge pages. On by default.
     pub memory_thp: Option<bool>,
 
     pub boot_source_id: Option<Uuid>,

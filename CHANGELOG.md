@@ -14,7 +14,11 @@ The first release.
 
 - VMs on Cloud Hypervisor and Firecracker: create, start, stop, pause, resume,
   resize (CPU, memory, disks), hot-plug disks and NICs, console, processes
-  through the guest agent (below), cloud-init.
+  through the guest agent (below), cloud-init. On Cloud Hypervisor, a VM's
+  CPU topology, Hyper-V enlightenments, KSM, huge page size, memory prefault
+  and transparent huge pages (`cpu_topology`, `kvm_hyperv`,
+  `memory_mergeable`, `memory_hugepage_size`, `memory_prefault`,
+  `memory_thp`), from the request, its instance type or its template.
 - Processes in a guest, through its guest agent, for VMs and sandboxes alike
   (`POST /v1/vms/{id}/exec`, `GET /v1/vms/{id}/processes`, and the same under
   `/v1/sandboxes/{id}`; `qarax vm|sandbox exec`, `ps`, `logs`, `kill`). An

@@ -1,8 +1,7 @@
 use std::collections::BTreeMap;
 
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use sqlx::{PgPool, Postgres, Transaction, types::Json};
-use utoipa::ToSchema;
 use uuid::Uuid;
 
 use crate::{
@@ -14,18 +13,10 @@ use crate::{
 use crate::model::network_interfaces::RateLimiterConfig;
 use qarax_api::vms::default_vm_config;
 pub use qarax_api::vms::{
-    BootMode, Hypervisor, ImageBoot, MigrationMemoryMode, MigrationOptions, MigrationTimeoutAction,
-    NewVm, NewVmNetwork, PlacementPolicy, Vm, VmStatus,
+    BootMode, CpuTopology, Hypervisor, ImageBoot, MigrationMemoryMode, MigrationOptions,
+    MigrationTimeoutAction, NewVm, NewVmNetwork, PlacementPolicy, Vm, VmStatus,
 };
 use validator::Validate;
-
-#[derive(Serialize, Deserialize, Debug, Clone, ToSchema)]
-pub struct CpuTopology {
-    pub threads_per_core: Option<i32>,
-    pub cores_per_die: Option<i32>,
-    pub dies_per_package: Option<i32>,
-    pub packages: Option<i32>,
-}
 
 pub const GUEST_AGENT_CONFIG_KEY: &str = "guest_agent";
 const LEGACY_SANDBOX_EXEC_CONFIG_KEY: &str = "sandbox_exec";
@@ -202,7 +193,7 @@ pub struct VmRow {
     // CPU configuration
     pub boot_vcpus: i32,
     pub max_vcpus: i32,
-    pub cpu_topology: Option<Json<serde_json::Value>>,
+    pub cpu_topology: Option<Json<CpuTopology>>,
     pub kvm_hyperv: bool,
 
     // Memory configuration
@@ -360,7 +351,7 @@ pub struct ResolvedNewVm {
     pub architecture: Option<String>,
     pub boot_vcpus: i32,
     pub max_vcpus: i32,
-    pub cpu_topology: Option<serde_json::Value>,
+    pub cpu_topology: Option<CpuTopology>,
     pub kvm_hyperv: Option<bool>,
     pub memory_size: i64,
     pub memory_hotplug_size: Option<i64>,
@@ -556,7 +547,7 @@ pub async fn resolve_create_request(pool: &PgPool, request: NewVm) -> Result<Res
         persistent_upper_pool_id,
     )?;
 
-    Ok(ResolvedNewVm {
+    let vm = ResolvedNewVm {
         name,
         tags: tags.unwrap_or_default(),
         hypervisor,
@@ -564,15 +555,11 @@ pub async fn resolve_create_request(pool: &PgPool, request: NewVm) -> Result<Res
         boot_vcpus,
         max_vcpus,
         cpu_topology: cpu_topology
-            .or_else(|| {
-                instance_type
-                    .as_ref()
-                    .and_then(|it| it.cpu_topology.clone())
-            })
+            .or_else(|| instance_type.as_ref().and_then(|it| it.cpu_topology))
             .or_else(|| {
                 vm_template
                     .as_ref()
-                    .and_then(|template| template.cpu_topology.clone())
+                    .and_then(|template| template.cpu_topology)
             }),
         kvm_hyperv: kvm_hyperv
             .or_else(|| instance_type.as_ref().and_then(|it| it.kvm_hyperv))
@@ -707,7 +694,50 @@ pub async fn resolve_create_request(pool: &PgPool, request: NewVm) -> Result<Res
                 .unwrap_or_else(default_vm_config),
             config,
         ),
-    })
+    };
+    check_tuning(&vm)?;
+    Ok(vm)
+}
+
+/// A VM's CPU and memory tuning is something its hypervisor can boot.
+fn check_tuning(vm: &ResolvedNewVm) -> Result<(), Error> {
+    if let Some(topology) = vm.cpu_topology
+        && i64::from(topology.vcpus()) != i64::from(vm.max_vcpus)
+    {
+        return Err(Error::UnprocessableEntity(format!(
+            "cpu_topology describes {} vCPUs, and the VM's max_vcpus is {}",
+            topology.vcpus(),
+            vm.max_vcpus
+        )));
+    }
+    if let Some(size) = vm.memory_hugepage_size {
+        if vm.memory_hugepages != Some(true) {
+            return Err(Error::UnprocessableEntity(
+                "memory_hugepage_size needs memory_hugepages".into(),
+            ));
+        }
+        if size <= 0 || size & (size - 1) != 0 {
+            return Err(Error::UnprocessableEntity(
+                "memory_hugepage_size must be a power of two".into(),
+            ));
+        }
+    }
+    if vm.hypervisor == Hypervisor::Firecracker {
+        let set = [
+            ("cpu_topology", vm.cpu_topology.is_some()),
+            ("kvm_hyperv", vm.kvm_hyperv == Some(true)),
+            ("memory_mergeable", vm.memory_mergeable == Some(true)),
+            ("memory_hugepage_size", vm.memory_hugepage_size.is_some()),
+            ("memory_prefault", vm.memory_prefault == Some(true)),
+            ("memory_thp", vm.memory_thp == Some(false)),
+        ];
+        if let Some((field, _)) = set.into_iter().find(|(_, set)| *set) {
+            return Err(Error::UnprocessableEntity(format!(
+                "{field} isn't supported for firecracker VMs"
+            )));
+        }
+    }
+    Ok(())
 }
 
 /// How a VM boots its image: as asked, through OverlayBD by default. A VM
@@ -936,7 +966,7 @@ VALUES (
         vm.hypervisor.clone() as Hypervisor,
         vm.boot_vcpus,
         vm.max_vcpus,
-        vm.cpu_topology.as_ref(),
+        vm.cpu_topology.map(Json) as Option<Json<CpuTopology>>,
         vm.kvm_hyperv.unwrap_or(false),
         vm.memory_size,
         vm.memory_hotplug_size,
@@ -945,7 +975,8 @@ VALUES (
         vm.memory_hugepages.unwrap_or(false),
         vm.memory_hugepage_size,
         vm.memory_prefault.unwrap_or(false),
-        vm.memory_thp.unwrap_or(false),
+        // Cloud Hypervisor's default.
+        vm.memory_thp.unwrap_or(true),
         vm.boot_source_id,
         vm.boot_mode.clone().unwrap_or(BootMode::Kernel) as BootMode,
         vm.description.as_deref(),

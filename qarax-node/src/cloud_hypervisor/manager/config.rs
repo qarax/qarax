@@ -167,6 +167,8 @@ impl VmManager {
             let shared = memory.shared;
             let hugepages = memory.hugepages;
             let hugepage_size = memory.hugepage_size;
+            let mergeable = memory.mergeable;
+            let prefault = memory.prefault;
 
             let zones: Vec<MemoryZoneConfig> = placement
                 .host_numa_node_ids
@@ -183,6 +185,8 @@ impl VmManager {
                     shared,
                     hugepages,
                     hugepage_size,
+                    mergeable,
+                    prefault,
                     ..Default::default()
                 })
                 .collect();

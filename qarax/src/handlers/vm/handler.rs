@@ -2919,7 +2919,13 @@ async fn build_create_vm_request(env: &App, vm: &Vm) -> Result<CreateVmRequest> 
         vm_id,
         boot_vcpus: vm.boot_vcpus,
         max_vcpus: vm.max_vcpus,
+        cpu_topology: vm.cpu_topology,
+        kvm_hyperv: vm.kvm_hyperv,
         memory_size: vm.memory_size,
+        memory_mergeable: vm.memory_mergeable,
+        memory_hugepage_size: vm.memory_hugepage_size,
+        memory_prefault: vm.memory_prefault,
+        memory_thp: vm.memory_thp,
         networks,
         kernel,
         firmware,
@@ -4056,60 +4062,9 @@ pub(crate) async fn execute_planned_vm_migration(
     let dest_client = NodeClient::new(&target_host.address, target_host.port as u16);
 
     let vm_config = crate::grpc_client::node::VmConfig {
-        vm_id: vm_id.to_string(),
-        hypervisor: crate::grpc_client::node::HypervisorType::CloudHv as i32,
-        cpus: Some(crate::grpc_client::node::CpusConfig {
-            boot_vcpus: create_req.boot_vcpus,
-            max_vcpus: create_req.max_vcpus,
-            topology: None,
-            kvm_hyperv: None,
-            max_phys_bits: None,
-        }),
-        memory: Some(crate::grpc_client::node::MemoryConfig {
-            size: create_req.memory_size,
-            hotplug_size: create_req.memory_hotplug_size,
-            mergeable: None,
-            shared: if create_req.memory_shared {
-                Some(true)
-            } else {
-                None
-            },
-            hugepages: if create_req.memory_hugepages {
-                Some(true)
-            } else {
-                None
-            },
-            hugepage_size: None,
-            prefault: None,
-            thp: None,
-        }),
-        payload: Some(crate::grpc_client::node::PayloadConfig {
-            kernel: create_req.kernel.filter(|s| !s.is_empty()),
-            cmdline: create_req.cmdline.filter(|s| !s.is_empty()),
-            initramfs: create_req.initramfs.filter(|s| !s.trim().is_empty()),
-            firmware: create_req.firmware.filter(|s| !s.is_empty()),
-        }),
-        disks: create_req.disks,
-        networks: create_req.networks,
-        rng: None,
-        serial: Some(crate::grpc_client::pty_console()),
-        console: None,
-        rate_limit_groups: create_req.rate_limit_groups,
-        cloud_init: create_req.cloud_init_user_data.as_ref().map(|user_data| {
-            crate::grpc_client::node::CloudInitConfig {
-                user_data: user_data.clone(),
-                meta_data: create_req.cloud_init_meta_data.clone().unwrap_or_default(),
-                network_config: create_req
-                    .cloud_init_network_config
-                    .clone()
-                    .unwrap_or_default(),
-            }
-        }),
-        devices: create_req.devices,
-        vsock: create_req.vsock,
+        // The placement is one on the host the VM leaves.
         numa_placement: None,
-        pmem: vec![],
-        image: create_req.image,
+        ..create_req.into()
     };
 
     let receiver_url = dest_client

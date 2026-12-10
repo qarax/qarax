@@ -4,7 +4,7 @@ use uuid::Uuid;
 use crate::{
     model::{
         network_interfaces, vm_disks,
-        vms::{self, BootMode, Hypervisor, ImageBoot, NewVmNetwork},
+        vms::{self, BootMode, CpuTopology, Hypervisor, ImageBoot, NewVmNetwork},
     },
     pagination::PageRequest,
 };
@@ -17,7 +17,7 @@ struct VmTemplateRow {
     pub hypervisor: Option<Hypervisor>,
     pub boot_vcpus: Option<i32>,
     pub max_vcpus: Option<i32>,
-    pub cpu_topology: Option<Json<serde_json::Value>>,
+    pub cpu_topology: Option<Json<CpuTopology>>,
     pub kvm_hyperv: Option<bool>,
     pub memory_size: Option<i64>,
     pub memory_hotplug_size: Option<i64>,
@@ -219,7 +219,7 @@ VALUES (
         new_vm_template.hypervisor as Option<Hypervisor>,
         new_vm_template.boot_vcpus,
         new_vm_template.max_vcpus,
-        new_vm_template.cpu_topology,
+        new_vm_template.cpu_topology.map(Json) as Option<Json<CpuTopology>>,
         new_vm_template.kvm_hyperv,
         new_vm_template.memory_size,
         new_vm_template.memory_hotplug_size,
@@ -271,7 +271,7 @@ pub async fn create_from_vm(
         hypervisor: Some(vm.hypervisor),
         boot_vcpus: Some(vm.boot_vcpus),
         max_vcpus: Some(vm.max_vcpus),
-        cpu_topology: vm.cpu_topology.clone(),
+        cpu_topology: vm.cpu_topology,
         kvm_hyperv: Some(vm.kvm_hyperv),
         memory_size: Some(vm.memory_size),
         memory_hotplug_size: vm.memory_hotplug_size,

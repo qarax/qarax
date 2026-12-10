@@ -1711,6 +1711,147 @@ async fn test_erofs_vm_boots_the_image_its_host_pinned() {
     );
 }
 
+/// The VM its node is asked to run has the VM's CPU and memory tuning, and a
+/// VM given none runs as Cloud Hypervisor runs one by default.
+#[tokio::test]
+async fn test_started_vm_gets_its_cpu_and_memory_tuning() {
+    let app = spawn_app().await;
+    let client = reqwest::Client::new();
+    let (host_id, node) = add_forking_node(&app, "tuning-node").await;
+    set_erofs_image_boot(&app, host_id).await;
+    let image = json!({"image_ref": "registry.invalid/img:latest", "image_boot": "erofs"});
+    let tuning = json!({
+        "boot_vcpus": 2,
+        "max_vcpus": 4,
+        "cpu_topology": {
+            "threads_per_core": 2,
+            "cores_per_die": 2,
+            "dies_per_package": 1,
+            "packages": 1
+        },
+        "kvm_hyperv": true,
+        "memory_mergeable": true,
+        "memory_hugepages": true,
+        "memory_hugepage_size": 2 * MIB,
+        "memory_prefault": true,
+        "memory_thp": false
+    });
+
+    for (name, extra) in [("vm-untuned", json!({})), ("vm-tuned", tuning)] {
+        let res = client
+            .post(format!("{}/vms", app.address))
+            .json(&with(with(vm_body(name), image.clone()), extra))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::ACCEPTED, "{name}");
+        let created: Value = res.json().await.unwrap();
+        let job = wait_for_job(&client, &app.address, created["job_id"].as_str().unwrap()).await;
+        assert_eq!(job["status"], "completed", "{job}");
+
+        // The node refuses the VM, once it has the request.
+        let res = client
+            .post(format!(
+                "{}/vms/{}/start",
+                app.address,
+                created["vm_id"].as_str().unwrap()
+            ))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::ACCEPTED, "{name}");
+        let started: Value = res.json().await.unwrap();
+        wait_for_job(&client, &app.address, started["job_id"].as_str().unwrap()).await;
+    }
+
+    let [untuned, tuned]: [_; 2] = node.created().try_into().unwrap();
+
+    let cpus = untuned.cpus.unwrap();
+    assert_eq!(cpus.topology, None);
+    assert_eq!(cpus.kvm_hyperv, Some(false));
+    let memory = untuned.memory.unwrap();
+    assert_eq!(memory.mergeable, Some(false));
+    assert_eq!(memory.hugepage_size, None);
+    assert_eq!(memory.prefault, Some(false));
+    assert_eq!(memory.thp, Some(true));
+
+    let cpus = tuned.cpus.unwrap();
+    let topology = cpus.topology.unwrap();
+    assert_eq!(
+        (
+            topology.threads_per_core,
+            topology.cores_per_die,
+            topology.dies_per_package,
+            topology.packages
+        ),
+        (Some(2), Some(2), Some(1), Some(1))
+    );
+    assert_eq!(cpus.kvm_hyperv, Some(true));
+    let memory = tuned.memory.unwrap();
+    assert_eq!(memory.mergeable, Some(true));
+    assert_eq!(memory.hugepages, Some(true));
+    assert_eq!(memory.hugepage_size, Some(2 * MIB));
+    assert_eq!(memory.prefault, Some(true));
+    assert_eq!(memory.thp, Some(false));
+}
+
+#[tokio::test]
+async fn test_create_vm_rejects_tuning_it_could_not_boot_with() {
+    let app = spawn_app().await;
+    let client = reqwest::Client::new();
+    add_up_host(&client, &app.address, "test-host").await;
+    let two_sockets = json!({
+        "threads_per_core": 1,
+        "cores_per_die": 1,
+        "dies_per_package": 1,
+        "packages": 2
+    });
+    for (extra, expected) in [
+        (
+            // vm_body has one vCPU.
+            json!({"cpu_topology": two_sockets}),
+            "cpu_topology describes 2 vCPUs, and the VM's max_vcpus is 1",
+        ),
+        (
+            json!({"memory_hugepage_size": 2 * MIB}),
+            "memory_hugepage_size needs memory_hugepages",
+        ),
+        (
+            json!({"memory_hugepages": true, "memory_hugepage_size": 3 * MIB}),
+            "memory_hugepage_size must be a power of two",
+        ),
+        (
+            json!({"hypervisor": "firecracker", "kvm_hyperv": true}),
+            "kvm_hyperv isn't supported for firecracker VMs",
+        ),
+        (
+            // Firecracker has no switch for it: off is what can't be had.
+            json!({"hypervisor": "firecracker", "memory_thp": false}),
+            "memory_thp isn't supported for firecracker VMs",
+        ),
+    ] {
+        let res = client
+            .post(format!("{}/vms", app.address))
+            .json(&with(vm_body("vm-tuning-refused"), extra))
+            .send()
+            .await
+            .unwrap();
+        assert_unprocessable(res, expected).await;
+    }
+
+    // A topology is all four counts.
+    let res = client
+        .post(format!("{}/vms", app.address))
+        .json(&with(
+            vm_body("vm-tuning-refused"),
+            json!({"cpu_topology": {"packages": 1}}),
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert!(res.status().is_client_error(), "{}", res.status());
+}
+
 #[tokio::test]
 async fn test_migrate_rejects_invalid_requests() {
     let app = spawn_app().await;
