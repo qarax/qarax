@@ -79,7 +79,7 @@ jobs:
         if: steps.sqlx-cli.outputs.cache-hit != 'true'
         working-directory: ${{ runner.temp }}
         run: cargo install sqlx-cli --version "$SQLX_CLI_VERSION" --locked --no-default-features --features postgres,rustls
-      - uses: astral-sh/setup-uv@v10.4.0
+      - uses: astral-sh/setup-uv@v10.4.2
         with:
           enable-cache: true
           cache-dependency-glob: e2e/uv.lock
