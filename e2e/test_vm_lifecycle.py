@@ -101,6 +101,61 @@ async def test_vm_exec_runs_command(client):
             await client.patch(f"/hosts/{host['id']}", json={"status": "up"})
 
 
+async def test_vm_boots_with_its_cpu_topology(client):
+    """A guest sees the CPU topology its VM was given, and Cloud Hypervisor
+    boots the VM with the memory tuning sent along."""
+    hosts = await up_hosts(client)
+    assert hosts, "Expected at least one UP host"
+    parked_hosts = hosts[1:]
+    resources = None
+    vm_id = None
+    try:
+        for host in parked_hosts:
+            await client.patch(f"/hosts/{host['id']}", json={"status": "maintenance"})
+
+        template_id, resources = await create_bootable_sandbox_template(
+            client, "cloud_hv"
+        )
+        vm_id = await client.post(
+            "/vms",
+            json={
+                "name": "test-vm-e2e-topology",
+                "vm_template_id": template_id,
+                "guest_agent": True,
+                "boot_vcpus": 2,
+                "max_vcpus": 2,
+                # One core of two threads; by default a vCPU is a core.
+                "cpu_topology": {
+                    "threads_per_core": 2,
+                    "cores_per_die": 1,
+                    "dies_per_package": 1,
+                    "packages": 1,
+                },
+                "memory_mergeable": True,
+                "memory_prefault": True,
+                "memory_thp": False,
+            },
+            expect=201,
+        )
+        await start_vm(client, vm_id)
+
+        result = await exec_when_ready(
+            client,
+            vm_id,
+            "cat /sys/devices/system/cpu/cpu0/topology/thread_siblings_list",
+            timeout=VM_OPERATION_TIMEOUT,
+        )
+        assert result["exit_code"] == 0, result["output"]["text"]
+        assert result["output"]["text"] == "0-1\n"
+    finally:
+        if vm_id is not None:
+            await client.delete(f"/vms/{vm_id}")
+        if resources is not None:
+            await cleanup_bootable_sandbox_template(client, resources)
+        for host in parked_hosts:
+            await client.patch(f"/hosts/{host['id']}", json={"status": "up"})
+
+
 async def test_vm_start_stop_cycle(client):
     """Stop lets the guest power itself off, and the VM starts again after it.
 

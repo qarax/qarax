@@ -4457,6 +4457,34 @@ components:
           description: |-
             The job that copies the backup. Once it completes, its result holds
             the copy's `backup_id`.
+    CpuTopology:
+      type: object
+      description: |-
+        How a VM's vCPUs appear to its guest: as `packages` sockets, each of
+        `dies_per_package` dies, each of `cores_per_die` cores, each of
+        `threads_per_core` threads. The four multiply to the VM's `max_vcpus`.
+      required:
+      - threads_per_core
+      - cores_per_die
+      - dies_per_package
+      - packages
+      properties:
+        cores_per_die:
+          type: integer
+          format: int32
+          minimum: 0
+        dies_per_package:
+          type: integer
+          format: int32
+          minimum: 0
+        packages:
+          type: integer
+          format: int32
+          minimum: 0
+        threads_per_core:
+          type: integer
+          format: int32
+          minimum: 0
     CreateBackupRequest:
       type: object
       required:
@@ -5156,7 +5184,10 @@ components:
         boot_vcpus:
           type: integer
           format: int32
-        cpu_topology: {}
+        cpu_topology:
+          oneOf:
+          - $ref: '#/components/schemas/CpuTopology'
+          - type: 'null'
         description:
           type:
           - string
@@ -5658,7 +5689,10 @@ components:
         boot_vcpus:
           type: integer
           format: int32
-        cpu_topology: {}
+        cpu_topology:
+          oneOf:
+          - $ref: '#/components/schemas/CpuTopology'
+          - type: 'null'
         description:
           type:
           - string
@@ -5924,7 +5958,13 @@ components:
             Cloud-init user-data (raw YAML). When provided a NoCloud seed image is
             generated and attached as a read-only disk to the VM.
         config: {}
-        cpu_topology: {}
+        cpu_topology:
+          oneOf:
+          - $ref: '#/components/schemas/CpuTopology'
+            description: |-
+              Cloud Hypervisor only, as are `kvm_hyperv`, `memory_mergeable`,
+              `memory_hugepage_size`, `memory_prefault` and `memory_thp`.
+          - type: 'null'
         description:
           type:
           - string
@@ -5980,6 +6020,7 @@ components:
           type:
           - boolean
           - 'null'
+          description: Hyper-V enlightenments, for Windows guests.
         max_vcpus:
           type:
           - integer
@@ -5995,6 +6036,9 @@ components:
           - integer
           - 'null'
           format: int64
+          description: |-
+            The size of the huge pages, in bytes: a power of two, and only with
+            `memory_hugepages`. The host's default huge page size when unset.
         memory_hugepages:
           type:
           - boolean
@@ -6003,10 +6047,12 @@ components:
           type:
           - boolean
           - 'null'
+          description: Let the host merge the VM's identical memory pages with other VMs' (KSM).
         memory_prefault:
           type:
           - boolean
           - 'null'
+          description: Allocate all of the VM's memory before it boots.
         memory_shared:
           type:
           - boolean
@@ -6020,6 +6066,7 @@ components:
           type:
           - boolean
           - 'null'
+          description: Back the VM's memory with transparent huge pages. On by default.
         name:
           type: string
         network_id:
@@ -6223,7 +6270,10 @@ components:
           - string
           - 'null'
         config: {}
-        cpu_topology: {}
+        cpu_topology:
+          oneOf:
+          - $ref: '#/components/schemas/CpuTopology'
+          - type: 'null'
         description:
           type:
           - string
@@ -7205,7 +7255,10 @@ components:
           - string
           - 'null'
         config: {}
-        cpu_topology: {}
+        cpu_topology:
+          oneOf:
+          - $ref: '#/components/schemas/CpuTopology'
+          - type: 'null'
         description:
           type:
           - string
@@ -7560,7 +7613,10 @@ components:
           - string
           - 'null'
         config: {}
-        cpu_topology: {}
+        cpu_topology:
+          oneOf:
+          - $ref: '#/components/schemas/CpuTopology'
+          - type: 'null'
         description:
           type:
           - string

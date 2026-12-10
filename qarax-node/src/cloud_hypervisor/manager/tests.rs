@@ -66,6 +66,9 @@ fn apply_numa_placement_sets_cpu_affinity() {
 #[test]
 fn apply_numa_placement_creates_memory_zones() {
     let mut config = base_vm_config(1024 * 1024 * 1024, 4);
+    let memory = config.memory.as_mut().unwrap();
+    memory.mergeable = Some(true);
+    memory.prefault = Some(true);
     let placement = ProtoNumaPlacement {
         host_numa_node_ids: vec![0],
         cpu_pinning: vec![],
@@ -81,6 +84,9 @@ fn apply_numa_placement_creates_memory_zones() {
     assert_eq!(zones.len(), 1);
     assert_eq!(zones[0].id, "zone0");
     assert_eq!(zones[0].host_numa_node, Some(0));
+    // A zone has its own flags: the VM's don't reach its memory otherwise.
+    assert_eq!(zones[0].mergeable, Some(true));
+    assert_eq!(zones[0].prefault, Some(true));
 }
 
 #[test]

@@ -21,7 +21,9 @@ use tracing::{debug, instrument, warn};
 use uuid::Uuid;
 
 use crate::model::network_interfaces::{NetworkInterface, RateLimiterConfig, TokenBucket};
-use crate::model::vms::{MigrationMemoryMode, MigrationOptions, MigrationTimeoutAction};
+use crate::model::vms::{
+    CpuTopology, MigrationMemoryMode, MigrationOptions, MigrationTimeoutAction,
+};
 
 /// How long to wait for a connection to a qarax-node, its TCP and TLS
 /// handshakes. Without a limit, a host whose address drops packets holds the
@@ -292,7 +294,15 @@ pub struct CreateVmRequest {
     pub vm_id: Uuid,
     pub boot_vcpus: i32,
     pub max_vcpus: i32,
+    pub cpu_topology: Option<CpuTopology>,
+    pub kvm_hyperv: bool,
     pub memory_size: i64,
+    /// Let the host merge the VM's identical memory pages (KSM)
+    pub memory_mergeable: bool,
+    /// Huge page size in bytes; the host's default when None
+    pub memory_hugepage_size: Option<i64>,
+    pub memory_prefault: bool,
+    pub memory_thp: bool,
     pub networks: Vec<NetConfig>,
     pub kernel: Option<String>,
     pub firmware: Option<String>,
@@ -326,6 +336,96 @@ pub struct CreateVmRequest {
     /// The OCI image the node boots from its EROFS image, if the VM boots one
     /// that way
     pub image: Option<ImageBoot>,
+}
+
+/// What a node is asked to run. Starting a VM and receiving a migrating one
+/// both go through here.
+impl From<CreateVmRequest> for VmConfig {
+    fn from(req: CreateVmRequest) -> Self {
+        let CreateVmRequest {
+            vm_id,
+            boot_vcpus,
+            max_vcpus,
+            cpu_topology,
+            kvm_hyperv,
+            memory_size,
+            memory_mergeable,
+            memory_hugepage_size,
+            memory_prefault,
+            memory_thp,
+            networks,
+            kernel,
+            firmware,
+            initramfs,
+            cmdline,
+            memory_shared,
+            memory_hotplug_size,
+            memory_hugepages,
+            disks,
+            cloud_init_user_data,
+            cloud_init_meta_data,
+            cloud_init_network_config,
+            devices,
+            vsock,
+            numa_placement,
+            hypervisor,
+            rate_limit_groups,
+            image,
+        } = req;
+
+        VmConfig {
+            vm_id: vm_id.to_string(),
+            hypervisor: match hypervisor {
+                crate::model::vms::Hypervisor::Firecracker => HypervisorType::Firecracker as i32,
+                crate::model::vms::Hypervisor::CloudHv => HypervisorType::CloudHv as i32,
+            },
+            cpus: Some(CpusConfig {
+                boot_vcpus,
+                max_vcpus,
+                topology: cpu_topology.map(|topology| node::CpuTopology {
+                    threads_per_core: Some(topology.threads_per_core.into()),
+                    cores_per_die: Some(topology.cores_per_die.into()),
+                    dies_per_package: Some(topology.dies_per_package.into()),
+                    packages: Some(topology.packages.into()),
+                }),
+                kvm_hyperv: Some(kvm_hyperv),
+                max_phys_bits: None,
+            }),
+            memory: Some(MemoryConfig {
+                size: memory_size,
+                hotplug_size: memory_hotplug_size,
+                mergeable: Some(memory_mergeable),
+                shared: if memory_shared { Some(true) } else { None },
+                hugepages: if memory_hugepages { Some(true) } else { None },
+                hugepage_size: memory_hugepage_size,
+                prefault: Some(memory_prefault),
+                thp: Some(memory_thp),
+            }),
+            payload: Some(PayloadConfig {
+                kernel: kernel.filter(|s| !s.is_empty()),
+                cmdline: cmdline.filter(|s| !s.is_empty()),
+                initramfs: initramfs.filter(|s| !s.trim().is_empty()),
+                firmware: firmware.filter(|s| !s.is_empty()),
+            }),
+            disks,
+            networks,
+            rng: None,
+            serial: Some(pty_console()),
+            console: None,
+            rate_limit_groups,
+            cloud_init: cloud_init_user_data.map(|user_data| CloudInitConfig {
+                user_data,
+                meta_data: cloud_init_meta_data.unwrap_or_default(),
+                network_config: cloud_init_network_config.unwrap_or_default(),
+            }),
+            devices,
+            vsock,
+            numa_placement,
+            // The node adds the device of `image`.
+            pmem: vec![],
+            image,
+        }
+    }
 }
 
 /// The serial console every VM gets: a PTY, which `AttachConsole` reads.
@@ -564,86 +664,13 @@ impl NodeClient {
     /// Create a VM on the qarax-node
     #[instrument(skip(self))]
     pub async fn create_vm(&self, req: CreateVmRequest) -> Result<()> {
-        let CreateVmRequest {
-            vm_id,
-            boot_vcpus,
-            max_vcpus,
-            memory_size,
-            networks,
-            kernel,
-            firmware,
-            initramfs,
-            cmdline,
-            memory_shared,
-            memory_hotplug_size,
-            memory_hugepages,
-            disks,
-            cloud_init_user_data,
-            cloud_init_meta_data,
-            cloud_init_network_config,
-            devices,
-            vsock,
-            numa_placement,
-            hypervisor,
-            rate_limit_groups,
-            image,
-        } = req;
+        let vm_id = req.vm_id;
         debug!("Creating VM {} on node {}", vm_id, self.address);
 
         let mut client = self.connect_vm_service().await?;
 
-        let proto_hypervisor = match hypervisor {
-            crate::model::vms::Hypervisor::Firecracker => HypervisorType::Firecracker as i32,
-            _ => HypervisorType::CloudHv as i32,
-        };
-
-        let config = VmConfig {
-            vm_id: vm_id.to_string(),
-            hypervisor: proto_hypervisor,
-            cpus: Some(CpusConfig {
-                boot_vcpus,
-                max_vcpus,
-                topology: None,
-                kvm_hyperv: None,
-                max_phys_bits: None,
-            }),
-            memory: Some(MemoryConfig {
-                size: memory_size,
-                hotplug_size: memory_hotplug_size,
-                mergeable: None,
-                shared: if memory_shared { Some(true) } else { None },
-                hugepages: if memory_hugepages { Some(true) } else { None },
-                hugepage_size: None,
-                prefault: None,
-                thp: None,
-            }),
-            payload: Some(PayloadConfig {
-                kernel: kernel.filter(|s| !s.is_empty()),
-                cmdline: cmdline.filter(|s| !s.is_empty()),
-                initramfs: initramfs.filter(|s| !s.trim().is_empty()),
-                firmware: firmware.filter(|s| !s.is_empty()),
-            }),
-            disks,
-            networks,
-            rng: None,
-            serial: Some(pty_console()),
-            console: None,
-            rate_limit_groups,
-            cloud_init: cloud_init_user_data.map(|user_data| CloudInitConfig {
-                user_data,
-                meta_data: cloud_init_meta_data.unwrap_or_default(),
-                network_config: cloud_init_network_config.unwrap_or_default(),
-            }),
-            devices,
-            vsock,
-            numa_placement,
-            // The node adds the device of `image`.
-            pmem: vec![],
-            image,
-        };
-
         client
-            .create_vm(config)
+            .create_vm(VmConfig::from(req))
             .await
             .map_err(NodeError)
             .context("Failed to create VM on qarax-node")?;
