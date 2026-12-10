@@ -20,8 +20,9 @@ jobs:
         # Each shard runs on a stack of its own (E2E_SHARD in e2e/conftest.py):
         # bootc runs the tests on the bootc node VM, the only shard that builds
         # it, and k/n the k-th of n groups of the other tests, balanced by how
-        # long they take.
-        shard: [bootc, 1/5, 2/5, 3/5, 4/5, 5/5]
+        # long they take. bench runs no test: it measures both hypervisors
+        # (e2e/bench_hypervisors.py) and puts the numbers in its summary.
+        shard: [bootc, bench, 1/5, 2/5, 3/5, 4/5, 5/5]
     steps:
       - uses: actions/checkout@v7
 
@@ -73,9 +74,9 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y qemu-utils
 
       - name: Run E2E tests
-        run: SKIP_BUILD=1 ENABLE_OTEL=1 CLOUD_HYPERVISOR_VERSION=$(cat versions/cloud-hypervisor-version | tr -d '\n') bash e2e/run_e2e_tests.sh
+        run: SKIP_BUILD=1 ENABLE_OTEL=1 CLOUD_HYPERVISOR_VERSION=$(cat versions/cloud-hypervisor-version | tr -d '\n') bash e2e/run_e2e_tests.sh ${{ matrix.shard == 'bench' && 'bench_hypervisors.py -s' || '' }}
         env:
-          E2E_SHARD: ${{ matrix.shard }}
+          E2E_SHARD: ${{ matrix.shard != 'bench' && matrix.shard || '' }}
           COMPOSE_FILE: docker-compose.yml:docker-compose.ci.yml
           DOCKER_BUILDX: 1
           DOCKER_BUILD_CACHE_FROM: type=gha
