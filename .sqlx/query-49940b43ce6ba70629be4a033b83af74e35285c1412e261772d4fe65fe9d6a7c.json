@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "\nSELECT id,\n       vm_id,\n       vm_template_id,\n       name,\n       status AS \"status: _\",\n       idle_timeout_secs,\n       last_activity_at,\n       error_message,\n       created_at\nFROM sandboxes\nWHERE vm_id = $1\n        ",
+  "query": "\nSELECT s.id,\n       s.vm_id,\n       s.vm_template_id,\n       s.name,\n       s.status AS \"status: _\",\n       v.idle_timeout_secs AS \"idle_timeout_secs!\",\n       v.last_activity_at,\n       s.error_message,\n       s.created_at\nFROM sandboxes s\nJOIN vms v ON v.id = s.vm_id\nWHERE s.id = $1\n        ",
   "describe": {
     "columns": [
       {
@@ -42,7 +42,7 @@
       },
       {
         "ordinal": 5,
-        "name": "idle_timeout_secs",
+        "name": "idle_timeout_secs!",
         "type_info": "Int4"
       },
       {
@@ -72,11 +72,11 @@
       true,
       false,
       false,
-      false,
+      true,
       false,
       true,
       false
     ]
   },
-  "hash": "de7fcd9959cfa54a41079a584957417e79c7c00707f66f387e5c967c76ec4c4d"
+  "hash": "49940b43ce6ba70629be4a033b83af74e35285c1412e261772d4fe65fe9d6a7c"
 }

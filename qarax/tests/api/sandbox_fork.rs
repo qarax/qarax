@@ -39,16 +39,18 @@ async fn running_sandbox(
     let vm_id = create_vm(client, &app.address, body).await;
     set_vm_status(&app.pool, vm_id, "RUNNING").await;
     let sandbox_id = Uuid::new_v4();
-    sqlx::query(
-        "INSERT INTO sandboxes (id, vm_id, name, status, idle_timeout_secs) \
-         VALUES ($1, $2, $3, 'READY', 300)",
-    )
-    .bind(sandbox_id)
-    .bind(vm_id)
-    .bind(name)
-    .execute(&app.pool)
-    .await
-    .unwrap();
+    sqlx::query("INSERT INTO sandboxes (id, vm_id, name, status) VALUES ($1, $2, $3, 'READY')")
+        .bind(sandbox_id)
+        .bind(vm_id)
+        .bind(name)
+        .execute(&app.pool)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE vms SET idle_timeout_secs = 300 WHERE id = $1")
+        .bind(vm_id)
+        .execute(&app.pool)
+        .await
+        .unwrap();
     (sandbox_id, vm_id)
 }
 

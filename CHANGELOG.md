@@ -19,9 +19,10 @@ The first release.
   and transparent huge pages (`cpu_topology`, `kvm_hyperv`,
   `memory_mergeable`, `memory_hugepage_size`, `memory_prefault`,
   `memory_thp`), from the request, its instance type or its template.
-- Processes in a guest, through its guest agent, for VMs and sandboxes alike
-  (`POST /v1/vms/{id}/exec`, `GET /v1/vms/{id}/processes`, and the same under
-  `/v1/sandboxes/{id}`; `qarax vm|sandbox exec`, `ps`, `logs`, `kill`). An
+- Processes in a guest, through its guest agent (`POST /v1/vms/{id}/exec`,
+  `GET /v1/vms/{id}/processes`; a sandbox's guest is its VM's, `vm_id`;
+  `qarax vm|sandbox exec`, `ps`, `logs`, `kill`). A call to a sandbox's VM
+  counts as the sandbox's activity. An
   exec's reply quotes the command's output, stdout and stderr together, up to
   `max_output_bytes`: past that its start and its end, and where the whole of
   it is in the guest, for commands that search it. A command that outlasts
@@ -31,9 +32,8 @@ The first release.
   tmpfs of at most 64 MiB (an eighth of the guest's memory when that's less),
   dropping the oldest first. Commands start in the image's working directory,
   as its entrypoint does.
-- Files in a guest, through its guest agent, for VMs and sandboxes alike:
-  `GET`, `HEAD` and `PUT /v1/vms/{id}/files?path=...` (and the same under
-  `/v1/sandboxes/{id}`) read a file raw, describe what is at a path, and write
+- Files in a guest, through its guest agent: `GET`, `HEAD` and
+  `PUT /v1/vms/{id}/files?path=...` read a file raw, describe what is at a path, and write
   a file of any size or content, making its parent directories; `qarax
   vm|sandbox cp` copies one in or out (`NAME:PATH` on one side, `-` for
   standard input or output). A write replaces the file only once all of it
@@ -170,7 +170,7 @@ These need action if you ran a build from before them:
   after that reaches none of them. The node keeps the snapshot while the seed
   runs, and forks the seed with a call (`ForkSeed`) that older nodes don't
   answer: upgrade the nodes with the control plane.
-- `exec` (`POST /v1/vms/{id}/exec`, `POST /v1/sandboxes/{id}/exec`) takes a
+- `exec` (`POST /v1/vms/{id}/exec`) takes a
   shell command line in `command` or a program and its arguments in `argv`,
   with `wait_secs` and `kill_after_secs`, in place of an argv in `command` and
   `timeout_secs`, and returns the process, with its stdout and stderr together

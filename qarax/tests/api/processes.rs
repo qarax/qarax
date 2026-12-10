@@ -342,44 +342,47 @@ async fn signal_defaults_to_sigterm() {
     assert_eq!(signals, ["SIGTERM", "SIGKILL"]);
 }
 
-async fn idle_secs(app: &TestApp, sandbox_id: Uuid) -> f64 {
+async fn idle_secs(app: &TestApp, vm_id: Uuid) -> f64 {
     sqlx::query_scalar(
-        "SELECT EXTRACT(EPOCH FROM NOW() - last_activity_at)::float8 FROM sandboxes WHERE id = $1",
+        "SELECT EXTRACT(EPOCH FROM NOW() - last_activity_at)::float8 FROM vms WHERE id = $1",
     )
-    .bind(sandbox_id)
+    .bind(vm_id)
     .fetch_one(&app.pool)
     .await
     .unwrap()
 }
 
+/// A call to a VM's guest is the VM's activity, which keeps a sandbox from
+/// counting as idle; a call that is refused is not.
 #[tokio::test]
-async fn a_call_to_a_sandbox_is_activity() {
+async fn a_call_to_a_guest_is_its_vms_activity() {
     let app = spawn_app().await;
     let client = reqwest::Client::new();
     let (host_id, node) = add_forking_node(&app, "guest-node").await;
     let vm_id = running_vm(&app, host_id, true).await;
-    let ready = sandbox_on(&app, vm_id, "READY").await;
+    sandbox_on(&app, vm_id, "READY").await;
     node.answer_guest_call(reply(running_process(1)));
 
     let res = client
-        .post(format!("{}/sandboxes/{ready}/exec", app.address))
+        .post(format!("{}/vms/{vm_id}/exec", app.address))
         .json(&json!({ "argv": ["sleep", "100"], "wait_secs": 0 }))
         .send()
         .await
         .unwrap();
     assert_eq!(res.status(), StatusCode::OK);
-    assert!(idle_secs(&app, ready).await < 60.0);
+    assert!(idle_secs(&app, vm_id).await < 60.0);
     assert_eq!(node.guest_calls()[0].vm_id, vm_id.to_string());
 
-    let other_vm = running_vm(&app, host_id, true).await;
-    let provisioning = sandbox_on(&app, other_vm, "PROVISIONING").await;
+    let stopped = running_vm(&app, host_id, true).await;
+    sandbox_on(&app, stopped, "READY").await;
+    set_vm_status(&app.pool, stopped, "SHUTDOWN").await;
     let res = client
-        .post(format!("{}/sandboxes/{provisioning}/exec", app.address))
+        .post(format!("{}/vms/{stopped}/exec", app.address))
         .json(&json!({ "argv": ["true"] }))
         .send()
         .await
         .unwrap();
     assert_eq!(res.status(), StatusCode::CONFLICT);
-    assert!(idle_secs(&app, provisioning).await > 200.0);
+    assert!(idle_secs(&app, stopped).await > 200.0);
     assert_eq!(node.guest_calls().len(), 1);
 }

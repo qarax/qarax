@@ -3,7 +3,7 @@ use sqlx::{PgPool, Postgres, Transaction};
 use uuid::Uuid;
 
 use crate::errors::Error;
-use crate::model::vms::VmStatus;
+use crate::model::vms::{self, VmStatus};
 use crate::pagination::PageRequest;
 pub use qarax_api::sandboxes::{
     CreateSandboxResponse, ForkSandboxRequest, NewSandbox, Sandbox, SandboxStatus,
@@ -74,36 +74,36 @@ pub async fn create_tx_with_status(
 ) -> Result<(), sqlx::Error> {
     sqlx::query!(
         r#"
-INSERT INTO sandboxes (id, vm_id, vm_template_id, name, status, idle_timeout_secs)
-VALUES ($1, $2, $3, $4, $5, $6)
+INSERT INTO sandboxes (id, vm_id, vm_template_id, name, status)
+VALUES ($1, $2, $3, $4, $5)
         "#,
         id,
         vm_id,
         vm_template_id,
         name,
-        status as SandboxStatus,
-        idle_timeout_secs
+        status as SandboxStatus
     )
     .execute(tx.as_mut())
     .await?;
-    Ok(())
+    vms::set_idle_timeout_tx(tx, vm_id, idle_timeout_secs).await
 }
 
 pub async fn get(pool: &PgPool, sandbox_id: Uuid) -> Result<SandboxRow, Error> {
     let row = sqlx::query_as!(
         SandboxRow,
         r#"
-SELECT id,
-       vm_id,
-       vm_template_id,
-       name,
-       status AS "status: _",
-       idle_timeout_secs,
-       last_activity_at,
-       error_message,
-       created_at
-FROM sandboxes
-WHERE id = $1
+SELECT s.id,
+       s.vm_id,
+       s.vm_template_id,
+       s.name,
+       s.status AS "status: _",
+       v.idle_timeout_secs AS "idle_timeout_secs!",
+       v.last_activity_at,
+       s.error_message,
+       s.created_at
+FROM sandboxes s
+JOIN vms v ON v.id = s.vm_id
+WHERE s.id = $1
         "#,
         sandbox_id
     )
@@ -118,17 +118,18 @@ pub async fn get_by_vm(pool: &PgPool, vm_id: Uuid) -> Result<Option<SandboxRow>,
     sqlx::query_as!(
         SandboxRow,
         r#"
-SELECT id,
-       vm_id,
-       vm_template_id,
-       name,
-       status AS "status: _",
-       idle_timeout_secs,
-       last_activity_at,
-       error_message,
-       created_at
-FROM sandboxes
-WHERE vm_id = $1
+SELECT s.id,
+       s.vm_id,
+       s.vm_template_id,
+       s.name,
+       s.status AS "status: _",
+       v.idle_timeout_secs AS "idle_timeout_secs!",
+       v.last_activity_at,
+       s.error_message,
+       s.created_at
+FROM sandboxes s
+JOIN vms v ON v.id = s.vm_id
+WHERE s.vm_id = $1
         "#,
         vm_id
     )
@@ -182,8 +183,8 @@ SELECT s.id,
        s.vm_template_id,
        s.name,
        s.status AS "status: _",
-       s.idle_timeout_secs,
-       s.last_activity_at,
+       v.idle_timeout_secs AS "idle_timeout_secs!",
+       v.last_activity_at AS "last_activity_at!",
        s.error_message,
        s.created_at,
        v.status AS "vm_status: _",
@@ -220,8 +221,8 @@ SELECT s.id,
        s.vm_template_id,
        s.name,
        s.status AS "status: _",
-       s.idle_timeout_secs,
-       s.last_activity_at,
+       v.idle_timeout_secs AS "idle_timeout_secs!",
+       v.last_activity_at AS "last_activity_at!",
        s.error_message,
        s.created_at,
        v.status AS "vm_status: _",
@@ -248,17 +249,18 @@ pub async fn list(pool: &PgPool) -> Result<Vec<SandboxRow>, sqlx::Error> {
     sqlx::query_as!(
         SandboxRow,
         r#"
-SELECT id,
-       vm_id,
-       vm_template_id,
-       name,
-       status AS "status: _",
-       idle_timeout_secs,
-       last_activity_at,
-       error_message,
-       created_at
-FROM sandboxes
-ORDER BY created_at DESC
+SELECT s.id,
+       s.vm_id,
+       s.vm_template_id,
+       s.name,
+       s.status AS "status: _",
+       v.idle_timeout_secs AS "idle_timeout_secs!",
+       v.last_activity_at,
+       s.error_message,
+       s.created_at
+FROM sandboxes s
+JOIN vms v ON v.id = s.vm_id
+ORDER BY s.created_at DESC
         "#
     )
     .fetch_all(pool)
@@ -313,32 +315,23 @@ pub async fn mark_destroying(pool: &PgPool, sandbox_id: Uuid) -> Result<bool, sq
     Ok(updated == 1)
 }
 
-pub async fn touch_activity(pool: &PgPool, sandbox_id: Uuid) -> Result<u64, sqlx::Error> {
-    let result = sqlx::query!(
-        r#"UPDATE sandboxes SET last_activity_at = NOW() WHERE id = $1"#,
-        sandbox_id
-    )
-    .execute(pool)
-    .await?;
-    Ok(result.rows_affected())
-}
-
 pub async fn list_expired(pool: &PgPool) -> Result<Vec<SandboxRow>, sqlx::Error> {
     sqlx::query_as!(
         SandboxRow,
         r#"
-SELECT id,
-       vm_id,
-       vm_template_id,
-       name,
-       status AS "status: _",
-       idle_timeout_secs,
-       last_activity_at,
-       error_message,
-       created_at
-FROM sandboxes
-WHERE status = 'READY'
-  AND last_activity_at + (idle_timeout_secs || ' seconds')::interval < NOW()
+SELECT s.id,
+       s.vm_id,
+       s.vm_template_id,
+       s.name,
+       s.status AS "status: _",
+       v.idle_timeout_secs AS "idle_timeout_secs!",
+       v.last_activity_at,
+       s.error_message,
+       s.created_at
+FROM sandboxes s
+JOIN vms v ON v.id = s.vm_id
+WHERE s.status = 'READY'
+  AND v.last_activity_at + (v.idle_timeout_secs || ' seconds')::interval < NOW()
         "#
     )
     .fetch_all(pool)

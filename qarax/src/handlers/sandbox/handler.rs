@@ -193,7 +193,7 @@ pub async fn fork(
         .await?;
     }
     tx.commit().await?;
-    sandboxes::touch_activity(env.pool(), sandbox_id).await?;
+    vms::touch_activity(env.pool(), source.vm_id).await?;
     start_forks(&env, forks).await?;
 
     let mut forked = Vec::with_capacity(fork_sandbox_ids.len());
@@ -865,12 +865,8 @@ pub async fn keepalive(
     Extension(env): Extension<App>,
     Path(sandbox_id): Path<Uuid>,
 ) -> Result<ApiResponse<()>> {
-    // Ensure the sandbox exists so the caller gets 404 instead of a silent no-op.
-    let _ = sandboxes::get(env.pool(), sandbox_id).await?;
-
-    sandboxes::touch_activity(env.pool(), sandbox_id)
-        .await
-        .map_err(crate::errors::Error::Sqlx)?;
+    let sandbox = sandboxes::get(env.pool(), sandbox_id).await?;
+    vms::touch_activity(env.pool(), sandbox.vm_id).await?;
 
     Ok(ApiResponse {
         data: (),

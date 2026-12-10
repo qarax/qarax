@@ -341,13 +341,20 @@ pub async fn set_vm_status(pool: &PgPool, vm_id: Uuid, status: &str) {
 pub async fn sandbox_on(app: &TestApp, vm_id: Uuid, status: &str) -> Uuid {
     let sandbox_id = Uuid::new_v4();
     sqlx::query(
-        "INSERT INTO sandboxes (id, vm_id, name, status, idle_timeout_secs, last_activity_at) \
-         VALUES ($1, $2, $3, $4::sandbox_status, 300, NOW() - INTERVAL '4 minutes')",
+        "INSERT INTO sandboxes (id, vm_id, name, status) VALUES ($1, $2, $3, $4::sandbox_status)",
     )
     .bind(sandbox_id)
     .bind(vm_id)
     .bind(format!("sandbox-{}", &sandbox_id.to_string()[..8]))
     .bind(status)
+    .execute(&app.pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "UPDATE vms SET idle_timeout_secs = 300, last_activity_at = NOW() - INTERVAL '4 minutes' \
+         WHERE id = $1",
+    )
+    .bind(vm_id)
     .execute(&app.pool)
     .await
     .unwrap();

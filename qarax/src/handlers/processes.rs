@@ -15,7 +15,7 @@ use http::{StatusCode, header};
 use tracing::instrument;
 use uuid::Uuid;
 
-use super::guest::{Activity, sandbox_guest, vm_guest};
+use super::guest::{Activity, vm_guest};
 use crate::{
     App,
     errors::Error,
@@ -118,7 +118,7 @@ async fn output(
     guest: &Guest,
     id: u64,
     query: ProcessOutputQuery,
-    activity: Option<Activity>,
+    activity: Activity,
 ) -> Result<Response> {
     let read = proto::ReadOutput {
         id,
@@ -142,174 +142,6 @@ async fn output(
             tracing::error!(error = %e, "building the output response");
             Error::InternalServerError
         })
-}
-
-/// Run a command
-///
-/// Starts the command in the sandbox's guest and waits up to `wait_secs` for it to
-/// finish. Its stdout and stderr are one output, kept in a log in the guest
-/// (`output.log_path`); the reply quotes up to `max_output_bytes` of it, its start
-/// and its end when there is more. A command that outlasts the wait goes on
-/// in the background, and the reply has it running: follow it with
-/// `GET .../processes/{process_id}`. What a command leaves running in the
-/// background doesn't hold up its reply.
-#[utoipa::path(
-    post,
-    path = "/v1/sandboxes/{sandbox_id}/exec",
-    operation_id = "exec",
-    params(("sandbox_id" = uuid::Uuid, Path, description = "Sandbox unique identifier")),
-    request_body = ExecRequest,
-    responses(
-        (status = 200, description = "The process, exited or still running", body = Process),
-        (status = 404, description = "Sandbox not found"),
-        (status = 422, description = "Invalid command, or the sandbox has no guest agent"),
-        (status = 429, description = "Too many processes run in the guest"),
-        (status = 409, description = "The sandbox is not ready, or its guest agent is older than this qarax"),
-        (status = 502, description = "The guest agent failed, or its node did"),
-        (status = 503, description = "The guest agent doesn't answer yet, as while its VM boots: try again"),
-        (status = 504, description = "The guest agent did not answer in time")
-    ),
-    tag = "sandboxes"
-)]
-#[instrument(skip(env, req))]
-pub async fn sandbox_exec(
-    Extension(env): Extension<App>,
-    Path(sandbox_id): Path<Uuid>,
-    Json(req): Json<ExecRequest>,
-) -> Result<ApiResponse<Process>> {
-    let (guest, _activity) = sandbox_guest(&env, sandbox_id).await?;
-    exec(&guest, req).await
-}
-
-/// List processes
-///
-/// The processes the guest agent started, newest first.
-#[utoipa::path(
-    get,
-    path = "/v1/sandboxes/{sandbox_id}/processes",
-    operation_id = "list_processes",
-    params(("sandbox_id" = uuid::Uuid, Path, description = "Sandbox unique identifier"), ListProcessesQuery),
-    responses(
-        (status = 200, description = "A page of processes", body = ProcessPage),
-        (status = 404, description = "Sandbox not found"),
-        (status = 409, description = "The sandbox is not ready, or its guest agent is older than this qarax"),
-        (status = 502, description = "The guest agent failed, or its node did"),
-        (status = 503, description = "The guest agent doesn't answer yet, as while its VM boots: try again"),
-        (status = 504, description = "The guest agent did not answer in time")
-    ),
-    tag = "sandboxes"
-)]
-#[instrument(skip(env))]
-pub async fn sandbox_list_processes(
-    Extension(env): Extension<App>,
-    Path(sandbox_id): Path<Uuid>,
-    Query(query): Query<ListProcessesQuery>,
-) -> Result<ApiResponse<ProcessPage>> {
-    let (guest, _activity) = sandbox_guest(&env, sandbox_id).await?;
-    list(&guest, query).await
-}
-
-/// Get a process
-///
-/// Waits up to `wait_secs` for the process to exit, then returns it with its
-/// output from `since`.
-#[utoipa::path(
-    get,
-    path = "/v1/sandboxes/{sandbox_id}/processes/{process_id}",
-    operation_id = "get_process",
-    params(
-        ("sandbox_id" = uuid::Uuid, Path, description = "Sandbox unique identifier"),
-        ("process_id" = u64, Path, description = "Process id"),
-        GetProcessQuery
-    ),
-    responses(
-        (status = 200, description = "The process", body = Process),
-        (status = 404, description = "Sandbox or process not found"),
-        (status = 409, description = "The sandbox is not ready, or its guest agent is older than this qarax"),
-        (status = 502, description = "The guest agent failed, or its node did"),
-        (status = 503, description = "The guest agent doesn't answer yet, as while its VM boots: try again"),
-        (status = 504, description = "The guest agent did not answer in time")
-    ),
-    tag = "sandboxes"
-)]
-#[instrument(skip(env))]
-pub async fn sandbox_get_process(
-    Extension(env): Extension<App>,
-    Path((sandbox_id, process_id)): Path<(Uuid, u64)>,
-    Query(query): Query<GetProcessQuery>,
-) -> Result<ApiResponse<Process>> {
-    let (guest, _activity) = sandbox_guest(&env, sandbox_id).await?;
-    get(&guest, process_id, query).await
-}
-
-/// Read a process's output
-///
-/// The output, raw, from `offset`: all of it that the guest keeps, or, with
-/// `follow`, also what the process writes from then on, until it exits. The
-/// headers say where it starts (`x-qarax-output-from`), how long it was when
-/// the read began (`x-qarax-output-size`) and whether the process was running
-/// (`x-qarax-process-running`).
-#[utoipa::path(
-    get,
-    path = "/v1/sandboxes/{sandbox_id}/processes/{process_id}/output",
-    operation_id = "process_output",
-    params(
-        ("sandbox_id" = uuid::Uuid, Path, description = "Sandbox unique identifier"),
-        ("process_id" = u64, Path, description = "Process id"),
-        ProcessOutputQuery
-    ),
-    responses(
-        (status = 200, description = "The output", content_type = "application/octet-stream", body = String),
-        (status = 404, description = "Sandbox or process not found"),
-        (status = 410, description = "The output was deleted to make room for newer output"),
-        (status = 409, description = "The sandbox is not ready, or its guest agent is older than this qarax"),
-        (status = 502, description = "The guest agent failed, or its node did"),
-        (status = 503, description = "The guest agent doesn't answer yet, as while its VM boots: try again"),
-        (status = 504, description = "The guest agent did not answer in time")
-    ),
-    tag = "sandboxes"
-)]
-#[instrument(skip(env))]
-pub async fn sandbox_process_output(
-    Extension(env): Extension<App>,
-    Path((sandbox_id, process_id)): Path<(Uuid, u64)>,
-    Query(query): Query<ProcessOutputQuery>,
-) -> Result<Response> {
-    let (guest, activity) = sandbox_guest(&env, sandbox_id).await?;
-    output(&guest, process_id, query, Some(activity)).await
-}
-
-/// Signal a process
-///
-/// Sends the signal to the process and to what it started, its process
-/// group, including what it left running in the background after it exited.
-#[utoipa::path(
-    post,
-    path = "/v1/sandboxes/{sandbox_id}/processes/{process_id}/signal",
-    operation_id = "signal_process",
-    params(
-        ("sandbox_id" = uuid::Uuid, Path, description = "Sandbox unique identifier"),
-        ("process_id" = u64, Path, description = "Process id")
-    ),
-    request_body = SignalProcessRequest,
-    responses(
-        (status = 200, description = "The process, as it was when signalled", body = Process),
-        (status = 404, description = "Sandbox or process not found"),
-        (status = 409, description = "The sandbox is not ready, or its guest agent is older than this qarax"),
-        (status = 502, description = "The guest agent failed, or its node did"),
-        (status = 503, description = "The guest agent doesn't answer yet, as while its VM boots: try again"),
-        (status = 504, description = "The guest agent did not answer in time")
-    ),
-    tag = "sandboxes"
-)]
-#[instrument(skip(env))]
-pub async fn sandbox_signal_process(
-    Extension(env): Extension<App>,
-    Path((sandbox_id, process_id)): Path<(Uuid, u64)>,
-    Json(req): Json<SignalProcessRequest>,
-) -> Result<ApiResponse<Process>> {
-    let (guest, _activity) = sandbox_guest(&env, sandbox_id).await?;
-    signal(&guest, process_id, req).await
 }
 
 /// Run a command
@@ -345,7 +177,7 @@ pub async fn vm_exec(
     Path(vm_id): Path<Uuid>,
     Json(req): Json<ExecRequest>,
 ) -> Result<ApiResponse<Process>> {
-    let guest = vm_guest(&env, vm_id).await?;
+    let (guest, _activity) = vm_guest(&env, vm_id).await?;
     exec(&guest, req).await
 }
 
@@ -373,7 +205,7 @@ pub async fn vm_list_processes(
     Path(vm_id): Path<Uuid>,
     Query(query): Query<ListProcessesQuery>,
 ) -> Result<ApiResponse<ProcessPage>> {
-    let guest = vm_guest(&env, vm_id).await?;
+    let (guest, _activity) = vm_guest(&env, vm_id).await?;
     list(&guest, query).await
 }
 
@@ -406,7 +238,7 @@ pub async fn vm_get_process(
     Path((vm_id, process_id)): Path<(Uuid, u64)>,
     Query(query): Query<GetProcessQuery>,
 ) -> Result<ApiResponse<Process>> {
-    let guest = vm_guest(&env, vm_id).await?;
+    let (guest, _activity) = vm_guest(&env, vm_id).await?;
     get(&guest, process_id, query).await
 }
 
@@ -443,8 +275,8 @@ pub async fn vm_process_output(
     Path((vm_id, process_id)): Path<(Uuid, u64)>,
     Query(query): Query<ProcessOutputQuery>,
 ) -> Result<Response> {
-    let guest = vm_guest(&env, vm_id).await?;
-    output(&guest, process_id, query, None).await
+    let (guest, activity) = vm_guest(&env, vm_id).await?;
+    output(&guest, process_id, query, activity).await
 }
 
 /// Signal a process
@@ -476,6 +308,6 @@ pub async fn vm_signal_process(
     Path((vm_id, process_id)): Path<(Uuid, u64)>,
     Json(req): Json<SignalProcessRequest>,
 ) -> Result<ApiResponse<Process>> {
-    let guest = vm_guest(&env, vm_id).await?;
+    let (guest, _activity) = vm_guest(&env, vm_id).await?;
     signal(&guest, process_id, req).await
 }
