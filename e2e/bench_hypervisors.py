@@ -27,7 +27,7 @@ HYPERVISORS = ["firecracker", "cloud_hv"]
 BOOTS = 5
 EXECS = 20
 FORKS = 10
-BATCH = 8
+BATCH = 4
 
 
 async def boot(client, sandbox_ids, template_id):
@@ -86,7 +86,12 @@ async def measure(client, hypervisor):
     ):
         booted = [await boot(client, sandbox_ids, template_id) for _ in range(BOOTS)]
         boots = [took for _, took in booted]
+        # The last one is forked; the others would count against what the
+        # host has room for.
         source, _ = booted[-1]
+        for created, _ in booted[:-1]:
+            await client.delete(f"/sandboxes/{created['id']}")
+            sandbox_ids.remove(created["id"])
 
         execs = []
         for _ in range(EXECS):
