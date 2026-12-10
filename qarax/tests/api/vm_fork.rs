@@ -1,4 +1,4 @@
-//! Forking a sandbox, short of the node: what is refused before any node
+//! Forking a VM, short of the node: what is refused before any node
 //! call, that a fork whose node call fails leaves no rows behind, and which
 //! fork the node is asked for. The fork itself needs a real node; it is in
 //! e2e/test_sandboxes.py.
@@ -15,15 +15,15 @@ use uuid::Uuid;
 
 const MIB: i64 = 1024 * 1024;
 
-/// A READY sandbox whose VM runs, as the node would leave one. `extra` goes
-/// into the VM's create body.
-async fn running_sandbox(
+/// A running VM with the guest agent, as the node would leave one. `extra`
+/// goes into its create body.
+async fn forkable_vm(
     app: &TestApp,
     client: &reqwest::Client,
     name: &str,
     hypervisor: &str,
     extra: Value,
-) -> (Uuid, Uuid) {
+) -> Uuid {
     let mut body = json!({
         "name": name,
         "hypervisor": hypervisor,
@@ -38,30 +38,17 @@ async fn running_sandbox(
     }
     let vm_id = create_vm(client, &app.address, body).await;
     set_vm_status(&app.pool, vm_id, "RUNNING").await;
-    let sandbox_id = Uuid::new_v4();
-    sqlx::query("INSERT INTO sandboxes (id, vm_id, name, status) VALUES ($1, $2, $3, 'READY')")
-        .bind(sandbox_id)
-        .bind(vm_id)
-        .bind(name)
-        .execute(&app.pool)
-        .await
-        .unwrap();
-    sqlx::query("UPDATE vms SET idle_timeout_secs = 300 WHERE id = $1")
-        .bind(vm_id)
-        .execute(&app.pool)
-        .await
-        .unwrap();
-    (sandbox_id, vm_id)
+    vm_id
 }
 
 async fn fork(
     app: &TestApp,
     client: &reqwest::Client,
-    sandbox_id: Uuid,
+    vm_id: Uuid,
     body: Value,
 ) -> (StatusCode, String) {
     let res = client
-        .post(format!("{}/sandboxes/{sandbox_id}/fork", app.address))
+        .post(format!("{}/vms/{vm_id}/fork", app.address))
         .json(&body)
         .send()
         .await
@@ -69,8 +56,8 @@ async fn fork(
     (res.status(), res.text().await.unwrap())
 }
 
-async fn assert_refused(app: &TestApp, client: &reqwest::Client, sandbox_id: Uuid, because: &str) {
-    let (status, body) = fork(app, client, sandbox_id, json!({})).await;
+async fn assert_refused(app: &TestApp, client: &reqwest::Client, vm_id: Uuid, because: &str) {
+    let (status, body) = fork(app, client, vm_id, json!({})).await;
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
     assert!(body.contains(because), "expected {because:?} in {body}");
 }
@@ -83,14 +70,13 @@ async fn count(app: &TestApp, table: &str) -> i64 {
 }
 
 #[tokio::test]
-async fn a_sandbox_s_forks_continue_from_its_current_state() {
+async fn a_vm_s_forks_continue_from_its_current_state() {
     let app = spawn_app().await;
     let client = reqwest::Client::new();
     let (_, node) = add_forking_node(&app, "fork-node").await;
-    let (sandbox_id, vm_id) =
-        running_sandbox(&app, &client, "source", "firecracker", json!({})).await;
+    let vm_id = forkable_vm(&app, &client, "source", "firecracker", json!({})).await;
 
-    let (status, body) = fork(&app, &client, sandbox_id, json!({"count": 2})).await;
+    let (status, body) = fork(&app, &client, vm_id, json!({"count": 2})).await;
     assert_eq!(status, StatusCode::CREATED, "{body}");
     // Not a seed's: no kept snapshot.
     assert!(node.seed_forks().is_empty());
@@ -101,14 +87,45 @@ async fn a_sandbox_s_forks_continue_from_its_current_state() {
 }
 
 #[tokio::test]
+async fn a_fork_is_a_running_vm_with_its_source_s_idle_timeout() {
+    let app = spawn_app().await;
+    let client = reqwest::Client::new();
+    add_forking_node(&app, "fork-node").await;
+    let vm_id = forkable_vm(&app, &client, "source", "firecracker", json!({})).await;
+    sqlx::query("UPDATE vms SET idle_timeout_secs = 300 WHERE id = $1")
+        .bind(vm_id)
+        .execute(&app.pool)
+        .await
+        .unwrap();
+
+    let (status, body) = fork(&app, &client, vm_id, json!({})).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let forks: Value = serde_json::from_str(&body).unwrap();
+    let fork_id = forks[0]["id"].as_str().unwrap();
+    assert_ne!(fork_id, vm_id.to_string());
+
+    let fork: Value = client
+        .get(format!("{}/vms/{fork_id}", app.address))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(fork["status"], "running");
+    assert_eq!(fork["idle_timeout_secs"], 300);
+    assert!(fork["name"].as_str().unwrap().starts_with("source-fork-"));
+}
+
+#[tokio::test]
 async fn forks_share_one_connection_to_their_node() {
     let app = spawn_app().await;
     let client = reqwest::Client::new();
     let (_, node) = add_forking_node(&app, "fork-node").await;
-    let (sandbox_id, _) = running_sandbox(&app, &client, "source", "firecracker", json!({})).await;
+    let vm_id = forkable_vm(&app, &client, "source", "firecracker", json!({})).await;
 
     for _ in 0..3 {
-        let (status, body) = fork(&app, &client, sandbox_id, json!({})).await;
+        let (status, body) = fork(&app, &client, vm_id, json!({})).await;
         assert_eq!(status, StatusCode::CREATED, "{body}");
     }
     assert_eq!(node.forks().len(), 3);
@@ -121,12 +138,12 @@ async fn a_node_that_restarts_is_forked_on_again() {
     let app = spawn_app().await;
     let client = reqwest::Client::new();
     let (_, node) = add_forking_node(&app, "fork-node").await;
-    let (sandbox_id, _) = running_sandbox(&app, &client, "source", "firecracker", json!({})).await;
-    let (status, body) = fork(&app, &client, sandbox_id, json!({})).await;
+    let vm_id = forkable_vm(&app, &client, "source", "firecracker", json!({})).await;
+    let (status, body) = fork(&app, &client, vm_id, json!({})).await;
     assert_eq!(status, StatusCode::CREATED, "{body}");
 
     node.restart().await;
-    let (status, body) = fork(&app, &client, sandbox_id, json!({})).await;
+    let (status, body) = fork(&app, &client, vm_id, json!({})).await;
     assert_eq!(status, StatusCode::CREATED, "{body}");
     assert_eq!(node.forks().len(), 2);
     assert_eq!(node.connections(), 2);
@@ -137,15 +154,15 @@ async fn a_fork_on_a_node_that_stopped_answering_fails_within_seconds() {
     let app = spawn_app().await;
     let client = reqwest::Client::new();
     let (_, node) = add_forking_node(&app, "fork-node").await;
-    let (sandbox_id, _) = running_sandbox(&app, &client, "source", "firecracker", json!({})).await;
-    let (status, body) = fork(&app, &client, sandbox_id, json!({})).await;
+    let vm_id = forkable_vm(&app, &client, "source", "firecracker", json!({})).await;
+    let (status, body) = fork(&app, &client, vm_id, json!({})).await;
     assert_eq!(status, StatusCode::CREATED, "{body}");
 
     // Its connection stays open, and nothing answers on it: only the
     // control plane's keepalive tells.
     node.freeze();
     let started = Instant::now();
-    let (status, body) = fork(&app, &client, sandbox_id, json!({})).await;
+    let (status, body) = fork(&app, &client, vm_id, json!({})).await;
     assert!(status.is_server_error(), "{status} {body}");
     let elapsed = started.elapsed();
     assert!(
@@ -157,7 +174,7 @@ async fn a_fork_on_a_node_that_stopped_answering_fails_within_seconds() {
     // connection and never answers.
     let started = Instant::now();
     let forks =
-        futures::future::join_all((0..3).map(|_| fork(&app, &client, sandbox_id, json!({})))).await;
+        futures::future::join_all((0..3).map(|_| fork(&app, &client, vm_id, json!({})))).await;
     for (status, body) in forks {
         assert!(status.is_server_error(), "{status} {body}");
     }
@@ -169,7 +186,7 @@ async fn a_fork_on_a_node_that_stopped_answering_fails_within_seconds() {
 }
 
 #[tokio::test]
-async fn forking_a_missing_sandbox_is_404() {
+async fn forking_a_missing_vm_is_404() {
     let app = spawn_app().await;
     let client = reqwest::Client::new();
     let (status, _) = fork(&app, &client, Uuid::new_v4(), json!({})).await;
@@ -181,37 +198,26 @@ async fn a_fork_count_outside_1_to_16_is_refused() {
     let app = spawn_app().await;
     let client = reqwest::Client::new();
     add_up_host(&client, &app.address, "fork-host").await;
-    let (sandbox_id, _) =
-        running_sandbox(&app, &client, "fork-count", "firecracker", json!({})).await;
+    let vm_id = forkable_vm(&app, &client, "fork-count", "firecracker", json!({})).await;
 
     for count in [0, 17] {
-        let (status, body) = fork(&app, &client, sandbox_id, json!({ "count": count })).await;
+        let (status, body) = fork(&app, &client, vm_id, json!({ "count": count })).await;
         assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{count}: {body}");
         assert!(body.contains("between 1 and 16"), "{count}: {body}");
     }
 }
 
 #[tokio::test]
-async fn a_sandbox_that_cant_fork_is_refused_before_the_node() {
+async fn a_vm_that_cant_fork_is_refused_before_the_node() {
     let app = spawn_app().await;
     let client = reqwest::Client::new();
     let host_id = add_up_host(&client, &app.address, "fork-host").await;
 
-    let (provisioning, _) =
-        running_sandbox(&app, &client, "fork-provisioning", "firecracker", json!({})).await;
-    sqlx::query("UPDATE sandboxes SET status = 'PROVISIONING' WHERE id = $1")
-        .bind(provisioning)
-        .execute(&app.pool)
-        .await
-        .unwrap();
-    assert_refused(&app, &client, provisioning, "is not ready").await;
-
-    let (stopped, stopped_vm) =
-        running_sandbox(&app, &client, "fork-stopped", "firecracker", json!({})).await;
-    set_vm_status(&app.pool, stopped_vm, "SHUTDOWN").await;
+    let stopped = forkable_vm(&app, &client, "fork-stopped", "firecracker", json!({})).await;
+    set_vm_status(&app.pool, stopped, "SHUTDOWN").await;
     assert_refused(&app, &client, stopped, "is not running").await;
 
-    let (no_agent, _) = running_sandbox(
+    let no_agent = forkable_vm(
         &app,
         &client,
         "fork-no-agent",
@@ -221,13 +227,12 @@ async fn a_sandbox_that_cant_fork_is_refused_before_the_node() {
     .await;
     assert_refused(&app, &client, no_agent, "guest agent").await;
 
-    let (with_nic, nic_vm) =
-        running_sandbox(&app, &client, "fork-nic", "firecracker", json!({})).await;
+    let with_nic = forkable_vm(&app, &client, "fork-nic", "firecracker", json!({})).await;
     sqlx::query(
         "INSERT INTO network_interfaces (vm_id, interface_type, device_id) \
          VALUES ($1, 'tap', 'net0')",
     )
-    .bind(nic_vm)
+    .bind(with_nic)
     .execute(&app.pool)
     .await
     .unwrap();
@@ -239,7 +244,7 @@ async fn a_sandbox_that_cant_fork_is_refused_before_the_node() {
     )
     .await;
 
-    let (cloud_init_network, cloud_init_vm) = running_sandbox(
+    let cloud_init_network = forkable_vm(
         &app,
         &client,
         "fork-cloud-init-network",
@@ -250,7 +255,7 @@ async fn a_sandbox_that_cant_fork_is_refused_before_the_node() {
         }),
     )
     .await;
-    add_nic(&app, host_id, cloud_init_vm).await;
+    add_nic(&app, host_id, cloud_init_network).await;
     assert_refused(
         &app,
         &client,
@@ -260,11 +265,11 @@ async fn a_sandbox_that_cant_fork_is_refused_before_the_node() {
     .await;
 
     let pool = storage_pool(&app, "OVERLAYBD").await;
-    let (with_data_disk, data_vm) =
-        running_sandbox(&app, &client, "fork-data-disk", "firecracker", json!({})).await;
+    let with_data_disk =
+        forkable_vm(&app, &client, "fork-data-disk", "firecracker", json!({})).await;
     add_disk(
         &app,
-        data_vm,
+        with_data_disk,
         "vdb",
         storage_object(&app, pool, "DISK").await,
         None,
@@ -272,11 +277,11 @@ async fn a_sandbox_that_cant_fork_is_refused_before_the_node() {
     .await;
     assert_refused(&app, &client, with_data_disk, "on a local or NFS pool").await;
 
-    let (with_persistent_layer, persistent_vm) =
-        running_sandbox(&app, &client, "fork-persistent", "firecracker", json!({})).await;
+    let with_persistent_layer =
+        forkable_vm(&app, &client, "fork-persistent", "firecracker", json!({})).await;
     let image = storage_object(&app, pool, "OCI_IMAGE").await;
     let upper = storage_object(&app, pool, "OVERLAYBD_UPPER").await;
-    add_disk(&app, persistent_vm, "rootfs", image, Some(upper)).await;
+    add_disk(&app, with_persistent_layer, "rootfs", image, Some(upper)).await;
     assert_refused(
         &app,
         &client,
@@ -286,8 +291,7 @@ async fn a_sandbox_that_cant_fork_is_refused_before_the_node() {
     .await;
 
     // Nothing refused made a row.
-    assert_eq!(count(&app, "vms").await, 7);
-    assert_eq!(count(&app, "sandboxes").await, 7);
+    assert_eq!(count(&app, "vms").await, 6);
 }
 
 /// An isolated network attached to `host_id`, and a NIC of `vm_id` on it with
@@ -397,8 +401,7 @@ async fn a_fork_needs_room_on_its_source_host_and_a_failed_one_leaves_no_rows() 
     set_total_memory(&app, host_id, (256 + 100) * MIB).await;
     // Booted from an OCI image, with a data disk, a NIC on a network and a
     // security group: they all fork with it.
-    let (sandbox_id, vm_id) =
-        running_sandbox(&app, &client, "fork-room", "firecracker", json!({})).await;
+    let vm_id = forkable_vm(&app, &client, "fork-room", "firecracker", json!({})).await;
     add_nic(&app, host_id, vm_id).await;
     add_security_group(&app, vm_id).await;
     let pool = storage_pool(&app, "OVERLAYBD").await;
@@ -420,15 +423,14 @@ async fn a_fork_needs_room_on_its_source_host_and_a_failed_one_leaves_no_rows() 
     )
     .await;
 
-    let (status, body) = fork(&app, &client, sandbox_id, json!({ "count": 2 })).await;
+    let (status, body) = fork(&app, &client, vm_id, json!({ "count": 2 })).await;
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
     assert!(body.contains("no room for 2 more VMs"), "{body}");
 
     // One fits, and goes to the host, where no qarax-node listens.
-    let (status, body) = fork(&app, &client, sandbox_id, json!({ "count": 1 })).await;
+    let (status, body) = fork(&app, &client, vm_id, json!({ "count": 1 })).await;
     assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
     assert_eq!(count(&app, "vms").await, 1);
-    assert_eq!(count(&app, "sandboxes").await, 1);
     assert_eq!(count(&app, "vm_disks").await, 2);
     // The fork's own image object and disk copy went with its row, the copy's
     // file to the cleanup queue.
@@ -448,8 +450,7 @@ async fn a_fork_with_no_address_left_on_its_network_is_refused_and_leaves_no_row
     let app = spawn_app_on_one_connection().await;
     let client = reqwest::Client::new();
     let host_id = add_up_host(&client, &app.address, "fork-host").await;
-    let (sandbox_id, vm_id) =
-        running_sandbox(&app, &client, "fork-full-network", "firecracker", json!({})).await;
+    let vm_id = forkable_vm(&app, &client, "fork-full-network", "firecracker", json!({})).await;
     add_nic(&app, host_id, vm_id).await;
     // The gateway and the source hold its only addresses.
     sqlx::query("UPDATE networks SET subnet = '10.9.0.0/30' WHERE name = 'fork-net'")
@@ -466,7 +467,7 @@ async fn a_fork_with_no_address_left_on_its_network_is_refused_and_leaves_no_row
     )
     .await;
 
-    assert_refused(&app, &client, sandbox_id, "has no address left for a fork").await;
+    assert_refused(&app, &client, vm_id, "has no address left for a fork").await;
     assert_eq!(count(&app, "vms").await, 1);
     assert_eq!(count(&app, "storage_objects").await, 1);
     assert_eq!(count(&app, "ip_allocations").await, 1);
@@ -479,7 +480,7 @@ async fn a_fork_with_a_copy_of_its_source_s_memory_needs_room_for_all_of_it() {
     let host_id = add_up_host(&client, &app.address, "fork-host").await;
     set_total_memory(&app, host_id, (256 + 100) * MIB).await;
     // Cloud Hypervisor restores a VM with shared memory with a copy of it.
-    let (sandbox_id, _) = running_sandbox(
+    let vm_id = forkable_vm(
         &app,
         &client,
         "fork-shared",
@@ -488,7 +489,7 @@ async fn a_fork_with_a_copy_of_its_source_s_memory_needs_room_for_all_of_it() {
     )
     .await;
 
-    let (status, body) = fork(&app, &client, sandbox_id, json!({})).await;
+    let (status, body) = fork(&app, &client, vm_id, json!({})).await;
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
     assert!(body.contains("no room for 1 more VMs"), "{body}");
 }

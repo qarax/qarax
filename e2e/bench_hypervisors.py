@@ -30,14 +30,14 @@ FORKS = 10
 BATCH = 4
 
 
-async def boot(client, sandbox_ids, template_id):
+async def boot(client, made, template_id):
     """Create a sandbox and wait until it is ready; returns what creating it
     did and the milliseconds it took."""
     start = time.monotonic()
     created = await create_sandbox(
         client, f"bench-{uuid.uuid4().hex[:8]}", template_id, idle_timeout_secs=600
     )
-    sandbox_ids.append(created["id"])
+    made.append(f"/sandboxes/{created['id']}")
     while (sandbox := await client.get(f"/sandboxes/{created['id']}"))[
         "status"
     ] != "ready":
@@ -84,16 +84,16 @@ async def measure(client, hypervisor):
     from the test kernel and initramfs, without disks or NICs."""
     async with (
         bootable_sandbox_template(client, hypervisor) as template_id,
-        sandbox_cleanup(client) as sandbox_ids,
+        sandbox_cleanup(client) as made,
     ):
-        booted = [await boot(client, sandbox_ids, template_id) for _ in range(BOOTS)]
+        booted = [await boot(client, made, template_id) for _ in range(BOOTS)]
         boots = [took for _, took in booted]
         # The last one is forked; the others would count against what the
         # host has room for.
         source, _ = booted[-1]
         for created, _ in booted[:-1]:
             await client.delete(f"/sandboxes/{created['id']}")
-            sandbox_ids.remove(created["id"])
+            made.remove(f"/sandboxes/{created['id']}")
 
         execs = []
         for _ in range(EXECS):
@@ -112,17 +112,17 @@ async def measure(client, hypervisor):
         forks, single = [], []
         for _ in range(FORKS):
             start = time.monotonic()
-            forks += await fork_sandbox(client, sandbox_ids, source, 1)
+            forks += await fork_sandbox(client, made, source, 1)
             single.append((time.monotonic() - start) * 1000)
         start = time.monotonic()
-        forks += await fork_sandbox(client, sandbox_ids, source, BATCH)
+        forks += await fork_sandbox(client, made, source, BATCH)
         batch = (time.monotonic() - start) * 1000 / BATCH
 
         # Each answers a command, so it is a running guest that is measured.
         for fork in forks:
-            result = await client.post(f"/vms/{fork['vm_id']}/exec", json=shell("true"))
+            result = await client.post(f"/vms/{fork['id']}/exec", json=shell("true"))
             assert result["exit_code"] == 0, result
-        forked = [vmm_memory(fork["vm_id"]) for fork in forks]
+        forked = [vmm_memory(fork["id"]) for fork in forks]
         alone, together = forked[:FORKS], forked[FORKS:]
 
         return {

@@ -1350,54 +1350,6 @@ paths:
           description: Sandbox not found
         '500':
           description: Internal server error
-  /v1/sandboxes/{sandbox_id}/fork:
-    post:
-      tags:
-      - sandboxes
-      summary: Fork a running sandbox
-      description: |-
-        Makes `count` new sandboxes that continue from this one's current state:
-        its memory, its running processes and its files. They run on the same host
-        and are ready when this returns; this one keeps running. Each fork's random
-        generator is reseeded and its clock set. A fork of a sandbox booted from an
-        OCI image gets the image and the sandbox's changes to it as they were, and a
-        copy of each of its writable disks on local and NFS pools, of its own;
-        read-only disks are shared. Each of a fork's network interfaces is on its
-        source's network with an address of its own, and the fork has its source's
-        security groups; a sandbox's cloud-init seed disk is each fork's own. Only
-        sandboxes with the guest agent, no network interface outside a managed
-        bridge or isolated network (nor one whose network config comes from
-        cloud-init) and no writable disk on another kind of pool fork.
-      operationId: fork
-      parameters:
-      - name: sandbox_id
-        in: path
-        description: Sandbox unique identifier
-        required: true
-        schema:
-          type: string
-          format: uuid
-      requestBody:
-        content:
-          application/json:
-            schema:
-              $ref: '#/components/schemas/ForkSandboxRequest'
-        required: true
-      responses:
-        '201':
-          description: The forks, ready
-          content:
-            application/json:
-              schema:
-                type: array
-                items:
-                  $ref: '#/components/schemas/Sandbox'
-        '404':
-          description: Sandbox not found
-        '422':
-          description: The sandbox can't be forked, or its host has no room for the forks
-        '500':
-          description: Internal server error
   /v1/sandboxes/{sandbox_id}/keepalive:
     post:
       tags:
@@ -2894,6 +2846,54 @@ paths:
           description: VM not found
         '500':
           description: Internal server error
+  /v1/vms/{vm_id}/fork:
+    post:
+      tags:
+      - vms
+      summary: Fork a running VM
+      description: |-
+        Makes `count` new VMs that continue from this one's current state: its
+        memory, its running processes and its files. They run on the same host and
+        are running when this returns; this one keeps running. Each fork's random
+        generator is reseeded and its clock set. A fork of a VM booted from an OCI
+        image gets the image and the VM's changes to it as they were, and a copy of
+        each of its writable disks on local and NFS pools, of its own; read-only
+        disks are shared. Each of a fork's network interfaces is on its source's
+        network with an address of its own, and the fork has its source's security
+        groups and idle timeout; a VM's cloud-init seed disk is each fork's own.
+        Only VMs with the guest agent, no network interface outside a managed
+        bridge or isolated network (nor one whose network config comes from
+        cloud-init) and no writable disk on another kind of pool fork.
+      operationId: fork
+      parameters:
+      - name: vm_id
+        in: path
+        description: VM unique identifier
+        required: true
+        schema:
+          type: string
+          format: uuid
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ForkVmRequest'
+        required: true
+      responses:
+        '201':
+          description: The forks, running
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/Vm'
+        '404':
+          description: VM not found
+        '422':
+          description: The VM can't be forked, or its host has no room for the forks
+        '500':
+          description: Internal server error
   /v1/vms/{vm_id}/metrics:
     get:
       tags:
@@ -4317,7 +4317,7 @@ components:
       - file
       - directory
       - other
-    ForkSandboxRequest:
+    ForkVmRequest:
       type: object
       properties:
         count:
@@ -6800,6 +6800,7 @@ components:
       - memory_hugepages
       - memory_prefault
       - memory_thp
+      - last_activity_at
       - config
       properties:
         boot_mode:
@@ -6852,6 +6853,14 @@ components:
         id:
           type: string
           format: uuid
+        idle_timeout_secs:
+          type:
+          - integer
+          - 'null'
+          format: int32
+          description: |-
+            Seconds without a call to its guest after which the running VM is
+            deleted. Without one it is kept.
         image_boot:
           oneOf:
           - $ref: '#/components/schemas/ImageBoot'
@@ -6871,6 +6880,10 @@ components:
             finished.
         kvm_hyperv:
           type: boolean
+        last_activity_at:
+          type: string
+          format: date-time
+          description: When its guest was last called, or else when the VM was made.
         max_vcpus:
           type: integer
           format: int32

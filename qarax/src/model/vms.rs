@@ -1,5 +1,6 @@
 use std::collections::BTreeMap;
 
+use chrono::{DateTime, Utc};
 use serde::Deserialize;
 use sqlx::{PgPool, Postgres, Transaction, types::Json};
 use uuid::Uuid;
@@ -13,8 +14,8 @@ use crate::{
 use crate::model::network_interfaces::RateLimiterConfig;
 use qarax_api::vms::default_vm_config;
 pub use qarax_api::vms::{
-    BootMode, CpuTopology, Hypervisor, ImageBoot, MigrationMemoryMode, MigrationOptions,
-    MigrationTimeoutAction, NewVm, NewVmNetwork, PlacementPolicy, Vm, VmStatus,
+    BootMode, CpuTopology, ForkVmRequest, Hypervisor, ImageBoot, MigrationMemoryMode,
+    MigrationOptions, MigrationTimeoutAction, NewVm, NewVmNetwork, PlacementPolicy, Vm, VmStatus,
 };
 use validator::Validate;
 
@@ -206,6 +207,9 @@ pub struct VmRow {
     pub memory_prefault: bool,
     pub memory_thp: bool,
 
+    pub idle_timeout_secs: Option<i32>,
+    pub last_activity_at: DateTime<Utc>,
+
     pub image_ref: Option<String>,
     pub image_boot: Option<ImageBoot>,
     pub image_resolved_ref: Option<String>,
@@ -247,6 +251,9 @@ impl From<VmRow> for Vm {
             memory_hugepage_size: row.memory_hugepage_size,
             memory_prefault: row.memory_prefault,
             memory_thp: row.memory_thp,
+
+            idle_timeout_secs: row.idle_timeout_secs,
+            last_activity_at: row.last_activity_at,
 
             image_ref: row.image_ref,
             image_boot: row.image_boot,
@@ -805,6 +812,8 @@ SELECT id,
         memory_hugepage_size as "memory_hugepage_size?",
         memory_prefault as "memory_prefault!",
         memory_thp as "memory_thp!",
+        idle_timeout_secs as "idle_timeout_secs?",
+        last_activity_at,
         image_ref as "image_ref?",
         image_boot as "image_boot: _",
         image_resolved_ref as "image_resolved_ref?",
@@ -857,6 +866,8 @@ SELECT id,
         memory_hugepage_size as "memory_hugepage_size?",
         memory_prefault as "memory_prefault!",
         memory_thp as "memory_thp!",
+        idle_timeout_secs as "idle_timeout_secs?",
+        last_activity_at,
         image_ref as "image_ref?",
         image_boot as "image_boot: _",
         image_resolved_ref as "image_resolved_ref?",
@@ -901,6 +912,8 @@ SELECT id,
         memory_hugepage_size as "memory_hugepage_size?",
         memory_prefault as "memory_prefault!",
         memory_thp as "memory_thp!",
+        idle_timeout_secs as "idle_timeout_secs?",
+        last_activity_at,
         image_ref as "image_ref?",
         image_boot as "image_boot: _",
         image_resolved_ref as "image_resolved_ref?",
@@ -942,6 +955,29 @@ pub async fn set_idle_timeout_tx(
     .execute(tx.as_mut())
     .await?;
     Ok(())
+}
+
+/// A VM past its idle timeout, and the sandbox it is, if it is one.
+pub struct IdleVm {
+    pub id: Uuid,
+    pub sandbox_id: Option<Uuid>,
+}
+
+/// The VMs nothing has called the guest of for longer than their idle
+/// timeout: running ones, and those of ready sandboxes.
+pub async fn list_idle(pool: &PgPool) -> Result<Vec<IdleVm>, sqlx::Error> {
+    sqlx::query_as!(
+        IdleVm,
+        r#"
+SELECT v.id AS "id!", s.id AS "sandbox_id?"
+FROM vms v
+LEFT JOIN sandboxes s ON s.vm_id = v.id
+WHERE v.last_activity_at + make_interval(secs => v.idle_timeout_secs) < NOW()
+  AND CASE WHEN s.id IS NULL THEN v.status = 'RUNNING' ELSE s.status = 'READY' END
+        "#
+    )
+    .fetch_all(pool)
+    .await
 }
 
 /// Count now as the VM's last activity.
@@ -1020,8 +1056,8 @@ VALUES (
     Ok(id)
 }
 
-/// A row for a VM forked from `source_id`: the source's host and
-/// configuration, its image and how it boots it included, under a new name,
+/// A row for a VM forked from `source_id`: the source's host,
+/// configuration and idle timeout, its image and how it boots it included, under a new name,
 /// `PENDING` until its node has started it.
 /// `memory_copy_on_write`: the fork's memory maps its source's memory image
 /// (see [`transition_tx`]).
@@ -1039,7 +1075,7 @@ INSERT INTO vms (
     boot_vcpus, max_vcpus, cpu_topology, kvm_hyperv,
     memory_size, memory_hotplug_size, memory_mergeable, memory_shared,
     memory_hugepages, memory_hugepage_size, memory_prefault, memory_thp,
-    memory_copy_on_write,
+    idle_timeout_secs, memory_copy_on_write,
     boot_source_id, boot_mode, description, image_ref, image_boot, image_resolved_ref,
     cloud_init_user_data, cloud_init_meta_data, cloud_init_network_config,
     config
@@ -1049,7 +1085,7 @@ SELECT
     boot_vcpus, max_vcpus, cpu_topology, kvm_hyperv,
     memory_size, memory_hotplug_size, memory_mergeable, memory_shared,
     memory_hugepages, memory_hugepage_size, memory_prefault, memory_thp,
-    $4,
+    idle_timeout_secs, $4,
     boot_source_id, boot_mode, description, image_ref, image_boot, image_resolved_ref,
     cloud_init_user_data, cloud_init_meta_data, cloud_init_network_config,
     config
@@ -1301,6 +1337,8 @@ SELECT id,
         memory_hugepage_size as "memory_hugepage_size?",
         memory_prefault as "memory_prefault!",
         memory_thp as "memory_thp!",
+        idle_timeout_secs as "idle_timeout_secs?",
+        last_activity_at,
         image_ref as "image_ref?",
         image_boot as "image_boot: _",
         image_resolved_ref as "image_resolved_ref?",

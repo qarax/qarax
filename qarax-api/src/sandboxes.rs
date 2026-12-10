@@ -53,9 +53,3 @@ pub struct CreateSandboxResponse {
     pub vm_id: Uuid,
     pub job_id: Uuid,
 }
-
-#[derive(Serialize, Deserialize, Debug, Clone, Default, ToSchema)]
-pub struct ForkSandboxRequest {
-    /// How many forks to make, from 1 to 16 (default 1).
-    pub count: Option<u32>,
-}

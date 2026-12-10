@@ -1,16 +1,17 @@
 # Forking sandboxes
 
-`POST /v1/sandboxes/{id}/fork` (`qarax sandbox fork SANDBOX --count N`) makes
-new sandboxes that continue from a running sandbox's current state: its
-memory, its running processes and its files, whether in a RAM-backed root or
-on the disk of the OCI image it booted. They run on the same host, each with
-addresses of its own on the source's networks, and are ready when the call
-returns; the source keeps running. An agent can branch mid-task to try several approaches from the same
+`POST /v1/vms/{id}/fork` (`qarax vm fork VM --count N`) makes new VMs that
+continue from a running VM's current state: its memory, its running processes
+and its files, whether in a RAM-backed root or on the disk of the OCI image it
+booted. They run on the same host, each with addresses of its own on the
+source's networks, and are running when the call returns; the source keeps
+running. A sandbox is forked through its VM (`vm_id`): its forks are VMs, to
+run commands in, fork again and delete as VMs. An agent can branch mid-task to try several approaches from the same
 point, or fan out from a warmed sandbox (imports done, caches loaded) without
 booting each copy.
 
 ```bash
-qarax sandbox fork my-sandbox --count 3
+qarax vm fork my-vm --count 3
 ```
 
 ## What forks
@@ -26,8 +27,9 @@ qarax sandbox fork my-sandbox --count 3
   scheduler counts each fork at the source's vCPUs, and at the memory it holds
   of its own plus headroom rather than the source's memory size (see "What a
   fork counts against its host").
-- A fork gets the source's template, idle timeout and VM configuration, and
-  the name `<source>-fork-<8 hex digits>`.
+- A fork gets the source's VM configuration and idle timeout, after which it
+  is deleted like a sandbox when nothing calls its guest, and the name
+  `<source>-fork-<8 hex digits>`.
 
 ## How it works
 

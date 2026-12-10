@@ -3,7 +3,8 @@ use std::time::Duration;
 use crate::support::{
     add_host, add_up_host, create_vm,
     fake_node::{EROFS_PINNED_REF, add_forking_node},
-    running_vm, set_erofs_image_boot, set_vm_status, spawn_app, spawn_app_on_one_connection,
+    running_vm, sandbox_on, set_erofs_image_boot, set_vm_status, spawn_app,
+    spawn_app_on_one_connection,
 };
 use qarax::model::{
     networks as network_model, storage_pools, vm_disks,
@@ -2085,5 +2086,56 @@ async fn stopping_a_vm_on_an_unreachable_node_fails_and_leaves_it_running() {
             VmStatus::Running,
             "{op}"
         );
+    }
+}
+
+/// A running VM past its idle timeout is deleted, sandbox or not. One that
+/// isn't running, has no timeout or is a sandbox still provisioning is kept.
+#[tokio::test]
+async fn an_idle_running_vm_is_deleted() {
+    let app = spawn_app().await;
+    let client = reqwest::Client::new();
+    let (host_id, _node) = add_forking_node(&app, "idle-node").await;
+    let idle = running_vm(&app, host_id, true).await;
+    let stopped = running_vm(&app, host_id, true).await;
+    let provisioning = running_vm(&app, host_id, true).await;
+    let no_timeout = running_vm(&app, host_id, true).await;
+    sandbox_on(&app, provisioning, "PROVISIONING").await;
+    for vm_id in [idle, stopped, provisioning] {
+        sqlx::query(
+            "UPDATE vms SET idle_timeout_secs = 1, last_activity_at = NOW() - INTERVAL '1 hour' \
+             WHERE id = $1",
+        )
+        .bind(vm_id)
+        .execute(&app.pool)
+        .await
+        .unwrap();
+    }
+    sqlx::query("UPDATE vms SET last_activity_at = NOW() - INTERVAL '1 hour' WHERE id = $1")
+        .bind(no_timeout)
+        .execute(&app.pool)
+        .await
+        .unwrap();
+    set_vm_status(&app.pool, stopped, "SHUTDOWN").await;
+
+    let status_of = async |vm_id: Uuid| {
+        client
+            .get(format!("{}/vms/{vm_id}", app.address))
+            .send()
+            .await
+            .unwrap()
+            .status()
+    };
+    // The reaper looks every 10 s.
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    while status_of(idle).await != StatusCode::NOT_FOUND {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the idle VM is still there"
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    for kept in [stopped, provisioning, no_timeout] {
+        assert_eq!(status_of(kept).await, StatusCode::OK);
     }
 }
