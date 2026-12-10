@@ -48,7 +48,8 @@ local stack). [webui/README.md](webui/README.md) covers working on it.
 
 ## Installing a release
 
-Releases are published as static binaries (GitHub releases) and images
+No release is published yet: 0.1.0 will be the first. A release is static
+binaries (GitHub releases) and images
 (`ghcr.io/qarax/qarax` for the control plane, `ghcr.io/qarax/qarax-vmm-host`
 for nodes). [docs/INSTALL.md](docs/INSTALL.md) sets one up on real hosts, and
 [CHANGELOG.md](CHANGELOG.md) lists what each release changes and what an
