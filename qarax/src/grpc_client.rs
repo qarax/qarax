@@ -318,12 +318,6 @@ pub struct CreateVmRequest {
     pub vsock: Option<VsockConfig>,
     /// NUMA placement (optional; computed at start time for GPU-local or explicit pinning)
     pub numa_placement: Option<NumaPlacement>,
-    /// Optional RNG device config from vm_rng table
-    pub rng: Option<node::RngConfig>,
-    /// Serial console override (None = PTY default)
-    pub serial: Option<node::ConsoleConfig>,
-    /// Console device override (None = disabled)
-    pub console: Option<node::ConsoleConfig>,
     /// Hypervisor backend to use
     pub hypervisor: crate::model::vms::Hypervisor,
     /// Limits shared by several disks, which name one as their
@@ -332,6 +326,26 @@ pub struct CreateVmRequest {
     /// The OCI image the node boots from its EROFS image, if the VM boots one
     /// that way
     pub image: Option<ImageBoot>,
+}
+
+/// The serial console every VM gets: a PTY, which `AttachConsole` reads.
+pub(crate) fn pty_console() -> ConsoleConfig {
+    ConsoleConfig {
+        mode: node::ConsoleMode::Pty as i32,
+        file: None,
+        socket: None,
+        iommu: None,
+    }
+}
+
+/// A node's refusal to stop a VM. Only a VM the node doesn't have is
+/// `Error::NotFound`: a node that fails says nothing about whether the VM
+/// still runs.
+fn stop_error(status: tonic::Status, context: &'static str) -> anyhow::Error {
+    match status.code() {
+        tonic::Code::NotFound => crate::errors::Error::NotFound.into(),
+        _ => anyhow::Error::new(NodeError(status)).context(context),
+    }
 }
 
 impl From<&RateLimiterConfig> for node::RateLimiterConfig {
@@ -563,16 +577,13 @@ impl NodeClient {
             memory_shared,
             memory_hotplug_size,
             memory_hugepages,
-            disks: extra_disks,
+            disks,
             cloud_init_user_data,
             cloud_init_meta_data,
             cloud_init_network_config,
             devices,
             vsock,
             numa_placement,
-            rng,
-            serial,
-            console,
             hypervisor,
             rate_limit_groups,
             image,
@@ -580,45 +591,6 @@ impl NodeClient {
         debug!("Creating VM {} on node {}", vm_id, self.address);
 
         let mut client = self.connect_vm_service().await?;
-
-        // Check if a production rootfs is configured via environment variable
-        let mut disks = vec![];
-        if let Ok(rootfs_path) = std::env::var("VM_ROOTFS")
-            && !rootfs_path.is_empty()
-        {
-            debug!("Adding rootfs disk: {}", rootfs_path);
-            disks.push(DiskConfig {
-                id: "rootfs".to_string(),
-                path: Some(rootfs_path),
-                readonly: Some(false),
-                direct: None,
-                vhost_user: None,
-                vhost_socket: None,
-                num_queues: None,
-                queue_size: None,
-                rate_limiter: None,
-                rate_limit_group: None,
-                pci_segment: None,
-                serial: None,
-                oci_image_ref: None,
-                registry_url: None,
-                upper_data_path: None,
-                upper_index_path: None,
-                // The production rootfs (`make run-local` with images) is raw.
-                image_format: node::ImageFormat::Raw as i32,
-            });
-        }
-
-        // Append disks resolved from vm_disks + storage objects
-        disks.extend(extra_disks);
-
-        // Default to PTY serial console if not overridden from vm_consoles.
-        let serial_cfg = serial.unwrap_or(ConsoleConfig {
-            mode: node::ConsoleMode::Pty as i32,
-            file: None,
-            socket: None,
-            iommu: None,
-        });
 
         let proto_hypervisor = match hypervisor {
             crate::model::vms::Hypervisor::Firecracker => HypervisorType::Firecracker as i32,
@@ -653,9 +625,9 @@ impl NodeClient {
             }),
             disks,
             networks,
-            rng,
-            serial: Some(serial_cfg),
-            console,
+            rng: None,
+            serial: Some(pty_console()),
+            console: None,
             rate_limit_groups,
             cloud_init: cloud_init_user_data.map(|user_data| CloudInitConfig {
                 user_data,
@@ -701,63 +673,39 @@ impl NodeClient {
         Ok(())
     }
 
-    /// Stop a VM on the qarax-node
+    /// Stop a VM on the qarax-node. `Error::NotFound` when the node doesn't
+    /// have the VM, which callers take as already stopped.
     #[instrument(skip(self))]
     pub async fn stop_vm(&self, vm_id: Uuid) -> Result<()> {
         debug!("Stopping VM {} on node {}", vm_id, self.address);
 
-        let mut client = match self.connect_vm_service().await {
-            Ok(c) => c,
-            Err(_) => {
-                // Node is unreachable — treat as already stopped
-                return Err(crate::errors::Error::NotFound.into());
-            }
-        };
+        let mut client = self.connect_vm_service().await?;
 
         client
             .stop_vm(VmId {
                 id: vm_id.to_string(),
             })
             .await
-            .map_err(|s| match s.code() {
-                // VM or CH process gone — treat as already stopped
-                tonic::Code::NotFound
-                | tonic::Code::Unknown
-                | tonic::Code::Unavailable
-                | tonic::Code::Internal => crate::errors::Error::NotFound.into(),
-                _ => anyhow::Error::new(NodeError(s)).context("Failed to stop VM on qarax-node"),
-            })?;
+            .map_err(|s| stop_error(s, "Failed to stop VM on qarax-node"))?;
 
         debug!("VM {} stopped successfully", vm_id);
         Ok(())
     }
 
-    /// Force stop (hard power-off) a VM on the qarax-node
+    /// Force stop (hard power-off) a VM on the qarax-node. `Error::NotFound`
+    /// as for [`Self::stop_vm`].
     #[instrument(skip(self))]
     pub async fn force_stop_vm(&self, vm_id: Uuid) -> Result<()> {
         debug!("Force stopping VM {} on node {}", vm_id, self.address);
 
-        let mut client = match self.connect_vm_service().await {
-            Ok(c) => c,
-            Err(_) => {
-                // Node is unreachable — treat as already stopped
-                return Err(crate::errors::Error::NotFound.into());
-            }
-        };
+        let mut client = self.connect_vm_service().await?;
 
         client
             .force_stop_vm(VmId {
                 id: vm_id.to_string(),
             })
             .await
-            .map_err(|s| match s.code() {
-                tonic::Code::NotFound
-                | tonic::Code::Unknown
-                | tonic::Code::Unavailable
-                | tonic::Code::Internal => crate::errors::Error::NotFound.into(),
-                _ => anyhow::Error::new(NodeError(s))
-                    .context("Failed to force stop VM on qarax-node"),
-            })?;
+            .map_err(|s| stop_error(s, "Failed to force stop VM on qarax-node"))?;
 
         debug!("VM {} force stopped successfully", vm_id);
         Ok(())

@@ -19,19 +19,18 @@ use crate::networking::{
 };
 use crate::rpc::node::NetConfig;
 use crate::rpc::node::{
-    AddDeviceRequest, AddDiskDeviceRequest, AddNetworkDeviceRequest, AttachNetworkRequest,
-    AttachNetworkResponse, AttachStoragePoolRequest, AttachStoragePoolResponse, ConsoleInput,
-    ConsoleLogResponse, ConsoleOutput, ConsolePtyPathResponse, DeleteSnapshotRequest,
-    DetachNetworkRequest, DetachNetworkResponse, DetachStoragePoolRequest, DeviceCounters,
-    ForkVmRequest, GpuInfo, GuestAgentInfo, GuestCallInput, GuestCallOutput, HypervisorType,
-    ImportErofsImageRequest, ImportErofsImageResponse, ImportOverlayBdRequest,
-    ImportOverlayBdResponse, NodeInfo, NumaNode, PreflightCheck, PreflightImageRequest,
-    PreflightImageResponse, ProbeImageFormatRequest, ProbeImageFormatResponse,
-    ReceiveMigrationRequest, ReceiveMigrationResponse, RemoveDeviceRequest, ResizeDiskRequest,
-    ResizeVmRequest, RestoreVmRequest, SendMigrationRequest, SnapshotVmRequest, StoragePoolKind,
-    SyncNetworkIsolationRequest, SyncVmFirewallRequest, SyncVpcOverlaysRequest, VmConfig,
-    VmCounters, VmFirewallInterface, VmId, VmList, VmMemory, VmState, WaitForGuestAgentRequest,
-    guest_call_input, vm_service_server::VmService,
+    AddDiskDeviceRequest, AddNetworkDeviceRequest, AttachNetworkRequest, AttachNetworkResponse,
+    AttachStoragePoolRequest, AttachStoragePoolResponse, ConsoleInput, ConsoleLogResponse,
+    ConsoleOutput, DeleteSnapshotRequest, DetachNetworkRequest, DetachNetworkResponse,
+    DetachStoragePoolRequest, DeviceCounters, ForkVmRequest, GpuInfo, GuestAgentInfo,
+    GuestCallInput, GuestCallOutput, HypervisorType, ImportErofsImageRequest,
+    ImportErofsImageResponse, ImportOverlayBdRequest, ImportOverlayBdResponse, NodeInfo, NumaNode,
+    PreflightCheck, PreflightImageRequest, PreflightImageResponse, ProbeImageFormatRequest,
+    ProbeImageFormatResponse, ReceiveMigrationRequest, ReceiveMigrationResponse,
+    RemoveDeviceRequest, ResizeDiskRequest, ResizeVmRequest, RestoreVmRequest,
+    SendMigrationRequest, SnapshotVmRequest, StoragePoolKind, SyncNetworkIsolationRequest,
+    SyncVmFirewallRequest, SyncVpcOverlaysRequest, VmConfig, VmCounters, VmFirewallInterface, VmId,
+    VmMemory, VmState, WaitForGuestAgentRequest, guest_call_input, vm_service_server::VmService,
 };
 use crate::vmm::{VmmError, VmmManager, guest_agent};
 use common::cpu_list::expand_cpu_list;
@@ -567,14 +566,6 @@ impl VmService for VmServiceImpl {
         info.map(Response::new).map_err(map_vmm_error)
     }
 
-    async fn list_vms(&self, _request: Request<()>) -> Result<Response<VmList>, Status> {
-        info!("Listing VMs");
-
-        let vms = self.node_vms().states().await;
-        info!("Found {} VMs", vms.len());
-        Ok(Response::new(VmList { vms }))
-    }
-
     async fn get_vm_counters(
         &self,
         request: Request<VmId>,
@@ -788,64 +779,6 @@ impl VmService for VmServiceImpl {
             Err(e) => {
                 error!(
                     "Failed to remove disk device {} from VM {}: {}",
-                    req.device_id, req.vm_id, e
-                );
-                Err(map_vmm_error(e))
-            }
-        }
-    }
-
-    async fn add_device(&self, request: Request<AddDeviceRequest>) -> Result<Response<()>, Status> {
-        let req = request.into_inner();
-        let config = req
-            .config
-            .ok_or_else(|| Status::invalid_argument("config is required"))?;
-        info!("Adding VFIO device {} to VM: {}", config.id, req.vm_id);
-
-        let manager = self
-            .find_manager(&req.vm_id)
-            .await
-            .ok_or_else(|| Status::not_found(format!("VM {} not found", req.vm_id)))?;
-        match manager.add_device(&req.vm_id, &config).await {
-            Ok(()) => {
-                info!("VFIO device {} added to VM {}", config.id, req.vm_id);
-                Ok(Response::new(()))
-            }
-            Err(e) => {
-                error!(
-                    "Failed to add VFIO device {} to VM {}: {}",
-                    config.id, req.vm_id, e
-                );
-                Err(map_vmm_error(e))
-            }
-        }
-    }
-
-    async fn remove_vfio_device(
-        &self,
-        request: Request<RemoveDeviceRequest>,
-    ) -> Result<Response<()>, Status> {
-        let req = request.into_inner();
-        info!(
-            "Removing VFIO device {} from VM: {}",
-            req.device_id, req.vm_id
-        );
-
-        let manager = self
-            .find_manager(&req.vm_id)
-            .await
-            .ok_or_else(|| Status::not_found(format!("VM {} not found", req.vm_id)))?;
-        match manager.remove_device(&req.vm_id, &req.device_id).await {
-            Ok(()) => {
-                info!(
-                    "VFIO device {} removed from VM {}",
-                    req.device_id, req.vm_id
-                );
-                Ok(Response::new(()))
-            }
-            Err(e) => {
-                error!(
-                    "Failed to remove VFIO device {} from VM {}: {}",
                     req.device_id, req.vm_id, e
                 );
                 Err(map_vmm_error(e))
@@ -1353,29 +1286,6 @@ impl VmService for VmServiceImpl {
         Ok(Response::new(
             Box::pin(output_stream) as Self::AttachConsoleStream
         ))
-    }
-
-    async fn get_console_pty_path(
-        &self,
-        request: Request<VmId>,
-    ) -> Result<Response<ConsolePtyPathResponse>, Status> {
-        let vm_id = request.into_inner().id;
-        info!("Getting console PTY path for VM: {}", vm_id);
-
-        match self.ch_manager.get_serial_pty_path(&vm_id).await {
-            Ok(Some(pty_path)) => Ok(Response::new(ConsolePtyPathResponse {
-                pty_path,
-                available: true,
-            })),
-            Ok(None) => Ok(Response::new(ConsolePtyPathResponse {
-                pty_path: String::new(),
-                available: false,
-            })),
-            Err(e) => {
-                error!("Failed to get PTY path for VM {}: {}", vm_id, e);
-                Err(map_vmm_error(e.into()))
-            }
-        }
     }
 
     async fn attach_storage_pool(

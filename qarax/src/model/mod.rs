@@ -20,8 +20,6 @@ pub mod snapshots;
 pub mod storage_objects;
 pub mod storage_pools;
 pub mod transfers;
-pub mod vm_consoles;
 pub mod vm_disks;
-pub mod vm_rng;
 pub mod vm_templates;
 pub mod vms;

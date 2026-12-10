@@ -116,26 +116,6 @@ impl crate::vmm::VmmManager for VmManager {
             .map_err(Into::into)
     }
 
-    async fn add_device(
-        &self,
-        vm_id: &str,
-        config: &crate::rpc::node::VfioDeviceConfig,
-    ) -> Result<(), crate::vmm::VmmError> {
-        VmManager::add_device(self, vm_id, config)
-            .await
-            .map_err(Into::into)
-    }
-
-    async fn remove_device(
-        &self,
-        vm_id: &str,
-        device_id: &str,
-    ) -> Result<(), crate::vmm::VmmError> {
-        VmManager::remove_device(self, vm_id, device_id)
-            .await
-            .map_err(Into::into)
-    }
-
     async fn resize_vm(
         &self,
         vm_id: &str,

@@ -392,18 +392,14 @@ vm_service! {
     receive_migration(node::ReceiveMigrationRequest) -> node::ReceiveMigrationResponse;
     send_migration(node::SendMigrationRequest) -> ();
     get_vm_info(node::VmId) -> node::VmState;
-    list_vms(()) -> node::VmList;
     get_vm_counters(node::VmId) -> node::VmCounters;
     read_console_log(node::VmId) -> node::ConsoleLogResponse;
     wait_for_guest_agent(node::WaitForGuestAgentRequest) -> node::GuestAgentInfo;
     attach_console(tonic::Streaming<node::ConsoleInput>) -> Self::AttachConsoleStream;
-    get_console_pty_path(node::VmId) -> node::ConsolePtyPathResponse;
     add_network_device(node::AddNetworkDeviceRequest) -> ();
     remove_network_device(node::RemoveDeviceRequest) -> ();
     add_disk_device(node::AddDiskDeviceRequest) -> ();
     remove_disk_device(node::RemoveDeviceRequest) -> ();
-    add_device(node::AddDeviceRequest) -> ();
-    remove_vfio_device(node::RemoveDeviceRequest) -> ();
     resize_vm(node::ResizeVmRequest) -> ();
     resize_disk(node::ResizeDiskRequest) -> ();
     probe_image_format(node::ProbeImageFormatRequest) -> node::ProbeImageFormatResponse;

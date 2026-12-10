@@ -140,7 +140,6 @@ services:
       VM_KERNEL: ${VM_KERNEL:-/var/lib/qarax/images/vmlinux}
       VM_INITRAMFS: ${VM_INITRAMFS:-/var/lib/qarax/images/test-initramfs.gz}
       VM_CMDLINE: ${VM_CMDLINE:-console=ttyS0 reboot=k panic=1}
-      VM_ROOTFS: ${PRODUCTION_ROOTFS:-}
       VM_FIRMWARE: ${VM_FIRMWARE:-/usr/share/cloud-hypervisor/CLOUDHV.fd}
       # Reduce disk headroom for CI — runners have limited free disk
       SCHEDULING_DISK_HEADROOM_BYTES: ${SCHEDULING_DISK_HEADROOM_BYTES:-1073741824}

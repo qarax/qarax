@@ -243,32 +243,4 @@ impl VmManager {
             .await
             .map_err(VmManagerError::StorageError)
     }
-
-    /// Add a VFIO device (e.g., GPU) to a running VM
-    pub async fn add_device(
-        &self,
-        vm_id: &str,
-        config: &ProtoVfioDeviceConfig,
-    ) -> Result<(), VmManagerError> {
-        let instance = self.lock_vm(vm_id).await?;
-
-        let sdk_config = Self::proto_vfio_device_to_sdk(config)?;
-        let body = serde_json::to_string(&sdk_config)
-            .map_err(|e| VmManagerError::InvalidConfig(e.to_string()))?;
-
-        Self::send_api_request(
-            &instance.socket_path,
-            "PUT",
-            "/api/v1/vm.add-device",
-            Some(&body),
-        )
-        .await?;
-
-        Ok(())
-    }
-
-    /// Remove a VFIO device from a running VM
-    pub async fn remove_device(&self, vm_id: &str, device_id: &str) -> Result<(), VmManagerError> {
-        self.remove_device_by_id(vm_id, device_id).await
-    }
 }

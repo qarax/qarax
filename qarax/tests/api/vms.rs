@@ -3,7 +3,7 @@ use std::time::Duration;
 use crate::support::{
     add_host, add_up_host, create_vm,
     fake_node::{EROFS_PINNED_REF, add_forking_node},
-    set_erofs_image_boot, set_vm_status, spawn_app, spawn_app_on_one_connection,
+    running_vm, set_erofs_image_boot, set_vm_status, spawn_app, spawn_app_on_one_connection,
 };
 use qarax::model::{
     networks as network_model, storage_pools, vm_disks,
@@ -1922,4 +1922,27 @@ async fn test_transition_keeps_newer_status() {
         vms::get(&app.pool, vm_id).await.unwrap().status,
         VmStatus::Running
     );
+}
+
+#[tokio::test]
+async fn stopping_a_vm_on_an_unreachable_node_fails_and_leaves_it_running() {
+    let app = spawn_app().await;
+    let client = reqwest::Client::new();
+    // No qarax-node listens on a test host's port.
+    let host_id = add_up_host(&client, &app.address, "unreachable-host").await;
+
+    for op in ["stop", "force-stop"] {
+        let vm_id = running_vm(&app, host_id, false).await;
+        let res = client
+            .post(format!("{}/vms/{vm_id}/{op}", app.address))
+            .send()
+            .await
+            .unwrap();
+        assert!(res.status().is_server_error(), "{op}: {}", res.status());
+        assert_eq!(
+            vms::get(&app.pool, vm_id).await.unwrap().status,
+            VmStatus::Running,
+            "{op}"
+        );
+    }
 }
