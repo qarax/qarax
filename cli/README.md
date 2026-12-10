@@ -43,6 +43,7 @@ qarax vm start 3f6c2b1a-0000-0000-0000-000000000001
 | `qarax storage-object` | Storage object operations |
 | `qarax boot-source` | Boot source operations |
 | `qarax network` | Network operations |
+| `qarax security-group` | Security group operations |
 | `qarax instance-type` | Instance type operations |
 | `qarax vm-template` | VM template operations |
 | `qarax hook` | Lifecycle webhook operations |
@@ -140,6 +141,14 @@ qarax storage-pool create overlaybd --name obd-pool \
   --url http://registry:5000
 ```
 
+### Networks
+
+```bash
+# A network, then its bridge on a host (with DHCP and NAT)
+qarax network create --name my-network --subnet 192.168.100.0/24 --gateway 192.168.100.1
+qarax network attach-host --network my-network --host node-01 --bridge-name qbr0
+```
+
 ### Storage objects and transfers
 
 Each object points to a file in a pool. Transfers download remote files into a pool.
@@ -204,7 +213,7 @@ VM templates provide reusable VM blueprints:
 qarax vm-template create --name ubuntu-base --image-ref docker.io/library/ubuntu:22.04
 
 # From an existing VM
-qarax vm template create my-vm --name golden-ubuntu
+qarax vm-template create --name golden-ubuntu --from-vm my-vm
 ```
 
 When creating a VM, field precedence is:
@@ -256,7 +265,7 @@ qarax vm create --name my-vm --vcpus 2 --memory 536870912 \
   --boot-source linux-6.1 --tag dev --tag ci
 ```
 
-`--memory` is in bytes (536870912 = 512 MiB).
+`--memory` takes a size with a unit (`512MiB`, `2GiB`) or a number of bytes.
 
 ### VM lifecycle
 
