@@ -50,8 +50,8 @@ async def boot(client, sandbox_ids, template_id):
 def vmm_memory(vm_id):
     """What the kernel counts for a VM's VMM process, in MiB: all it has
     mapped in (rss), that with shared pages split between their users (pss),
-    and what that is made of: memory of its own (anon), files it has mapped
-    (file) and memory it shares by name (shmem)."""
+    and what that is made of: memory of its own (anon) and files it has
+    mapped (file), which for a fork is the snapshot it restored."""
     # Both VMMs are started with a socket path that has the VM's id.
     script = f"""
 for dir in /proc/[0-9]*; do
@@ -75,7 +75,6 @@ done
                 "pss": kib["Pss"] / 1024,
                 "anon": kib["Pss_Anon"] / 1024,
                 "file": kib["Pss_File"] / 1024,
-                "shmem": kib["Pss_Shmem"] / 1024,
             }
     raise AssertionError(f"no VMM process for VM {vm_id} on any node")
 
@@ -100,7 +99,7 @@ async def measure(client, hypervisor):
         for _ in range(EXECS):
             start = time.monotonic()
             result = await client.post(
-                f"/sandboxes/{source['id']}/exec", json=shell("true")
+                f"/vms/{source['vm_id']}/exec", json=shell("true")
             )
             execs.append((time.monotonic() - start) * 1000)
             assert result["exit_code"] == 0, result
@@ -108,7 +107,8 @@ async def measure(client, hypervisor):
         source_memory = vmm_memory(source["vm_id"])
 
         # One at a time, then several in one call. The first fork of a VM
-        # snapshots all of its memory.
+        # snapshots all of its memory, and the forks of one call restore one
+        # snapshot, as a pool's forks do.
         forks, single = [], []
         for _ in range(FORKS):
             start = time.monotonic()
@@ -120,11 +120,10 @@ async def measure(client, hypervisor):
 
         # Each answers a command, so it is a running guest that is measured.
         for fork in forks:
-            result = await client.post(
-                f"/sandboxes/{fork['id']}/exec", json=shell("true")
-            )
+            result = await client.post(f"/vms/{fork['vm_id']}/exec", json=shell("true"))
             assert result["exit_code"] == 0, result
         forked = [vmm_memory(fork["vm_id"]) for fork in forks]
+        alone, together = forked[:FORKS], forked[FORKS:]
 
         return {
             "boot": boots,
@@ -133,7 +132,8 @@ async def measure(client, hypervisor):
             "later forks": single[1:],
             "batch": [batch],
             "booted": source_memory,
-            "forked": forked,
+            "alone": alone,
+            "together": together,
         }
 
 
@@ -159,15 +159,24 @@ def table(results):
         ("Booted VM, MiB: pss", lambda r: memory([r["booted"]], "pss")),
         ("Booted VM, MiB: pss, its own", lambda r: memory([r["booted"]], "anon")),
         ("Booted VM, MiB: pss, files", lambda r: memory([r["booted"]], "file")),
-        ("Booted VM, MiB: pss, shared", lambda r: memory([r["booted"]], "shmem")),
-        ("Fork, MiB: rss, median", lambda r: memory(r["forked"], "rss")),
-        ("Fork, MiB: pss, median", lambda r: memory(r["forked"], "pss")),
-        ("Fork, MiB: pss, its own, median", lambda r: memory(r["forked"], "anon")),
-        ("Fork, MiB: pss, files, median", lambda r: memory(r["forked"], "file")),
-        ("Fork, MiB: pss, shared, median", lambda r: memory(r["forked"], "shmem")),
+        ("Fork made alone, MiB: pss", lambda r: memory(r["alone"], "pss")),
+        ("Fork made alone, MiB: pss, its own", lambda r: memory(r["alone"], "anon")),
+        ("Fork made alone, MiB: pss, files", lambda r: memory(r["alone"], "file")),
+        (
+            f"Fork made with {BATCH - 1} others, MiB: pss",
+            lambda r: memory(r["together"], "pss"),
+        ),
+        (
+            f"Fork made with {BATCH - 1} others, MiB: pss, its own",
+            lambda r: memory(r["together"], "anon"),
+        ),
+        (
+            f"Fork made with {BATCH - 1} others, MiB: pss, files",
+            lambda r: memory(r["together"], "file"),
+        ),
     ]
     lines = [
-        "| 1 vCPU, 256 MiB sandbox | " + " | ".join(results) + " |",
+        "| 1 vCPU, 256 MiB sandbox (medians) | " + " | ".join(results) + " |",
         "|---|" + "---|" * len(results),
     ]
     for name, cell in rows:
