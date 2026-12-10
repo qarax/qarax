@@ -208,14 +208,6 @@ pub struct BackupListQuery {
         sandbox::handler::create,
         sandbox::handler::list,
         sandbox::handler::get,
-        processes::sandbox_exec,
-        processes::sandbox_list_processes,
-        processes::sandbox_get_process,
-        processes::sandbox_process_output,
-        processes::sandbox_signal_process,
-        files::sandbox_read_file,
-        files::sandbox_stat_file,
-        files::sandbox_write_file,
         sandbox::handler::fork,
         sandbox::handler::keepalive,
         sandbox::handler::delete,
@@ -795,32 +787,6 @@ fn sandboxes() -> Router {
         .route(
             "/sandboxes/{sandbox_id}",
             get(sandbox::handler::get).delete(sandbox::handler::delete),
-        )
-        .route(
-            "/sandboxes/{sandbox_id}/exec",
-            post(processes::sandbox_exec),
-        )
-        .route(
-            "/sandboxes/{sandbox_id}/processes",
-            get(processes::sandbox_list_processes),
-        )
-        .route(
-            "/sandboxes/{sandbox_id}/processes/{process_id}",
-            get(processes::sandbox_get_process),
-        )
-        .route(
-            "/sandboxes/{sandbox_id}/processes/{process_id}/output",
-            get(processes::sandbox_process_output),
-        )
-        .route(
-            "/sandboxes/{sandbox_id}/processes/{process_id}/signal",
-            post(processes::sandbox_signal_process),
-        )
-        .route(
-            "/sandboxes/{sandbox_id}/files",
-            get(files::sandbox_read_file)
-                .head(files::sandbox_stat_file)
-                .put(files::sandbox_write_file),
         )
         .route("/sandboxes/{sandbox_id}/fork", post(sandbox::handler::fork))
         .route(

@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "\nSELECT id,\n       vm_id,\n       vm_template_id,\n       name,\n       status AS \"status: _\",\n       idle_timeout_secs,\n       last_activity_at,\n       error_message,\n       created_at\nFROM sandboxes\nWHERE id = $1\n        ",
+  "query": "\nSELECT s.id,\n       s.vm_id,\n       s.vm_template_id,\n       s.name,\n       s.status AS \"status: _\",\n       v.idle_timeout_secs AS \"idle_timeout_secs!\",\n       v.last_activity_at,\n       s.error_message,\n       s.created_at\nFROM sandboxes s\nJOIN vms v ON v.id = s.vm_id\nWHERE s.status = 'READY'\n  AND v.last_activity_at + (v.idle_timeout_secs || ' seconds')::interval < NOW()\n        ",
   "describe": {
     "columns": [
       {
@@ -42,7 +42,7 @@
       },
       {
         "ordinal": 5,
-        "name": "idle_timeout_secs",
+        "name": "idle_timeout_secs!",
         "type_info": "Int4"
       },
       {
@@ -62,9 +62,7 @@
       }
     ],
     "parameters": {
-      "Left": [
-        "Uuid"
-      ]
+      "Left": []
     },
     "nullable": [
       false,
@@ -72,11 +70,11 @@
       true,
       false,
       false,
-      false,
+      true,
       false,
       true,
       false
     ]
   },
-  "hash": "5e5fc8dfc56d3753e4a1263c4ffd18771e296a44378b04573fa08388a6fb0b51"
+  "hash": "5e29853020ba468d7adcf48af87b025b2b5f1414913cd16af81cfcebbd82cfe4"
 }

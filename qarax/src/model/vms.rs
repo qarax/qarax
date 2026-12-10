@@ -928,6 +928,33 @@ pub async fn create_tx(
     create_tx_with_status(tx, vm, host_id, VmStatus::Created).await
 }
 
+/// Give a VM an idle timeout, which counts from now.
+pub async fn set_idle_timeout_tx(
+    tx: &mut Transaction<'_, Postgres>,
+    vm_id: Uuid,
+    idle_timeout_secs: i32,
+) -> Result<(), sqlx::Error> {
+    sqlx::query!(
+        "UPDATE vms SET idle_timeout_secs = $2, last_activity_at = NOW() WHERE id = $1",
+        vm_id,
+        idle_timeout_secs
+    )
+    .execute(tx.as_mut())
+    .await?;
+    Ok(())
+}
+
+/// Count now as the VM's last activity.
+pub async fn touch_activity(pool: &PgPool, vm_id: Uuid) -> Result<(), sqlx::Error> {
+    sqlx::query!(
+        "UPDATE vms SET last_activity_at = NOW() WHERE id = $1",
+        vm_id
+    )
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
 /// Creates a VM row with a specific initial status inside the given transaction.
 pub async fn create_tx_with_status(
     tx: &mut Transaction<'_, Postgres>,

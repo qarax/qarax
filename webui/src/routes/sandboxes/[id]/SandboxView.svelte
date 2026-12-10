@@ -121,7 +121,7 @@
 	async function exec(event: SubmitEvent) {
 		event.preventDefault();
 		const line = command.trim();
-		if (!line || running) return;
+		if (!line || running || !vmId) return;
 		const run = seq++;
 		const started: Run = { seq: run, command: line, state: { kind: 'running' } };
 		runs = [started, ...runs].slice(0, RUNS_KEPT);
@@ -129,8 +129,8 @@
 		let state: Run['state'];
 		try {
 			const result = await call(
-				api.POST('/v1/sandboxes/{sandbox_id}/exec', {
-					...path,
+				api.POST('/v1/vms/{vm_id}/exec', {
+					params: { path: { vm_id: vmId } },
 					// Past the time limit, and the 3 s a stopped command gets
 					// before SIGKILL, so that the reply has it exited.
 					body: {

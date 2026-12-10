@@ -201,12 +201,14 @@ pub async fn run(args: SandboxArgs, client: &Client, output: OutputFormat) -> an
         }
         SandboxCommand::Process(command) => {
             let id = resolve::<Sandbox>(client, command.target()).await?;
-            process::run(client, &format!("/sandboxes/{id}"), command, output).await
+            let vm_id = get::<Sandbox>(client, id).await?.vm_id;
+            process::run(client, &format!("/vms/{vm_id}"), command, output).await
         }
         SandboxCommand::Files(command) => {
             let copy = command.copy()?;
             let id = resolve::<Sandbox>(client, &copy.target).await?;
-            files::run(client, &format!("/sandboxes/{id}"), copy, output).await
+            let vm_id = get::<Sandbox>(client, id).await?.vm_id;
+            files::run(client, &format!("/vms/{vm_id}"), copy, output).await
         }
     }
 }

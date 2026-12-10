@@ -296,22 +296,22 @@ async def fork_sandbox(client, sandbox_ids, source, count):
 
 
 async def run(client, exec_path, request):
-    """Run an exec request (shell() or program()) at a sandbox's or a VM's
-    exec_path, failing unless it exits 0; returns its output, stripped."""
+    """Run an exec request (shell() or program()) at a VM's exec_path,
+    failing unless it exits 0; returns its output, stripped."""
     result = await client.post(exec_path, json=request)
     assert result["exit_code"] == 0, f"{request}: {result['output']['text']}"
     return result["output"]["text"].strip()
 
 
-async def sh(client, sandbox_id, script):
-    """Run a shell script in a sandbox, failing unless it exits 0; returns
-    its output, stripped."""
-    return await run(client, f"/sandboxes/{sandbox_id}/exec", shell(script))
+async def sh(client, sandbox, script):
+    """Run a shell script in a sandbox's guest, failing unless it exits 0;
+    returns its output, stripped."""
+    return await run(client, f"/vms/{sandbox['vm_id']}/exec", shell(script))
 
 
-async def root_fstype(client, sandbox_id):
+async def root_fstype(client, sandbox):
     """The type of the filesystem a sandbox's guest has at /."""
-    return await sh(client, sandbox_id, "awk '$2 == \"/\" { print $3 }' /proc/mounts")
+    return await sh(client, sandbox, "awk '$2 == \"/\" { print $3 }' /proc/mounts")
 
 
 async def wait_for_sandbox_ready(client, sandbox_id, timeout=SANDBOX_READY_TIMEOUT):
@@ -415,7 +415,7 @@ async def test_sandbox_defaults_to_firecracker_when_template_omits_hypervisor(cl
         assert vm["hypervisor"] == "firecracker"
 
         result = await client.post(
-            f"/sandboxes/{created['id']}/exec",
+            f"/vms/{created['vm_id']}/exec",
             json=shell("printf sandbox-fc-default && uname -s"),
         )
         assert result["exit_code"] == 0
@@ -444,7 +444,7 @@ async def test_sandbox_fork_continues_from_its_source(client, hypervisor):
         source = await ready_sandbox(
             client, sandbox_ids, f"e2e-sandbox-fork-{uuid.uuid4().hex[:8]}", template_id
         )
-        await sh(client, source["id"], f"echo source > /root/state && {counter}")
+        await sh(client, source, f"echo source > /root/state && {counter}")
 
         forks = await fork_sandbox(client, sandbox_ids, source, 2)
         assert len(forks) == 2
@@ -454,21 +454,21 @@ async def test_sandbox_fork_continues_from_its_source(client, hypervisor):
 
         randoms = set()
         for fork in forks:
-            assert await sh(client, fork["id"], "cat /root/state") == "source"
-            before = int(await sh(client, fork["id"], "cat /root/counter"))
+            assert await sh(client, fork, "cat /root/state") == "source"
+            before = int(await sh(client, fork, "cat /root/counter"))
             await asyncio.sleep(1)
-            after = int(await sh(client, fork["id"], "cat /root/counter"))
+            after = int(await sh(client, fork, "cat /root/counter"))
             assert after > before, (
                 "the source's counting process didn't continue in the fork"
             )
-            randoms.add(await sh(client, fork["id"], random_bytes))
-            await sh(client, fork["id"], f"echo {fork['id']} > /root/state")
-        randoms.add(await sh(client, source["id"], random_bytes))
+            randoms.add(await sh(client, fork, random_bytes))
+            await sh(client, fork, f"echo {fork['id']} > /root/state")
+        randoms.add(await sh(client, source, random_bytes))
         assert len(randoms) == 3, "forks share their source's random generator"
 
-        assert await sh(client, source["id"], "cat /root/state") == "source"
+        assert await sh(client, source, "cat /root/state") == "source"
         for fork in forks:
-            assert await sh(client, fork["id"], "cat /root/state") == fork["id"]
+            assert await sh(client, fork, "cat /root/state") == fork["id"]
 
 
 @pytest.mark.parametrize("hypervisor", ["firecracker", "cloud_hv"])
@@ -509,7 +509,7 @@ async def test_sandbox_fork_is_charged_the_memory_it_holds_of_its_own(
         # measured it (the resource monitor polls every 30 s).
         await run(
             client,
-            f"/sandboxes/{forks[0]['id']}/exec",
+            f"/vms/{forks[0]['vm_id']}/exec",
             program(
                 "/bin/busybox",
                 "dd",
@@ -553,7 +553,7 @@ async def test_sandbox_fork_of_an_oci_sandbox_forks_its_disk(
         # guest takes to start it: exec works at once.
         await sh(
             client,
-            source["id"],
+            source,
             f"echo source > /root/state && sync && echo unsynced > /root/unsynced && {counter}",
         )
 
@@ -565,30 +565,28 @@ async def test_sandbox_fork_of_an_oci_sandbox_forks_its_disk(
             f"{wwids}\n{node_storage_diagnostics()}"
         )
         # After the fork point: no fork may see it.
-        await sh(client, source["id"], "echo after > /root/after && sync")
+        await sh(client, source, "echo after > /root/after && sync")
 
         for fork in forks:
             # Read from the disk, not the page cache the fork inherited.
-            await sh(client, fork["id"], "echo 3 > /proc/sys/vm/drop_caches")
-            assert await sh(client, fork["id"], "cat /root/state") == "source"
-            assert await sh(client, fork["id"], "cat /root/unsynced") == "unsynced"
+            await sh(client, fork, "echo 3 > /proc/sys/vm/drop_caches")
+            assert await sh(client, fork, "cat /root/state") == "source"
+            assert await sh(client, fork, "cat /root/unsynced") == "unsynced"
             assert (
-                await sh(
-                    client, fork["id"], "[ -e /root/after ] && echo yes || echo no"
-                )
+                await sh(client, fork, "[ -e /root/after ] && echo yes || echo no")
                 == "no"
             )
-            before = int(await sh(client, fork["id"], "cat /root/counter"))
+            before = int(await sh(client, fork, "cat /root/counter"))
             await asyncio.sleep(1)
-            assert int(await sh(client, fork["id"], "cat /root/counter")) > before, (
+            assert int(await sh(client, fork, "cat /root/counter")) > before, (
                 "the source's counting process didn't continue in the fork"
             )
-            await sh(client, fork["id"], f"echo {fork['id']} > /root/state && sync")
+            await sh(client, fork, f"echo {fork['id']} > /root/state && sync")
 
-        assert await sh(client, source["id"], "cat /root/state") == "source"
+        assert await sh(client, source, "cat /root/state") == "source"
         for fork in forks:
-            await sh(client, fork["id"], "echo 3 > /proc/sys/vm/drop_caches")
-            assert await sh(client, fork["id"], "cat /root/state") == fork["id"]
+            await sh(client, fork, "echo 3 > /proc/sys/vm/drop_caches")
+            assert await sh(client, fork, "cat /root/state") == fork["id"]
 
         # Each sandbox has an image object of its own, which goes with it.
         vm_ids = [source["vm_id"]] + [fork["vm_id"] for fork in forks]
@@ -636,47 +634,45 @@ async def test_a_sandbox_booted_from_erofs_forks_with_its_files_and_processes(
         )
         source_vm = await client.get(f"/vms/{source['vm_id']}")
         assert source_vm["image_boot"] == "erofs", source_vm["image_boot"]
-        assert await root_fstype(client, source["id"]) == "overlay"
-        await sh(client, source["id"], f"echo source > /root/state && {counter}")
+        assert await root_fstype(client, source) == "overlay"
+        await sh(client, source, f"echo source > /root/state && {counter}")
 
         forks = await fork_sandbox(client, sandbox_ids, source, 2)
         # After the fork point: no fork may see it.
-        await sh(client, source["id"], "echo after > /root/after")
+        await sh(client, source, "echo after > /root/after")
 
         for fork in forks:
             vm = await client.get(f"/vms/{fork['vm_id']}")
             assert vm["image_boot"] == "erofs", vm["image_boot"]
             assert vm["image_resolved_ref"] == source_vm["image_resolved_ref"]
-            assert await root_fstype(client, fork["id"]) == "overlay"
-            assert await sh(client, fork["id"], "cat /root/state") == "source"
+            assert await root_fstype(client, fork) == "overlay"
+            assert await sh(client, fork, "cat /root/state") == "source"
             assert (
-                await sh(
-                    client, fork["id"], "[ -e /root/after ] && echo yes || echo no"
-                )
+                await sh(client, fork, "[ -e /root/after ] && echo yes || echo no")
                 == "no"
             )
-            before = int(await sh(client, fork["id"], "cat /root/counter"))
+            before = int(await sh(client, fork, "cat /root/counter"))
             deadline = time.monotonic() + 10
-            while int(await sh(client, fork["id"], "cat /root/counter")) <= before:
+            while int(await sh(client, fork, "cat /root/counter")) <= before:
                 assert time.monotonic() < deadline, (
                     "the source's counting process didn't continue in the fork"
                 )
                 await asyncio.sleep(0.2)
-            await sh(client, fork["id"], f"echo {fork['id']} > /root/state")
+            await sh(client, fork, f"echo {fork['id']} > /root/state")
 
-        assert await sh(client, source["id"], "cat /root/state") == "source"
+        assert await sh(client, source, "cat /root/state") == "source"
         for fork in forks:
-            assert await sh(client, fork["id"], "cat /root/state") == fork["id"]
+            assert await sh(client, fork, "cat /root/state") == fork["id"]
 
         # Forked again, it forks from where it is now: on Firecracker,
         # from its memory as it has changed since the first round.
         [again] = await fork_sandbox(client, sandbox_ids, source, 1)
-        assert await sh(client, again["id"], "cat /root/after") == "after"
+        assert await sh(client, again, "cat /root/after") == "after"
 
         await client.delete(f"/sandboxes/{source['id']}")
         sandbox_ids.remove(source["id"])
         for fork in forks:
-            assert await sh(client, fork["id"], "cat /root/state") == fork["id"]
+            assert await sh(client, fork, "cat /root/state") == fork["id"]
 
 
 @pytest.mark.parametrize("hypervisor", ["firecracker", "cloud_hv"])
@@ -687,11 +683,11 @@ async def test_sandbox_fork_on_a_network_gets_addresses_of_its_own(client, hyper
     test_id = uuid.uuid4().hex[:8]
     gateway = "10.95.0.1"
 
-    async def guest_nic(sandbox_id):
+    async def guest_nic(sandbox):
         """eth0's MAC, IPv4 address and default gateway, in the guest."""
         out = await sh(
             client,
-            sandbox_id,
+            sandbox,
             "cat /sys/class/net/eth0/address; ip addr show dev eth0; ip route",
         )
         address = re.search(r"inet (\d+\.\d+\.\d+\.\d+)/", out)
@@ -719,7 +715,7 @@ async def test_sandbox_fork_on_a_network_gets_addresses_of_its_own(client, hyper
             template_id,
             network_id=network_id,
         )
-        source_mac, source_address, source_gateway = await guest_nic(source["id"])
+        source_mac, source_address, source_gateway = await guest_nic(source)
         assert (source_address, source_gateway) == (
             await api_address(source["vm_id"]),
             gateway,
@@ -728,7 +724,7 @@ async def test_sandbox_fork_on_a_network_gets_addresses_of_its_own(client, hyper
         forks = await fork_sandbox(client, sandbox_ids, source, 2)
         macs, addresses = [source_mac], [source_address]
         for fork in forks:
-            mac, address, default = await guest_nic(fork["id"])
+            mac, address, default = await guest_nic(fork)
             assert address == await api_address(fork["vm_id"]), (fork["id"], address)
             assert default == gateway, (fork["id"], default)
             macs.append(mac)
@@ -738,8 +734,8 @@ async def test_sandbox_fork_on_a_network_gets_addresses_of_its_own(client, hyper
         # On the network as themselves: the source reaches each fork,
         # each fork its gateway.
         for fork, address in zip(forks, addresses[1:]):
-            await sh(client, source["id"], f"ping -c 1 -W 3 {address}")
-            await sh(client, fork["id"], f"ping -c 1 -W 3 {gateway}")
+            await sh(client, source, f"ping -c 1 -W 3 {address}")
+            await sh(client, fork, f"ping -c 1 -W 3 {gateway}")
 
 
 async def test_sandbox_fork_with_cloud_init_has_a_seed_of_its_own(client):
@@ -792,16 +788,16 @@ async def test_sandbox_fork_copies_its_data_disk(client):
                 f"e2e-fork-disk-{uuid.uuid4().hex[:8]}",
                 template_id,
             )
-            await sh(client, source["id"], write("source--"))
+            await sh(client, source, write("source--"))
 
             forks = await fork_sandbox(client, sandbox_ids, source, 2)
-            await sh(client, source["id"], write("after---"))
+            await sh(client, source, write("after---"))
             for i, fork in enumerate(forks):
-                assert await sh(client, fork["id"], read) == "source--"
-                await sh(client, fork["id"], write(f"fork-{i}--"))
-            assert await sh(client, source["id"], read) == "after---"
+                assert await sh(client, fork, read) == "source--"
+                await sh(client, fork, write(f"fork-{i}--"))
+            assert await sh(client, source, read) == "after---"
             for i, fork in enumerate(forks):
-                assert await sh(client, fork["id"], read) == f"fork-{i}--"
+                assert await sh(client, fork, read) == f"fork-{i}--"
 
             fork_vm_ids = [fork["vm_id"] for fork in forks]
             assert await disks_owned_by(fork_vm_ids) == sorted(fork_vm_ids)
@@ -824,14 +820,14 @@ async def test_a_sandbox_forked_again_forks_from_a_diff(client):
         source = await ready_sandbox(
             client, sandbox_ids, f"e2e-fork-diff-{uuid.uuid4().hex[:8]}", template_id
         )
-        await sh(client, source["id"], "echo one > /root/state")
+        await sh(client, source, "echo one > /root/state")
         [first] = await fork_sandbox(client, sandbox_ids, source, 1)
-        await sh(client, source["id"], "echo two > /root/state")
+        await sh(client, source, "echo two > /root/state")
         [second] = await fork_sandbox(client, sandbox_ids, source, 1)
 
-        assert await sh(client, first["id"], "cat /root/state") == "one"
-        assert await sh(client, second["id"], "cat /root/state") == "two"
-        assert await sh(client, source["id"], "cat /root/state") == "two"
+        assert await sh(client, first, "cat /root/state") == "one"
+        assert await sh(client, second, "cat /root/state") == "two"
+        assert await sh(client, source, "cat /root/state") == "two"
         logs = "".join(
             docker("logs", container, check=False).stdout
             for container in containers(NODE_CONTAINER_PREFIX)
@@ -851,14 +847,14 @@ async def test_a_sandbox_runs_processes_through_its_guest_agent(
         sandbox_template,
         idle_timeout_secs=120,
     )
-    sandbox = f"/sandboxes/{created['id']}"
+    guest = f"/vms/{created['vm_id']}"
     try:
         ready = await wait_for_sandbox_ready(client, created["id"])
         assert ready["vm_status"] == "running", ready["vm_status"]
 
         # Ready means exec works, at once.
         first = await client.post(
-            f"{sandbox}/exec", json=shell("printf sandbox-exec && uname -s")
+            f"{guest}/exec", json=shell("printf sandbox-exec && uname -s")
         )
         assert (first["state"], first["exit_code"]) == ("exited", 0), first
         assert first["timed_out"] is False
@@ -867,7 +863,7 @@ async def test_a_sandbox_runs_processes_through_its_guest_agent(
         # What a command leaves running doesn't hold up its reply.
         started = time.monotonic()
         background = await client.post(
-            f"{sandbox}/exec", json=shell("sleep 60 & echo started", timeout=30)
+            f"{guest}/exec", json=shell("sleep 60 & echo started", timeout=30)
         )
         assert time.monotonic() - started < 10
         assert (background["exit_code"], background["output"]["text"]) == (
@@ -878,30 +874,30 @@ async def test_a_sandbox_runs_processes_through_its_guest_agent(
         # One that outlasts its wait runs on, and its output comes as it
         # writes it.
         slow = await client.post(
-            f"{sandbox}/exec",
+            f"{guest}/exec",
             json={"command": "echo one; sleep 2; echo two", "wait_secs": 0},
         )
         assert slow["state"] == "running", slow
         async with client.http.stream(
-            "GET", f"{sandbox}/processes/{slow['id']}/output", params={"follow": "true"}
+            "GET", f"{guest}/processes/{slow['id']}/output", params={"follow": "true"}
         ) as response:
             assert response.status_code == 200
             output = b"".join([chunk async for chunk in response.aiter_bytes()])
         assert output == b"one\ntwo\n"
-        slow = await client.get(f"{sandbox}/processes/{slow['id']}?wait_secs=10")
+        slow = await client.get(f"{guest}/processes/{slow['id']}?wait_secs=10")
         assert (slow["state"], slow["exit_code"]) == ("exited", 0), slow
 
         # A signal ends it, and a time limit, SIGTERM first.
         sleeper = await client.post(
-            f"{sandbox}/exec", json={"argv": ["sleep", "300"], "wait_secs": 0}
+            f"{guest}/exec", json={"argv": ["sleep", "300"], "wait_secs": 0}
         )
         await client.post(
-            f"{sandbox}/processes/{sleeper['id']}/signal", json={"signal": "SIGKILL"}
+            f"{guest}/processes/{sleeper['id']}/signal", json={"signal": "SIGKILL"}
         )
-        sleeper = await client.get(f"{sandbox}/processes/{sleeper['id']}?wait_secs=10")
+        sleeper = await client.get(f"{guest}/processes/{sleeper['id']}?wait_secs=10")
         assert (sleeper["exit_code"], sleeper["signal"]) == (137, "SIGKILL"), sleeper
         limited = await client.post(
-            f"{sandbox}/exec",
+            f"{guest}/exec",
             json={"argv": ["sleep", "300"], "wait_secs": 15, "kill_after_secs": 1},
         )
         assert (limited["exit_code"], limited["signal"], limited["timed_out"]) == (
@@ -910,7 +906,7 @@ async def test_a_sandbox_runs_processes_through_its_guest_agent(
             True,
         ), limited
 
-        processes = (await client.get(f"{sandbox}/processes"))["items"]
+        processes = (await client.get(f"{guest}/processes"))["items"]
         assert [process["id"] for process in processes] == [
             limited["id"],
             sleeper["id"],
@@ -919,9 +915,9 @@ async def test_a_sandbox_runs_processes_through_its_guest_agent(
             first["id"],
         ]
         # The background command exited, whatever it left running.
-        assert (await client.get(f"{sandbox}/processes?running=true"))["items"] == []
+        assert (await client.get(f"{guest}/processes?running=true"))["items"] == []
     finally:
-        await client.delete(sandbox)
+        await client.delete(f"/sandboxes/{created['id']}")
 
 
 async def test_a_sandbox_keeps_the_files_written_to_it(
@@ -934,7 +930,7 @@ async def test_a_sandbox_keeps_the_files_written_to_it(
     created = await create_sandbox(
         client, name, sandbox_template, idle_timeout_secs=120
     )
-    sandbox = f"/sandboxes/{created['id']}"
+    guest = f"/vms/{created['vm_id']}"
     try:
         await wait_for_sandbox_ready(client, created["id"])
 
@@ -942,7 +938,7 @@ async def test_a_sandbox_keeps_the_files_written_to_it(
         # exist yet.
         data = bytes(range(256)) * 4096
         response = await client.http.put(
-            f"{sandbox}/files",
+            f"{guest}/files",
             params={"path": "/work/e2e/data.bin", "mode": "755"},
             content=data,
             headers={"Content-Type": "application/octet-stream"},
@@ -954,13 +950,13 @@ async def test_a_sandbox_keeps_the_files_written_to_it(
             len(data),
             "0755",
         ), written
-        listing = await run(client, f"{sandbox}/exec", program("ls", "-l", "/work/e2e"))
+        listing = await run(client, f"{guest}/exec", program("ls", "-l", "/work/e2e"))
         [entry] = listing.splitlines()[-1:]
         assert entry.split()[0] == "-rwxr-xr-x", listing
         assert entry.split()[4] == str(len(data)), listing
 
         response = await client.http.get(
-            f"{sandbox}/files", params={"path": "/work/e2e/data.bin"}
+            f"{guest}/files", params={"path": "/work/e2e/data.bin"}
         )
         assert response.status_code == 200, response.content[:200]
         assert response.content == data, "the file read back differs"
@@ -974,7 +970,7 @@ async def test_a_sandbox_keeps_the_files_written_to_it(
         await asyncio.to_thread(
             qarax_cli, "sandbox", "cp", str(script), f"{name}:/work/e2e/"
         )
-        ran = await client.post(f"{sandbox}/exec", json=program("/work/e2e/hello.sh"))
+        ran = await client.post(f"{guest}/exec", json=program("/work/e2e/hello.sh"))
         assert (ran["exit_code"], ran["output"]["text"]) == (0, "copied-in\n"), ran
         await asyncio.to_thread(
             qarax_cli, "sandbox", "cp", f"{name}:/work/e2e/data.bin", str(tmp_path)
@@ -985,13 +981,13 @@ async def test_a_sandbox_keeps_the_files_written_to_it(
 
         # A directory is described, but not read as a file; nothing at a
         # path is not found.
-        stat = await client.http.head(f"{sandbox}/files", params={"path": "/work/e2e"})
+        stat = await client.http.head(f"{guest}/files", params={"path": "/work/e2e"})
         assert stat.status_code == 200
         assert stat.headers["x-qarax-file-kind"] == "directory"
-        await client.get(f"{sandbox}/files?path=/work/e2e", expect=409)
-        await client.get(f"{sandbox}/files?path=/work/e2e/missing", expect=404)
+        await client.get(f"{guest}/files?path=/work/e2e", expect=409)
+        await client.get(f"{guest}/files?path=/work/e2e/missing", expect=404)
     finally:
-        await client.delete(sandbox)
+        await client.delete(f"/sandboxes/{created['id']}")
 
 
 async def test_sandbox_pool_claim_returns_completed_claim_job(client, sandbox_template):
@@ -1035,7 +1031,7 @@ async def test_an_oci_sandbox_pool_hands_out_members_that_booted_its_image(
         )
         os_release = await run(
             client,
-            f"/sandboxes/{created['id']}/exec",
+            f"/vms/{created['vm_id']}/exec",
             program("cat", "/etc/os-release"),
         )
         assert "Alpine" in os_release, os_release
@@ -1086,14 +1082,14 @@ async def test_a_forking_sandbox_pool_fills_with_forks_of_its_seed(
             client, sandbox_ids, f"e2e-fork-pool-{uuid.uuid4().hex[:8]}", template_id
         )
         assert first["vm_id"] != seed_vm_id
-        assert await sh(client, first["id"], read_marker) == "none"
+        assert await sh(client, first, read_marker) == "none"
 
         await wait_for_sandbox_pool_ready(client, template_id)
         second = await claim(
             client, sandbox_ids, f"e2e-fork-pool-{uuid.uuid4().hex[:8]}", template_id
         )
         assert second["vm_id"] != seed_vm_id
-        assert await sh(client, second["id"], read_marker) == "none"
+        assert await sh(client, second, read_marker) == "none"
 
         seed = await client.get(f"/vms/{seed_vm_id}")
         assert seed["status"] == "running", seed["status"]
@@ -1131,7 +1127,7 @@ async def test_a_pool_that_keeps_only_its_seed_forks_it_for_each_sandbox(client)
             assert created["vm_id"] != seed_vm_id
             seen = await run(
                 client,
-                f"/sandboxes/{created['id']}/exec",
+                f"/vms/{created['vm_id']}/exec",
                 program("cat", "/root/marker"),
             )
             # The first took the seed's snapshot; the second loads it.
@@ -1176,9 +1172,9 @@ async def test_a_forking_pool_of_erofs_sandboxes_hands_out_forks_of_its_seed(
         assert created["vm_id"] != seed_vm_id
         vm = await client.get(f"/vms/{created['vm_id']}")
         assert vm["image_boot"] == "erofs", vm["image_boot"]
-        assert await root_fstype(client, created["id"]) == "overlay"
+        assert await root_fstype(client, created) == "overlay"
         marker = await run(
-            client, f"/sandboxes/{created['id']}/exec", program("cat", "/root/marker")
+            client, f"/vms/{created['vm_id']}/exec", program("cat", "/root/marker")
         )
         assert marker == "seed"
 
@@ -1242,7 +1238,7 @@ async def test_a_forking_pool_keeps_a_seed_on_each_of_its_seed_hosts(client):
         assert set(after_hosts) == set(seeds), after_hosts
         for created in before + after:
             marker = await sh(
-                client, created["id"], "cat /root/marker 2>/dev/null || echo none"
+                client, created, "cat /root/marker 2>/dev/null || echo none"
             )
             assert marker == await host_of(created)
 
