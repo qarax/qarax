@@ -360,8 +360,6 @@ the address's tail (`142.0.2` of 10.142.0.2) for a domain to append to single-la
 ## Limitations
 
 - **No resize**: OverlayBD disks cannot be resized after creation.
-- **No export**: There is no built-in mechanism to convert an OverlayBD VM's disk to a
-  raw or qcow2 image. See the next section for discussion.
 - **Registry dependency**: VMs depend on the registry being reachable at boot time for
   blocks that are not yet in the upper layer. If the registry is unavailable, cold reads
   will stall.
