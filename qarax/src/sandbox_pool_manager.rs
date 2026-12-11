@@ -11,7 +11,7 @@ use uuid::Uuid;
 use crate::{
     App,
     handlers::{
-        sandbox::handler::{MAX_FORKS, create_forks_tx, start_seed_forks},
+        vm::fork::{MAX_FORKS, create_forks_tx, start_seed_forks},
         vm::handler::{create_vm_internal, start_vm_internal},
     },
     model::{

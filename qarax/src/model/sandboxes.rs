@@ -5,9 +5,7 @@ use uuid::Uuid;
 use crate::errors::Error;
 use crate::model::vms::{self, VmStatus};
 use crate::pagination::PageRequest;
-pub use qarax_api::sandboxes::{
-    CreateSandboxResponse, ForkSandboxRequest, NewSandbox, Sandbox, SandboxStatus,
-};
+pub use qarax_api::sandboxes::{CreateSandboxResponse, NewSandbox, Sandbox, SandboxStatus};
 
 #[derive(Debug, Clone)]
 pub struct SandboxRow {
@@ -313,29 +311,6 @@ pub async fn mark_destroying(pool: &PgPool, sandbox_id: Uuid) -> Result<bool, sq
     .await?
     .rows_affected();
     Ok(updated == 1)
-}
-
-pub async fn list_expired(pool: &PgPool) -> Result<Vec<SandboxRow>, sqlx::Error> {
-    sqlx::query_as!(
-        SandboxRow,
-        r#"
-SELECT s.id,
-       s.vm_id,
-       s.vm_template_id,
-       s.name,
-       s.status AS "status: _",
-       v.idle_timeout_secs AS "idle_timeout_secs!",
-       v.last_activity_at,
-       s.error_message,
-       s.created_at
-FROM sandboxes s
-JOIN vms v ON v.id = s.vm_id
-WHERE s.status = 'READY'
-  AND v.last_activity_at + (v.idle_timeout_secs || ' seconds')::interval < NOW()
-        "#
-    )
-    .fetch_all(pool)
-    .await
 }
 
 pub async fn delete(pool: &PgPool, sandbox_id: Uuid) -> Result<(), sqlx::Error> {

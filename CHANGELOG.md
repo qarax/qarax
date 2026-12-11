@@ -84,7 +84,10 @@ The first release.
   interfaces and cloud-init included, that continue from its state; forking a
   Firecracker sandbox again writes only the memory it changed since, and a
   fork counts against its host's memory for what it holds of its own, not its
-  memory size
+  memory size. Forking is a VM's (`POST /v1/vms/{id}/fork`, `qarax vm fork`):
+  a fork is a running VM with its source's idle timeout
+  (`idle_timeout_secs`), and a running VM past its idle timeout is deleted,
+  sandbox or not
   ([docs/SANDBOX_FORKING.md](docs/SANDBOX_FORKING.md)).
 - Lifecycle hooks (webhooks), a Server-Sent Events stream of VM changes, an
   audit log of API mutations, OpenTelemetry traces and metrics.

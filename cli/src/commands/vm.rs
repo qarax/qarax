@@ -16,10 +16,10 @@ use qarax_api::{
     vm_templates::VmTemplate,
     vms::{
         AttachDiskRequest, AttachSecurityGroupRequest, BootMode, CommitVmRequest, CommitVmResponse,
-        CreateSnapshotRequest, CreateVmResponse, DiskResizeRequest, Hypervisor, ImageBoot,
-        MigrationMemoryMode, MigrationOptions, MigrationTimeoutAction, NewVm, NewVmNetwork,
-        RestoreRequest, Vm, VmImagePreflightRequest, VmImagePreflightResponse, VmMigrateRequest,
-        VmMigrateResponse, VmResizeRequest, VmStartResponse, VmStatus,
+        CreateSnapshotRequest, CreateVmResponse, DiskResizeRequest, ForkVmRequest, Hypervisor,
+        ImageBoot, MigrationMemoryMode, MigrationOptions, MigrationTimeoutAction, NewVm,
+        NewVmNetwork, RestoreRequest, Vm, VmImagePreflightRequest, VmImagePreflightResponse,
+        VmMigrateRequest, VmMigrateResponse, VmResizeRequest, VmStartResponse, VmStatus,
     },
 };
 use serde::{Deserialize, Serialize};
@@ -94,6 +94,15 @@ enum VmCommand {
     Pause(Power),
     /// Resume a paused VM
     Resume(Power),
+    /// Fork a running VM: new VMs on its host that continue from its current
+    /// state (memory, processes, files)
+    Fork {
+        /// VM name or ID
+        vm: String,
+        /// How many forks to make, from 1 to 16
+        #[arg(long, default_value_t = 1)]
+        count: u32,
+    },
     /// Print the VM's console log
     Console {
         /// VM name or ID
@@ -528,6 +537,15 @@ pub async fn run(args: VmArgs, client: &Client, output: OutputFormat) -> anyhow:
             power
                 .run(client, "resume", VmStatus::Running, "Resumed")
                 .await
+        }
+        VmCommand::Fork { vm, count } => {
+            let id = resolve::<Vm>(client, &vm).await?;
+            let forks: Vec<Vm> = client
+                .post(&format!("/vms/{id}/fork"))
+                .json(&ForkVmRequest { count: Some(count) })
+                .fetch()
+                .await?;
+            emit_list(&forks, output)
         }
         VmCommand::Console { vm } => {
             let id = resolve::<Vm>(client, &vm).await?;

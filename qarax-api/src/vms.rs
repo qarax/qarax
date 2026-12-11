@@ -1,3 +1,4 @@
+use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use strum_macros::{Display, EnumString};
@@ -86,6 +87,12 @@ pub struct Vm {
     pub memory_hugepage_size: Option<i64>,
     pub memory_prefault: bool,
     pub memory_thp: bool,
+
+    /// Seconds without a call to its guest after which the running VM is
+    /// deleted. Without one it is kept.
+    pub idle_timeout_secs: Option<i32>,
+    /// When its guest was last called, or else when the VM was made.
+    pub last_activity_at: DateTime<Utc>,
 
     // OCI image boot support
     pub image_ref: Option<String>,
@@ -518,4 +525,10 @@ pub struct CommitVmRequest {
 pub struct CommitVmResponse {
     pub vm_id: Uuid,
     pub job_id: Uuid,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, Default, ToSchema)]
+pub struct ForkVmRequest {
+    /// How many forks to make, from 1 to 16 (default 1).
+    pub count: Option<u32>,
 }

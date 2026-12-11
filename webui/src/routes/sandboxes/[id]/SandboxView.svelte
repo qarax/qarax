@@ -73,14 +73,18 @@
 		void detail.refresh();
 	}
 
-	/** One fork, ready when the request returns; its page is where to go next. */
+	/** One fork, a VM running when the request returns; its page is where to go next. */
 	async function fork() {
+		if (!vmId) return;
 		action = { kind: 'running', action: 'fork' };
 		try {
 			const [forked] = await call(
-				api.POST('/v1/sandboxes/{sandbox_id}/fork', { ...path, body: { count: 1 } })
+				api.POST('/v1/vms/{vm_id}/fork', {
+					params: { path: { vm_id: vmId } },
+					body: { count: 1 }
+				})
 			);
-			await goto(resolve('/sandboxes/[id]', { id: forked.id }));
+			await goto(resolve('/vms/[id]', { id: forked.id }));
 		} catch (e) {
 			action = { kind: 'failed', message: message(e) };
 		}

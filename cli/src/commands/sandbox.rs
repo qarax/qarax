@@ -2,7 +2,7 @@ use clap::{Args, Subcommand};
 use qarax_api::{
     networks::Network,
     sandbox_pools::{ConfigureSandboxPoolRequest, SandboxPool},
-    sandboxes::{CreateSandboxResponse, ForkSandboxRequest, NewSandbox, Sandbox},
+    sandboxes::{CreateSandboxResponse, NewSandbox, Sandbox},
     vm_templates::VmTemplate,
 };
 use uuid::Uuid;
@@ -65,15 +65,6 @@ enum SandboxCommand {
     Keepalive {
         /// Sandbox name or ID
         sandbox: String,
-    },
-    /// Fork a running sandbox: new sandboxes on its host that continue from its
-    /// current state (memory, processes, files)
-    Fork {
-        /// Sandbox name or ID
-        sandbox: String,
-        /// How many forks to make, from 1 to 16
-        #[arg(long, default_value_t = 1)]
-        count: u32,
     },
     #[command(flatten)]
     Process(ProcessCommand),
@@ -189,15 +180,6 @@ pub async fn run(args: SandboxArgs, client: &Client, output: OutputFormat) -> an
                 .await?;
             println!("Kept sandbox alive: {id}");
             Ok(())
-        }
-        SandboxCommand::Fork { sandbox, count } => {
-            let id = resolve::<Sandbox>(client, &sandbox).await?;
-            let forks: Vec<Sandbox> = client
-                .post(&format!("/sandboxes/{id}/fork"))
-                .json(&ForkSandboxRequest { count: Some(count) })
-                .fetch()
-                .await?;
-            emit_list(&forks, output)
         }
         SandboxCommand::Process(command) => {
             let id = resolve::<Sandbox>(client, command.target()).await?;

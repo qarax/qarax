@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "\nSELECT id,\n        name,\n        tags as \"tags!\",\n        status as \"status: _\",\n        host_id as \"host_id?\",\n        hypervisor as \"hypervisor: _\",\n        boot_source_id as \"boot_source_id?\",\n        boot_mode as \"boot_mode: _\",\n        description as \"description?\",\n        boot_vcpus,\n        max_vcpus,\n        cpu_topology as \"cpu_topology: _\",\n        kvm_hyperv as \"kvm_hyperv!\",\n        memory_size,\n        memory_hotplug_size as \"memory_hotplug_size?\",\n        memory_mergeable as \"memory_mergeable!\",\n        memory_shared as \"memory_shared!\",\n        memory_hugepages as \"memory_hugepages!\",\n        memory_hugepage_size as \"memory_hugepage_size?\",\n        memory_prefault as \"memory_prefault!\",\n        memory_thp as \"memory_thp!\",\n        image_ref as \"image_ref?\",\n        image_boot as \"image_boot: _\",\n        image_resolved_ref as \"image_resolved_ref?\",\n        cloud_init_user_data as \"cloud_init_user_data?\",\n        cloud_init_meta_data as \"cloud_init_meta_data?\",\n        cloud_init_network_config as \"cloud_init_network_config?\",\n        config as \"config: _\"\nFROM vms\nWHERE ($1::text IS NULL OR name = $1)\n  AND (cardinality($2::text[]) = 0 OR tags @> $2)\n  AND ($3::text IS NULL OR (name, id) > ($3, $4::uuid))\nORDER BY name, id\nLIMIT $5\n        ",
+  "query": "\nSELECT id,\n        name,\n        tags as \"tags!\",\n        status as \"status: _\",\n        host_id as \"host_id?\",\n        hypervisor as \"hypervisor: _\",\n        boot_source_id as \"boot_source_id?\",\n        boot_mode as \"boot_mode: _\",\n        description as \"description?\",\n        boot_vcpus,\n        max_vcpus,\n        cpu_topology as \"cpu_topology: _\",\n        kvm_hyperv as \"kvm_hyperv!\",\n        memory_size,\n        memory_hotplug_size as \"memory_hotplug_size?\",\n        memory_mergeable as \"memory_mergeable!\",\n        memory_shared as \"memory_shared!\",\n        memory_hugepages as \"memory_hugepages!\",\n        memory_hugepage_size as \"memory_hugepage_size?\",\n        memory_prefault as \"memory_prefault!\",\n        memory_thp as \"memory_thp!\",\n        idle_timeout_secs as \"idle_timeout_secs?\",\n        last_activity_at,\n        image_ref as \"image_ref?\",\n        image_boot as \"image_boot: _\",\n        image_resolved_ref as \"image_resolved_ref?\",\n        cloud_init_user_data as \"cloud_init_user_data?\",\n        cloud_init_meta_data as \"cloud_init_meta_data?\",\n        cloud_init_network_config as \"cloud_init_network_config?\",\n        config as \"config: _\"\nFROM vms\nWHERE host_id = $1\nORDER BY name\n        ",
   "describe": {
     "columns": [
       {
@@ -147,11 +147,21 @@
       },
       {
         "ordinal": 21,
+        "name": "idle_timeout_secs?",
+        "type_info": "Int4"
+      },
+      {
+        "ordinal": 22,
+        "name": "last_activity_at",
+        "type_info": "Timestamptz"
+      },
+      {
+        "ordinal": 23,
         "name": "image_ref?",
         "type_info": "Varchar"
       },
       {
-        "ordinal": 22,
+        "ordinal": 24,
         "name": "image_boot: _",
         "type_info": {
           "Custom": {
@@ -166,38 +176,34 @@
         }
       },
       {
-        "ordinal": 23,
+        "ordinal": 25,
         "name": "image_resolved_ref?",
         "type_info": "Text"
       },
       {
-        "ordinal": 24,
+        "ordinal": 26,
         "name": "cloud_init_user_data?",
         "type_info": "Text"
       },
       {
-        "ordinal": 25,
+        "ordinal": 27,
         "name": "cloud_init_meta_data?",
         "type_info": "Text"
       },
       {
-        "ordinal": 26,
+        "ordinal": 28,
         "name": "cloud_init_network_config?",
         "type_info": "Text"
       },
       {
-        "ordinal": 27,
+        "ordinal": 29,
         "name": "config: _",
         "type_info": "Jsonb"
       }
     ],
     "parameters": {
       "Left": [
-        "Text",
-        "TextArray",
-        "Text",
-        "Uuid",
-        "Int8"
+        "Uuid"
       ]
     },
     "nullable": [
@@ -223,6 +229,8 @@
       true,
       true,
       true,
+      false,
+      true,
       true,
       true,
       true,
@@ -231,5 +239,5 @@
       false
     ]
   },
-  "hash": "0e67e5b43c4c0a8a144ac8901833ce6669a343f516a702f4330972e03025267e"
+  "hash": "78e133a459b463fdbc2719434a25bb8854b0c6a9293140211de91cf7abf10a63"
 }

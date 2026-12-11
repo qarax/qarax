@@ -128,6 +128,7 @@ pub struct BackupListQuery {
         vm::handler::stop,
         vm::handler::force_stop,
         vm::handler::pause,
+        vm::fork::fork,
         vm::handler::resume,
         vm::handler::list_snapshots,
         vm::handler::create_snapshot,
@@ -208,7 +209,6 @@ pub struct BackupListQuery {
         sandbox::handler::create,
         sandbox::handler::list,
         sandbox::handler::get,
-        sandbox::handler::fork,
         sandbox::handler::keepalive,
         sandbox::handler::delete,
         sandbox::pool_handler::list,
@@ -326,7 +326,6 @@ pub struct BackupListQuery {
             crate::model::sandboxes::NewSandbox,
             crate::model::sandboxes::SandboxStatus,
             crate::model::sandboxes::CreateSandboxResponse,
-            crate::model::sandboxes::ForkSandboxRequest,
             crate::model::sandbox_pools::SandboxPool,
             crate::model::sandbox_pools::SandboxPoolSeed,
             crate::model::sandbox_pools::ConfigureSandboxPoolRequest,
@@ -547,6 +546,7 @@ fn vms() -> Router {
         .route("/vms/{vm_id}/stop", post(vm::handler::stop))
         .route("/vms/{vm_id}/force-stop", post(vm::handler::force_stop))
         .route("/vms/{vm_id}/pause", post(vm::handler::pause))
+        .route("/vms/{vm_id}/fork", post(vm::fork::fork))
         .route("/vms/{vm_id}/resume", post(vm::handler::resume))
         .route("/vms/{vm_id}/metrics", get(vm::handler::metrics))
         .route("/vms/{vm_id}/console", get(vm::handler::console_log))
@@ -788,7 +788,6 @@ fn sandboxes() -> Router {
             "/sandboxes/{sandbox_id}",
             get(sandbox::handler::get).delete(sandbox::handler::delete),
         )
-        .route("/sandboxes/{sandbox_id}/fork", post(sandbox::handler::fork))
         .route(
             "/sandboxes/{sandbox_id}/keepalive",
             post(sandbox::handler::keepalive),

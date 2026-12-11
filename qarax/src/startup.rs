@@ -58,7 +58,7 @@ pub async fn run(
     tokio::spawn(crate::hook_executor::start_hook_executor(a.clone()));
 
     // Spawn background task to reap idle sandboxes
-    tokio::spawn(crate::sandbox_reaper::start_sandbox_reaper(a.clone()));
+    tokio::spawn(crate::idle_reaper::start_idle_reaper(a.clone()));
 
     // Spawn background task to keep configured sandbox pools prewarmed
     tokio::spawn(crate::sandbox_pool_manager::start_sandbox_pool_manager(

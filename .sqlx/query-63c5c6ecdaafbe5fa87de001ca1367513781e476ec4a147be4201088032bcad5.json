@@ -1,0 +1,26 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\nSELECT v.id AS \"id!\", s.id AS \"sandbox_id?\"\nFROM vms v\nLEFT JOIN sandboxes s ON s.vm_id = v.id\nWHERE v.last_activity_at + make_interval(secs => v.idle_timeout_secs) < NOW()\n  AND CASE WHEN s.id IS NULL THEN v.status = 'RUNNING' ELSE s.status = 'READY' END\n        ",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id!",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 1,
+        "name": "sandbox_id?",
+        "type_info": "Uuid"
+      }
+    ],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": [
+      true,
+      false
+    ]
+  },
+  "hash": "63c5c6ecdaafbe5fa87de001ca1367513781e476ec4a147be4201088032bcad5"
+}
