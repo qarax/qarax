@@ -6,36 +6,36 @@ use uuid::Uuid;
 use crate::{
     App,
     model::{
-        sandbox_pool_members,
-        sandbox_pools::{self, ConfigureSandboxPoolRequest, SandboxPool},
+        template_pool_members,
+        template_pools::{self, ConfigureTemplatePoolRequest, TemplatePool},
         vm_templates,
     },
     pagination::{PageQuery, PageRequest},
-    sandbox_pool_manager,
+    template_pool_manager,
 };
 
 use super::super::{ApiResponse, Result};
 
 #[utoipa::path(
     get,
-    path = "/v1/sandbox-pools",
+    path = "/v1/template-pools",
     params(PageQuery),
     responses(
-        (status = 200, description = "Configured sandbox pools, by template name", body = crate::pagination::SandboxPoolPage),
+        (status = 200, description = "The templates' pools, by template name", body = crate::pagination::TemplatePoolPage),
         (status = 422, description = "Invalid limit or cursor"),
         (status = 500, description = "Internal server error")
     ),
-    tag = "sandbox-pools"
+    tag = "template-pools"
 )]
 #[instrument(skip(env))]
 pub async fn list(
     Extension(env): Extension<App>,
     axum::extract::Query(page): axum::extract::Query<PageQuery>,
-) -> Result<ApiResponse<crate::pagination::SandboxPoolPage>> {
+) -> Result<ApiResponse<crate::pagination::TemplatePoolPage>> {
     let page = PageRequest::try_from(page)?;
-    let pools = sandbox_pools::list(env.pool(), &page).await?;
+    let pools = template_pools::list(env.pool(), &page).await?;
     Ok(ApiResponse {
-        data: crate::pagination::SandboxPoolPage::new(pools, &page, |pool| {
+        data: crate::pagination::TemplatePoolPage::new(pools, &page, |pool| {
             (pool.vm_template_name.clone(), pool.id)
         }),
         code: StatusCode::OK,
@@ -44,23 +44,23 @@ pub async fn list(
 
 #[utoipa::path(
     get,
-    path = "/v1/vm-templates/{vm_template_id}/sandbox-pool",
+    path = "/v1/vm-templates/{vm_template_id}/pool",
     params(
         ("vm_template_id" = uuid::Uuid, Path, description = "VM template unique identifier")
     ),
     responses(
-        (status = 200, description = "Sandbox pool configuration", body = SandboxPool),
-        (status = 404, description = "Sandbox pool not found"),
+        (status = 200, description = "The template's pool", body = TemplatePool),
+        (status = 404, description = "The template has no pool"),
         (status = 500, description = "Internal server error")
     ),
-    tag = "sandbox-pools"
+    tag = "template-pools"
 )]
 #[instrument(skip(env))]
 pub async fn get(
     Extension(env): Extension<App>,
     Path(vm_template_id): Path<Uuid>,
-) -> Result<ApiResponse<SandboxPool>> {
-    let pool = sandbox_pools::get_by_template(env.pool(), vm_template_id).await?;
+) -> Result<ApiResponse<TemplatePool>> {
+    let pool = template_pools::get_by_template(env.pool(), vm_template_id).await?;
     Ok(ApiResponse {
         data: pool,
         code: StatusCode::OK,
@@ -69,24 +69,24 @@ pub async fn get(
 
 #[utoipa::path(
     put,
-    path = "/v1/vm-templates/{vm_template_id}/sandbox-pool",
+    path = "/v1/vm-templates/{vm_template_id}/pool",
     params(
         ("vm_template_id" = uuid::Uuid, Path, description = "VM template unique identifier")
     ),
-    request_body = ConfigureSandboxPoolRequest,
+    request_body = ConfigureTemplatePoolRequest,
     responses(
-        (status = 200, description = "Sandbox pool configured", body = SandboxPool),
+        (status = 200, description = "Pool configured", body = TemplatePool),
         (status = 422, description = "Invalid pool configuration"),
         (status = 500, description = "Internal server error")
     ),
-    tag = "sandbox-pools"
+    tag = "template-pools"
 )]
 #[instrument(skip(env, body))]
 pub async fn put(
     Extension(env): Extension<App>,
     Path(vm_template_id): Path<Uuid>,
-    Json(body): Json<ConfigureSandboxPoolRequest>,
-) -> Result<ApiResponse<SandboxPool>> {
+    Json(body): Json<ConfigureTemplatePoolRequest>,
+) -> Result<ApiResponse<TemplatePool>> {
     if body.min_ready < 0 {
         return Err(crate::errors::Error::UnprocessableEntity(
             "min_ready must be greater than or equal to 0".into(),
@@ -106,7 +106,7 @@ pub async fn put(
     // A template that doesn't exist is a 404, not a foreign key violation.
     vm_templates::get(env.pool(), vm_template_id).await?;
 
-    let pool = sandbox_pools::upsert(env.pool(), vm_template_id, &body)
+    let pool = template_pools::upsert(env.pool(), vm_template_id, &body)
         .await
         .map_err(crate::errors::Error::Sqlx)?;
     Ok(ApiResponse {
@@ -117,36 +117,36 @@ pub async fn put(
 
 #[utoipa::path(
     delete,
-    path = "/v1/vm-templates/{vm_template_id}/sandbox-pool",
+    path = "/v1/vm-templates/{vm_template_id}/pool",
     params(
         ("vm_template_id" = uuid::Uuid, Path, description = "VM template unique identifier")
     ),
     responses(
-        (status = 204, description = "Sandbox pool deleted"),
-        (status = 404, description = "Sandbox pool not found"),
+        (status = 204, description = "Pool deleted"),
+        (status = 404, description = "The template has no pool"),
         (status = 500, description = "Internal server error")
     ),
-    tag = "sandbox-pools"
+    tag = "template-pools"
 )]
 #[instrument(skip(env))]
 pub async fn delete(
     Extension(env): Extension<App>,
     Path(vm_template_id): Path<Uuid>,
 ) -> Result<StatusCode> {
-    let pool = sandbox_pools::get_config(env.pool(), vm_template_id)
+    let pool = template_pools::get_config(env.pool(), vm_template_id)
         .await
         .map_err(crate::errors::Error::Sqlx)?
         .ok_or(crate::errors::Error::NotFound)?;
 
-    let members = sandbox_pool_members::list_by_pool(env.pool(), pool.id)
+    let members = template_pool_members::list_by_pool(env.pool(), pool.id)
         .await
         .map_err(crate::errors::Error::Sqlx)?;
     for member in members {
-        sandbox_pool_manager::destroy_member(env.pool(), member).await;
+        template_pool_manager::destroy_member(env.pool(), member).await;
     }
 
     let mut tx = env.pool().begin().await?;
-    sandbox_pools::delete_tx(&mut tx, vm_template_id)
+    template_pools::delete_tx(&mut tx, vm_template_id)
         .await
         .map_err(crate::errors::Error::Sqlx)?;
     tx.commit().await.map_err(crate::errors::Error::Sqlx)?;

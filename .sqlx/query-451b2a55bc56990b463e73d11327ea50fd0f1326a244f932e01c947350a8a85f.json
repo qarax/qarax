@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "DELETE FROM sandbox_pool_members WHERE id = $1",
+  "query": "DELETE FROM template_pools WHERE vm_template_id = $1",
   "describe": {
     "columns": [],
     "parameters": {
@@ -10,5 +10,5 @@
     },
     "nullable": []
   },
-  "hash": "6ae26a46e719b9222e3a911e3cec317a6f4440be8852f94d864be566dbdde362"
+  "hash": "451b2a55bc56990b463e73d11327ea50fd0f1326a244f932e01c947350a8a85f"
 }

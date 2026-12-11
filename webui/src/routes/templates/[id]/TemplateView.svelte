@@ -29,7 +29,7 @@
 		const [template, pool, bootSources, disks, networks] = await Promise.all([
 			call(api.GET('/v1/vm-templates/{vm_template_id}', path)),
 			// A template without a pool is the usual case, which the API answers with 404.
-			call(api.GET('/v1/vm-templates/{vm_template_id}/sandbox-pool', path)).catch((e) => {
+			call(api.GET('/v1/vm-templates/{vm_template_id}/pool', path)).catch((e) => {
 				if (e instanceof ApiError && e.status === 404) return null;
 				throw e;
 			}),

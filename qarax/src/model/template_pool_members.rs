@@ -3,14 +3,14 @@ use sqlx::{PgPool, Postgres, Transaction};
 use uuid::Uuid;
 
 use crate::model::vms::VmStatus;
-pub use qarax_api::sandbox_pools::SandboxPoolMemberStatus;
+pub use qarax_api::template_pools::TemplatePoolMemberStatus;
 
 #[derive(Debug, Clone)]
-pub struct SandboxPoolMember {
+pub struct TemplatePoolMember {
     pub id: Uuid,
-    pub sandbox_pool_id: Uuid,
+    pub template_pool_id: Uuid,
     pub vm_id: Uuid,
-    pub status: SandboxPoolMemberStatus,
+    pub status: TemplatePoolMemberStatus,
     pub error_message: Option<String>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
@@ -20,12 +20,12 @@ pub struct SandboxPoolMember {
 /// handed out, or a member, which is.
 pub async fn create(
     pool: &PgPool,
-    sandbox_pool_id: Uuid,
+    template_pool_id: Uuid,
     vm_id: Uuid,
     seed: bool,
-) -> Result<SandboxPoolMember, sqlx::Error> {
+) -> Result<TemplatePoolMember, sqlx::Error> {
     let mut tx = pool.begin().await?;
-    let id = create_tx(&mut tx, sandbox_pool_id, vm_id, seed).await?;
+    let id = create_tx(&mut tx, template_pool_id, vm_id, seed).await?;
     tx.commit().await?;
     get(pool, id).await
 }
@@ -33,18 +33,18 @@ pub async fn create(
 /// [`create`] inside the caller's transaction.
 pub async fn create_tx(
     tx: &mut Transaction<'_, Postgres>,
-    sandbox_pool_id: Uuid,
+    template_pool_id: Uuid,
     vm_id: Uuid,
     seed: bool,
 ) -> Result<Uuid, sqlx::Error> {
     let id = Uuid::new_v4();
     sqlx::query!(
         r#"
-INSERT INTO sandbox_pool_members (id, sandbox_pool_id, vm_id, seed)
+INSERT INTO template_pool_members (id, template_pool_id, vm_id, seed)
 VALUES ($1, $2, $3, $4)
         "#,
         id,
-        sandbox_pool_id,
+        template_pool_id,
         vm_id,
         seed
     )
@@ -56,7 +56,7 @@ VALUES ($1, $2, $3, $4)
 /// A seed of a pool, with where its VM runs.
 #[derive(Debug, Clone)]
 pub struct Seed {
-    pub member: SandboxPoolMember,
+    pub member: TemplatePoolMember,
     pub vm_status: VmStatus,
     pub host_id: Option<Uuid>,
     /// Whether it has a host and the host is up: only then can it fork, or be
@@ -66,9 +66,9 @@ pub struct Seed {
 
 struct SeedRow {
     id: Uuid,
-    sandbox_pool_id: Uuid,
+    template_pool_id: Uuid,
     vm_id: Uuid,
-    status: SandboxPoolMemberStatus,
+    status: TemplatePoolMemberStatus,
     error_message: Option<String>,
     created_at: DateTime<Utc>,
     updated_at: DateTime<Utc>,
@@ -78,12 +78,12 @@ struct SeedRow {
 }
 
 /// The pool's seeds, oldest first.
-pub async fn seeds(pool: &PgPool, sandbox_pool_id: Uuid) -> Result<Vec<Seed>, sqlx::Error> {
+pub async fn seeds(pool: &PgPool, template_pool_id: Uuid) -> Result<Vec<Seed>, sqlx::Error> {
     let rows = sqlx::query_as!(
         SeedRow,
         r#"
 SELECT m.id,
-       m.sandbox_pool_id,
+       m.template_pool_id,
        m.vm_id,
        m.status AS "status: _",
        m.error_message,
@@ -92,24 +92,24 @@ SELECT m.id,
        v.status AS "vm_status: _",
        v.host_id,
        COALESCE(h.status = 'UP', false) AS "host_up!"
-FROM sandbox_pool_members m
+FROM template_pool_members m
 JOIN vms v
   ON v.id = m.vm_id
 LEFT JOIN hosts h
   ON h.id = v.host_id
-WHERE m.sandbox_pool_id = $1 AND m.seed
+WHERE m.template_pool_id = $1 AND m.seed
 ORDER BY m.created_at, m.id
         "#,
-        sandbox_pool_id
+        template_pool_id
     )
     .fetch_all(pool)
     .await?;
     Ok(rows
         .into_iter()
         .map(|row| Seed {
-            member: SandboxPoolMember {
+            member: TemplatePoolMember {
                 id: row.id,
-                sandbox_pool_id: row.sandbox_pool_id,
+                template_pool_id: row.template_pool_id,
                 vm_id: row.vm_id,
                 status: row.status,
                 error_message: row.error_message,
@@ -123,12 +123,12 @@ ORDER BY m.created_at, m.id
         .collect())
 }
 
-pub async fn get(pool: &PgPool, member_id: Uuid) -> Result<SandboxPoolMember, sqlx::Error> {
+pub async fn get(pool: &PgPool, member_id: Uuid) -> Result<TemplatePoolMember, sqlx::Error> {
     sqlx::query_as!(
-        SandboxPoolMember,
+        TemplatePoolMember,
         r#"
-SELECT id, sandbox_pool_id, vm_id, status AS "status: _", error_message, created_at, updated_at
-FROM sandbox_pool_members
+SELECT id, template_pool_id, vm_id, status AS "status: _", error_message, created_at, updated_at
+FROM template_pool_members
 WHERE id = $1
         "#,
         member_id
@@ -140,19 +140,19 @@ WHERE id = $1
 /// The pool's ready members, oldest first; never its seed.
 pub async fn list_ready_by_pool(
     pool: &PgPool,
-    sandbox_pool_id: Uuid,
-) -> Result<Vec<SandboxPoolMember>, sqlx::Error> {
+    template_pool_id: Uuid,
+) -> Result<Vec<TemplatePoolMember>, sqlx::Error> {
     sqlx::query_as!(
-        SandboxPoolMember,
+        TemplatePoolMember,
         r#"
-SELECT id, sandbox_pool_id, vm_id, status AS "status: _", error_message, created_at, updated_at
-FROM sandbox_pool_members
-WHERE sandbox_pool_id = $1
+SELECT id, template_pool_id, vm_id, status AS "status: _", error_message, created_at, updated_at
+FROM template_pool_members
+WHERE template_pool_id = $1
   AND status = 'READY'
   AND NOT seed
 ORDER BY created_at
         "#,
-        sandbox_pool_id
+        template_pool_id
     )
     .fetch_all(pool)
     .await
@@ -161,18 +161,18 @@ ORDER BY created_at
 /// The pool's members that failed, its seed among them.
 pub async fn list_error_by_pool(
     pool: &PgPool,
-    sandbox_pool_id: Uuid,
-) -> Result<Vec<SandboxPoolMember>, sqlx::Error> {
+    template_pool_id: Uuid,
+) -> Result<Vec<TemplatePoolMember>, sqlx::Error> {
     sqlx::query_as!(
-        SandboxPoolMember,
+        TemplatePoolMember,
         r#"
-SELECT id, sandbox_pool_id, vm_id, status AS "status: _", error_message, created_at, updated_at
-FROM sandbox_pool_members
-WHERE sandbox_pool_id = $1
+SELECT id, template_pool_id, vm_id, status AS "status: _", error_message, created_at, updated_at
+FROM template_pool_members
+WHERE template_pool_id = $1
   AND status = 'ERROR'
 ORDER BY created_at
         "#,
-        sandbox_pool_id
+        template_pool_id
     )
     .fetch_all(pool)
     .await
@@ -181,17 +181,17 @@ ORDER BY created_at
 /// Every member of the pool, its seed among them.
 pub async fn list_by_pool(
     pool: &PgPool,
-    sandbox_pool_id: Uuid,
-) -> Result<Vec<SandboxPoolMember>, sqlx::Error> {
+    template_pool_id: Uuid,
+) -> Result<Vec<TemplatePoolMember>, sqlx::Error> {
     sqlx::query_as!(
-        SandboxPoolMember,
+        TemplatePoolMember,
         r#"
-SELECT id, sandbox_pool_id, vm_id, status AS "status: _", error_message, created_at, updated_at
-FROM sandbox_pool_members
-WHERE sandbox_pool_id = $1
+SELECT id, template_pool_id, vm_id, status AS "status: _", error_message, created_at, updated_at
+FROM template_pool_members
+WHERE template_pool_id = $1
 ORDER BY created_at
         "#,
-        sandbox_pool_id
+        template_pool_id
     )
     .fetch_all(pool)
     .await
@@ -200,19 +200,19 @@ ORDER BY created_at
 /// How many of the pool's members, not counting its seed, are in `status`.
 pub async fn count_by_status(
     pool: &PgPool,
-    sandbox_pool_id: Uuid,
-    status: SandboxPoolMemberStatus,
+    template_pool_id: Uuid,
+    status: TemplatePoolMemberStatus,
 ) -> Result<i64, sqlx::Error> {
     let row = sqlx::query_scalar!(
         r#"
 SELECT COUNT(*)::bigint AS "count!"
-FROM sandbox_pool_members
-WHERE sandbox_pool_id = $1
+FROM template_pool_members
+WHERE template_pool_id = $1
   AND status = $2
   AND NOT seed
         "#,
-        sandbox_pool_id,
-        status as SandboxPoolMemberStatus
+        template_pool_id,
+        status as TemplatePoolMemberStatus
     )
     .fetch_one(pool)
     .await?;
@@ -228,7 +228,7 @@ WHERE sandbox_pool_id = $1
 /// PROVISIONING -> READY.
 pub async fn mark_ready(pool: &PgPool, member_id: Uuid) -> Result<bool, sqlx::Error> {
     let updated = sqlx::query!(
-        "UPDATE sandbox_pool_members SET status = 'READY', updated_at = NOW() \
+        "UPDATE template_pool_members SET status = 'READY', updated_at = NOW() \
          WHERE id = $1 AND status = 'PROVISIONING'",
         member_id
     )
@@ -245,7 +245,7 @@ pub async fn mark_error(
     error_message: &str,
 ) -> Result<bool, sqlx::Error> {
     let updated = sqlx::query!(
-        "UPDATE sandbox_pool_members SET status = 'ERROR', error_message = $2, updated_at = NOW() \
+        "UPDATE template_pool_members SET status = 'ERROR', error_message = $2, updated_at = NOW() \
          WHERE id = $1 AND status = 'PROVISIONING'",
         member_id,
         error_message
@@ -261,7 +261,7 @@ pub async fn mark_error(
 /// way its VM is not this caller's to destroy.
 pub async fn mark_destroying(pool: &PgPool, member_id: Uuid) -> Result<bool, sqlx::Error> {
     let updated = sqlx::query!(
-        "UPDATE sandbox_pool_members SET status = 'DESTROYING', updated_at = NOW() \
+        "UPDATE template_pool_members SET status = 'DESTROYING', updated_at = NOW() \
          WHERE id = $1 AND status <> 'DESTROYING'",
         member_id
     )
@@ -272,7 +272,7 @@ pub async fn mark_destroying(pool: &PgPool, member_id: Uuid) -> Result<bool, sql
 }
 
 pub async fn delete(pool: &PgPool, member_id: Uuid) -> Result<(), sqlx::Error> {
-    sqlx::query!("DELETE FROM sandbox_pool_members WHERE id = $1", member_id)
+    sqlx::query!("DELETE FROM template_pool_members WHERE id = $1", member_id)
         .execute(pool)
         .await?;
     Ok(())
@@ -282,7 +282,7 @@ pub async fn delete_tx(
     tx: &mut Transaction<'_, Postgres>,
     member_id: Uuid,
 ) -> Result<(), sqlx::Error> {
-    sqlx::query!("DELETE FROM sandbox_pool_members WHERE id = $1", member_id)
+    sqlx::query!("DELETE FROM template_pool_members WHERE id = $1", member_id)
         .execute(tx.as_mut())
         .await?;
     Ok(())
@@ -309,16 +309,16 @@ pub async fn forkable_seeds(
         r#"
 SELECT seed.vm_id,
        (SELECT COUNT(*)
-        FROM sandbox_pool_members member
+        FROM template_pool_members member
         JOIN vms member_vm
           ON member_vm.id = member.vm_id
-        WHERE member.sandbox_pool_id = seed.sandbox_pool_id
+        WHERE member.template_pool_id = seed.template_pool_id
           AND NOT member.seed
           AND member.status IN ('PROVISIONING', 'READY')
           AND member_vm.host_id = v.host_id) AS "members!"
-FROM sandbox_pool_members seed
-JOIN sandbox_pools sp
-  ON sp.id = seed.sandbox_pool_id
+FROM template_pool_members seed
+JOIN template_pools sp
+  ON sp.id = seed.template_pool_id
 JOIN vms v
   ON v.id = seed.vm_id
 JOIN hosts h
@@ -342,20 +342,20 @@ ORDER BY 2, seed.created_at, seed.id
 pub async fn claim_ready_for_template_tx(
     tx: &mut Transaction<'_, Postgres>,
     vm_template_id: Uuid,
-) -> Result<Option<SandboxPoolMember>, sqlx::Error> {
+) -> Result<Option<TemplatePoolMember>, sqlx::Error> {
     sqlx::query_as!(
-        SandboxPoolMember,
+        TemplatePoolMember,
         r#"
 SELECT spm.id,
-       spm.sandbox_pool_id,
+       spm.template_pool_id,
        spm.vm_id,
        spm.status AS "status: _",
        spm.error_message,
        spm.created_at,
        spm.updated_at
-FROM sandbox_pool_members spm
-JOIN sandbox_pools sp
-  ON sp.id = spm.sandbox_pool_id
+FROM template_pool_members spm
+JOIN template_pools sp
+  ON sp.id = spm.template_pool_id
 WHERE sp.vm_template_id = $1
   AND spm.status = 'READY'
   AND NOT spm.seed
@@ -393,8 +393,8 @@ mod tests {
 
     async fn add_member(db: &TestDatabase, pool_id: Uuid, vm_id: Uuid, seed: bool, status: &str) {
         sqlx::query(
-            "INSERT INTO sandbox_pool_members (sandbox_pool_id, vm_id, seed, status) \
-             VALUES ($1, $2, $3, $4::sandbox_pool_member_status)",
+            "INSERT INTO template_pool_members (template_pool_id, vm_id, seed, status) \
+             VALUES ($1, $2, $3, $4::template_pool_member_status)",
         )
         .bind(pool_id)
         .bind(vm_id)
@@ -414,7 +414,7 @@ mod tests {
                 .await
                 .unwrap();
         let pool_id: Uuid = sqlx::query_scalar(
-            "INSERT INTO sandbox_pools (vm_template_id, min_ready, fork, seed_hosts) \
+            "INSERT INTO template_pools (vm_template_id, min_ready, fork, seed_hosts) \
              VALUES ($1, 1, $2, 4) RETURNING id",
         )
         .bind(template_id)
@@ -466,7 +466,7 @@ mod tests {
         assert_eq!(seeds, [(idle_seed, 0), (busy_seed, 2)]);
 
         // A pool that doesn't fork has none to fork.
-        sqlx::query("UPDATE sandbox_pools SET fork = false WHERE id = $1")
+        sqlx::query("UPDATE template_pools SET fork = false WHERE id = $1")
             .bind(pool_id)
             .execute(&db.pool)
             .await

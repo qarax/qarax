@@ -2,8 +2,8 @@ use clap::{Args, Subcommand};
 use qarax_api::{
     boot_sources::BootSource,
     networks::Network,
-    sandbox_pools::{ConfigureSandboxPoolRequest, SandboxPool},
     storage_objects::StorageObject,
+    template_pools::{ConfigureTemplatePoolRequest, TemplatePool},
     vm_templates::{CreateVmTemplateFromVmRequest, NewVmTemplate, VmTemplate},
     vms::{BootMode, Hypervisor, ImageBoot, Vm},
 };
@@ -130,7 +130,7 @@ struct TemplateSpec {
     network: Option<String>,
 }
 
-row!(SandboxPool, |pool| {
+row!(TemplatePool, |pool| {
     "Template": pool.vm_template_name,
     "Min Ready": pool.min_ready,
     "Fork": pool.fork,
@@ -220,17 +220,18 @@ pub async fn run(
 async fn pool(client: &Client, command: PoolCommand, output: OutputFormat) -> anyhow::Result<()> {
     let path = async |vm_template: &str| {
         let id = resolve::<VmTemplate>(client, vm_template).await?;
-        anyhow::Ok(format!("/vm-templates/{id}/sandbox-pool"))
+        anyhow::Ok(format!("/vm-templates/{id}/pool"))
     };
     match command {
         PoolCommand::List => {
-            let pools: Vec<SandboxPool> =
-                client.list("/sandbox-pools", &NO_QUERY, usize::MAX).await?;
+            let pools: Vec<TemplatePool> = client
+                .list("/template-pools", &NO_QUERY, usize::MAX)
+                .await?;
             emit_list(&pools, output)
         }
         PoolCommand::Get { vm_template } => {
             let path = path(&vm_template).await?;
-            emit(&client.get(&path).fetch::<SandboxPool>().await?, output)
+            emit(&client.get(&path).fetch::<TemplatePool>().await?, output)
         }
         PoolCommand::Set {
             vm_template,
@@ -238,13 +239,13 @@ async fn pool(client: &Client, command: PoolCommand, output: OutputFormat) -> an
             fork,
             seed_hosts,
         } => {
-            let request = ConfigureSandboxPoolRequest {
+            let request = ConfigureTemplatePoolRequest {
                 min_ready,
                 fork,
                 seed_hosts,
             };
             let path = path(&vm_template).await?;
-            let pool: SandboxPool = client.put(&path).json(&request).fetch().await?;
+            let pool: TemplatePool = client.put(&path).json(&request).fetch().await?;
             emit(&pool, output)
         }
         PoolCommand::Delete { vm_template } => {

@@ -479,7 +479,7 @@ message RestoreVmRequest {
 // with its own NICs. VMs with the guest agent, and no writable disk but their
 // OCI image's and copied data disks, only.
 //
-// ForkSeed takes the same request for a seed, a VM forked as a sandbox
+// ForkSeed takes the same request for a seed, a VM forked as a template
 // pool's: its forks continue from the snapshot of it the node keeps, not from
 // its current state (see ForkSeed).
 message ForkVmRequest {

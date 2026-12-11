@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "\nSELECT sp.id,\n       sp.vm_template_id,\n       vt.name AS vm_template_name,\n       sp.min_ready,\n       sp.fork,\n       sp.seed_hosts,\n       COUNT(spm.id) FILTER (WHERE spm.status = 'READY')::bigint AS \"current_ready!\",\n       COUNT(spm.id) FILTER (WHERE spm.status = 'PROVISIONING')::bigint AS \"current_provisioning!\",\n       COUNT(spm.id) FILTER (WHERE spm.status = 'ERROR')::bigint AS \"current_error!\",\n       sp.created_at,\n       sp.updated_at\nFROM sandbox_pools sp\nJOIN vm_templates vt\n  ON vt.id = sp.vm_template_id\nLEFT JOIN sandbox_pool_members spm\n  ON spm.sandbox_pool_id = sp.id AND NOT spm.seed\nWHERE ($1::text IS NULL OR (vt.name, sp.id) > ($1, $2::uuid))\nGROUP BY sp.id, vt.name\nORDER BY vt.name, sp.id\nLIMIT $3\n        ",
+  "query": "\nSELECT sp.id,\n       sp.vm_template_id,\n       vt.name AS vm_template_name,\n       sp.min_ready,\n       sp.fork,\n       sp.seed_hosts,\n       COUNT(spm.id) FILTER (WHERE spm.status = 'READY')::bigint AS \"current_ready!\",\n       COUNT(spm.id) FILTER (WHERE spm.status = 'PROVISIONING')::bigint AS \"current_provisioning!\",\n       COUNT(spm.id) FILTER (WHERE spm.status = 'ERROR')::bigint AS \"current_error!\",\n       sp.created_at,\n       sp.updated_at\nFROM template_pools sp\nJOIN vm_templates vt\n  ON vt.id = sp.vm_template_id\nLEFT JOIN template_pool_members spm\n  ON spm.template_pool_id = sp.id AND NOT spm.seed\nWHERE ($1::text IS NULL OR (vt.name, sp.id) > ($1, $2::uuid))\nGROUP BY sp.id, vt.name\nORDER BY vt.name, sp.id\nLIMIT $3\n        ",
   "describe": {
     "columns": [
       {
@@ -80,5 +80,5 @@
       false
     ]
   },
-  "hash": "ada0052008dbe10346004384cfddfb6486b8d98b8152b49621b22e3a73ad24aa"
+  "hash": "55fb092f8bdf4ac65b4a4e926e7abb734171f2ca0ee798c9908d33c9ce11ca17"
 }

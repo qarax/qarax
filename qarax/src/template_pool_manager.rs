@@ -15,18 +15,16 @@ use crate::{
         vm::handler::{create_vm_internal, start_vm_internal},
     },
     model::{
-        sandbox_pool_members::{self, SandboxPoolMember, SandboxPoolMemberStatus},
-        sandbox_pools::{self, SandboxPool},
+        template_pool_members::{self, TemplatePoolMember, TemplatePoolMemberStatus},
+        template_pools::{self, TemplatePool},
         vms::{self, VmStatus},
     },
     pagination::PageRequest,
-    sandbox_runtime::{self, ReadyOutcome, ReadyWait, destroy_vm, resolve_template_vm},
+    template_vms::{self, ReadyOutcome, ReadyWait, destroy_vm, resolve_template_vm},
 };
 
-pub async fn start_sandbox_pool_manager(env: App) {
-    let mut ticker = interval(Duration::from_secs(
-        env.sandbox().pool_manager_interval_secs,
-    ));
+pub async fn start_template_pool_manager(env: App) {
+    let mut ticker = interval(Duration::from_secs(env.vm_run().pool_manager_interval_secs));
 
     loop {
         ticker.tick().await;
@@ -34,13 +32,13 @@ pub async fn start_sandbox_pool_manager(env: App) {
             continue;
         }
         if let Err(e) = sync_all_pools(&env).await {
-            warn!("Sandbox pool manager: failed to sync pools: {}", e);
+            warn!("Template pool manager: failed to sync pools: {}", e);
         }
     }
 }
 
 async fn sync_all_pools(env: &App) -> Result<(), sqlx::Error> {
-    let pools = sandbox_pools::list(env.pool(), &PageRequest::all()).await?;
+    let pools = template_pools::list(env.pool(), &PageRequest::all()).await?;
     for pool in pools {
         sync_pool(env, pool).await;
     }
@@ -51,7 +49,7 @@ pub(crate) async fn sync_pool_for_template(
     env: &App,
     vm_template_id: Uuid,
 ) -> Result<(), sqlx::Error> {
-    let pool = sandbox_pools::get_by_template(env.pool(), vm_template_id).await?;
+    let pool = template_pools::get_by_template(env.pool(), vm_template_id).await?;
     sync_pool(env, pool).await;
     Ok(())
 }
@@ -65,17 +63,17 @@ fn sync_lock(pool_id: Uuid) -> Arc<tokio::sync::Mutex<()>> {
     LOCKS.lock().unwrap().entry(pool_id).or_default().clone()
 }
 
-async fn sync_pool(env: &App, pool: SandboxPool) {
+async fn sync_pool(env: &App, pool: TemplatePool) {
     let lock = sync_lock(pool.id);
     let _syncing = lock.lock().await;
-    let error_members = match sandbox_pool_members::list_error_by_pool(env.pool(), pool.id).await {
+    let error_members = match template_pool_members::list_error_by_pool(env.pool(), pool.id).await {
         Ok(members) => members,
         Err(e) => {
             warn!(
                 pool_id = %pool.id,
                 vm_template_id = %pool.vm_template_id,
                 error = %e,
-                "Sandbox pool manager: failed to list error members"
+                "Template pool manager: failed to list error members"
             );
             return;
         }
@@ -87,14 +85,14 @@ async fn sync_pool(env: &App, pool: SandboxPool) {
 
     sync_seeds(env, &pool).await;
 
-    let ready_members = match sandbox_pool_members::list_ready_by_pool(env.pool(), pool.id).await {
+    let ready_members = match template_pool_members::list_ready_by_pool(env.pool(), pool.id).await {
         Ok(members) => members,
         Err(e) => {
             warn!(
                 pool_id = %pool.id,
                 vm_template_id = %pool.vm_template_id,
                 error = %e,
-                "Sandbox pool manager: failed to list ready members"
+                "Template pool manager: failed to list ready members"
             );
             return;
         }
@@ -107,10 +105,10 @@ async fn sync_pool(env: &App, pool: SandboxPool) {
         }
     }
 
-    let ready_count = match sandbox_pool_members::count_by_status(
+    let ready_count = match template_pool_members::count_by_status(
         env.pool(),
         pool.id,
-        SandboxPoolMemberStatus::Ready,
+        TemplatePoolMemberStatus::Ready,
     )
     .await
     {
@@ -120,15 +118,15 @@ async fn sync_pool(env: &App, pool: SandboxPool) {
                 pool_id = %pool.id,
                 vm_template_id = %pool.vm_template_id,
                 error = %e,
-                "Sandbox pool manager: failed to count ready members"
+                "Template pool manager: failed to count ready members"
             );
             return;
         }
     };
-    let provisioning_count = match sandbox_pool_members::count_by_status(
+    let provisioning_count = match template_pool_members::count_by_status(
         env.pool(),
         pool.id,
-        SandboxPoolMemberStatus::Provisioning,
+        TemplatePoolMemberStatus::Provisioning,
     )
     .await
     {
@@ -138,7 +136,7 @@ async fn sync_pool(env: &App, pool: SandboxPool) {
                 pool_id = %pool.id,
                 vm_template_id = %pool.vm_template_id,
                 error = %e,
-                "Sandbox pool manager: failed to count provisioning members"
+                "Template pool manager: failed to count provisioning members"
             );
             return;
         }
@@ -154,7 +152,7 @@ async fn sync_pool(env: &App, pool: SandboxPool) {
                     pool_id = %pool.id,
                     vm_template_id = %pool.vm_template_id,
                     error = %e,
-                    "Sandbox pool manager: failed to provision pool member"
+                    "Template pool manager: failed to provision pool member"
                 );
             }
         }
@@ -171,14 +169,14 @@ async fn sync_pool(env: &App, pool: SandboxPool) {
 /// once the host is back, one of them is extra. It destroys a second seed on a
 /// host (one migrated there, say) and those beyond `seed_hosts`, the newest
 /// first: all of them, once it no longer forks.
-async fn sync_seeds(env: &App, pool: &SandboxPool) {
-    let seeds = match sandbox_pool_members::seeds(env.pool(), pool.id).await {
+async fn sync_seeds(env: &App, pool: &TemplatePool) {
+    let seeds = match template_pool_members::seeds(env.pool(), pool.id).await {
         Ok(seeds) => seeds,
         Err(e) => {
             warn!(
                 pool_id = %pool.id,
                 error = %e,
-                "Sandbox pool manager: failed to look up the pool's seeds"
+                "Template pool manager: failed to look up the pool's seeds"
             );
             return;
         }
@@ -197,8 +195,8 @@ async fn sync_seeds(env: &App, pool: &SandboxPool) {
             continue;
         }
         let gone = match seed.member.status {
-            SandboxPoolMemberStatus::Provisioning => None,
-            SandboxPoolMemberStatus::Ready => match seed.vm_status {
+            TemplatePoolMemberStatus::Provisioning => None,
+            TemplatePoolMemberStatus::Ready => match seed.vm_status {
                 VmStatus::Shutdown | VmStatus::Unknown | VmStatus::Created => {
                     Some("its VM stopped running")
                 }
@@ -210,7 +208,7 @@ async fn sync_seeds(env: &App, pool: &SandboxPool) {
             },
             // Failed seeds went with the pool's other failed members, and a
             // seed being destroyed is gone already.
-            SandboxPoolMemberStatus::Error | SandboxPoolMemberStatus::Destroying => continue,
+            TemplatePoolMemberStatus::Error | TemplatePoolMemberStatus::Destroying => continue,
         };
         let extra = if hosts.len() >= wanted {
             Some("the pool keeps fewer seeds")
@@ -224,7 +222,7 @@ async fn sync_seeds(env: &App, pool: &SandboxPool) {
                 pool_id = %pool.id,
                 seed_vm_id = %seed.member.vm_id,
                 reason,
-                "Sandbox pool manager: replacing a seed"
+                "Template pool manager: replacing a seed"
             );
             destroy_member(env.pool(), seed.member).await;
         } else if let Some(reason) = extra {
@@ -232,7 +230,7 @@ async fn sync_seeds(env: &App, pool: &SandboxPool) {
                 pool_id = %pool.id,
                 seed_vm_id = %seed.member.vm_id,
                 reason,
-                "Sandbox pool manager: destroying a seed"
+                "Template pool manager: destroying a seed"
             );
             destroy_member(env.pool(), seed.member).await;
         } else {
@@ -247,7 +245,7 @@ async fn sync_seeds(env: &App, pool: &SandboxPool) {
                     pool_id = %pool.id,
                     vm_template_id = %pool.vm_template_id,
                     error = %e,
-                    "Sandbox pool manager: failed to boot a seed"
+                    "Template pool manager: failed to boot a seed"
                 );
                 return;
             }
@@ -258,7 +256,7 @@ async fn sync_seeds(env: &App, pool: &SandboxPool) {
 /// Boot a seed of the pool on a host without one: returns its host.
 async fn boot_seed(
     env: &App,
-    pool: &SandboxPool,
+    pool: &TemplatePool,
     other_seed_hosts: &[Uuid],
 ) -> Result<Option<Uuid>, crate::errors::Error> {
     let vm_id = provision_pool_vm(env, pool, PoolVm::Seed { other_seed_hosts }).await?;
@@ -271,18 +269,18 @@ async fn boot_seed(
 /// `MAX_FORKS`). A seed that can't be forked (its host has no room, say)
 /// leaves the rest to the others, and the pool tries it again on its next
 /// pass.
-async fn fork_members(env: &App, pool: &SandboxPool, count: usize) {
+async fn fork_members(env: &App, pool: &TemplatePool, count: usize) {
     if count == 0 {
         return;
     }
     let mut seeds =
-        match sandbox_pool_members::forkable_seeds(env.pool(), pool.vm_template_id).await {
+        match template_pool_members::forkable_seeds(env.pool(), pool.vm_template_id).await {
             Ok(seeds) => seeds,
             Err(e) => {
                 warn!(
                     pool_id = %pool.id,
                     error = %e,
-                    "Sandbox pool manager: failed to look up the seeds to fork"
+                    "Template pool manager: failed to look up the seeds to fork"
                 );
                 return;
             }
@@ -306,7 +304,7 @@ async fn fork_members(env: &App, pool: &SandboxPool, count: usize) {
                     vm_template_id = %pool.vm_template_id,
                     seed_vm_id = %seed_vm_id,
                     error = %e,
-                    "Sandbox pool manager: failed to fork pool members from a seed"
+                    "Template pool manager: failed to fork pool members from a seed"
                 );
                 seeds.remove(0);
             }
@@ -319,7 +317,7 @@ async fn fork_members(env: &App, pool: &SandboxPool, count: usize) {
 /// the node took it, and are ready as soon as the node has started them.
 async fn fork_seed(
     env: &App,
-    pool: &SandboxPool,
+    pool: &TemplatePool,
     seed_vm_id: Uuid,
     count: usize,
 ) -> Result<(), crate::errors::Error> {
@@ -329,27 +327,27 @@ async fn fork_seed(
     let forks = create_forks_tx(env, &mut tx, &seed, &names).await?;
     let mut members = Vec::with_capacity(count);
     for vm_id in &forks.vm_ids {
-        members.push(sandbox_pool_members::create_tx(&mut tx, pool.id, *vm_id, false).await?);
+        members.push(template_pool_members::create_tx(&mut tx, pool.id, *vm_id, false).await?);
     }
     tx.commit().await?;
     start_seed_forks(env, forks).await?;
     for member_id in members {
-        sandbox_pool_members::mark_ready(env.pool(), member_id).await?;
+        template_pool_members::mark_ready(env.pool(), member_id).await?;
     }
     info!(
         pool_id = %pool.id,
         seed_vm_id = %seed.id,
         count,
-        "Sandbox pool manager: forked pool members from a seed"
+        "Template pool manager: forked pool members from a seed"
     );
     Ok(())
 }
 
-/// `sandbox-pool-<template>-<8 hex>`, `sandbox-pool-<template>-seed-<8 hex>`
+/// `pool-<template>-<8 hex>`, `pool-<template>-seed-<8 hex>`
 /// for a seed.
-fn member_vm_name(pool: &SandboxPool, seed: bool) -> String {
+fn member_vm_name(pool: &TemplatePool, seed: bool) -> String {
     format!(
-        "sandbox-pool-{}{}-{}",
+        "pool-{}{}-{}",
         &pool.vm_template_id.to_string()[..8],
         if seed { "-seed" } else { "" },
         &Uuid::new_v4().to_string()[..8]
@@ -369,7 +367,7 @@ enum PoolVm<'a> {
 /// Boot a VM of the pool's template, a member or a seed: returns its ID.
 async fn provision_pool_vm(
     env: &App,
-    pool: &SandboxPool,
+    pool: &TemplatePool,
     pool_vm: PoolVm<'_>,
 ) -> Result<Uuid, crate::errors::Error> {
     let seed = matches!(pool_vm, PoolVm::Seed { .. });
@@ -392,7 +390,7 @@ async fn provision_pool_vm(
         (create_vm_internal(env, resolved_vm).await?, None)
     };
     // A VM the pool has no row for would be no one's.
-    let member = match sandbox_pool_members::create(env.pool(), pool.id, vm_id, seed).await {
+    let member = match template_pool_members::create(env.pool(), pool.id, vm_id, seed).await {
         Ok(member) => member,
         Err(e) => {
             destroy_vm(env.pool(), vm_id).await;
@@ -406,7 +404,7 @@ async fn provision_pool_vm(
             Ok(job_id) => ReadyWait::Starting { job_id },
             Err(e) => {
                 let _ =
-                    sandbox_pool_members::mark_error(env.pool(), member.id, &e.to_string()).await;
+                    template_pool_members::mark_error(env.pool(), member.id, &e.to_string()).await;
                 return Ok(vm_id);
             }
         },
@@ -418,7 +416,7 @@ async fn provision_pool_vm(
         vm_id = %vm_id,
         seed,
         wait = ?wait,
-        "Sandbox pool manager: booting a pool VM"
+        "Template pool manager: booting a pool VM"
     );
     spawn_member_ready_watcher(env.clone(), member.id, vm_id, wait);
 
@@ -427,11 +425,11 @@ async fn provision_pool_vm(
 
 fn spawn_member_ready_watcher(env: App, member_id: Uuid, vm_id: Uuid, wait: ReadyWait) {
     tokio::spawn(async move {
-        let outcome = sandbox_runtime::watch_for_ready(&env, vm_id, wait).await;
+        let outcome = template_vms::watch_for_ready(&env, vm_id, wait).await;
         let error = match outcome {
             ReadyOutcome::Ready => {
-                let _ = sandbox_pool_members::mark_ready(env.pool(), member_id).await;
-                info!(member_id = %member_id, vm_id = %vm_id, "Sandbox pool member ready");
+                let _ = template_pool_members::mark_ready(env.pool(), member_id).await;
+                info!(member_id = %member_id, vm_id = %vm_id, "Pool member ready");
                 return;
             }
             ReadyOutcome::Failed(msg) => msg,
@@ -442,14 +440,14 @@ fn spawn_member_ready_watcher(env: App, member_id: Uuid, vm_id: Uuid, wait: Read
             member_id = %member_id,
             vm_id = %vm_id,
             error = %error,
-            "Sandbox pool member failed"
+            "Pool member failed"
         );
-        let _ = sandbox_pool_members::mark_error(env.pool(), member_id, &error).await;
+        let _ = template_pool_members::mark_error(env.pool(), member_id, &error).await;
     });
 }
 
-pub(crate) async fn destroy_member(pool: &PgPool, member: SandboxPoolMember) {
-    match sandbox_pool_members::mark_destroying(pool, member.id).await {
+pub(crate) async fn destroy_member(pool: &PgPool, member: TemplatePoolMember) {
+    match template_pool_members::mark_destroying(pool, member.id).await {
         Ok(true) => {}
         // Handed out since it was listed, or already being destroyed: its
         // VM is not ours to destroy.
@@ -459,7 +457,7 @@ pub(crate) async fn destroy_member(pool: &PgPool, member: SandboxPoolMember) {
                 member_id = %member.id,
                 vm_id = %member.vm_id,
                 error = %e,
-                "Sandbox pool manager: failed to mark member destroying"
+                "Template pool manager: failed to mark member destroying"
             );
             return;
         }
@@ -467,12 +465,12 @@ pub(crate) async fn destroy_member(pool: &PgPool, member: SandboxPoolMember) {
 
     destroy_vm(pool, member.vm_id).await;
 
-    if let Err(e) = sandbox_pool_members::delete(pool, member.id).await {
+    if let Err(e) = template_pool_members::delete(pool, member.id).await {
         warn!(
             member_id = %member.id,
             vm_id = %member.vm_id,
             error = %e,
-            "Sandbox pool manager: failed to delete member row"
+            "Template pool manager: failed to delete member row"
         );
     }
 }

@@ -35,12 +35,12 @@ async fn create_template(
 }
 
 #[tokio::test]
-async fn sandbox_pool_supports_crud() {
+async fn a_templates_pool_supports_crud() {
     let app = spawn_app().await;
     let client = reqwest::Client::new();
     let template_id = create_template(&client, &app.address, "pool-template", json!({})).await;
     let template_url = format!("{}/vm-templates/{template_id}", app.address);
-    let pool_url = format!("{template_url}/sandbox-pool");
+    let pool_url = format!("{template_url}/pool");
 
     let res = client
         .put(&pool_url)
@@ -92,7 +92,7 @@ async fn sandbox_pool_supports_crud() {
     assert_eq!(fetched["min_ready"], 2);
 
     let res = client
-        .get(format!("{}/sandbox-pools", app.address))
+        .get(format!("{}/template-pools", app.address))
         .send()
         .await
         .unwrap();
@@ -103,7 +103,7 @@ async fn sandbox_pool_supports_crud() {
     // The template can't go while a pool still draws from it.
     let res = client.delete(&template_url).send().await.unwrap();
     assert_eq!(res.status(), StatusCode::CONFLICT);
-    assert!(res.text().await.unwrap().contains("sandbox pool"));
+    assert!(res.text().await.unwrap().contains("has a pool"));
 
     let res = client.delete(&pool_url).send().await.unwrap();
     assert_eq!(res.status(), StatusCode::NO_CONTENT);
@@ -125,7 +125,7 @@ async fn a_pool_takes_a_template_that_boots_an_oci_image() {
         json!({ "image_ref": "registry.example/agent:latest" }),
     )
     .await;
-    let pool_url = format!("{}/vm-templates/{template_id}/sandbox-pool", app.address);
+    let pool_url = format!("{}/vm-templates/{template_id}/pool", app.address);
 
     for fork in [false, true] {
         let res = client
@@ -147,10 +147,7 @@ async fn a_run_hands_out_a_ready_pool_member() {
     let template_id = create_template(&client, &app.address, "claim-template", json!({})).await;
 
     let res = client
-        .put(format!(
-            "{}/vm-templates/{}/sandbox-pool",
-            app.address, template_id
-        ))
+        .put(format!("{}/vm-templates/{}/pool", app.address, template_id))
         .json(&json!({ "min_ready": 1 }))
         .send()
         .await
@@ -160,7 +157,7 @@ async fn a_run_hands_out_a_ready_pool_member() {
     let pool_id = Uuid::parse_str(configured["id"].as_str().unwrap()).unwrap();
 
     let vm_id = Uuid::new_v4();
-    let internal_name = format!("sandbox-pool-{}", &vm_id.to_string()[..8]);
+    let internal_name = format!("pool-{}", &vm_id.to_string()[..8]);
     sqlx::query(
         r#"
 INSERT INTO vms (
@@ -188,7 +185,7 @@ VALUES (
 
     sqlx::query(
         r#"
-INSERT INTO sandbox_pool_members (id, sandbox_pool_id, vm_id, status)
+INSERT INTO template_pool_members (id, template_pool_id, vm_id, status)
 VALUES ($1, $2, $3, 'READY')
         "#,
     )
@@ -232,7 +229,7 @@ VALUES ($1, $2, $3, 'READY')
     assert_eq!(job["resource_id"], vm_id.to_string());
 
     let remaining_members: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*)::bigint FROM sandbox_pool_members WHERE sandbox_pool_id = $1",
+        "SELECT COUNT(*)::bigint FROM template_pool_members WHERE template_pool_id = $1",
     )
     .bind(pool_id)
     .fetch_one(&app.pool)
@@ -256,7 +253,7 @@ async fn forking_pool(
 ) -> Uuid {
     let mut tx = app.pool.begin().await.unwrap();
     let pool_id: Uuid = sqlx::query_scalar(
-        "INSERT INTO sandbox_pools (vm_template_id, min_ready, fork, seed_hosts) \
+        "INSERT INTO template_pools (vm_template_id, min_ready, fork, seed_hosts) \
          VALUES ($1, $2, true, $3) RETURNING id",
     )
     .bind(template_id)
@@ -271,7 +268,7 @@ async fn forking_pool(
         .chain(members.iter().map(|vm_id| (vm_id, false)));
     for (age, (vm_id, seed)) in vms.enumerate() {
         sqlx::query(
-            "INSERT INTO sandbox_pool_members (sandbox_pool_id, vm_id, status, seed, created_at) \
+            "INSERT INTO template_pool_members (template_pool_id, vm_id, status, seed, created_at) \
              VALUES ($1, $2, 'READY', $3, NOW() - make_interval(mins => 60 - $4))",
         )
         .bind(pool_id)
@@ -319,7 +316,7 @@ async fn a_forking_pool_s_seed_is_never_handed_out() {
     let seed_vm = running_vm(&app, host_id, false).await;
     let member_vm = running_vm(&app, host_id, false).await;
     forking_pool(&app, template_id, 1, 1, &[seed_vm], &[member_vm]).await;
-    let pool_url = format!("{}/vm-templates/{template_id}/sandbox-pool", app.address);
+    let pool_url = format!("{}/vm-templates/{template_id}/pool", app.address);
 
     // The pool counts its members, and shows its seed apart.
     let pool = get_json(&client, pool_url.clone()).await;
@@ -391,7 +388,7 @@ async fn a_run_forks_the_seed_of_a_pool_with_no_member_ready() {
     // The seed stays the pool's, still its only member.
     let pool = get_json(
         &client,
-        format!("{}/vm-templates/{template_id}/sandbox-pool", app.address),
+        format!("{}/vm-templates/{template_id}/pool", app.address),
     )
     .await;
     assert_eq!(
@@ -415,7 +412,7 @@ async fn a_pool_forks_the_seed_on_a_host_with_room() {
     // Neither host holds a member: the older seed, the full host's, is tried
     // first.
     forking_pool(&app, template_id, 1, 2, &[full_seed, roomy_seed], &[]).await;
-    let pool_url = format!("{}/vm-templates/{template_id}/sandbox-pool", app.address);
+    let pool_url = format!("{}/vm-templates/{template_id}/pool", app.address);
 
     let res = run(&client, &app, template_id, "forked").await;
     assert_eq!(res.status(), StatusCode::ACCEPTED);
@@ -515,10 +512,7 @@ async fn a_run_refuses_what_it_cant_make() {
     let res = run(&client, &app, no_template, "no-template").await;
     assert_eq!(res.status(), StatusCode::NOT_FOUND);
     let res = client
-        .put(format!(
-            "{}/vm-templates/{no_template}/sandbox-pool",
-            app.address
-        ))
+        .put(format!("{}/vm-templates/{no_template}/pool", app.address))
         .json(&json!({ "min_ready": 1 }))
         .send()
         .await

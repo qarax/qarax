@@ -3,10 +3,10 @@
 use tokio::time::{Duration, interval};
 use tracing::{info, warn};
 
-use crate::{App, model::vms, sandbox_runtime::destroy_vm};
+use crate::{App, model::vms, template_vms::destroy_vm};
 
 pub async fn start_idle_reaper(env: App) {
-    let mut ticker = interval(Duration::from_secs(env.sandbox().reaper_interval_secs));
+    let mut ticker = interval(Duration::from_secs(env.vm_run().reaper_interval_secs));
 
     loop {
         ticker.tick().await;
