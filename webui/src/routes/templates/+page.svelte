@@ -39,8 +39,7 @@
 	<div class="pf-v6-c-page__main-body">
 		<h1 class="pf-v6-c-content--h1 pf-m-page-title">VM templates</h1>
 		<p class="pf-v6-c-content--p qx-subtle">
-			What a VM boots, its size and its network, kept under a name, so VMs and sandboxes of a kind
-			are alike.
+			What a VM boots, its size and its network, kept under a name, so VMs of a kind are alike.
 		</p>
 	</div>
 </section>
@@ -66,7 +65,7 @@
 									<th class="pf-v6-c-table__th" scope="col">Size</th>
 									<th class="pf-v6-c-table__th" scope="col">Hypervisor</th>
 									<th class="pf-v6-c-table__th" scope="col">Network</th>
-									<th class="pf-v6-c-table__th" scope="col">Sandbox pool</th>
+									<th class="pf-v6-c-table__th" scope="col">Pool</th>
 								</tr>
 							</thead>
 							<tbody class="pf-v6-c-table__tbody">
@@ -99,7 +98,7 @@
 												<span class="qx-subtle">None</span>
 											{/if}
 										</td>
-										<td class="pf-v6-c-table__td" data-label="Sandbox pool">
+										<td class="pf-v6-c-table__td" data-label="Pool">
 											{#if pooled.has(template.id)}Yes{:else}<span class="qx-subtle">No</span>{/if}
 										</td>
 									</tr>

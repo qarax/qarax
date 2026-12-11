@@ -8,29 +8,31 @@ use crate::{
     grpc_client::NodeClient,
     handlers::vm::handler::start_vm_internal,
     model::{
-        events, hosts, jobs,
-        sandboxes::NewSandbox,
-        vm_templates,
+        events, hosts, jobs, vm_templates,
         vms::{self, Hypervisor, NewVm, ResolvedNewVm, VmStatus},
     },
 };
 
-pub(crate) async fn resolve_sandbox_vm(
+/// The VM a run of the template makes, or its pool: with the guest agent,
+/// and on Firecracker unless the template says otherwise.
+pub(crate) async fn resolve_template_vm(
     env: &App,
-    req: &NewSandbox,
+    vm_template_id: Uuid,
+    name: String,
+    instance_type_id: Option<Uuid>,
+    network_id: Option<Uuid>,
 ) -> Result<ResolvedNewVm, Error> {
-    let sandbox_hypervisor = vm_templates::get(env.pool(), req.vm_template_id)
-        .await
-        .map_err(Error::Sqlx)?
+    let hypervisor = vm_templates::get(env.pool(), vm_template_id)
+        .await?
         .hypervisor
         .unwrap_or(Hypervisor::Firecracker);
 
     let new_vm = NewVm {
-        name: req.name.clone(),
+        name,
         tags: None,
-        vm_template_id: Some(req.vm_template_id),
-        instance_type_id: req.instance_type_id,
-        hypervisor: Some(sandbox_hypervisor),
+        vm_template_id: Some(vm_template_id),
+        instance_type_id,
+        hypervisor: Some(hypervisor),
         architecture: None,
         boot_vcpus: None,
         max_vcpus: None,
@@ -52,7 +54,7 @@ pub(crate) async fn resolve_sandbox_vm(
         cloud_init_user_data: None,
         cloud_init_meta_data: None,
         cloud_init_network_config: None,
-        network_id: req.network_id,
+        network_id,
         networks: None,
         security_group_ids: None,
         accelerator_config: None,
@@ -78,7 +80,7 @@ pub(crate) enum ReadyOutcome {
     Gone,
 }
 
-/// What a new sandbox VM waits on before it can be ready.
+/// What a new VM waits on before it can be ready.
 #[derive(Debug, Clone, Copy)]
 pub(crate) enum ReadyWait {
     /// An OCI VM pulling its image; the watcher starts it once it reaches
@@ -97,13 +99,13 @@ impl ReadyWait {
     }
 }
 
-/// Event-driven wait until the sandbox VM runs and its guest agent answers,
+/// Event-driven wait until the VM runs and its guest agent answers,
 /// so `exec` works, or it fails.
 ///
 /// Listens on the broadcast event bus emitted by `vms::transition`, with a
 /// low-cadence job-status poll as a backstop for failures that don't transition
 /// the VM (e.g. `start_vm` failing reverts the VM to its previous state and only
-/// marks the job as failed). For OCI sandboxes, transitioning to `Created`
+/// marks the job as failed). For a VM pulling its image, transitioning to `Created`
 /// triggers `start_vm_internal` exactly once.
 pub(crate) async fn watch_for_ready(env: &App, vm_id: Uuid, mut wait: ReadyWait) -> ReadyOutcome {
     // Subscribe first so we don't miss events between the initial poll and the loop.
@@ -120,7 +122,7 @@ pub(crate) async fn watch_for_ready(env: &App, vm_id: Uuid, mut wait: ReadyWait)
     job_backstop.tick().await; // consume the immediate first tick
 
     // Initial state check (covers races where the VM is already Running/failed by
-    // the time we subscribe, and gets OCI sandboxes off the launchpad).
+    // the time we subscribe, and gets VMs whose image is pulled off the launchpad).
     match vms::get(env.pool(), vm_id).await {
         Ok(vm) => {
             if let Some(outcome) =
@@ -207,7 +209,7 @@ async fn handle_vm_status(
                     tracing::info!(
                         vm_id = %vm_id,
                         job_id = %job_id,
-                        "OCI sandbox image pulled; starting VM"
+                        "Image pulled; starting VM"
                     );
                     None
                 }
@@ -219,9 +221,9 @@ async fn handle_vm_status(
     }
 }
 
-/// Wait, until `deadline`, for the guest agent of a running sandbox VM to
-/// answer: for an image, a while after the VM runs. An agent older than
-/// qarax's protocol fails the wait, since the sandbox's exec wouldn't work.
+/// Wait, until `deadline`, for the guest agent of a running VM to answer:
+/// for an image, a while after the VM runs. An agent older than qarax's
+/// protocol fails the wait, since calls to it wouldn't work.
 async fn wait_for_guest_agent(env: &App, vm_id: Uuid, deadline: Instant) -> ReadyOutcome {
     let vm = match vms::get(env.pool(), vm_id).await {
         Ok(vm) => vm,
@@ -258,13 +260,13 @@ pub(crate) async fn destroy_vm(pool: &PgPool, vm_id: Uuid) {
     use crate::model::host_gpus;
 
     if let Err(e) = host_gpus::deallocate_by_vm(pool, vm_id).await {
-        tracing::warn!(vm_id = %vm_id, error = %e, "Failed to deallocate GPUs for sandbox VM");
+        tracing::warn!(vm_id = %vm_id, error = %e, "Failed to deallocate GPUs for VM");
     }
 
     let vm = match vms::get(pool, vm_id).await {
         Ok(v) => v,
         Err(e) => {
-            tracing::warn!(vm_id = %vm_id, error = %e, "Failed to get sandbox VM for deletion");
+            tracing::warn!(vm_id = %vm_id, error = %e, "Failed to get VM for deletion");
             if let Ok(deleted) = vms::delete(pool, vm_id).await {
                 crate::storage_cleanup::process_now(pool, &deleted).await;
             }
@@ -290,7 +292,7 @@ pub(crate) async fn destroy_vm(pool: &PgPool, vm_id: Uuid) {
     match vms::delete(pool, vm_id).await {
         Ok(deleted) => crate::storage_cleanup::process_now(pool, &deleted).await,
         Err(e) => {
-            tracing::error!(vm_id = %vm_id, error = %e, "Failed to delete sandbox VM from DB")
+            tracing::error!(vm_id = %vm_id, error = %e, "Failed to delete VM from DB")
         }
     }
 }

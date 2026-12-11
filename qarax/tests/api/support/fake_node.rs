@@ -3,7 +3,8 @@
 //! request, pauses and resumes VMs, refuses to snapshot them for
 //! [`SNAPSHOT_REFUSAL`], and refuses every other call. It also answers
 //! ImportErofsImage with [`EROFS_PINNED_REF`], and keeps each CreateVM
-//! request it refuses, for what the control plane asks a node to boot. It
+//! request it refuses, for what the control plane asks a node to boot, and
+//! each VM it is told to delete. It
 //! counts the connections it takes, and restarts, or stops answering without
 //! closing them, when told to. Its guest agents answer each call with the next
 //! answer a test gave it ([`ForkingNode::answer_guest_call`]).
@@ -43,6 +44,7 @@ pub const EROFS_PINNED_REF: &str =
 pub struct ForkingNode {
     port: u16,
     created: Arc<Mutex<Vec<node::VmConfig>>>,
+    deleted: Arc<Mutex<Vec<String>>>,
     forks: Arc<Mutex<Vec<node::ForkVmRequest>>>,
     seed_forks: Arc<Mutex<Vec<node::ForkVmRequest>>>,
     connections: Arc<AtomicUsize>,
@@ -90,6 +92,11 @@ impl ForkingNode {
     /// The CreateVM requests it has refused, oldest first.
     pub fn created(&self) -> Vec<node::VmConfig> {
         self.created.lock().unwrap().clone()
+    }
+
+    /// The IDs of the VMs it was told to delete, oldest first.
+    pub fn deleted(&self) -> Vec<String> {
+        self.deleted.lock().unwrap().clone()
     }
 
     /// The ForkVM requests it has answered, oldest first.
@@ -230,6 +237,7 @@ pub async fn add_forking_node(app: &TestApp, name: &str) -> (Uuid, ForkingNode) 
     let node = ForkingNode {
         port,
         created: Default::default(),
+        deleted: Default::default(),
         forks: Default::default(),
         seed_forks: Default::default(),
         connections: Default::default(),
@@ -356,6 +364,11 @@ vm_service! {
             Err(Status::unimplemented("create_vm"))
         }
 
+        async fn delete_vm(&self, request: Request<node::VmId>) -> Result<Response<()>, Status> {
+            self.deleted.lock().unwrap().push(request.into_inner().id);
+            Ok(Response::new(()))
+        }
+
         async fn import_erofs_image(
             &self,
             _: Request<node::ImportErofsImageRequest>,
@@ -388,7 +401,6 @@ vm_service! {
     force_stop_vm(node::VmId) -> ();
     restore_vm(node::RestoreVmRequest) -> ();
     delete_snapshot(node::DeleteSnapshotRequest) -> ();
-    delete_vm(node::VmId) -> ();
     receive_migration(node::ReceiveMigrationRequest) -> node::ReceiveMigrationResponse;
     send_migration(node::SendMigrationRequest) -> ();
     get_vm_info(node::VmId) -> node::VmState;

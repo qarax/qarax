@@ -42,9 +42,7 @@ use crate::{
         jobs::{self, JobType, NewJob},
         lifecycle_hooks,
         network_interfaces::{self, NetworkInterface},
-        networks,
-        sandboxes::{self, SandboxStatus},
-        security_groups, snapshots,
+        networks, security_groups, snapshots,
         snapshots::{NewSnapshot, Snapshot, SnapshotStatus},
         storage_objects::{self, NewStorageObject, StorageObject, StorageObjectType},
         storage_pools::{self, OverlayBdPoolConfig},
@@ -1428,6 +1426,37 @@ pub async fn start(
     }))
 }
 
+/// Count now as the VM's last activity
+///
+/// Restarts the VM's idle timeout, as a call to its guest does: for a VM
+/// that is used in a way qarax doesn't see, over its network, say.
+#[utoipa::path(
+    post,
+    path = "/v1/vms/{vm_id}/keepalive",
+    params(
+        ("vm_id" = uuid::Uuid, Path, description = "VM unique identifier")
+    ),
+    responses(
+        (status = 204, description = "The VM's idle timeout counts from now"),
+        (status = 404, description = "VM not found"),
+        (status = 500, description = "Internal server error")
+    ),
+    tag = "vms"
+)]
+#[instrument(skip(env))]
+pub async fn keepalive(
+    Extension(env): Extension<App>,
+    Path(vm_id): Path<Uuid>,
+) -> Result<ApiResponse<()>> {
+    vms::get(env.pool(), vm_id).await?;
+    vms::touch_activity(env.pool(), vm_id).await?;
+
+    Ok(ApiResponse {
+        data: (),
+        code: StatusCode::NO_CONTENT,
+    })
+}
+
 /// Kick off an async VM start: validate state, build CreateVmRequest, spawn background task.
 /// Returns the job ID.
 pub(crate) async fn start_vm_internal(env: &App, vm_id: Uuid) -> Result<Uuid> {
@@ -1619,14 +1648,6 @@ async fn ensure_vm_start_allowed(
         Err(sqlx::Error::RowNotFound) => return Err("VM was deleted before start".to_string()),
         Err(e) => return Err(format!("failed to reload VM before start: {e}")),
     }
-
-    match sandboxes::get_by_vm(pool, vm_id).await {
-        Ok(Some(sandbox)) if sandbox.status == SandboxStatus::Destroying => {
-            Err(format!("sandbox {} is being deleted", sandbox.id))
-        }
-        Ok(_) => Ok(()),
-        Err(e) => Err(format!("failed to reload sandbox before start: {e}")),
-    }?;
 
     ensure_vm_disk_attachments_can_start(pool, vm_id)
         .await
@@ -2311,9 +2332,9 @@ pub async fn delete(
         warn!("Failed to deallocate GPUs for VM {}: {}", vm_id, e);
     }
 
-    // Only call delete_vm on the node if the VM was ever provisioned there
+    // A VM that was never started isn't on its node. One that is starting
+    // may be already.
     if vm.status != VmStatus::Created
-        && vm.status != VmStatus::Pending
         && let Ok(host) = host_for_vm(&env, vm_id).await
     {
         let node_client = NodeClient::new(&host.address, host.port as u16);

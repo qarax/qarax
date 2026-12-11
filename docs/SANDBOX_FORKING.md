@@ -1,14 +1,14 @@
-# Forking sandboxes
+# Forking VMs
 
 `POST /v1/vms/{id}/fork` (`qarax vm fork VM --count N`) makes new VMs that
 continue from a running VM's current state: its memory, its running processes
 and its files, whether in a RAM-backed root or on the disk of the OCI image it
 booted. They run on the same host, each with addresses of its own on the
 source's networks, and are running when the call returns; the source keeps
-running. A sandbox is forked through its VM (`vm_id`): its forks are VMs, to
-run commands in, fork again and delete as VMs. An agent can branch mid-task to try several approaches from the same
-point, or fan out from a warmed sandbox (imports done, caches loaded) without
-booting each copy.
+running. Its forks are VMs like it, to run commands in, fork again and delete.
+An agent can branch mid-task to try several approaches from the same point,
+or fan out from a warmed VM (imports done, caches loaded) without booting
+each copy.
 
 ```bash
 qarax vm fork my-vm --count 3
@@ -16,19 +16,20 @@ qarax vm fork my-vm --count 3
 
 ## What forks
 
-- Firecracker and Cloud Hypervisor sandboxes with the guest agent, no network interface but ones
+- Firecracker and Cloud Hypervisor VMs with the guest agent (those run from
+  a template have it: `qarax vm run --template`), no network interface but ones
   on a managed bridge or isolated network, and no writable disk but the OCI
   image they booted, their cloud-init seed and disks on local or NFS pools.
   Any other NIC would leave the forks with the source's addresses; any other
   writable disk (a persistent OverlayBD layer, an iSCSI LUN) would have them
   write to the same place. The image disk, the data disks, the NICs and the
-  seed fork with the sandbox, and read-only disks are shared, see below.
+  seed fork with the VM, and read-only disks are shared, see below.
 - Up to 16 forks per request. The source's host must have room for them: the
   scheduler counts each fork at the source's vCPUs, and at the memory it holds
   of its own plus headroom rather than the source's memory size (see "What a
   fork counts against its host").
 - A fork gets the source's VM configuration and idle timeout, after which it
-  is deleted like a sandbox when nothing calls its guest, and the name
+  is deleted when nothing calls its guest, and the name
   `<source>-fork-<8 hex digits>`.
 
 ## How it works
@@ -66,8 +67,8 @@ files); the directory goes with the fork. Copy-on-write needs plain private
 guest memory: a VM with shared memory or huge pages (for vhost-user devices,
 say) restores with a copy of its memory instead.
 
-A Firecracker sandbox forked again writes only the memory it dirtied since its
-last fork; a Cloud Hypervisor sandbox writes all of it each time.
+A Firecracker VM forked again writes only the memory it dirtied since its
+last fork; a Cloud Hypervisor VM writes all of it each time.
 Firecracker tracks the pages a VM with the guest agent dirties, from boot (or,
 for a fork, from its load). The node keeps the memory image of a source's last
 fork round, its fork base, in the node's runtime directory; the next round
@@ -132,7 +133,7 @@ the fork, so a fork's TCP connections to other machines break: it reconnects
 from its own address. Only guests whose addresses come from the kernel
 command line (`ip=`), as qarax sets them up, are re-addressed; a DHCP client or
 network manager in the guest keeps its own idea of the source's lease, and a
-sandbox whose network config comes from cloud-init doesn't fork with its NICs.
+VM whose network config comes from cloud-init doesn't fork with its NICs.
 
 A source with cloud-init forks its seed image: each fork gets its own, with the
 same content, so it boots again after its source and its source's seed are
@@ -218,24 +219,25 @@ memory, and is charged in full from the start.
 
 ## Pools that fork
 
-A sandbox pool keeps `min_ready` sandboxes of a template ready for
-`POST /v1/sandboxes` to hand out. A pool that forks makes them by forking
-one VM of the template it keeps booted, its seed, instead of booting each:
+A template's pool keeps `min_ready` VMs of it, its members, ready for
+`POST /v1/vm-templates/{id}/run` (`qarax vm run --template`) to hand out. A
+pool that forks makes them by forking one VM of the template it keeps booted,
+its seed, instead of booting each:
 
 ```bash
-qarax sandbox pool set --template agent-base --min-ready 8 --fork
+qarax vm-template pool set agent-base --min-ready 8 --fork
 ```
 
 - The pool keeps its seed booted, whatever its `min_ready`, and forks it, up
-  to 16 at a time, for each member it is short of: a refill after a sandbox
-  is claimed takes milliseconds, not a boot.
-- A sandbox asked for when the pool has no member ready is forked from the
-  seed on the request: it is ready when `POST /v1/sandboxes` returns, a
+  to 16 at a time, for each member it is short of: a refill after a member
+  is handed out takes milliseconds, not a boot.
+- A VM asked for when the pool has no member ready is forked from the
+  seed on the request: it is ready when the run returns, a
   fork's time later (see "What it costs"). With `min_ready` 0 the pool keeps
-  nothing but its seed, and forks each sandbox when it is asked for:
+  nothing but its seed, and forks each VM when it is asked for:
 
   ```bash
-  qarax sandbox pool set --template agent-base --min-ready 0 --fork
+  qarax vm-template pool set agent-base --min-ready 0 --fork
   ```
 
   Requests that fork a seed together load its snapshot side by side (see
@@ -243,7 +245,7 @@ qarax sandbox pool set --template agent-base --min-ready 8 --fork
   others up. A seed that isn't running (booting, or being replaced) or can't
   be forked (its host has no room, say) leaves the request to boot a VM of
   its own, as a template without a pool does.
-- Each member, and each sandbox forked on its request, shares the memory of
+- Each member, and each VM forked on its request, shares the memory of
   its seed's snapshot until it writes it, and counts against the host as a
   fork does (see above); a seed counts in full. They run on their seed's host.
 - A pool keeps one seed unless told otherwise, so one host's room caps it,
@@ -252,12 +254,12 @@ qarax sandbox pool set --template agent-base --min-ready 8 --fork
   one:
 
   ```bash
-  qarax sandbox pool set --template agent-base --min-ready 8 --fork --seed-hosts 2
+  qarax vm-template pool set agent-base --min-ready 8 --fork --seed-hosts 2
   ```
 
   A member is forked from the seed whose host holds the fewest of the pool's
   members, so they spread across the hosts, or from the next when that host
-  has no room; a sandbox forked on its request picks its seed the same way.
+  has no room; a VM forked on its request picks its seed the same way.
   With fewer up hosts than `seed_hosts`, the pool keeps a seed on each it
   has and boots the rest once there are more.
 - A member continues from its seed's state when the seed's snapshot was
@@ -272,10 +274,10 @@ qarax sandbox pool set --template agent-base --min-ready 8 --fork
   first. When forking a seed fails (its host has no room, say),
   the pool logs it, forks the others, and tries it again on its next pass. A
   pool set to stop forking destroys its seeds; its members stay until they're
-  claimed.
-- The template must be forkable as a sandbox is (see "What forks").
+  handed out.
+- The template's VMs must be forkable (see "What forks").
 - A template booting an OCI image takes a pool too. A pool that boots its
-  members pulls the image for each, as `POST /v1/sandboxes` does; a pool that
+  members pulls the image for each, as a run without a pool does; a pool that
   forks pulls it once, for each seed, and each member gets the image with its
   seed's changes to it as they were at the seed's snapshot. The
   VMs the pool boots go on hosts that boot the image the way the template
@@ -284,11 +286,11 @@ qarax sandbox pool set --template agent-base --min-ready 8 --fork
 
 ### A seed's snapshot
 
-The pool's first fork of a seed, a refill or a sandbox on its request,
+The pool's first fork of a seed, a refill or a VM on its request,
 pauses the seed and takes a snapshot of it, as a fork does, and the seed's
 node keeps it: the seed's memory and device state, its config, its OCI image
 disk's writable layer, sealed, and a copy of each of its data disks, as they
-were then. Every fork of the seed after that, member or sandbox, loads that
+were then. Every fork of the seed after that, member or not, loads that
 snapshot and leaves the seed alone: no pause, no snapshot, no new memory
 image. So every member continues from the seed's state at its snapshot: a
 file the seed writes, or a process it starts, after it reaches no member.

@@ -17,7 +17,7 @@ pub struct SandboxPoolMember {
 }
 
 /// A PROVISIONING member of the pool: one of its seeds, which are never
-/// claimed, or a member a sandbox claims.
+/// handed out, or a member, which is.
 pub async fn create(
     pool: &PgPool,
     sandbox_pool_id: Uuid,
@@ -220,7 +220,7 @@ WHERE sandbox_pool_id = $1
 }
 
 // A member moves PROVISIONING -> READY | ERROR, then to DESTROYING (or is
-// claimed: its row is deleted and its VM handed to a sandbox).
+// handed out: its row is deleted and its VM is the pool's no longer).
 // `error_message` says why it failed: set with ERROR and kept while the
 // member is destroyed. Each write below moves it only from the statuses that
 // may precede its own and returns whether it did.
@@ -257,7 +257,7 @@ pub async fn mark_error(
 }
 
 /// Any status but DESTROYING -> DESTROYING. `false` means the member is gone
-/// (claimed by a sandbox) or someone else is already destroying it: either
+/// (handed out) or someone else is already destroying it: either
 /// way its VM is not this caller's to destroy.
 pub async fn mark_destroying(pool: &PgPool, member_id: Uuid) -> Result<bool, sqlx::Error> {
     let updated = sqlx::query!(
@@ -298,7 +298,7 @@ pub struct ForkableSeed {
 
 /// The seeds of the template's pool, when it forks, that are ready and run on
 /// an up host: those whose host holds the fewest of the pool's members first,
-/// then the oldest. Members and sandboxes are forked from them in that order,
+/// then the oldest. Members, and VMs asked for, are forked from them in that order,
 /// which spreads the members across the seeds' hosts.
 pub async fn forkable_seeds(
     pool: &PgPool,
@@ -338,7 +338,7 @@ ORDER BY 2, seed.created_at, seed.id
 }
 
 /// The oldest ready member of the template's pool, never its seed, locked for
-/// the caller's transaction to hand to a sandbox.
+/// the caller's transaction to hand out.
 pub async fn claim_ready_for_template_tx(
     tx: &mut Transaction<'_, Postgres>,
     vm_template_id: Uuid,

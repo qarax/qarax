@@ -15,7 +15,8 @@ use crate::model::network_interfaces::RateLimiterConfig;
 use qarax_api::vms::default_vm_config;
 pub use qarax_api::vms::{
     BootMode, CpuTopology, ForkVmRequest, Hypervisor, ImageBoot, MigrationMemoryMode,
-    MigrationOptions, MigrationTimeoutAction, NewVm, NewVmNetwork, PlacementPolicy, Vm, VmStatus,
+    MigrationOptions, MigrationTimeoutAction, NewVm, NewVmNetwork, PlacementPolicy, RunVmRequest,
+    Vm, VmStatus,
 };
 use validator::Validate;
 
@@ -941,39 +942,31 @@ pub async fn create_tx(
     create_tx_with_status(tx, vm, host_id, VmStatus::Created).await
 }
 
-/// Give a VM an idle timeout, which counts from now.
-pub async fn set_idle_timeout_tx(
-    tx: &mut Transaction<'_, Postgres>,
+/// Set a VM's idle timeout, which counts from now, or take it away.
+pub async fn set_idle_timeout<'e>(
+    executor: impl sqlx::PgExecutor<'e>,
     vm_id: Uuid,
-    idle_timeout_secs: i32,
+    idle_timeout_secs: Option<i32>,
 ) -> Result<(), sqlx::Error> {
     sqlx::query!(
         "UPDATE vms SET idle_timeout_secs = $2, last_activity_at = NOW() WHERE id = $1",
         vm_id,
         idle_timeout_secs
     )
-    .execute(tx.as_mut())
+    .execute(executor)
     .await?;
     Ok(())
 }
 
-/// A VM past its idle timeout, and the sandbox it is, if it is one.
-pub struct IdleVm {
-    pub id: Uuid,
-    pub sandbox_id: Option<Uuid>,
-}
-
-/// The VMs nothing has called the guest of for longer than their idle
-/// timeout: running ones, and those of ready sandboxes.
-pub async fn list_idle(pool: &PgPool) -> Result<Vec<IdleVm>, sqlx::Error> {
-    sqlx::query_as!(
-        IdleVm,
+/// The running VMs nothing has called the guest of for longer than their
+/// idle timeout.
+pub async fn list_idle(pool: &PgPool) -> Result<Vec<Uuid>, sqlx::Error> {
+    sqlx::query_scalar!(
         r#"
-SELECT v.id AS "id!", s.id AS "sandbox_id?"
-FROM vms v
-LEFT JOIN sandboxes s ON s.vm_id = v.id
-WHERE v.last_activity_at + make_interval(secs => v.idle_timeout_secs) < NOW()
-  AND CASE WHEN s.id IS NULL THEN v.status = 'RUNNING' ELSE s.status = 'READY' END
+SELECT id
+FROM vms
+WHERE status = 'RUNNING'
+  AND last_activity_at + make_interval(secs => idle_timeout_secs) < NOW()
         "#
     )
     .fetch_all(pool)

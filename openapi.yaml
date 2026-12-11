@@ -1255,121 +1255,6 @@ paths:
           description: Invalid limit or cursor
         '500':
           description: Internal server error
-  /v1/sandboxes:
-    get:
-      tags:
-      - sandboxes
-      operationId: list
-      parameters:
-      - name: limit
-        in: query
-        description: Maximum number of items to return, 1 to 1000 (default 100)
-        required: false
-        schema:
-          type: integer
-          format: int32
-          minimum: 0
-      - name: cursor
-        in: query
-        description: The `next_cursor` of the previous page; omit it for the first page
-        required: false
-        schema:
-          type: string
-      responses:
-        '200':
-          description: Sandboxes, newest first
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/SandboxPage'
-        '422':
-          description: Invalid limit or cursor
-        '500':
-          description: Internal server error
-    post:
-      tags:
-      - sandboxes
-      operationId: create
-      requestBody:
-        content:
-          application/json:
-            schema:
-              $ref: '#/components/schemas/NewSandbox'
-        required: true
-      responses:
-        '202':
-          description: Sandbox creation started
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/CreateSandboxResponse'
-        '422':
-          description: Invalid input or no available hosts
-        '500':
-          description: Internal server error
-  /v1/sandboxes/{sandbox_id}:
-    get:
-      tags:
-      - sandboxes
-      operationId: get
-      parameters:
-      - name: sandbox_id
-        in: path
-        description: Sandbox unique identifier
-        required: true
-        schema:
-          type: string
-          format: uuid
-      responses:
-        '200':
-          description: Sandbox details
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/Sandbox'
-        '404':
-          description: Sandbox not found
-        '500':
-          description: Internal server error
-    delete:
-      tags:
-      - sandboxes
-      operationId: delete
-      parameters:
-      - name: sandbox_id
-        in: path
-        description: Sandbox unique identifier
-        required: true
-        schema:
-          type: string
-          format: uuid
-      responses:
-        '204':
-          description: Sandbox deleted
-        '404':
-          description: Sandbox not found
-        '500':
-          description: Internal server error
-  /v1/sandboxes/{sandbox_id}/keepalive:
-    post:
-      tags:
-      - sandboxes
-      operationId: keepalive
-      parameters:
-      - name: sandbox_id
-        in: path
-        description: Sandbox unique identifier
-        required: true
-        schema:
-          type: string
-          format: uuid
-      responses:
-        '204':
-          description: Sandbox idle clock reset
-        '404':
-          description: Sandbox not found
-        '500':
-          description: Internal server error
   /v1/scheduling/config:
     get:
       tags:
@@ -2209,6 +2094,38 @@ paths:
           description: VM template still has a sandbox pool
         '500':
           description: Internal server error
+  /v1/vm-templates/{vm_template_id}/run:
+    post:
+      tags:
+      - vms
+      operationId: run
+      parameters:
+      - name: vm_template_id
+        in: path
+        description: VM template unique identifier
+        required: true
+        schema:
+          type: string
+          format: uuid
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/RunVmRequest'
+        required: true
+      responses:
+        '202':
+          description: 'The VM, and the job that completes once it runs and its guest agent answers: already, when the VM came from the template''s pool'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CreateVmResponse'
+        '404':
+          description: VM template not found
+        '422':
+          description: Invalid input or no available hosts
+        '500':
+          description: Internal server error
   /v1/vm-templates/{vm_template_id}/sandbox-pool:
     get:
       tags:
@@ -2892,6 +2809,30 @@ paths:
           description: VM not found
         '422':
           description: The VM can't be forked, or its host has no room for the forks
+        '500':
+          description: Internal server error
+  /v1/vms/{vm_id}/keepalive:
+    post:
+      tags:
+      - vms
+      summary: Count now as the VM's last activity
+      description: |-
+        Restarts the VM's idle timeout, as a call to its guest does: for a VM
+        that is used in a way qarax doesn't see, over its network, say.
+      operationId: keepalive
+      parameters:
+      - name: vm_id
+        in: path
+        description: VM unique identifier
+        required: true
+        schema:
+          type: string
+          format: uuid
+      responses:
+        '204':
+          description: The VM's idle timeout counts from now
+        '404':
+          description: VM not found
         '500':
           description: Internal server error
   /v1/vms/{vm_id}/metrics:
@@ -3826,7 +3767,6 @@ components:
       - instance_type
       - lifecycle_hook
       - transfer
-      - sandbox
       - backup
     Backup:
       type: object
@@ -3983,19 +3923,19 @@ components:
           description: |-
             Make the pool's members by forking a VM of the template it keeps
             booted, a seed, rather than booting each one: a member is ready in
-            milliseconds and shares the seed's memory until it writes it. A
-            sandbox asked for when the pool has no member ready is forked from a
-            seed on the request, so with `min_ready` 0 the pool keeps only seeds.
+            milliseconds and shares the seed's memory until it writes it. A VM
+            asked for when the pool has no member ready is forked from a seed on
+            the request, so with `min_ready` 0 the pool keeps only seeds.
         min_ready:
           type: integer
           format: int32
-          description: How many sandboxes the pool keeps ready to hand out.
+          description: How many VMs of the template the pool keeps ready to hand out.
         seed_hosts:
           type: integer
           format: int32
           description: |-
             For a pool that forks: how many hosts to keep a seed on, one each. A
-            member or a sandbox is forked from the seed whose host holds the fewest
+            member, or a VM asked for, is forked from the seed whose host holds the fewest
             of the pool's members, or the next when that host has no room. 1 if
             unset.
           default: 1
@@ -4119,22 +4059,6 @@ components:
           format: uuid
           description: Only present when source_url was supplied and the operation is async.
         storage_object_id:
-          type: string
-          format: uuid
-    CreateSandboxResponse:
-      type: object
-      required:
-      - id
-      - vm_id
-      - job_id
-      properties:
-        id:
-          type: string
-          format: uuid
-        job_id:
-          type: string
-          format: uuid
-        vm_id:
           type: string
           format: uuid
     CreateSnapshotRequest:
@@ -4920,7 +4844,7 @@ components:
       type: string
       enum:
       - image_pull
-      - sandbox_claim
+      - vm_run
       - vm_start
       - vm_migrate
       - vm_failover
@@ -5360,32 +5284,6 @@ components:
           type:
           - string
           - 'null'
-    NewSandbox:
-      type: object
-      required:
-      - name
-      - vm_template_id
-      properties:
-        idle_timeout_secs:
-          type:
-          - integer
-          - 'null'
-          format: int32
-        instance_type_id:
-          type:
-          - string
-          - 'null'
-          format: uuid
-        name:
-          type: string
-        network_id:
-          type:
-          - string
-          - 'null'
-          format: uuid
-        vm_template_id:
-          type: string
-          format: uuid
     NewSecurityGroup:
       type: object
       required:
@@ -6167,69 +6065,39 @@ components:
         snapshot_id:
           type: string
           format: uuid
-    Sandbox:
+    RunVmRequest:
       type: object
+      description: A VM of a template to run.
       required:
-      - id
-      - vm_id
       - name
-      - status
-      - idle_timeout_secs
-      - last_activity_at
-      - created_at
       properties:
-        created_at:
-          type: string
-          format: date-time
-        error_message:
-          type:
-          - string
-          - 'null'
-        id:
-          type: string
-          format: uuid
         idle_timeout_secs:
-          type: integer
+          type:
+          - integer
+          - 'null'
           format: int32
-        ip_address:
+          description: |-
+            Delete the VM once nothing has called its guest for this many
+            seconds, counted from when it is ready. Unset, it is kept.
+          minimum: 1
+        instance_type_id:
           type:
           - string
           - 'null'
-        last_activity_at:
-          type: string
-          format: date-time
+          format: uuid
+          description: |-
+            Size the VM by this instead of by its template. The template's pool
+            has no such VM to give, so the VM is booted.
         name:
           type: string
-        status:
-          $ref: '#/components/schemas/SandboxStatus'
-        vm_id:
-          type: string
-          format: uuid
-        vm_status:
-          oneOf:
-          - $ref: '#/components/schemas/VmStatus'
-          - type: 'null'
-        vm_template_id:
+        network_id:
           type:
           - string
           - 'null'
           format: uuid
-    SandboxPage:
-      type: object
-      description: |-
-        One page of a list. Pass `next_cursor` as `cursor` to get the next
-        page; it is null on the last one.
-      required:
-      - items
-      properties:
-        items:
-          type: array
-          items:
-            $ref: '#/components/schemas/Sandbox'
-        next_cursor:
-          type:
-          - string
-          - 'null'
+          description: |-
+            Attach the VM to this network instead of its template's. The
+            template's pool has no such VM to give, so the VM is booted.
     SandboxPool:
       type: object
       required:
@@ -6263,8 +6131,8 @@ components:
           type: boolean
           description: |-
             The pool makes its members by forking its seeds, VMs of the template
-            it keeps booted, rather than booting each one, and forks a sandbox from
-            a seed when it has no member ready.
+            it keeps booted, rather than booting each one, and forks a VM asked
+            for from a seed when it has no member ready.
         id:
           type: string
           format: uuid
@@ -6329,17 +6197,6 @@ components:
         vm_id:
           type: string
           format: uuid
-    SandboxStatus:
-      type: string
-      description: |-
-        `provisioning` until its VM runs and its guest agent answers, then
-        `ready`, when `exec` works; `error` (see `error_message`) if it
-        doesn't get there, and `destroying` while it is deleted.
-      enum:
-      - provisioning
-      - ready
-      - error
-      - destroying
     SchedulingSettings:
       type: object
       properties:
@@ -7333,8 +7190,6 @@ tags:
   description: Security group management endpoints
 - name: hooks
   description: Lifecycle hook management endpoints
-- name: sandboxes
-  description: Ephemeral sandbox environments for AI agents
 - name: sandbox-pools
   description: Prewarmed sandbox pool management endpoints
 - name: scheduling

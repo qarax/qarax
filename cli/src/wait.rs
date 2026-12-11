@@ -1,5 +1,5 @@
 //! Following what the API does in the background: jobs, VMs changing state,
-//! sandboxes starting and transfers, polled until they end.
+//! and transfers, polled until they end.
 
 use std::future::Future;
 use std::io::{IsTerminal as _, Write as _};
@@ -11,7 +11,6 @@ use crossterm::{
 };
 use qarax_api::{
     jobs::{Job, JobStatus},
-    sandboxes::{Sandbox, SandboxStatus},
     transfers::{Transfer, TransferStatus},
     vms::{Vm, VmStatus},
 };
@@ -119,25 +118,6 @@ pub async fn vm(client: &Client, id: Uuid, target: VmStatus) -> anyhow::Result<(
             | VmStatus::Shutdown
             | VmStatus::Migrating
             | VmStatus::Committing) => Poll::Pending(format!("[{status}]")),
-        },
-    )
-    .await
-}
-
-pub async fn sandbox(client: &Client, id: Uuid) -> anyhow::Result<()> {
-    poll(
-        || get::<Sandbox>(client, id),
-        |sandbox| match sandbox.status {
-            SandboxStatus::Ready => Poll::Done(()),
-            SandboxStatus::Error => Poll::Failed(format!(
-                "sandbox {id} failed: {}",
-                sandbox
-                    .error_message
-                    .as_deref()
-                    .unwrap_or("no error recorded")
-            )),
-            SandboxStatus::Destroying => Poll::Failed(format!("sandbox {id} is being destroyed")),
-            SandboxStatus::Provisioning => Poll::Pending("[provisioning]".to_string()),
         },
     )
     .await

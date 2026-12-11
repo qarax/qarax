@@ -416,6 +416,22 @@ pub struct CreateVmResponse {
     pub job_id: Uuid,
 }
 
+/// A VM of a template to run.
+#[derive(Serialize, Deserialize, Debug, Clone, ToSchema)]
+pub struct RunVmRequest {
+    pub name: String,
+    /// Delete the VM once nothing has called its guest for this many
+    /// seconds, counted from when it is ready. Unset, it is kept.
+    #[schema(minimum = 1)]
+    pub idle_timeout_secs: Option<i32>,
+    /// Size the VM by this instead of by its template. The template's pool
+    /// has no such VM to give, so the VM is booted.
+    pub instance_type_id: Option<Uuid>,
+    /// Attach the VM to this network instead of its template's. The
+    /// template's pool has no such VM to give, so the VM is booted.
+    pub network_id: Option<Uuid>,
+}
+
 #[derive(Deserialize, Serialize, ToSchema)]
 pub struct VmStartResponse {
     pub job_id: Uuid,

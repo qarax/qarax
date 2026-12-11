@@ -158,7 +158,6 @@ page_types! {
     LifecycleHookPage(crate::model::lifecycle_hooks::LifecycleHook),
     HookExecutionPage(crate::model::lifecycle_hooks::HookExecution),
     NetworkPage(crate::model::networks::Network),
-    SandboxPage(crate::model::sandboxes::Sandbox),
     SandboxPoolPage(crate::model::sandbox_pools::SandboxPool),
     SecurityGroupPage(crate::model::security_groups::SecurityGroup),
     StorageObjectPage(crate::model::storage_objects::StorageObject),

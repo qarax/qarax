@@ -17,11 +17,10 @@ use crate::{
     model::{
         sandbox_pool_members::{self, SandboxPoolMember, SandboxPoolMemberStatus},
         sandbox_pools::{self, SandboxPool},
-        sandboxes::NewSandbox,
         vms::{self, VmStatus},
     },
     pagination::PageRequest,
-    sandbox_runtime::{self, ReadyOutcome, ReadyWait, destroy_vm, resolve_sandbox_vm},
+    sandbox_runtime::{self, ReadyOutcome, ReadyWait, destroy_vm, resolve_template_vm},
 };
 
 pub async fn start_sandbox_pool_manager(env: App) {
@@ -163,8 +162,8 @@ async fn sync_pool(env: &App, pool: SandboxPool) {
 }
 
 /// A forking pool's seeds: VMs of its template it keeps booted, one on each
-/// of `seed_hosts` hosts, which it forks its members from, and a sandbox from
-/// when it has no member ready. The pool boots the seeds it is short of,
+/// of `seed_hosts` hosts, which it forks its members from, and a VM asked
+/// for when it has no member ready. The pool boots the seeds it is short of,
 /// whatever its `min_ready`, each on a host without one, and replaces a seed
 /// that failed (destroyed with the pool's other failed members) or whose VM
 /// stopped running. A seed whose host is down or in maintenance is left where
@@ -374,14 +373,14 @@ async fn provision_pool_vm(
     pool_vm: PoolVm<'_>,
 ) -> Result<Uuid, crate::errors::Error> {
     let seed = matches!(pool_vm, PoolVm::Seed { .. });
-    let req = NewSandbox {
-        name: member_vm_name(pool, seed),
-        vm_template_id: pool.vm_template_id,
-        idle_timeout_secs: Some(env.sandbox().pool_member_idle_timeout_secs),
-        instance_type_id: None,
-        network_id: None,
-    };
-    let mut resolved_vm = resolve_sandbox_vm(env, &req).await?;
+    let mut resolved_vm = resolve_template_vm(
+        env,
+        pool.vm_template_id,
+        member_vm_name(pool, seed),
+        None,
+        None,
+    )
+    .await?;
     if let PoolVm::Seed { other_seed_hosts } = pool_vm {
         resolved_vm.excluded_host_ids = other_seed_hosts.to_vec();
     }
@@ -452,8 +451,8 @@ fn spawn_member_ready_watcher(env: App, member_id: Uuid, vm_id: Uuid, wait: Read
 pub(crate) async fn destroy_member(pool: &PgPool, member: SandboxPoolMember) {
     match sandbox_pool_members::mark_destroying(pool, member.id).await {
         Ok(true) => {}
-        // Claimed by a sandbox since it was listed, or already being
-        // destroyed: its VM is not ours to destroy.
+        // Handed out since it was listed, or already being destroyed: its
+        // VM is not ours to destroy.
         Ok(false) => return,
         Err(e) => {
             warn!(

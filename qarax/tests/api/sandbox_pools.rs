@@ -141,7 +141,7 @@ async fn a_pool_takes_a_template_that_boots_an_oci_image() {
 }
 
 #[tokio::test]
-async fn sandbox_create_claims_a_ready_pool_member() {
+async fn a_run_hands_out_a_ready_pool_member() {
     let app = spawn_app().await;
     let client = reqwest::Client::new();
     let template_id = create_template(&client, &app.address, "claim-template", json!({})).await;
@@ -175,10 +175,16 @@ VALUES (
     )
     .bind(vm_id)
     .bind(&internal_name)
-    .bind(serde_json::json!({"sandbox_exec": true, "sandbox_prewarmed": true}))
+    .bind(serde_json::json!({ "guest_agent": true }))
     .execute(&app.pool)
     .await
     .unwrap();
+    // The pool has kept it for an hour.
+    sqlx::query("UPDATE vms SET last_activity_at = NOW() - INTERVAL '1 hour' WHERE id = $1")
+        .bind(vm_id)
+        .execute(&app.pool)
+        .await
+        .unwrap();
 
     sqlx::query(
         r#"
@@ -193,31 +199,26 @@ VALUES ($1, $2, $3, 'READY')
     .await
     .unwrap();
 
-    let res = client
-        .post(format!("{}/sandboxes", app.address))
-        .json(&json!({
-            "name": "claimed-sandbox",
-            "vm_template_id": template_id,
-            "idle_timeout_secs": 600
-        }))
-        .send()
-        .await
-        .unwrap();
+    let res = run(&client, &app, template_id, "handed-out").await;
     assert_eq!(res.status(), StatusCode::ACCEPTED);
     let created: serde_json::Value = res.json().await.unwrap();
-    let sandbox_id = created["id"].as_str().unwrap();
     let job_id = created["job_id"].as_str().unwrap();
     assert_eq!(created["vm_id"], vm_id.to_string());
 
-    let res = client
-        .get(format!("{}/sandboxes/{}", app.address, sandbox_id))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(res.status(), StatusCode::OK);
-    let sandbox: serde_json::Value = res.json().await.unwrap();
-    assert_eq!(sandbox["status"], "ready");
-    assert_eq!(sandbox["name"], "claimed-sandbox");
+    // The VM is the caller's now: under the name asked for, its idle
+    // timeout counting from the request.
+    let vm = get_json(&client, format!("{}/vms/{vm_id}", app.address)).await;
+    assert_eq!(vm["name"], "handed-out");
+    assert_eq!(vm["status"], "running");
+    assert_eq!(vm["idle_timeout_secs"], 600);
+    let idle_secs: f64 = sqlx::query_scalar(
+        "SELECT EXTRACT(EPOCH FROM NOW() - last_activity_at)::float8 FROM vms WHERE id = $1",
+    )
+    .bind(vm_id)
+    .fetch_one(&app.pool)
+    .await
+    .unwrap();
+    assert!(idle_secs < 60.0, "{idle_secs}");
 
     let res = client
         .get(format!("{}/jobs/{}", app.address, job_id))
@@ -227,14 +228,8 @@ VALUES ($1, $2, $3, 'READY')
     assert_eq!(res.status(), StatusCode::OK);
     let job: serde_json::Value = res.json().await.unwrap();
     assert_eq!(job["status"], "completed");
-    assert_eq!(job["job_type"], "sandbox_claim");
-
-    let vm_name: String = sqlx::query_scalar("SELECT name FROM vms WHERE id = $1")
-        .bind(vm_id)
-        .fetch_one(&app.pool)
-        .await
-        .unwrap();
-    assert_eq!(vm_name, "claimed-sandbox");
+    assert_eq!(job["job_type"], "vm_run");
+    assert_eq!(job["resource_id"], vm_id.to_string());
 
     let remaining_members: i64 = sqlx::query_scalar(
         "SELECT COUNT(*)::bigint FROM sandbox_pool_members WHERE sandbox_pool_id = $1",
@@ -297,22 +292,23 @@ async fn get_json(client: &reqwest::Client, url: String) -> serde_json::Value {
     res.json().await.unwrap()
 }
 
-async fn claim(
+/// Ask for a VM of the template, named `name`, idle for at most ten minutes.
+async fn run(
     client: &reqwest::Client,
     app: &TestApp,
     template_id: Uuid,
     name: &str,
 ) -> reqwest::Response {
     client
-        .post(format!("{}/sandboxes", app.address))
-        .json(&json!({ "name": name, "vm_template_id": template_id, "idle_timeout_secs": 600 }))
+        .post(format!("{}/vm-templates/{template_id}/run", app.address))
+        .json(&json!({ "name": name, "idle_timeout_secs": 600 }))
         .send()
         .await
         .unwrap()
 }
 
 #[tokio::test]
-async fn a_forking_pool_s_seed_is_never_claimed() {
+async fn a_forking_pool_s_seed_is_never_handed_out() {
     let app = spawn_app().await;
     let client = reqwest::Client::new();
     // Room for the pool's two VMs and no more.
@@ -333,14 +329,14 @@ async fn a_forking_pool_s_seed_is_never_claimed() {
         json!([{ "vm_id": seed_vm, "host_id": host_id, "status": "ready" }])
     );
 
-    let res = claim(&client, &app, template_id, "first").await;
+    let res = run(&client, &app, template_id, "first").await;
     assert_eq!(res.status(), StatusCode::ACCEPTED);
     let created: serde_json::Value = res.json().await.unwrap();
     assert_eq!(created["vm_id"], member_vm.to_string());
 
-    // With only the seed left, a sandbox forks it. This one can't, so the
-    // sandbox boots a VM of its own instead, and its host has no room left.
-    let res = claim(&client, &app, template_id, "second").await;
+    // With only the seed left, a run forks it. This one can't be, so the VM
+    // is booted instead, and its host has no room left.
+    let res = run(&client, &app, template_id, "second").await;
     assert_eq!(res.status(), StatusCode::UNPROCESSABLE_ENTITY);
     let body = res.text().await.unwrap();
     assert!(body.contains("no hosts in UP state"), "{body}");
@@ -350,7 +346,7 @@ async fn a_forking_pool_s_seed_is_never_claimed() {
 }
 
 #[tokio::test]
-async fn a_sandbox_forks_the_seed_of_a_pool_with_no_member_ready() {
+async fn a_run_forks_the_seed_of_a_pool_with_no_member_ready() {
     let app = spawn_app().await;
     let client = reqwest::Client::new();
     let (host_id, node) = add_forking_node(&app, "fork-node").await;
@@ -358,14 +354,14 @@ async fn a_sandbox_forks_the_seed_of_a_pool_with_no_member_ready() {
     let seed_vm = running_vm(&app, host_id, true).await;
     forking_pool(&app, template_id, 0, 1, &[seed_vm], &[]).await;
 
-    let res = claim(&client, &app, template_id, "forked").await;
+    let res = run(&client, &app, template_id, "forked").await;
     assert_eq!(res.status(), StatusCode::ACCEPTED);
     let created: serde_json::Value = res.json().await.unwrap();
     let vm_id = created["vm_id"].as_str().unwrap().to_string();
     assert_ne!(vm_id, seed_vm.to_string());
 
-    // The node forked the seed into the sandbox's VM, from the seed's
-    // snapshot it keeps rather than from its current state.
+    // The node forked the seed into the VM, from the seed's snapshot it
+    // keeps rather than from its current state.
     assert!(node.forks().is_empty());
     let forks = node.seed_forks();
     assert_eq!(forks.len(), 1);
@@ -373,20 +369,11 @@ async fn a_sandbox_forks_the_seed_of_a_pool_with_no_member_ready() {
     let fork_ids: Vec<&str> = forks[0].forks.iter().map(|f| f.vm_id.as_str()).collect();
     assert_eq!(fork_ids, [vm_id.as_str()]);
 
-    // Ready when the request returns, as the request asked for it.
-    let sandbox = get_json(
-        &client,
-        format!(
-            "{}/sandboxes/{}",
-            app.address,
-            created["id"].as_str().unwrap()
-        ),
-    )
-    .await;
-    assert_eq!(sandbox["status"], "ready");
-    assert_eq!(sandbox["vm_status"], "running");
-    assert_eq!(sandbox["name"], "forked");
-    assert_eq!(sandbox["idle_timeout_secs"], 600);
+    // Running when the request returns, as the request asked for it.
+    let vm = get_json(&client, format!("{}/vms/{vm_id}", app.address)).await;
+    assert_eq!(vm["status"], "running");
+    assert_eq!(vm["name"], "forked");
+    assert_eq!(vm["idle_timeout_secs"], 600);
     let job = get_json(
         &client,
         format!(
@@ -397,7 +384,8 @@ async fn a_sandbox_forks_the_seed_of_a_pool_with_no_member_ready() {
     )
     .await;
     assert_eq!(job["status"], "completed");
-    assert_eq!(job["job_type"], "sandbox_claim");
+    assert_eq!(job["job_type"], "vm_run");
+    assert_eq!(job["resource_id"], vm_id);
     assert_eq!(job["result"]["seed_vm_id"], seed_vm.to_string());
 
     // The seed stays the pool's, still its only member.
@@ -429,7 +417,7 @@ async fn a_pool_forks_the_seed_on_a_host_with_room() {
     forking_pool(&app, template_id, 1, 2, &[full_seed, roomy_seed], &[]).await;
     let pool_url = format!("{}/vm-templates/{template_id}/sandbox-pool", app.address);
 
-    let res = claim(&client, &app, template_id, "forked").await;
+    let res = run(&client, &app, template_id, "forked").await;
     assert_eq!(res.status(), StatusCode::ACCEPTED);
     let created: serde_json::Value = res.json().await.unwrap();
     // The claim starts a refill: the pool keeps a member ready.
@@ -442,7 +430,7 @@ async fn a_pool_forks_the_seed_on_a_host_with_room() {
         tokio::time::sleep(std::time::Duration::from_millis(200)).await;
     }
 
-    // Both the sandbox and the member are forks of the seed with room, on its
+    // Both the VM and the member are forks of the seed with room, on its
     // host, from the snapshot of it the node keeps.
     assert!(node.forks().is_empty());
     let forks = node.seed_forks();
@@ -465,4 +453,84 @@ async fn a_pool_forks_the_seed_on_a_host_with_room() {
         .await
         .unwrap();
     assert_eq!(hosts, [roomy, roomy]);
+}
+
+/// Without a pool to give one, a run boots a VM, and its job says how that
+/// went: here the node refuses to create it. The VM is kept as it is, without
+/// an idle timeout, for whoever asked for it to look at.
+#[tokio::test]
+async fn a_run_that_boots_a_vm_fails_its_job_when_the_vm_cant_start() {
+    let app = spawn_app().await;
+    let client = reqwest::Client::new();
+    let (_host_id, node) = add_forking_node(&app, "boot-node").await;
+    let template_id = create_template(&client, &app.address, "boot-template", json!({})).await;
+
+    let res = run(&client, &app, template_id, "booted").await;
+    assert_eq!(res.status(), StatusCode::ACCEPTED);
+    let created: serde_json::Value = res.json().await.unwrap();
+    let vm_url = format!("{}/vms/{}", app.address, created["vm_id"].as_str().unwrap());
+    let job_url = format!(
+        "{}/jobs/{}",
+        app.address,
+        created["job_id"].as_str().unwrap()
+    );
+
+    // The run's job follows the VM's start, whose failure it finds on its
+    // next look, 5 s later.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    let job = loop {
+        let job = get_json(&client, job_url.clone()).await;
+        if job["status"] != "pending" && job["status"] != "running" {
+            break job;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the run's job didn't end: {job}"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    };
+    assert_eq!(job["job_type"], "vm_run");
+    assert_eq!(job["status"], "failed", "{job}");
+    assert!(
+        job["error"].as_str().unwrap().contains("create_vm"),
+        "{job}"
+    );
+    assert_eq!(node.created().len(), 1);
+
+    let vm = get_json(&client, vm_url).await;
+    assert_eq!(vm["name"], "booted");
+    assert_eq!(vm["hypervisor"], "firecracker");
+    assert_eq!(vm["guest_agent"], true);
+    assert_eq!(vm["idle_timeout_secs"], json!(null));
+}
+
+#[tokio::test]
+async fn a_run_refuses_what_it_cant_make() {
+    let app = spawn_app().await;
+    let client = reqwest::Client::new();
+    let template_id = create_template(&client, &app.address, "refusing-template", json!({})).await;
+
+    // Nor a pool, of a template that isn't there.
+    let no_template = Uuid::new_v4();
+    let res = run(&client, &app, no_template, "no-template").await;
+    assert_eq!(res.status(), StatusCode::NOT_FOUND);
+    let res = client
+        .put(format!(
+            "{}/vm-templates/{no_template}/sandbox-pool",
+            app.address
+        ))
+        .json(&json!({ "min_ready": 1 }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::NOT_FOUND);
+
+    let res = client
+        .post(format!("{}/vm-templates/{template_id}/run", app.address))
+        .json(&json!({ "name": "never-idle", "idle_timeout_secs": 0 }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    assert!(res.text().await.unwrap().contains("at least 1"));
 }

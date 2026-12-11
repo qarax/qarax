@@ -1,5 +1,4 @@
-//! The files in a VM's guest, read and written through its guest agent, for
-//! sandboxes and VMs alike.
+//! The files in a VM's guest, read and written through its guest agent.
 
 use std::time::Duration;
 

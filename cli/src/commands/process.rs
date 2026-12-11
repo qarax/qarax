@@ -1,5 +1,4 @@
-//! The commands for the processes in a guest, which `qarax vm` and
-//! `qarax sandbox` share.
+//! The `qarax vm` commands for the processes in a guest.
 
 use std::io::{Read, Write};
 
@@ -103,7 +102,7 @@ fn parse_env(s: &str) -> Result<(String, String), String> {
 }
 
 impl ProcessCommand {
-    /// The VM or sandbox it is for.
+    /// The VM it is for.
     pub fn target(&self) -> &str {
         match self {
             ProcessCommand::Exec { target, .. }

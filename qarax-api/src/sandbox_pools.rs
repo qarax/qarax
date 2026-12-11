@@ -24,8 +24,8 @@ pub struct SandboxPool {
     pub vm_template_name: String,
     pub min_ready: i32,
     /// The pool makes its members by forking its seeds, VMs of the template
-    /// it keeps booted, rather than booting each one, and forks a sandbox from
-    /// a seed when it has no member ready.
+    /// it keeps booted, rather than booting each one, and forks a VM asked
+    /// for from a seed when it has no member ready.
     pub fork: bool,
     /// How many hosts the pool keeps a seed on, when it forks.
     pub seed_hosts: i32,
@@ -50,17 +50,17 @@ pub struct SandboxPoolSeed {
 
 #[derive(Serialize, Deserialize, Debug, Clone, ToSchema)]
 pub struct ConfigureSandboxPoolRequest {
-    /// How many sandboxes the pool keeps ready to hand out.
+    /// How many VMs of the template the pool keeps ready to hand out.
     pub min_ready: i32,
     /// Make the pool's members by forking a VM of the template it keeps
     /// booted, a seed, rather than booting each one: a member is ready in
-    /// milliseconds and shares the seed's memory until it writes it. A
-    /// sandbox asked for when the pool has no member ready is forked from a
-    /// seed on the request, so with `min_ready` 0 the pool keeps only seeds.
+    /// milliseconds and shares the seed's memory until it writes it. A VM
+    /// asked for when the pool has no member ready is forked from a seed on
+    /// the request, so with `min_ready` 0 the pool keeps only seeds.
     #[serde(default)]
     pub fork: bool,
     /// For a pool that forks: how many hosts to keep a seed on, one each. A
-    /// member or a sandbox is forked from the seed whose host holds the fewest
+    /// member, or a VM asked for, is forked from the seed whose host holds the fewest
     /// of the pool's members, or the next when that host has no room. 1 if
     /// unset.
     #[serde(default = "one_seed_host")]

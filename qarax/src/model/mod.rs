@@ -14,7 +14,6 @@ pub mod networks;
 pub mod processes;
 pub mod sandbox_pool_members;
 pub mod sandbox_pools;
-pub mod sandboxes;
 pub mod security_groups;
 pub mod snapshots;
 pub mod storage_objects;

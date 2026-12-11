@@ -3,8 +3,7 @@ use std::time::Duration;
 use crate::support::{
     add_host, add_up_host, create_vm,
     fake_node::{EROFS_PINNED_REF, add_forking_node},
-    running_vm, sandbox_on, set_erofs_image_boot, set_vm_status, spawn_app,
-    spawn_app_on_one_connection,
+    running_vm, set_erofs_image_boot, set_vm_status, spawn_app, spawn_app_on_one_connection,
 };
 use qarax::model::{
     networks as network_model, storage_pools, vm_disks,
@@ -2089,8 +2088,8 @@ async fn stopping_a_vm_on_an_unreachable_node_fails_and_leaves_it_running() {
     }
 }
 
-/// A running VM past its idle timeout is deleted, sandbox or not. One that
-/// isn't running, has no timeout or is a sandbox still provisioning is kept.
+/// A running VM past its idle timeout is deleted. One that isn't running or
+/// has no timeout is kept.
 #[tokio::test]
 async fn an_idle_running_vm_is_deleted() {
     let app = spawn_app().await;
@@ -2098,10 +2097,8 @@ async fn an_idle_running_vm_is_deleted() {
     let (host_id, _node) = add_forking_node(&app, "idle-node").await;
     let idle = running_vm(&app, host_id, true).await;
     let stopped = running_vm(&app, host_id, true).await;
-    let provisioning = running_vm(&app, host_id, true).await;
     let no_timeout = running_vm(&app, host_id, true).await;
-    sandbox_on(&app, provisioning, "PROVISIONING").await;
-    for vm_id in [idle, stopped, provisioning] {
+    for vm_id in [idle, stopped] {
         sqlx::query(
             "UPDATE vms SET idle_timeout_secs = 1, last_activity_at = NOW() - INTERVAL '1 hour' \
              WHERE id = $1",
@@ -2135,7 +2132,30 @@ async fn an_idle_running_vm_is_deleted() {
         );
         tokio::time::sleep(Duration::from_millis(200)).await;
     }
-    for kept in [stopped, provisioning, no_timeout] {
+    for kept in [stopped, no_timeout] {
         assert_eq!(status_of(kept).await, StatusCode::OK);
     }
+}
+
+/// Deleting a VM that is starting tells its node to delete it: the node may
+/// have it already. One that was never started isn't on its node.
+#[tokio::test]
+async fn deleting_a_starting_vm_deletes_it_on_its_node() {
+    let app = spawn_app().await;
+    let client = reqwest::Client::new();
+    let (host_id, node) = add_forking_node(&app, "delete-node").await;
+    let starting = running_vm(&app, host_id, false).await;
+    set_vm_status(&app.pool, starting, "PENDING").await;
+    let never_started = running_vm(&app, host_id, false).await;
+    set_vm_status(&app.pool, never_started, "CREATED").await;
+
+    for vm_id in [starting, never_started] {
+        let res = client
+            .delete(format!("{}/vms/{vm_id}", app.address))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::NO_CONTENT);
+    }
+    assert_eq!(node.deleted(), [starting.to_string()]);
 }

@@ -104,9 +104,7 @@ pub async fn put(
     }
 
     // A template that doesn't exist is a 404, not a foreign key violation.
-    vm_templates::get(env.pool(), vm_template_id)
-        .await
-        .map_err(crate::errors::Error::Sqlx)?;
+    vm_templates::get(env.pool(), vm_template_id).await?;
 
     let pool = sandbox_pools::upsert(env.pool(), vm_template_id, &body)
         .await
