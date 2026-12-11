@@ -2,7 +2,7 @@
 E2E tests for the web UI: the control-plane image serves its build at /ui, the
 console connection the UI makes reaches a VM's serial console, and in a real
 browser (headless Chromium) the UI signs in, creates, starts and deletes a VM,
-takes a VM's snapshot and restores it from it, creates a sandbox, runs a
+takes a VM's snapshot and restores it from it, runs a VM of a template, runs a
 command in it and deletes it, makes a VM from a VM template and deletes the
 template, and creates a network and a storage pool, attaches each to a host,
 detaches it and deletes it.
@@ -107,7 +107,6 @@ async def test_browser_pages_load(page: Page):
     from the API, in the browser, without an error."""
     sections = [
         "Virtual machines",
-        "Sandboxes",
         "VM templates",
         "Hosts",
         "Networks",
@@ -244,18 +243,18 @@ async def test_browser_vm_snapshot_restore(page: Page, client):
         await client.delete(f"/storage-pools/{pool_id}")
 
 
-async def test_browser_sandbox_runs_a_command(page: Page, client):
-    """A sandbox's life through the UI: the create form makes it from a
-    template, its page follows it to ready and runs a command in it, showing
-    what the command printed, and Delete, once confirmed, removes it."""
+async def test_browser_runs_a_vm_of_a_template_and_a_command_in_it(page: Page, client):
+    """A VM run from a template, through the UI: the run form makes it, its
+    page follows it until it takes commands and runs one in it, showing what
+    the command printed, and Delete, once confirmed, removes it."""
     suffix = uuid.uuid4().hex[:8]
-    name = f"test-webui-sandbox-{suffix}"
+    name = f"test-webui-run-{suffix}"
     # The control plane's default kernel and initramfs, whose init answers as
     # the guest agent.
     template_id = await client.post(
         "/vm-templates",
         json={
-            "name": f"test-webui-sandbox-template-{suffix}",
+            "name": f"test-webui-run-template-{suffix}",
             "hypervisor": "cloud_hv",
             "boot_vcpus": 1,
             "memory_size": 256 * MIB,
@@ -264,22 +263,22 @@ async def test_browser_sandbox_runs_a_command(page: Page, client):
     )
     try:
         nav = page.get_by_role("navigation", name="Global")
-        await nav.get_by_role("link", name="Sandboxes").click()
-        await page.get_by_role("link", name="Create sandbox").click()
+        await nav.get_by_role("link", name="Virtual machines").click()
+        await page.get_by_role("link", name="Run from a template").click()
 
         await page.get_by_role("combobox", name="Template").select_option(
-            label=f"test-webui-sandbox-template-{suffix}"
+            label=f"test-webui-run-template-{suffix}"
         )
         await page.get_by_role("textbox", name="Name", exact=True).fill(name)
-        await page.get_by_role("button", name="Create", exact=True).click()
+        await page.get_by_role("button", name="Run", exact=True).click()
 
-        await expect(page).to_have_url(re.compile(r"/ui/sandboxes/[0-9a-f-]{36}$"))
+        await expect(page).to_have_url(re.compile(r"/ui/vms/[0-9a-f-]{36}\?run="))
         await expect(page.get_by_role("heading", level=1, name=name)).to_be_visible()
-        await expect(page.get_by_text("Ready", exact=True)).to_be_visible(
-            timeout=START_DEADLINE_MS
-        )
+        await page.get_by_role("tab", name="Commands").click()
 
+        # The box is there once the VM's guest agent answers.
         command = page.get_by_role("textbox", name="Command")
+        await expect(command).to_be_visible(timeout=START_DEADLINE_MS)
         await command.fill("echo ui-$((6 * 7)); echo to-stderr >&2; exit 3")
         await page.get_by_role("button", name="Run", exact=True).click()
         # The shell ran it: the arithmetic is done, its output has what it
@@ -291,14 +290,14 @@ async def test_browser_sandbox_runs_a_command(page: Page, client):
         await page.get_by_role("button", name="Delete", exact=True).click()
         dialog = page.get_by_role("dialog", name=f"Delete {name}?")
         await dialog.get_by_role("button", name="Delete", exact=True).click()
-        await expect(page).to_have_url(re.compile(r"/ui/sandboxes$"))
+        await expect(page).to_have_url(re.compile(r"/ui/vms$"))
         await expect(page.get_by_role("link", name=name, exact=True)).to_have_count(0)
-        assert not await named(client, "sandboxes", name), (
+        assert not await named(client, "vms", name), (
             f"{name} is still there after Delete"
         )
     finally:
-        for sandbox in await named(client, "sandboxes", name):
-            await client.delete(f"/sandboxes/{sandbox['id']}")
+        for vm in await named(client, "vms", name):
+            await client.delete(f"/vms/{vm['id']}")
         await client.delete(f"/vm-templates/{template_id}")
 
 
@@ -450,7 +449,7 @@ async def test_browser_network_and_storage_pool(page: Page, client):
 
 
 async def named(client, collection, name):
-    """The VMs, sandboxes, networks or storage pools of a name, in the first
+    """The VMs, networks or storage pools of a name, in the first
     1000 of their list."""
     items = (await client.get(f"/{collection}?limit=1000"))["items"]
     return [item for item in items if item["name"] == name]

@@ -58,7 +58,6 @@ pub enum AuditResourceType {
     InstanceType,
     LifecycleHook,
     Transfer,
-    Sandbox,
     Backup,
 }
 

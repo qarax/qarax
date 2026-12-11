@@ -16,7 +16,7 @@
                 "VM_MIGRATE",
                 "DISK_CREATE",
                 "VM_COMMIT",
-                "SANDBOX_CLAIM",
+                "VM_RUN",
                 "HOST_EVACUATE",
                 "VM_FAILOVER",
                 "BACKUP_COPY"

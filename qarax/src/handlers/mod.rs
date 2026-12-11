@@ -125,6 +125,8 @@ pub struct BackupListQuery {
         vm::handler::preflight_image,
         vm::handler::create_template_from_vm,
         vm::handler::start,
+        vm::handler::keepalive,
+        vm::run::run,
         vm::handler::stop,
         vm::handler::force_stop,
         vm::handler::pause,
@@ -206,11 +208,6 @@ pub struct BackupListQuery {
         lifecycle_hook::handler::update,
         lifecycle_hook::handler::delete,
         lifecycle_hook::handler::list_executions,
-        sandbox::handler::create,
-        sandbox::handler::list,
-        sandbox::handler::get,
-        sandbox::handler::keepalive,
-        sandbox::handler::delete,
         sandbox::pool_handler::list,
         sandbox::pool_handler::get,
         sandbox::pool_handler::put,
@@ -322,10 +319,6 @@ pub struct BackupListQuery {
             crate::model::lifecycle_hooks::HookExecution,
             crate::model::lifecycle_hooks::HookScope,
             crate::model::lifecycle_hooks::HookExecutionStatus,
-            crate::model::sandboxes::Sandbox,
-            crate::model::sandboxes::NewSandbox,
-            crate::model::sandboxes::SandboxStatus,
-            crate::model::sandboxes::CreateSandboxResponse,
             crate::model::sandbox_pools::SandboxPool,
             crate::model::sandbox_pools::SandboxPoolSeed,
             crate::model::sandbox_pools::ConfigureSandboxPoolRequest,
@@ -349,7 +342,6 @@ pub struct BackupListQuery {
         (name = "networks", description = "Network management endpoints"),
         (name = "security-groups", description = "Security group management endpoints"),
         (name = "hooks", description = "Lifecycle hook management endpoints"),
-        (name = "sandboxes", description = "Ephemeral sandbox environments for AI agents"),
         (name = "sandbox-pools", description = "Prewarmed sandbox pool management endpoints"),
         (name = "scheduling", description = "Scheduling observability endpoints"),
         (name = "audit-logs", description = "Audit log endpoints")
@@ -539,6 +531,7 @@ fn vms() -> Router {
             get(vm::handler::get).delete(vm::handler::delete),
         )
         .route("/vms/{vm_id}/start", post(vm::handler::start))
+        .route("/vms/{vm_id}/keepalive", post(vm::handler::keepalive))
         .route(
             "/vms/{vm_id}/template",
             post(vm::handler::create_template_from_vm),
@@ -780,18 +773,7 @@ fn boot_sources() -> Router {
 fn sandboxes() -> Router {
     Router::new()
         .route("/sandbox-pools", get(sandbox::pool_handler::list))
-        .route(
-            "/sandboxes",
-            get(sandbox::handler::list).post(sandbox::handler::create),
-        )
-        .route(
-            "/sandboxes/{sandbox_id}",
-            get(sandbox::handler::get).delete(sandbox::handler::delete),
-        )
-        .route(
-            "/sandboxes/{sandbox_id}/keepalive",
-            post(sandbox::handler::keepalive),
-        )
+        .route("/vm-templates/{vm_template_id}/run", post(vm::run::run))
         .route(
             "/vm-templates/{vm_template_id}/sandbox-pool",
             get(sandbox::pool_handler::get)

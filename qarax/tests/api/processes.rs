@@ -6,7 +6,7 @@
 use crate::support::{
     TestApp,
     fake_node::{ForkingNode, add_forking_node, agent_error, reply},
-    running_vm, sandbox_on, set_vm_status, spawn_app,
+    idle_for_four_minutes, running_vm, set_vm_status, spawn_app,
 };
 use guest_protocol::{FrameKind, encode_frame};
 use reqwest::StatusCode;
@@ -352,15 +352,15 @@ async fn idle_secs(app: &TestApp, vm_id: Uuid) -> f64 {
     .unwrap()
 }
 
-/// A call to a VM's guest is the VM's activity, which keeps a sandbox from
-/// counting as idle; a call that is refused is not.
+/// A call to a VM's guest is the VM's activity, which keeps it from counting
+/// as idle; a call that is refused is not.
 #[tokio::test]
 async fn a_call_to_a_guest_is_its_vms_activity() {
     let app = spawn_app().await;
     let client = reqwest::Client::new();
     let (host_id, node) = add_forking_node(&app, "guest-node").await;
     let vm_id = running_vm(&app, host_id, true).await;
-    sandbox_on(&app, vm_id, "READY").await;
+    idle_for_four_minutes(&app, vm_id).await;
     node.answer_guest_call(reply(running_process(1)));
 
     let res = client
@@ -374,7 +374,7 @@ async fn a_call_to_a_guest_is_its_vms_activity() {
     assert_eq!(node.guest_calls()[0].vm_id, vm_id.to_string());
 
     let stopped = running_vm(&app, host_id, true).await;
-    sandbox_on(&app, stopped, "READY").await;
+    idle_for_four_minutes(&app, stopped).await;
     set_vm_status(&app.pool, stopped, "SHUTDOWN").await;
     let res = client
         .post(format!("{}/vms/{stopped}/exec", app.address))
@@ -385,4 +385,30 @@ async fn a_call_to_a_guest_is_its_vms_activity() {
     assert_eq!(res.status(), StatusCode::CONFLICT);
     assert!(idle_secs(&app, stopped).await > 200.0);
     assert_eq!(node.guest_calls().len(), 1);
+}
+
+/// A keepalive is a VM's activity too, for one used in ways qarax doesn't
+/// see.
+#[tokio::test]
+async fn a_keepalive_is_a_vms_activity() {
+    let app = spawn_app().await;
+    let client = reqwest::Client::new();
+    let (host_id, _node) = add_forking_node(&app, "keepalive-node").await;
+    let vm_id = running_vm(&app, host_id, true).await;
+    idle_for_four_minutes(&app, vm_id).await;
+
+    let res = client
+        .post(format!("{}/vms/{vm_id}/keepalive", app.address))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::NO_CONTENT);
+    assert!(idle_secs(&app, vm_id).await < 60.0);
+
+    let res = client
+        .post(format!("{}/vms/{}/keepalive", app.address, Uuid::new_v4()))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::NOT_FOUND);
 }

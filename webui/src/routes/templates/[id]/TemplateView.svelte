@@ -28,7 +28,7 @@
 	const detail = new Remote(async () => {
 		const [template, pool, bootSources, disks, networks] = await Promise.all([
 			call(api.GET('/v1/vm-templates/{vm_template_id}', path)),
-			// A template without a sandbox pool is the usual case, which the API answers with 404.
+			// A template without a pool is the usual case, which the API answers with 404.
 			call(api.GET('/v1/vm-templates/{vm_template_id}/sandbox-pool', path)).catch((e) => {
 				if (e instanceof ApiError && e.status === 404) return null;
 				throw e;
@@ -93,8 +93,7 @@
 					<div class="pf-v6-l-split__item pf-m-fill">
 						<h1 class="pf-v6-c-title pf-m-2xl title">{template.name}</h1>
 						<p class="pf-v6-c-content--p qx-subtle">
-							{template.description ??
-								'VMs and sandboxes made from it boot and are sized as it says.'}
+							{template.description ?? 'VMs made from it boot and are sized as it says.'}
 						</p>
 					</div>
 					<div class="pf-v6-l-split__item actions">
@@ -106,9 +105,9 @@
 						</a>
 						<a
 							class="pf-v6-c-button pf-m-secondary"
-							href="{resolve('/sandboxes/new')}?template={template.id}"
+							href="{resolve('/vms/run')}?template={template.id}"
 						>
-							<span class="pf-v6-c-button__text">Create sandbox</span>
+							<span class="pf-v6-c-button__text">Run a VM</span>
 						</a>
 						<button
 							class="pf-v6-c-button pf-m-link pf-m-danger"
@@ -148,7 +147,7 @@
 									<Fact term="Hypervisor">
 										{#if template.hypervisor}{HYPERVISOR[template.hypervisor]}{:else}<span
 												class="qx-subtle"
-												>Not set: a VM picks one, a sandbox runs on Firecracker</span
+												>Not set: a VM created from it picks one, one run from it is on Firecracker</span
 											>{/if}
 									</Fact>
 									<Fact term="vCPUs">
@@ -183,7 +182,7 @@
 					<div class="pf-v6-l-grid__item pf-m-12-col pf-m-5-col-on-xl">
 						<div class="pf-v6-c-card pf-m-full-height">
 							<div class="pf-v6-c-card__title">
-								<h2 class="pf-v6-c-card__title-text">Sandbox pool</h2>
+								<h2 class="pf-v6-c-card__title-text">Pool</h2>
 							</div>
 							<div class="pf-v6-c-card__body">
 								{#if pool}
@@ -206,9 +205,9 @@
 									</dl>
 								{:else}
 									<p class="qx-subtle">
-										None. A pool keeps sandboxes of it booted ahead of time, so a new one is ready
-										the moment it is asked for: <code
-											>qarax sandbox pool set --template {template.name} --min-ready 2</code
+										None. A pool keeps VMs of it booted ahead of time, so that running one hands it
+										out at once: <code
+											>qarax vm-template pool set {template.name} --min-ready 2</code
 										>.
 									</p>
 								{/if}
@@ -226,8 +225,8 @@
 				onconfirm={remove}
 				oncancel={() => (action = { kind: 'idle' })}
 			>
-				VMs made from it keep what they took from it. A template with a sandbox pool can't be
-				deleted: remove its pool first, with <code>qarax sandbox pool delete</code>.
+				VMs made from it keep what they took from it. A template with a pool can't be deleted:
+				remove its pool first, with <code>qarax vm-template pool delete</code>.
 			</ConfirmModal>
 		{/if}
 	{/snippet}

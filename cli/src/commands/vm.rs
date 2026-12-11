@@ -18,8 +18,9 @@ use qarax_api::{
         AttachDiskRequest, AttachSecurityGroupRequest, BootMode, CommitVmRequest, CommitVmResponse,
         CreateSnapshotRequest, CreateVmResponse, DiskResizeRequest, ForkVmRequest, Hypervisor,
         ImageBoot, MigrationMemoryMode, MigrationOptions, MigrationTimeoutAction, NewVm,
-        NewVmNetwork, RestoreRequest, Vm, VmImagePreflightRequest, VmImagePreflightResponse,
-        VmMigrateRequest, VmMigrateResponse, VmResizeRequest, VmStartResponse, VmStatus,
+        NewVmNetwork, RestoreRequest, RunVmRequest, Vm, VmImagePreflightRequest,
+        VmImagePreflightResponse, VmMigrateRequest, VmMigrateResponse, VmResizeRequest,
+        VmStartResponse, VmStatus,
     },
 };
 use serde::{Deserialize, Serialize};
@@ -60,6 +61,29 @@ enum VmCommand {
     },
     /// Create a new VM
     Create(CreateArgs),
+    /// Run a VM of a template: made, started and followed until its guest
+    /// agent answers. A template with a pool hands one out at once
+    Run {
+        /// VM template name or ID
+        #[arg(long)]
+        template: String,
+        /// VM name (one is made up if omitted)
+        #[arg(long)]
+        name: Option<String>,
+        /// Delete the VM once nothing has called its guest (exec, cp, ...)
+        /// for this many seconds. Kept until deleted if omitted
+        #[arg(long)]
+        idle_timeout: Option<i32>,
+        /// Network name or ID to attach the VM to, instead of its
+        /// template's; the VM is then booted, not taken from the pool
+        #[arg(long)]
+        network: Option<String>,
+    },
+    /// Count now as a VM's last activity, which restarts its idle timeout
+    Keepalive {
+        /// VM name or ID
+        vm: String,
+    },
     /// Delete a VM
     Delete {
         /// VM name or ID
@@ -489,6 +513,40 @@ pub async fn run(args: VmArgs, client: &Client, output: OutputFormat) -> anyhow:
             emit(&detail, output)
         }
         VmCommand::Create(args) => create(client, args, output).await,
+        VmCommand::Run {
+            template,
+            name,
+            idle_timeout,
+            network,
+        } => {
+            let name = name.unwrap_or_else(|| format!("vm-{}", &Uuid::new_v4().to_string()[..8]));
+            let template_id = resolve::<VmTemplate>(client, &template).await?;
+            let request = RunVmRequest {
+                name: name.clone(),
+                idle_timeout_secs: idle_timeout,
+                instance_type_id: None,
+                network_id: resolve_opt::<Network>(client, network.as_deref()).await?,
+            };
+            let started: CreateVmResponse = client
+                .post(&format!("/vm-templates/{template_id}/run"))
+                .json(&request)
+                .fetch()
+                .await?;
+            wait::follow(
+                client,
+                &format!("Running VM: {name} ({})", started.vm_id),
+                started.job_id,
+                &started,
+                output,
+            )
+            .await
+        }
+        VmCommand::Keepalive { vm } => {
+            let id = resolve::<Vm>(client, &vm).await?;
+            client.post(&format!("/vms/{id}/keepalive")).call().await?;
+            println!("Kept VM alive: {vm}");
+            Ok(())
+        }
         VmCommand::Delete { vm } => {
             delete::<Vm>(client, resolve::<Vm>(client, &vm).await?).await?;
             println!("Deleted VM: {vm}");

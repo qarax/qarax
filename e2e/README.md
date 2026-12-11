@@ -98,7 +98,7 @@ locally: `E2E_SHARD=2/5 ./run_e2e_tests.sh`.
 | `test_node_upgrade.py` | bootc deploy and upgrade of the appliance as a Cloud Hypervisor microVM node (`ENABLE_BOOTC_UPGRADE_E2E=1`; CI's `bootc` shard) |
 | `test_numa.py` | NUMA topology discovery and NUMA-pinned VM boot |
 | `test_resize.py` | vCPU and memory hotplug on a running VM |
-| `test_sandboxes.py` | Sandbox create, exec, delete, warm pools and idle reaping |
+| `test_sandboxes.py` | VMs run from a template: exec, files, forks, warm pools and idle reaping |
 | `test_snapshots.py` | Snapshot a running VM and restore it |
 | `test_storage_safety.py` | Pool capacity accounting and node file cleanup for local and NFS pools |
 | `test_storage_types.py` | OCI images via OverlayBD: create, preflight, persistent upper layer, commit |

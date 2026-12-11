@@ -237,7 +237,7 @@ impl Answer {
     }
 }
 
-const RECREATE: &str = "it is older than this qarax: recreate the sandbox, or restart the VM, \
+const RECREATE: &str = "it is older than this qarax: restart the VM, or make it again, \
      on a host whose qarax-node is current";
 
 /// Why the node refused to open a call. Nothing reached the agent then (the

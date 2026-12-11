@@ -49,32 +49,39 @@ qarax vm start 3f6c2b1a-0000-0000-0000-000000000001
 | `qarax hook` | Lifecycle webhook operations |
 | `qarax transfer` | File transfer operations |
 | `qarax job` | Async job status |
-| `qarax sandbox` | Ephemeral sandbox VMs |
 | `qarax audit-log` | Audit log inspection |
 
 Run `qarax <command> --help` for full usage of any command.
 
-### Sandbox pools
+### Running a VM of a template
 
-Keep standby sandboxes ready for a template so `sandbox create` can claim one instantly:
-
-```bash
-qarax sandbox pool set --template ubuntu-base --min-ready 1
-qarax sandbox pool get --template ubuntu-base
-qarax sandbox pool list
-qarax sandbox create --template ubuntu-base --wait
-qarax sandbox pool delete --template ubuntu-base
-```
-
-Warm claims currently apply to plain template-based sandbox requests; if you pass extra create-time overrides such as `--network`, qarax falls back to the cold provisioning path.
-
-With `--fork`, the pool makes its standbys by forking one booted VM of the template, its seed, and `sandbox create` forks the seed when no standby is ready. `--min-ready 0 --fork` keeps only the seed, so nothing else idles (see [docs/SANDBOX_FORKING.md](../docs/SANDBOX_FORKING.md)):
+`qarax vm run` makes a VM of a template with the guest agent, starts it, and returns once it takes commands. With `--idle-timeout`, qarax deletes it once nothing has called its guest (`exec`, `cp`, `keepalive`...) for that many seconds:
 
 ```bash
-qarax sandbox pool set --template ubuntu-base --min-ready 0 --fork
+qarax vm run --template ubuntu-base --name scratch --idle-timeout 600
+qarax vm exec scratch -- uname -a
+qarax vm keepalive scratch
+qarax vm delete scratch
 ```
 
-A template that boots an OCI image takes a pool too: its standby sandboxes have pulled and booted the image, so a claim skips both. With `--fork`, the pool pulls the image once, for its seed.
+A template's pool keeps VMs of it booted, so that `vm run` hands one out at once:
+
+```bash
+qarax vm-template pool set ubuntu-base --min-ready 1
+qarax vm-template pool get ubuntu-base
+qarax vm-template pool list
+qarax vm-template pool delete ubuntu-base
+```
+
+The pool serves a run that takes the template as it is; one that changes it, with `--network` say, boots a VM of its own.
+
+With `--fork`, the pool makes its standbys by forking one booted VM of the template, its seed, and `vm run` forks the seed when no standby is ready. `--min-ready 0 --fork` keeps only the seed, so nothing else idles (see [docs/SANDBOX_FORKING.md](../docs/SANDBOX_FORKING.md)):
+
+```bash
+qarax vm-template pool set ubuntu-base --min-ready 0 --fork
+```
+
+A template that boots an OCI image takes a pool too: its standbys have pulled and booted the image, so a run skips both. With `--fork`, the pool pulls the image once, for its seed.
 
 ## Provisioning a VM
 

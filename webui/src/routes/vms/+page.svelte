@@ -71,6 +71,11 @@
 											<span class="pf-v6-c-button__text">Create VM</span>
 										</a>
 									</div>
+									<div class="pf-v6-c-toolbar__item">
+										<a class="pf-v6-c-button pf-m-secondary" href={resolve('/vms/run')}>
+											<span class="pf-v6-c-button__text">Run from a template</span>
+										</a>
+									</div>
 									<div class="pf-v6-c-toolbar__item pf-m-align-end qx-subtle count">
 										{shown.length === vms.length
 											? `${vms.length} ${vms.length === 1 ? 'VM' : 'VMs'}`

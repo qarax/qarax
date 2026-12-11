@@ -57,7 +57,7 @@ pub async fn run(
     // Spawn background task to deliver lifecycle hook webhooks
     tokio::spawn(crate::hook_executor::start_hook_executor(a.clone()));
 
-    // Spawn background task to reap idle sandboxes
+    // Spawn background task to delete idle VMs
     tokio::spawn(crate::idle_reaper::start_idle_reaper(a.clone()));
 
     // Spawn background task to keep configured sandbox pools prewarmed

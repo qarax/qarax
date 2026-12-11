@@ -1,13 +1,9 @@
-//! Deletes the VMs that are past their idle timeout.
+//! Deletes the running VMs that are past their idle timeout.
 
 use tokio::time::{Duration, interval};
 use tracing::{info, warn};
 
-use crate::sandbox_runtime::destroy_vm;
-use crate::{
-    App,
-    model::{sandboxes, vms},
-};
+use crate::{App, model::vms, sandbox_runtime::destroy_vm};
 
 pub async fn start_idle_reaper(env: App) {
     let mut ticker = interval(Duration::from_secs(env.sandbox().reaper_interval_secs));
@@ -27,26 +23,9 @@ pub async fn start_idle_reaper(env: App) {
             }
         };
 
-        for vm in idle {
-            info!(vm_id = %vm.id, sandbox_id = ?vm.sandbox_id, "Reaping idle VM");
-
-            if let Some(sandbox_id) = vm.sandbox_id {
-                match sandboxes::mark_destroying(env.pool(), sandbox_id).await {
-                    Ok(true) => {}
-                    // A delete request got there first and destroys it.
-                    Ok(false) => continue,
-                    Err(e) => {
-                        warn!(
-                            sandbox_id = %sandbox_id,
-                            error = %e,
-                            "Idle reaper: failed to update status to DESTROYING"
-                        );
-                        continue;
-                    }
-                }
-            }
-
-            destroy_vm(env.pool(), vm.id).await;
+        for vm_id in idle {
+            info!(vm_id = %vm_id, "Reaping idle VM");
+            destroy_vm(env.pool(), vm_id).await;
         }
     }
 }

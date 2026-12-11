@@ -1,4 +1,4 @@
-"""How long a sandbox takes to boot, answer a command and fork on each
+"""How long a VM run from a template takes to boot, answer a command and fork on each
 hypervisor, and the memory its VMM holds: measured through the API on the e2e
 stack. Not a test, as nothing here judges the numbers, so pytest collects it
 only by name:
@@ -18,8 +18,8 @@ import uuid
 from helpers import NODE_CONTAINER_PREFIX, containers, docker, shell
 from test_sandboxes import (
     bootable_sandbox_template,
-    create_sandbox,
-    fork_sandbox,
+    fork_vm,
+    run_vm,
     sandbox_cleanup,
 )
 
@@ -31,18 +31,17 @@ BATCH = 4
 
 
 async def boot(client, made, template_id):
-    """Create a sandbox and wait until it is ready; returns what creating it
-    did and the milliseconds it took."""
+    """Run a VM of the template and wait until it takes commands; returns
+    what running it answered and the milliseconds it took."""
     start = time.monotonic()
-    created = await create_sandbox(
+    created = await run_vm(
         client, f"bench-{uuid.uuid4().hex[:8]}", template_id, idle_timeout_secs=600
     )
-    made.append(f"/sandboxes/{created['id']}")
-    while (sandbox := await client.get(f"/sandboxes/{created['id']}"))[
-        "status"
-    ] != "ready":
-        assert sandbox["status"] != "error", sandbox.get("error_message")
-        assert time.monotonic() - start < 120, sandbox["status"]
+    made.append(f"/vms/{created['vm_id']}")
+    path = f"/jobs/{created['job_id']}"
+    while (job := await client.get(path))["status"] != "completed":
+        assert job["status"] != "failed", job.get("error")
+        assert time.monotonic() - start < 120, job["status"]
         await asyncio.sleep(0.02)
     return created, (time.monotonic() - start) * 1000
 
@@ -80,7 +79,7 @@ done
 
 
 async def measure(client, hypervisor):
-    """The numbers for one hypervisor, of 1 vCPU, 256 MiB sandboxes booted
+    """The numbers for one hypervisor, of 1 vCPU, 256 MiB VMs booted
     from the test kernel and initramfs, without disks or NICs."""
     async with (
         bootable_sandbox_template(client, hypervisor) as template_id,
@@ -92,8 +91,8 @@ async def measure(client, hypervisor):
         # host has room for.
         source, _ = booted[-1]
         for created, _ in booted[:-1]:
-            await client.delete(f"/sandboxes/{created['id']}")
-            made.remove(f"/sandboxes/{created['id']}")
+            await client.delete(f"/vms/{created['vm_id']}")
+            made.remove(f"/vms/{created['vm_id']}")
 
         execs = []
         for _ in range(EXECS):
@@ -112,10 +111,10 @@ async def measure(client, hypervisor):
         forks, single = [], []
         for _ in range(FORKS):
             start = time.monotonic()
-            forks += await fork_sandbox(client, made, source, 1)
+            forks += await fork_vm(client, made, source, 1)
             single.append((time.monotonic() - start) * 1000)
         start = time.monotonic()
-        forks += await fork_sandbox(client, made, source, BATCH)
+        forks += await fork_vm(client, made, source, BATCH)
         batch = (time.monotonic() - start) * 1000 / BATCH
 
         # Each answers a command, so it is a running guest that is measured.

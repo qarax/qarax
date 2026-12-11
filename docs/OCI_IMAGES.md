@@ -315,21 +315,21 @@ Not available for EROFS VMs yet (422): a persistent upper layer
 (`persistent_upper_pool_id`), committing the VM to a disk, and live migration (the
 destination would need the EROFS image first).
 
-### Sandboxes
+### Templates and their pools
 
-A template with `image_boot: erofs` makes the sandboxes created from it, and the seeds and
-members of its sandbox pool, boot its image from EROFS:
+A template with `image_boot: erofs` makes the VMs created or run from it, and the seeds and
+members of its pool, boot its image from EROFS:
 
 ```bash
 qarax vm-template create --name py --image-ref docker.io/library/python:3.13-slim \
   --image-boot erofs --hypervisor firecracker --vcpus 1 --memory 536870912
 ```
 
-Each host imports the image once, for the first VM of it there. A sandbox booted this way
+Each host imports the image once, for the first VM of it there. A VM booted this way
 forks with nothing of the image copied: every fork maps the image file its source maps, and
 what the source wrote to its root is in its memory, so each fork has it
 ([docs/SANDBOX_FORKING.md](SANDBOX_FORKING.md#what-forks)). Those writes take guest memory,
-up to half of it (the tmpfs default): give a sandbox that writes much, a package install or a
+up to half of it (the tmpfs default): give a VM that writes much, a package install or a
 build, the memory for it, or a disk.
 
 ---

@@ -24,9 +24,7 @@ export type TransferStatus = Schemas['TransferStatus'];
 export type VmDisk = Schemas['VmDisk'];
 export type Snapshot = Schemas['Snapshot'];
 export type SnapshotStatus = Schemas['SnapshotStatus'];
-export type Sandbox = Schemas['Sandbox'];
-export type NewSandbox = Schemas['NewSandbox'];
-export type SandboxStatus = Schemas['SandboxStatus'];
+export type RunVmRequest = Schemas['RunVmRequest'];
 export type SandboxPool = Schemas['SandboxPool'];
 export type VmTemplate = Schemas['VmTemplate'];
 export type Process = Schemas['Process'];
@@ -114,11 +112,6 @@ export const allBootSources = () =>
 export const allSecurityGroups = () =>
 	listAll((cursor) =>
 		call(api.GET('/v1/security-groups', { params: { query: { limit: 1000, cursor } } }))
-	);
-
-export const allSandboxes = () =>
-	listAll((cursor) =>
-		call(api.GET('/v1/sandboxes', { params: { query: { limit: 1000, cursor } } }))
 	);
 
 export const allSandboxPools = () =>

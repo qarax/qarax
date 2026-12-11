@@ -11,7 +11,6 @@ use qarax_api::{
     instance_types::{InstanceType, NewInstanceType},
     lifecycle_hooks::{LifecycleHook, NewLifecycleHook},
     networks::{Network, NewNetwork},
-    sandboxes::Sandbox,
     security_groups::{NewSecurityGroup, SecurityGroup},
     snapshots::Snapshot,
     storage_objects::{NewStorageObject, StorageObject},
@@ -217,7 +216,6 @@ named! {
     InstanceType => "instance type" at "/instance-types",
     LifecycleHook => "hook" at "/hooks",
     Network => "network" at "/networks",
-    Sandbox => "sandbox" at "/sandboxes",
     SecurityGroup => "security group" at "/security-groups",
     StorageObject => "storage object" at "/storage-objects",
     StoragePool => "storage pool" at "/storage-pools",
@@ -290,9 +288,8 @@ pub async fn resolve_opt<R: Resource>(
     }
 }
 
-/// The item of `items` that `name_or_id` names. Lists filter by name on the
-/// server where they can (the sandboxes list can't), so the match is made
-/// here.
+/// The item of `items` that `name_or_id` names. Not every list filters by
+/// name on the server, so the match is made here.
 pub fn pick<T: Named>(items: impl IntoIterator<Item = T>, name_or_id: &str) -> anyhow::Result<T> {
     let id = name_or_id.parse::<Uuid>().ok();
     items

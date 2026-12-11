@@ -20,9 +20,8 @@ The first release.
   `memory_mergeable`, `memory_hugepage_size`, `memory_prefault`,
   `memory_thp`), from the request, its instance type or its template.
 - Processes in a guest, through its guest agent (`POST /v1/vms/{id}/exec`,
-  `GET /v1/vms/{id}/processes`; a sandbox's guest is its VM's, `vm_id`;
-  `qarax vm|sandbox exec`, `ps`, `logs`, `kill`). A call to a sandbox's VM
-  counts as the sandbox's activity. An
+  `GET /v1/vms/{id}/processes`; `qarax vm exec`, `ps`, `logs`, `kill`). A
+  call to a VM's guest counts as the VM's activity, for its idle timeout. An
   exec's reply quotes the command's output, stdout and stderr together, up to
   `max_output_bytes`: past that its start and its end, and where the whole of
   it is in the guest, for commands that search it. A command that outlasts
@@ -35,7 +34,7 @@ The first release.
 - Files in a guest, through its guest agent: `GET`, `HEAD` and
   `PUT /v1/vms/{id}/files?path=...` read a file raw, describe what is at a path, and write
   a file of any size or content, making its parent directories; `qarax
-  vm|sandbox cp` copies one in or out (`NAME:PATH` on one side, `-` for
+  vm cp` copies one in or out (`NAME:PATH` on one side, `-` for
   standard input or output). A write replaces the file only once all of it
   has arrived, keeping the replaced file's mode and owner unless given a
   `mode`; a symlink at the path is followed.
@@ -50,8 +49,8 @@ The first release.
   hosts whose node has them get such VMs; they can't have a persistent upper
   layer, be committed or be live-migrated yet
   ([docs/OCI_IMAGES.md](docs/OCI_IMAGES.md#booting-from-erofs)). A template
-  says it for its VMs, sandboxes and sandbox pools (`qarax vm-template create
-  --image-boot erofs`), and a sandbox booted that way forks with nothing of
+  says it for its VMs and its pool (`qarax vm-template create
+  --image-boot erofs`), and a VM booted that way forks with nothing of
   its image copied: each fork maps the image its source maps. Whatever an
   image's `/etc/resolv.conf` and `/etc/hosts` hold, its guest resolves names
   through its network's DNS server, and localhost
@@ -75,33 +74,36 @@ The first release.
   it offers its files over NBD with TLS between the nodes, and a node attached
   to the target pool copies them, their holes left as holes
   (`qarax backup copy`, `POST /v1/backups/{id}/copy`).
-- Sandboxes: short-lived VMs with idle reaping and prewarmed pools, of
-  templates booting a kernel or an OCI image, which can make their sandboxes
-  by forking booted VMs of the template, on one host or several, ahead of time
-  or on request, each from a snapshot of it that its node keeps, so that a
-  seed's sandboxes share one memory image, and forks of a running Firecracker
-  or Cloud Hypervisor sandbox, its OCI image disk, data disks, network
-  interfaces and cloud-init included, that continue from its state; forking a
-  Firecracker sandbox again writes only the memory it changed since, and a
-  fork counts against its host's memory for what it holds of its own, not its
-  memory size. Forking is a VM's (`POST /v1/vms/{id}/fork`, `qarax vm fork`):
-  a fork is a running VM with its source's idle timeout
-  (`idle_timeout_secs`), and a running VM past its idle timeout is deleted,
-  sandbox or not
+- Short-lived VMs for running commands in, as an agent does: running a VM of
+  a template (`POST /v1/vm-templates/{id}/run`, `qarax vm run --template`)
+  makes one with the guest agent and starts it, and its job completes once it
+  takes commands. With an idle timeout (`idle_timeout_secs`), a running VM is
+  deleted once nothing has called its guest for that long (`POST
+  /v1/vms/{id}/keepalive`, `qarax vm keepalive`, counts as a call). A
+  template's pool (`qarax vm-template pool set`) keeps VMs of it booted for
+  a run to hand out at once, of templates booting a kernel or an OCI image,
+  and can make them by forking booted VMs of the template, on one host or
+  several, ahead of time or on request, each from a snapshot of it that its
+  node keeps, so that a seed's forks share one memory image. A running
+  Firecracker or Cloud Hypervisor VM with the guest agent forks (`POST
+  /v1/vms/{id}/fork`, `qarax vm fork`), its OCI image disk, data disks,
+  network interfaces and cloud-init included: its forks are running VMs that
+  continue from its state, with its idle timeout; forking a Firecracker VM
+  again writes only the memory it changed since, and a fork counts against
+  its host's memory for what it holds of its own, not its memory size
   ([docs/SANDBOX_FORKING.md](docs/SANDBOX_FORKING.md)).
 - Lifecycle hooks (webhooks), a Server-Sent Events stream of VM changes, an
   audit log of API mutations, OpenTelemetry traces and metrics.
-- A CLI (`qarax`) and a generated Python SDK.
+- A CLI (`qarax`).
 - A web UI at `/ui`: the fleet at a glance; VMs, hosts (each with its VMs,
   capacity, placement, NUMA nodes and GPUs, and maintenance and evacuation),
   networks (their hosts and the addresses VMs hold) and storage pools (their
   hosts, objects and transfers), each created, attached to hosts and detached,
-  and deleted there, VM templates (creating a VM or a sandbox from one,
-  deleting one) and sandboxes (their pools; creating one from
-  a template, running commands in it, forking it, keeping it alive and
-  deleting it); creating a VM from an OCI image, a kernel or a disk, sized by
-  vCPUs and memory or an instance type, on a network with security groups; a
-  VM's details and actions (start, stop, pause, resume, force stop, delete),
+  and deleted there, VM templates (their pools; creating a VM from one or
+  running one of it, deleting one); creating a VM from an OCI image, a kernel
+  or a disk, sized by vCPUs and memory or an instance type, on a network with
+  security groups; a VM's details and actions (start, stop, pause, resume,
+  force stop, fork, keep alive, delete), commands run in its guest,
   its disks and snapshots (taking one, restoring the VM from one, deleting
   one), live charts of its disk and network throughput, and its serial console
   in the browser, all kept current from the event stream. For clients that
@@ -184,3 +186,31 @@ These need action if you ran a build from before them:
   control plane. A VM or sandbox booted by an earlier build answers 409 until
   it is restarted or recreated, a sandbox whose agent is older doesn't become
   ready, and the upgrade replaces the sandbox pools' members.
+- Sandboxes are gone as objects of their own: a sandbox was a VM with the
+  guest agent and an idle timeout, and is now just that VM. `/v1/sandboxes`
+  and `qarax sandbox` are removed. In their place:
+  - `POST /v1/vm-templates/{id}/run` (`qarax vm run --template T --name N`)
+    does what creating a sandbox did (a VM from the template's pool, a fork of
+    its seed, or a boot), and answers with the VM's id and a job of type
+    `vm_run` (it was `sandbox_claim`) that completes once the VM takes
+    commands, or fails with why it didn't. The VM's own status says the rest;
+    a sandbox's `status` and `error_message` have no successor.
+  - A VM run this way has no idle timeout unless the request gives one
+    (`idle_timeout_secs`, `--idle-timeout`); sandboxes defaulted to 300 s.
+    The settings `sandbox.default_idle_timeout_secs` and
+    `sandbox.pool_member_idle_timeout_secs` are removed (the second did
+    nothing). The timeout counts from when the VM is ready, and a VM whose run
+    failed is kept, as a sandbox in `error` was.
+  - `POST /v1/vms/{id}/keepalive` (`qarax vm keepalive`) replaces a
+    sandbox's keepalive; `qarax vm exec|ps|logs|kill|cp|fork` and `DELETE
+    /v1/vms/{id}` its other calls.
+  - Pools are set with `qarax vm-template pool list|get|set|delete TEMPLATE`
+    (it was `qarax sandbox pool ... --template TEMPLATE`); their API paths
+    are unchanged.
+  - The web UI has no Sandboxes section: "Run from a template" is on the
+    Virtual machines page and on a template's, and a VM's page has what a
+    sandbox's had (Commands, Fork, Keep alive).
+  On upgrade, existing sandboxes stay as their VMs, with their idle timeouts
+  if they were ready, and their jobs point at those VMs.
+- Deleting a VM that is starting deletes it on its node too, where it could
+  be left behind before.

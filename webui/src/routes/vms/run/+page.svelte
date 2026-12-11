@@ -8,11 +8,11 @@
 		allVmTemplates,
 		api,
 		call,
-		type NewSandbox,
+		type RunVmRequest,
 		type VmTemplate
 	} from '#lib/api/client.ts';
 	import { Remote } from '#lib/remote.svelte.ts';
-	import { templateSummary } from '#lib/sandboxes.ts';
+	import { templateSummary } from '#lib/templates.ts';
 	import CodeBlock from '#lib/components/CodeBlock.svelte';
 	import Empty from '#lib/components/Empty.svelte';
 	import FormControl from '#lib/components/FormControl.svelte';
@@ -36,10 +36,10 @@
 	const MAX_SECONDS = 2_147_483_647;
 
 	let form = $state({
-		// A template's page links here with ?template= to make a sandbox of it.
+		// A template's page links here with ?template= to run a VM of it.
 		templateId: page.url.searchParams.get('template') ?? '',
 		name: '',
-		/** Empty for the control plane's default. */
+		/** Empty for a VM that is kept until it is deleted. */
 		idle: null as number | null,
 		idleUnit: 'min' as Unit,
 		/** Empty for the template's network, if it has one. */
@@ -48,22 +48,22 @@
 
 	type Field = 'templateId' | 'name' | 'idle';
 	type Checked =
-		| { kind: 'valid'; request: NewSandbox }
+		| { kind: 'valid'; templateId: string; request: RunVmRequest }
 		| { kind: 'invalid'; errors: Partial<Record<Field, string>> };
 
 	const checked: Checked = $derived.by(() => {
 		const errors: Partial<Record<Field, string>> = {};
 		if (!form.templateId) errors.templateId = 'Pick the template to make it from.';
 		const name = form.name.trim();
-		if (!name) errors.name = 'Give the sandbox a name.';
+		if (!name) errors.name = 'Give the VM a name.';
 		const idle = form.idle === null ? null : form.idle * UNIT_SECONDS[form.idleUnit];
 		if (idle !== null && !(Number.isInteger(idle) && idle >= 1 && idle <= MAX_SECONDS))
 			errors.idle = 'Enter a whole number of seconds, 1 or more, or leave it empty.';
 		if (Object.keys(errors).length) return { kind: 'invalid', errors };
 		return {
 			kind: 'valid',
+			templateId: form.templateId,
 			request: {
-				vm_template_id: form.templateId,
 				name,
 				idle_timeout_secs: idle,
 				network_id: form.networkId || null
@@ -71,22 +71,22 @@
 		};
 	});
 
-	type Submit = { kind: 'editing'; tried: boolean; error: string | null } | { kind: 'creating' };
+	type Submit = { kind: 'editing'; tried: boolean; error: string | null } | { kind: 'running' };
 	let submit: Submit = $state({ kind: 'editing', tried: false, error: null });
 	const errors = $derived(
 		submit.kind === 'editing' && submit.tried && checked.kind === 'invalid' ? checked.errors : {}
 	);
 
 	const FIELD_IDS: Record<Field, string> = {
-		templateId: 'sandbox-template',
-		name: 'sandbox-name',
-		idle: 'sandbox-idle'
+		templateId: 'run-template',
+		name: 'run-name',
+		idle: 'run-idle'
 	};
 
 	const describedBy = (id: string, error: string | undefined, helper = false) =>
 		error || helper ? `${id}-helper` : undefined;
 
-	async function create(event: SubmitEvent) {
+	async function run(event: SubmitEvent) {
 		event.preventDefault();
 		if (checked.kind === 'invalid') {
 			submit = { kind: 'editing', tried: true, error: null };
@@ -95,10 +95,16 @@
 			if (first) document.getElementById(FIELD_IDS[first])?.focus();
 			return;
 		}
-		submit = { kind: 'creating' };
+		submit = { kind: 'running' };
 		try {
-			const created = await call(api.POST('/v1/sandboxes', { body: checked.request }));
-			await goto(resolve('/sandboxes/[id]', { id: created.id }));
+			const started = await call(
+				api.POST('/v1/vm-templates/{vm_template_id}/run', {
+					params: { path: { vm_template_id: checked.templateId } },
+					body: checked.request
+				})
+			);
+			// Its page follows the job until the VM's guest agent answers.
+			await goto(`${resolve('/vms/[id]', { id: started.vm_id })}?run=${started.job_id}`);
 		} catch (e) {
 			submit = { kind: 'editing', tried: true, error: e instanceof Error ? e.message : String(e) };
 		}
@@ -110,12 +116,12 @@
 		<nav class="pf-v6-c-breadcrumb" aria-label="Breadcrumb">
 			<ol class="pf-v6-c-breadcrumb__list" role="list">
 				<li class="pf-v6-c-breadcrumb__item">
-					<a href={resolve('/sandboxes')} class="pf-v6-c-breadcrumb__link">Sandboxes</a>
+					<a href={resolve('/vms')} class="pf-v6-c-breadcrumb__link">Virtual machines</a>
 				</li>
 				<li class="pf-v6-c-breadcrumb__item">
 					<span class="pf-v6-c-breadcrumb__item-divider"><Icon name="chevronRight" /></span>
 					<span class="pf-v6-c-breadcrumb__link pf-m-current" aria-current="page"
-						>Create sandbox</span
+						>Run a VM of a template</span
 					>
 				</li>
 			</ol>
@@ -125,10 +131,10 @@
 
 <section class="pf-v6-c-page__main-section">
 	<div class="pf-v6-c-page__main-body">
-		<h1 class="pf-v6-c-content--h1 pf-m-page-title">Create a sandbox</h1>
+		<h1 class="pf-v6-c-content--h1 pf-m-page-title">Run a VM of a template</h1>
 		<p class="pf-v6-c-content--p qx-subtle">
-			qarax boots a VM from the template on a host with room for it, or hands out one its pool keeps
-			ready. It runs commands once its guest agent answers.
+			qarax boots a VM of the template on a host with room for it, or hands out one the template's
+			pool keeps ready. It has the guest agent, so it runs commands once the agent answers.
 		</p>
 	</div>
 </section>
@@ -139,8 +145,8 @@
 			{#snippet children({ templates, networks })}
 				{#if templates.length === 0}
 					<Empty icon="template" title="No VM templates yet">
-						A sandbox is made from a VM template: its hypervisor, its size and what it boots. Create
-						one from the CLI, then come back here:
+						A VM template says what its VMs boot, their hypervisor and their size. Create one from
+						the CLI, then come back here:
 						<CodeBlock
 							code={'qarax vm-template create --name agent --hypervisor firecracker --vcpus 1 --memory 268435456'}
 						/>
@@ -151,9 +157,9 @@
 					{#snippet templateHelper()}
 						{#if template}{describe(template)}{/if}
 					{/snippet}
-					<form class="pf-v6-c-form pf-m-limit-width" novalidate onsubmit={create}>
+					<form class="pf-v6-c-form pf-m-limit-width" novalidate onsubmit={run}>
 						<FormGroup
-							id="sandbox-template"
+							id="run-template"
 							label="Template"
 							required
 							error={errors.templateId}
@@ -161,11 +167,11 @@
 						>
 							<FormControl kind="select" invalid={!!errors.templateId}>
 								<select
-									id="sandbox-template"
+									id="run-template"
 									required
 									bind:value={form.templateId}
 									aria-invalid={errors.templateId ? 'true' : undefined}
-									aria-describedby={describedBy('sandbox-template', errors.templateId, !!template)}
+									aria-describedby={describedBy('run-template', errors.templateId, !!template)}
 								>
 									<option value="" disabled>Pick a template</option>
 									{#each templates as t (t.id)}
@@ -174,33 +180,33 @@
 								</select>
 							</FormControl>
 						</FormGroup>
-						<FormGroup id="sandbox-name" label="Name" required error={errors.name}>
+						<FormGroup id="run-name" label="Name" required error={errors.name}>
 							<FormControl invalid={!!errors.name}>
 								<input
 									type="text"
-									id="sandbox-name"
+									id="run-name"
 									required
 									autocomplete="off"
 									spellcheck="false"
 									bind:value={form.name}
 									aria-invalid={errors.name ? 'true' : undefined}
-									aria-describedby={describedBy('sandbox-name', errors.name)}
+									aria-describedby={describedBy('run-name', errors.name)}
 								/>
 							</FormControl>
 						</FormGroup>
-						<FormGroup id="sandbox-idle" label="Idle timeout" error={errors.idle}>
+						<FormGroup id="run-idle" label="Idle timeout" error={errors.idle}>
 							<div class="pf-v6-c-input-group">
 								<div class="pf-v6-c-input-group__item pf-m-fill">
 									<FormControl invalid={!!errors.idle}>
 										<input
 											type="number"
-											id="sandbox-idle"
+											id="run-idle"
 											min="1"
 											step="1"
-											placeholder="The control plane's default"
+											placeholder="None"
 											bind:value={form.idle}
 											aria-invalid={errors.idle ? 'true' : undefined}
-											aria-describedby="sandbox-idle-helper"
+											aria-describedby="run-idle-helper"
 										/>
 									</FormControl>
 								</div>
@@ -215,17 +221,16 @@
 								</div>
 							</div>
 							{#snippet helper()}
-								qarax deletes it once it has gone this long without a command or a keepalive. Left
-								empty, the control plane's default applies (5 minutes unless it's configured
-								otherwise).
+								qarax deletes it once it has gone this long without a command, a file copy or a
+								keepalive. Left empty, it is kept until someone deletes it.
 							{/snippet}
 						</FormGroup>
-						<FormGroup id="sandbox-network" label="Network">
+						<FormGroup id="run-network" label="Network">
 							<FormControl kind="select">
 								<select
-									id="sandbox-network"
+									id="run-network"
 									bind:value={form.networkId}
-									aria-describedby="sandbox-network-helper"
+									aria-describedby="run-network-helper"
 								>
 									<option value=""
 										>{templateNetwork
@@ -244,7 +249,7 @@
 						</FormGroup>
 
 						{#if submit.kind === 'editing' && submit.error}
-							<Notice tone="danger" title="Couldn't create the sandbox">
+							<Notice tone="danger" title="Couldn't run the VM">
 								<span class="message">{submit.error}</span>
 							</Notice>
 						{/if}
@@ -257,15 +262,15 @@
 											<button
 												class="pf-v6-c-button pf-m-primary"
 												type="submit"
-												disabled={submit.kind === 'creating'}
+												disabled={submit.kind === 'running'}
 											>
 												<span class="pf-v6-c-button__text"
-													>{submit.kind === 'creating' ? 'Creating…' : 'Create'}</span
+													>{submit.kind === 'running' ? 'Running…' : 'Run'}</span
 												>
 											</button>
 										</div>
 										<div class="pf-v6-c-action-list__item">
-											<a class="pf-v6-c-button pf-m-link" href={resolve('/sandboxes')}>
+											<a class="pf-v6-c-button pf-m-link" href={resolve('/vms')}>
 												<span class="pf-v6-c-button__text">Cancel</span>
 											</a>
 										</div>

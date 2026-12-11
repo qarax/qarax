@@ -6,7 +6,6 @@ use uuid::Uuid;
 pub mod resource_types {
     pub const BACKUP: &str = "backup";
     pub const HOST: &str = "host";
-    pub const SANDBOX: &str = "sandbox";
     pub const VM: &str = "vm";
 }
 

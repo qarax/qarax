@@ -1,5 +1,4 @@
-//! The processes in a VM's guest: commands run through its guest agent, for
-//! sandboxes and VMs alike.
+//! The processes in a VM's guest: commands run through its guest agent.
 
 use std::time::Duration;
 

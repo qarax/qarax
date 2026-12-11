@@ -29,7 +29,9 @@ pub struct Job {
 #[strum(serialize_all = "snake_case")]
 pub enum JobType {
     ImagePull,
-    SandboxClaim,
+    /// Running a VM of a template: done once the VM runs and its guest
+    /// agent answers.
+    VmRun,
     VmStart,
     VmMigrate,
     VmFailover,
