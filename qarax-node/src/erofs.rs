@@ -113,7 +113,7 @@ pub struct ErofsImages {
     dir: PathBuf,
     mkfs_erofs: PathBuf,
     /// A lock per image, by the name of its files: two imports of one image
-    /// at once (a sandbox pool filling up) build it once.
+    /// at once (a template's pool filling up) build it once.
     builds: Mutex<HashMap<String, Arc<Mutex<()>>>>,
     clients: RegistryClients,
     lazy: Option<LazyImages>,

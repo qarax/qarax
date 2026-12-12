@@ -200,7 +200,7 @@ impl OverlayBdManager {
         let conversion = Conversion::of(&mirror_ref, &digest)?;
         let target_ref = conversion.output_ref();
 
-        // Two imports of one image at once (a sandbox pool filling up) would
+        // Two imports of one image at once (a template's pool filling up) would
         // both convert it; the second waits for the first and finds its
         // conversion instead.
         let import = self

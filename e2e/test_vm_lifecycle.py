@@ -16,9 +16,9 @@ from helpers import (
     vm_status,
     wait_for_status,
 )
-from test_sandboxes import (
-    cleanup_bootable_sandbox_template,
-    create_bootable_sandbox_template,
+from test_vm_run import (
+    cleanup_bootable_template,
+    create_bootable_template,
 )
 
 # vm_monitor ticks every 30s (qarax/src/vm_monitor.rs).
@@ -71,9 +71,7 @@ async def test_vm_exec_runs_command(client):
         for host in parked_hosts:
             await client.patch(f"/hosts/{host['id']}", json={"status": "maintenance"})
 
-        template_id, resources = await create_bootable_sandbox_template(
-            client, "cloud_hv"
-        )
+        template_id, resources = await create_bootable_template(client, "cloud_hv")
         vm_id = await client.post(
             "/vms",
             json={
@@ -96,7 +94,7 @@ async def test_vm_exec_runs_command(client):
         if vm_id is not None:
             await client.delete(f"/vms/{vm_id}")
         if resources is not None:
-            await cleanup_bootable_sandbox_template(client, resources)
+            await cleanup_bootable_template(client, resources)
         for host in parked_hosts:
             await client.patch(f"/hosts/{host['id']}", json={"status": "up"})
 
@@ -113,9 +111,7 @@ async def test_vm_boots_with_its_cpu_topology(client):
         for host in parked_hosts:
             await client.patch(f"/hosts/{host['id']}", json={"status": "maintenance"})
 
-        template_id, resources = await create_bootable_sandbox_template(
-            client, "cloud_hv"
-        )
+        template_id, resources = await create_bootable_template(client, "cloud_hv")
         vm_id = await client.post(
             "/vms",
             json={
@@ -151,7 +147,7 @@ async def test_vm_boots_with_its_cpu_topology(client):
         if vm_id is not None:
             await client.delete(f"/vms/{vm_id}")
         if resources is not None:
-            await cleanup_bootable_sandbox_template(client, resources)
+            await cleanup_bootable_template(client, resources)
         for host in parked_hosts:
             await client.patch(f"/hosts/{host['id']}", json={"status": "up"})
 

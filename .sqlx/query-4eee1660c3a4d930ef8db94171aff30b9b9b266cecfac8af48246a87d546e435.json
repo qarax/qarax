@@ -1,0 +1,17 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\nINSERT INTO template_pools (vm_template_id, min_ready, fork, seed_hosts)\nVALUES ($1, $2, $3, $4)\nON CONFLICT (vm_template_id)\nDO UPDATE SET min_ready = EXCLUDED.min_ready,\n              fork = EXCLUDED.fork,\n              seed_hosts = EXCLUDED.seed_hosts,\n              updated_at = NOW()\n        ",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Int4",
+        "Bool",
+        "Int4"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "4eee1660c3a4d930ef8db94171aff30b9b9b266cecfac8af48246a87d546e435"
+}

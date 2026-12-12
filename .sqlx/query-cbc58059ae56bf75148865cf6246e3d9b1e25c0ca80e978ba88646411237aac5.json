@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "\nSELECT id, sandbox_pool_id, vm_id, status AS \"status: _\", error_message, created_at, updated_at\nFROM sandbox_pool_members\nWHERE sandbox_pool_id = $1\n  AND status = 'ERROR'\nORDER BY created_at\n        ",
+  "query": "\nSELECT spm.id,\n       spm.template_pool_id,\n       spm.vm_id,\n       spm.status AS \"status: _\",\n       spm.error_message,\n       spm.created_at,\n       spm.updated_at\nFROM template_pool_members spm\nJOIN template_pools sp\n  ON sp.id = spm.template_pool_id\nWHERE sp.vm_template_id = $1\n  AND spm.status = 'READY'\n  AND NOT spm.seed\nORDER BY spm.created_at\nFOR UPDATE OF spm SKIP LOCKED\nLIMIT 1\n        ",
   "describe": {
     "columns": [
       {
@@ -10,7 +10,7 @@
       },
       {
         "ordinal": 1,
-        "name": "sandbox_pool_id",
+        "name": "template_pool_id",
         "type_info": "Uuid"
       },
       {
@@ -23,7 +23,7 @@
         "name": "status: _",
         "type_info": {
           "Custom": {
-            "name": "sandbox_pool_member_status",
+            "name": "template_pool_member_status",
             "kind": {
               "Enum": [
                 "PROVISIONING",
@@ -66,5 +66,5 @@
       false
     ]
   },
-  "hash": "7669169434cd3215fab0cae51dd5fe2267a15b4ca7a63919bd71e90345484bd0"
+  "hash": "cbc58059ae56bf75148865cf6246e3d9b1e25c0ca80e978ba88646411237aac5"
 }

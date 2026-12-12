@@ -56,7 +56,7 @@ impl TestDatabase {
             configuration.database,
             configuration.vm_defaults,
             configuration.scheduling,
-            configuration.sandbox,
+            configuration.vm_run,
             configuration.images,
             configuration.auth,
             default_control_plane_architecture(),

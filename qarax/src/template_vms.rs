@@ -111,7 +111,7 @@ pub(crate) async fn watch_for_ready(env: &App, vm_id: Uuid, mut wait: ReadyWait)
     // Subscribe first so we don't miss events between the initial poll and the loop.
     let mut events_rx = events::subscribe();
 
-    let cfg = env.sandbox();
+    let cfg = env.vm_run();
     let deadline = Instant::now()
         + Duration::from_secs(
             cfg.ready_watcher_interval_secs * cfg.ready_watcher_max_attempts as u64,

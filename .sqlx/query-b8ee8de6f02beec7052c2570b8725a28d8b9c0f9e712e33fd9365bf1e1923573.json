@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "\nSELECT id, vm_template_id, min_ready, created_at, updated_at\nFROM sandbox_pools\nWHERE vm_template_id = $1\n        ",
+  "query": "\nSELECT id, vm_template_id, min_ready, created_at, updated_at\nFROM template_pools\nWHERE vm_template_id = $1\n        ",
   "describe": {
     "columns": [
       {
@@ -42,5 +42,5 @@
       false
     ]
   },
-  "hash": "3522aed1a797eb86ee29fcd450ab475559c676fe9f4deef093e2f873a8676584"
+  "hash": "b8ee8de6f02beec7052c2570b8725a28d8b9c0f9e712e33fd9365bf1e1923573"
 }

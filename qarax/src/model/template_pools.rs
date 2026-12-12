@@ -4,11 +4,11 @@ use chrono::{DateTime, Utc};
 use sqlx::{PgPool, Postgres, Transaction};
 use uuid::Uuid;
 
-use crate::{model::sandbox_pool_members::SandboxPoolMemberStatus, pagination::PageRequest};
-pub use qarax_api::sandbox_pools::{ConfigureSandboxPoolRequest, SandboxPool, SandboxPoolSeed};
+use crate::{model::template_pool_members::TemplatePoolMemberStatus, pagination::PageRequest};
+pub use qarax_api::template_pools::{ConfigureTemplatePoolRequest, TemplatePool, TemplatePoolSeed};
 
 #[derive(Debug, Clone)]
-struct SandboxPoolRow {
+struct TemplatePoolRow {
     pub id: Uuid,
     pub vm_template_id: Uuid,
     pub vm_template_name: String,
@@ -22,9 +22,9 @@ struct SandboxPoolRow {
     pub updated_at: DateTime<Utc>,
 }
 
-impl SandboxPoolRow {
-    fn with_seeds(self, seeds: Vec<SandboxPoolSeed>) -> SandboxPool {
-        SandboxPool {
+impl TemplatePoolRow {
+    fn with_seeds(self, seeds: Vec<TemplatePoolSeed>) -> TemplatePool {
+        TemplatePool {
             id: self.id,
             vm_template_id: self.vm_template_id,
             vm_template_name: self.vm_template_name,
@@ -42,29 +42,29 @@ impl SandboxPoolRow {
 }
 
 struct SeedRow {
-    sandbox_pool_id: Uuid,
+    template_pool_id: Uuid,
     vm_id: Uuid,
     host_id: Option<Uuid>,
-    status: SandboxPoolMemberStatus,
+    status: TemplatePoolMemberStatus,
 }
 
 /// Each row's pool, with its seeds.
 async fn with_seeds(
     pool: &PgPool,
-    rows: Vec<SandboxPoolRow>,
-) -> Result<Vec<SandboxPool>, sqlx::Error> {
+    rows: Vec<TemplatePoolRow>,
+) -> Result<Vec<TemplatePool>, sqlx::Error> {
     let pool_ids: Vec<Uuid> = rows.iter().map(|row| row.id).collect();
     let seeds = sqlx::query_as!(
         SeedRow,
         r#"
-SELECT seed.sandbox_pool_id,
+SELECT seed.template_pool_id,
        seed.vm_id,
        v.host_id,
-       seed.status AS "status: SandboxPoolMemberStatus"
-FROM sandbox_pool_members seed
+       seed.status AS "status: TemplatePoolMemberStatus"
+FROM template_pool_members seed
 JOIN vms v
   ON v.id = seed.vm_id
-WHERE seed.sandbox_pool_id = ANY($1)
+WHERE seed.template_pool_id = ANY($1)
   AND seed.seed
 ORDER BY seed.created_at, seed.id
         "#,
@@ -72,12 +72,12 @@ ORDER BY seed.created_at, seed.id
     )
     .fetch_all(pool)
     .await?;
-    let mut by_pool: HashMap<Uuid, Vec<SandboxPoolSeed>> = HashMap::new();
+    let mut by_pool: HashMap<Uuid, Vec<TemplatePoolSeed>> = HashMap::new();
     for seed in seeds {
         by_pool
-            .entry(seed.sandbox_pool_id)
+            .entry(seed.template_pool_id)
             .or_default()
-            .push(SandboxPoolSeed {
+            .push(TemplatePoolSeed {
                 vm_id: seed.vm_id,
                 host_id: seed.host_id,
                 status: seed.status,
@@ -94,7 +94,7 @@ ORDER BY seed.created_at, seed.id
 }
 
 #[derive(Debug, Clone)]
-pub struct SandboxPoolConfig {
+pub struct TemplatePoolConfig {
     pub id: Uuid,
     pub vm_template_id: Uuid,
     pub min_ready: i32,
@@ -103,9 +103,9 @@ pub struct SandboxPoolConfig {
 }
 
 /// Ordered by template name.
-pub async fn list(pool: &PgPool, page: &PageRequest) -> Result<Vec<SandboxPool>, sqlx::Error> {
+pub async fn list(pool: &PgPool, page: &PageRequest) -> Result<Vec<TemplatePool>, sqlx::Error> {
     let rows = sqlx::query_as!(
-        SandboxPoolRow,
+        TemplatePoolRow,
         r#"
 SELECT sp.id,
        sp.vm_template_id,
@@ -118,11 +118,11 @@ SELECT sp.id,
        COUNT(spm.id) FILTER (WHERE spm.status = 'ERROR')::bigint AS "current_error!",
        sp.created_at,
        sp.updated_at
-FROM sandbox_pools sp
+FROM template_pools sp
 JOIN vm_templates vt
   ON vt.id = sp.vm_template_id
-LEFT JOIN sandbox_pool_members spm
-  ON spm.sandbox_pool_id = sp.id AND NOT spm.seed
+LEFT JOIN template_pool_members spm
+  ON spm.template_pool_id = sp.id AND NOT spm.seed
 WHERE ($1::text IS NULL OR (vt.name, sp.id) > ($1, $2::uuid))
 GROUP BY sp.id, vt.name
 ORDER BY vt.name, sp.id
@@ -141,9 +141,9 @@ LIMIT $3
 pub async fn get_by_template(
     pool: &PgPool,
     vm_template_id: Uuid,
-) -> Result<SandboxPool, sqlx::Error> {
+) -> Result<TemplatePool, sqlx::Error> {
     let row = sqlx::query_as!(
-        SandboxPoolRow,
+        TemplatePoolRow,
         r#"
 SELECT sp.id,
        sp.vm_template_id,
@@ -156,11 +156,11 @@ SELECT sp.id,
        COUNT(spm.id) FILTER (WHERE spm.status = 'ERROR')::bigint AS "current_error!",
        sp.created_at,
        sp.updated_at
-FROM sandbox_pools sp
+FROM template_pools sp
 JOIN vm_templates vt
   ON vt.id = sp.vm_template_id
-LEFT JOIN sandbox_pool_members spm
-  ON spm.sandbox_pool_id = sp.id AND NOT spm.seed
+LEFT JOIN template_pool_members spm
+  ON spm.template_pool_id = sp.id AND NOT spm.seed
 WHERE sp.vm_template_id = $1
 GROUP BY sp.id, vt.name
         "#,
@@ -175,12 +175,12 @@ GROUP BY sp.id, vt.name
 pub async fn get_config(
     pool: &PgPool,
     vm_template_id: Uuid,
-) -> Result<Option<SandboxPoolConfig>, sqlx::Error> {
+) -> Result<Option<TemplatePoolConfig>, sqlx::Error> {
     sqlx::query_as!(
-        SandboxPoolConfig,
+        TemplatePoolConfig,
         r#"
 SELECT id, vm_template_id, min_ready, created_at, updated_at
-FROM sandbox_pools
+FROM template_pools
 WHERE vm_template_id = $1
         "#,
         vm_template_id
@@ -192,11 +192,11 @@ WHERE vm_template_id = $1
 pub async fn upsert(
     pool: &PgPool,
     vm_template_id: Uuid,
-    request: &ConfigureSandboxPoolRequest,
-) -> Result<SandboxPool, sqlx::Error> {
+    request: &ConfigureTemplatePoolRequest,
+) -> Result<TemplatePool, sqlx::Error> {
     sqlx::query!(
         r#"
-INSERT INTO sandbox_pools (vm_template_id, min_ready, fork, seed_hosts)
+INSERT INTO template_pools (vm_template_id, min_ready, fork, seed_hosts)
 VALUES ($1, $2, $3, $4)
 ON CONFLICT (vm_template_id)
 DO UPDATE SET min_ready = EXCLUDED.min_ready,
@@ -220,7 +220,7 @@ pub async fn delete_tx(
     vm_template_id: Uuid,
 ) -> Result<(), sqlx::Error> {
     sqlx::query!(
-        "DELETE FROM sandbox_pools WHERE vm_template_id = $1",
+        "DELETE FROM template_pools WHERE vm_template_id = $1",
         vm_template_id
     )
     .execute(tx.as_mut())

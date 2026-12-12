@@ -16,11 +16,11 @@ import time
 import uuid
 
 from helpers import NODE_CONTAINER_PREFIX, containers, docker, shell
-from test_sandboxes import (
-    bootable_sandbox_template,
+from test_vm_run import (
+    bootable_template,
     fork_vm,
     run_vm,
-    sandbox_cleanup,
+    vm_cleanup,
 )
 
 HYPERVISORS = ["firecracker", "cloud_hv"]
@@ -82,8 +82,8 @@ async def measure(client, hypervisor):
     """The numbers for one hypervisor, of 1 vCPU, 256 MiB VMs booted
     from the test kernel and initramfs, without disks or NICs."""
     async with (
-        bootable_sandbox_template(client, hypervisor) as template_id,
-        sandbox_cleanup(client) as made,
+        bootable_template(client, hypervisor) as template_id,
+        vm_cleanup(client) as made,
     ):
         booted = [await boot(client, made, template_id) for _ in range(BOOTS)]
         boots = [took for _, took in booted]
@@ -175,7 +175,7 @@ def table(results):
         ),
     ]
     lines = [
-        "| 1 vCPU, 256 MiB sandbox (medians) | " + " | ".join(results) + " |",
+        "| 1 vCPU, 256 MiB VM (medians) | " + " | ".join(results) + " |",
         "|---|" + "---|" * len(results),
     ]
     for name, cell in rows:

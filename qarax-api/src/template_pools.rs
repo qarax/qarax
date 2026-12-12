@@ -7,10 +7,10 @@ use uuid::Uuid;
 #[derive(Deserialize, Serialize, Debug, Clone, Eq, PartialEq, EnumString, Display, ToSchema)]
 #[cfg_attr(feature = "sqlx", derive(sqlx::Type))]
 #[cfg_attr(feature = "sqlx", sqlx(rename_all = "SCREAMING_SNAKE_CASE"))]
-#[cfg_attr(feature = "sqlx", sqlx(type_name = "sandbox_pool_member_status"))]
+#[cfg_attr(feature = "sqlx", sqlx(type_name = "template_pool_member_status"))]
 #[serde(rename_all = "snake_case")]
 #[strum(serialize_all = "snake_case")]
-pub enum SandboxPoolMemberStatus {
+pub enum TemplatePoolMemberStatus {
     Provisioning,
     Ready,
     Error,
@@ -18,7 +18,7 @@ pub enum SandboxPoolMemberStatus {
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, ToSchema)]
-pub struct SandboxPool {
+pub struct TemplatePool {
     pub id: Uuid,
     pub vm_template_id: Uuid,
     pub vm_template_name: String,
@@ -30,7 +30,7 @@ pub struct SandboxPool {
     /// How many hosts the pool keeps a seed on, when it forks.
     pub seed_hosts: i32,
     /// The pool's seeds, oldest first: at most one on a host.
-    pub seeds: Vec<SandboxPoolSeed>,
+    pub seeds: Vec<TemplatePoolSeed>,
     /// Counts of the pool's members, not counting its seeds.
     pub current_ready: i64,
     pub current_provisioning: i64,
@@ -41,15 +41,15 @@ pub struct SandboxPool {
 
 /// A VM of the template a forking pool keeps booted and forks from.
 #[derive(Serialize, Deserialize, Debug, Clone, ToSchema)]
-pub struct SandboxPoolSeed {
+pub struct TemplatePoolSeed {
     pub vm_id: Uuid,
     /// The host it runs on.
     pub host_id: Option<Uuid>,
-    pub status: SandboxPoolMemberStatus,
+    pub status: TemplatePoolMemberStatus,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, ToSchema)]
-pub struct ConfigureSandboxPoolRequest {
+pub struct ConfigureTemplatePoolRequest {
     /// How many VMs of the template the pool keeps ready to hand out.
     pub min_ready: i32,
     /// Make the pool's members by forking a VM of the template it keeps

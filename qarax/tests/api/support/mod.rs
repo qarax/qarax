@@ -161,7 +161,7 @@ async fn spawn(auth: AuthSettings, app_pool: PgPoolOptions) -> TestApp {
                 database,
                 configuration.vm_defaults,
                 configuration.scheduling,
-                configuration.sandbox,
+                configuration.vm_run,
                 configuration.images,
                 auth,
                 configuration.ha,

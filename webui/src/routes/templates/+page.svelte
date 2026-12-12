@@ -3,7 +3,7 @@
 	import {
 		allBootSources,
 		allNetworks,
-		allSandboxPools,
+		allTemplatePools,
 		allStorageObjects,
 		allVmTemplates
 	} from '#lib/api/client.ts';
@@ -20,7 +20,7 @@
 			allBootSources(),
 			allStorageObjects({ objectType: 'disk' }),
 			allNetworks(),
-			allSandboxPools()
+			allTemplatePools()
 		]);
 		return {
 			templates,

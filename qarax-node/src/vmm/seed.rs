@@ -1,4 +1,4 @@
-//! A seed's snapshot: what the forks of a seed, a VM forked as a sandbox
+//! A seed's snapshot: what the forks of a seed, a VM forked as a template
 //! pool's, load. A seed's first fork as a seed pauses it and takes the
 //! snapshot, as a fork of its current state would, and the node keeps it; its
 //! forks after that load the kept snapshot without touching the seed. So they
