@@ -562,12 +562,30 @@ async fn stop_vm_lets_the_guest_power_off_before_forcing_it() {
 
         // Stands in for the Cloud Hypervisor process: stop_vm only reads its
         // command line, and sleep runs whatever its argv[0] is.
-        let mut vmm = Command::new("sleep");
-        if no_shutdown {
-            vmm.arg0("--no-shutdown");
-        }
-        let vmm = vmm.arg("30").kill_on_drop(true).spawn().unwrap();
+        let argv0 = if no_shutdown {
+            "--no-shutdown"
+        } else {
+            "sleep"
+        };
+        let vmm = Command::new("sleep")
+            .arg0(argv0)
+            .arg("30")
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
         let vmm_pid = vmm.id().unwrap();
+        // spawn can return while the child still has this process's command
+        // line, before it has run sleep; stop_vm would read that one.
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !tokio::fs::read(format!("/proc/{vmm_pid}/cmdline"))
+                .await
+                .is_ok_and(|cmdline| cmdline.starts_with(format!("{argv0}\0").as_bytes()))
+            {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .expect("the stand-in for Cloud Hypervisor ran sleep");
         let puts = Arc::new(std::sync::Mutex::new(Vec::new()));
         let state = std::sync::Mutex::new(state);
         let served_puts = puts.clone();
