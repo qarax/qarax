@@ -2135,6 +2135,9 @@ pub(crate) async fn create_vm_snapshot(
     let resume_result = node_client.resume_vm(vm_id).await;
     if let Err(e) = &resume_result {
         error!("Failed to resume VM after snapshot: {}", e);
+        // The VM monitor takes a running VM's pause on its node for a
+        // snapshot's, so the pause that stays is recorded here.
+        let _ = vms::transition(env.pool(), vm_id, &[VmStatus::Running], VmStatus::Paused).await;
     }
 
     match snap_result {

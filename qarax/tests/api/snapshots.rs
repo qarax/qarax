@@ -1,5 +1,5 @@
 use crate::support::fake_node::{SNAPSHOT_REFUSAL, add_forking_node};
-use crate::support::{TestApp, add_up_host, create_vm, spawn_app};
+use crate::support::{TestApp, add_up_host, create_vm, running_vm, spawn_app};
 use reqwest::StatusCode;
 use serde_json::json;
 use uuid::Uuid;
@@ -187,6 +187,37 @@ async fn test_a_snapshot_the_node_refuses_is_422_with_its_reason() {
         .await
         .unwrap();
     assert_eq!(snapshots[0]["status"], "failed", "{snapshots}");
+}
+
+/// A snapshot pauses its VM on the node and resumes it. A VM the node
+/// doesn't resume is paused from then on, and says so.
+#[tokio::test]
+async fn test_a_vm_its_snapshot_leaves_paused_is_paused() {
+    let app = spawn_app().await;
+    let client = reqwest::Client::new();
+    let (host_id, node) = add_forking_node(&app, "snapshot-node").await;
+    ensure_storage_pool(&client, &app.address).await;
+    let vm_id = running_vm(&app, host_id, false).await;
+    node.fail_resumes();
+
+    let res = client
+        .post(format!("{}/vms/{}/snapshots", app.address, vm_id))
+        .json(&json!({}))
+        .send()
+        .await
+        .unwrap();
+    // The node here refuses every snapshot.
+    assert_eq!(res.status(), StatusCode::UNPROCESSABLE_ENTITY);
+
+    let vm: serde_json::Value = client
+        .get(format!("{}/vms/{}", app.address, vm_id))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(vm["status"], "paused", "{vm}");
 }
 
 #[tokio::test]

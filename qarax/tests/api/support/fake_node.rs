@@ -58,6 +58,7 @@ pub struct ForkingNode {
     sent_migrations: Arc<Mutex<Vec<node::SendMigrationRequest>>>,
     connections: Arc<AtomicUsize>,
     frozen: Arc<AtomicBool>,
+    resume_fails: Arc<AtomicBool>,
     server: Arc<Mutex<Option<Running>>>,
     guest: Arc<Mutex<GuestAgent>>,
 }
@@ -177,6 +178,11 @@ impl ForkingNode {
     /// Override the EROFS image byte SHA-256 returned by ImportErofsImage.
     pub fn set_erofs_image_sha256(&self, sha256: &str) {
         *self.erofs_image_sha256.lock().unwrap() = sha256.to_string();
+    }
+
+    /// Fail every ResumeVM from now on, as a node whose VMM doesn't resume.
+    pub fn fail_resumes(&self) {
+        self.resume_fails.store(true, Ordering::SeqCst);
     }
 
     /// Stop reading and writing on its connections without closing them, as
@@ -301,6 +307,7 @@ pub async fn add_forking_node_at(app: &TestApp, name: &str, address: &str) -> (U
         sent_migrations: Default::default(),
         connections: Default::default(),
         frozen: Default::default(),
+        resume_fails: Default::default(),
         server: Default::default(),
         guest: Default::default(),
     };
@@ -518,6 +525,9 @@ vm_service! {
         }
 
         async fn resume_vm(&self, _: Request<node::VmId>) -> Result<Response<()>, Status> {
+            if self.resume_fails.load(Ordering::SeqCst) {
+                return Err(Status::internal("the VMM didn't resume"));
+            }
             Ok(Response::new(()))
         }
 

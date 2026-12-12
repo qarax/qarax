@@ -170,6 +170,10 @@ fn proto_status_to_db(status: i32, previous_status: VmStatus) -> VmStatus {
         }
         1 => VmStatus::Created,
         2 => VmStatus::Running,
+        // A running VM is paused on its node for as long as a snapshot or a
+        // fork of it takes. Only the control plane pauses a VM for longer,
+        // and it records that itself.
+        3 if previous_status == VmStatus::Running => VmStatus::Running,
         3 => VmStatus::Paused,
         4 => VmStatus::Shutdown,
         _ => VmStatus::Unknown,
@@ -191,6 +195,12 @@ mod tests {
         for status in [VmStatus::Running, VmStatus::Paused, VmStatus::Migrating] {
             assert_eq!(status_when_missing_on_node(status), Some(VmStatus::Unknown));
         }
+    }
+
+    #[test]
+    fn a_running_vm_its_node_has_paused_stays_running() {
+        assert_eq!(proto_status_to_db(3, VmStatus::Running), VmStatus::Running);
+        assert_eq!(proto_status_to_db(3, VmStatus::Paused), VmStatus::Paused);
     }
 
     #[test]
