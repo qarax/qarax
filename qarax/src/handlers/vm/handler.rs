@@ -2403,7 +2403,7 @@ pub async fn console_log(
             .status(StatusCode::OK)
             .header("Content-Type", "text/plain; charset=utf-8")
             .body(axum::body::Body::from(
-                "(No console log file available — this VM uses a PTY serial console.\n\
+                "(No console log file available — this VM's console is a PTY.\n\
                  Use `vm attach` for interactive access.)\n",
             ))
             .unwrap());
@@ -2667,6 +2667,18 @@ pub(crate) async fn net_configs_on_host(
     Ok((networks, kernel_ips))
 }
 
+/// The kernel console of a VM booting an image. The kernel's log on the
+/// emulated serial port costs a VM exit per byte, several hundred
+/// milliseconds of a boot, so Cloud Hypervisor puts it on the virtio console,
+/// where it costs nothing, and Firecracker, which has no virtio console,
+/// keeps it to warnings and errors.
+fn image_boot_console(hypervisor: &Hypervisor) -> &'static str {
+    match hypervisor {
+        Hypervisor::CloudHv => "console=hvc0",
+        Hypervisor::Firecracker => "console=ttyS0 quiet",
+    }
+}
+
 /// Build a `CreateVmRequest` from DB state — called at `vm start` for lazily-provisioned VMs.
 async fn build_create_vm_request(env: &App, vm: &Vm) -> Result<CreateVmRequest> {
     let vm_id = vm.id;
@@ -2879,12 +2891,13 @@ async fn build_create_vm_request(env: &App, vm: &Vm) -> Result<CreateVmRequest> 
     // initramfs of its own, whose qarax-init mounts /dev/pmem0 under an
     // overlay.
     // net.ifnames=0: keep eth0 naming (prevents udev renaming to ens*/enp*)
+    let console = image_boot_console(&vm.hypervisor);
     let (cmdline, memory_shared, initramfs) = if image.is_some() {
         (
             // dax=always: the guest reads the image's pages from the host's
             // page cache instead of copying them into its own.
             Some(format!(
-                "console=ttyS0 root=/dev/pmem0 rootfstype=erofs rootflags=dax=always net.ifnames=0 biosdevname=0{}",
+                "{console} root=/dev/pmem0 rootfstype=erofs rootflags=dax=always net.ifnames=0 biosdevname=0{}",
                 ip_params
             )),
             false,
@@ -2894,7 +2907,7 @@ async fn build_create_vm_request(env: &App, vm: &Vm) -> Result<CreateVmRequest> 
         (
             // init=/.qarax-init: use our injected init binary instead of the OCI image's /sbin/init
             Some(format!(
-                "console=ttyS0 root=/dev/vda rw net.ifnames=0 biosdevname=0 init=/.qarax-init{}",
+                "{console} root=/dev/vda rw net.ifnames=0 biosdevname=0 init=/.qarax-init{}",
                 ip_params
             )),
             false,

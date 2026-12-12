@@ -142,8 +142,14 @@ The node's `OverlayBdManager::mount()` then:
 
 The kernel command line is set to:
 ```
-console=ttyS0 root=/dev/vda rw net.ifnames=0 biosdevname=0 init=/.qarax-init
+console=hvc0 root=/dev/vda rw net.ifnames=0 biosdevname=0 init=/.qarax-init
 ```
+
+On Cloud Hypervisor the kernel's console is the virtio console (`hvc0`) and the serial
+port is off: the kernel's log through the emulated serial port takes a VM exit per byte,
+several hundred milliseconds of a boot. Firecracker has no virtio console, so its VMs get
+`console=ttyS0 quiet` instead, which keeps warnings and errors. `vm attach` reaches
+whichever console the VM has.
 
 `init=/.qarax-init` overrides the image's `/sbin/init`. `qarax-init` is injected into
 the rootfs and executes the OCI entrypoint/cmd from the image config.
@@ -291,8 +297,8 @@ which the request's overrides; it defaults to `overlaybd`.)
 - **Start**: the node maps the EROFS image into the guest read-only through virtio-pmem
   (`/dev/pmem0`) and boots the VM's kernel with an initramfs it makes for the VM, holding
   qarax-init and the image's config. The kernel command line is
-  `root=/dev/pmem0 rootfstype=erofs rootflags=dax=always` (with `console=ttyS0`, the
-  interface naming and `ip=` parameters OverlayBD VMs get): qarax-init mounts the image
+  `root=/dev/pmem0 rootfstype=erofs rootflags=dax=always` (with the console of
+  [Start](#3-start), the interface naming and `ip=` parameters OverlayBD VMs get): qarax-init mounts the image
   with DAX, so the guest reads its pages from the host's page cache instead of copying
   them, under an overlay whose writable layer is a tmpfs, and switches to it.
 - **Writes**: everything the VM writes to its root lives in guest memory and is gone
