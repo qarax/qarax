@@ -229,14 +229,32 @@ impl VmManager {
             }
         }
 
-        crate::image_boot::prepare(
+        // Ensure runtime directory exists before creating per-VM initramfs,
+        // ephemeral upper disk, or cloud-init seed image inside it.
+        tokio::fs::create_dir_all(&self.runtime_dir)
+            .await
+            .map_err(VmManagerError::SpawnError)?;
+
+        let ephemeral_upper_path = self.ephemeral_upper_path(&vm_id);
+        let _image_pin = match crate::image_boot::prepare(
             self.image_boot.as_deref(),
-            crate::image_boot::PmemBacking::FileOrBlockDevice,
+            crate::image_boot::HypervisorCaps::CLOUD_HYPERVISOR,
             &mut config,
             &self.initramfs_path(&vm_id),
+            Some(&ephemeral_upper_path),
         )
         .await
-        .map_err(|e| VmManagerError::StorageError(e.to_string()))?;
+        {
+            Ok(pin) => pin,
+            Err(e) => {
+                for tap in &tap_devices {
+                    Self::delete_tap_device(tap).await;
+                }
+                Self::cleanup_passt_processes(&mut passt_processes).await;
+                let _ = tokio::fs::remove_file(&ephemeral_upper_path).await;
+                return Err(VmManagerError::StorageError(e.to_string()));
+            }
+        };
 
         // Resolve storage-backed disks: map each disk that has oci_image_ref set
         // through the appropriate storage backend.
@@ -277,11 +295,6 @@ impl VmManager {
             });
             info!("Cloud-init seed disk attached for VM {}", vm_id);
         }
-
-        // Ensure runtime directory exists
-        tokio::fs::create_dir_all(&self.runtime_dir)
-            .await
-            .map_err(VmManagerError::SpawnError)?;
 
         let socket_path = self.socket_path(&vm_id);
         let vsock_socket_path = Self::vsock_socket_path_from_config(&config.vsock);
@@ -673,6 +686,7 @@ impl VmManager {
             let _ = tokio::fs::remove_file(&seed_path).await;
         }
         let _ = tokio::fs::remove_file(self.initramfs_path(vm_id)).await;
+        let _ = tokio::fs::remove_file(self.ephemeral_upper_path(vm_id)).await;
 
         // Clean up TAP devices created by qarax-node
         for tap in &instance.tap_devices {
@@ -737,6 +751,17 @@ impl VmManager {
     /// List all VMs
     pub async fn list_vms(&self) -> Vec<VmState> {
         self.vms.list(|vm| vm.summary.borrow().to_vm_state())
+    }
+
+    /// Manifest digests (`sha256:<hex>`) of EROFS images currently referenced by
+    /// VMs managed on this node (protected from cache GC eviction).
+    pub async fn active_erofs_digests(&self) -> std::collections::HashSet<String> {
+        self.list_vms()
+            .await
+            .into_iter()
+            .filter_map(|state| state.config)
+            .filter_map(|config| crate::image_boot::active_erofs_digest(&config))
+            .collect()
     }
 
     /// Check whether the Cloud Hypervisor process for a VM is still alive.

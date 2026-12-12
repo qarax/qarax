@@ -28,8 +28,9 @@ use crate::{
     grpc_client::{
         CreateVmRequest, NodeClient, net_configs_from_db,
         node::{
-            CpuPinning, DiskConfig, ImageBoot as ProtoImageBoot, ImageFormat as ProtoImageFormat,
-            NetConfig, NumaPlacement, VhostMode, VsockConfig,
+            CpuPinning, DiskConfig, ErofsDiskSource, ErofsTransport as ProtoErofsTransport,
+            ImageBoot as ProtoImageBoot, ImageFormat as ProtoImageFormat, NetConfig, NumaPlacement,
+            VhostMode, VsockConfig,
         },
     },
     handlers::audit::{AuditEvent, AuditEventExt},
@@ -49,8 +50,8 @@ use crate::{
         vm_disks::{self, NewVmDisk},
         vm_templates::{self, CreateVmTemplateFromVmRequest},
         vms::{
-            self, BootMode, Hypervisor, ImageBoot, MigrationMemoryMode, MigrationOptions, NewVm,
-            NewVmNetwork, ResolvedNewVm, Vm, VmOp, VmStatus,
+            self, BootMode, ErofsTransport, Hypervisor, ImageBoot, MigrationMemoryMode,
+            MigrationOptions, NewVm, NewVmNetwork, ResolvedNewVm, Vm, VmOp, VmStatus,
         },
     },
     network_policy,
@@ -197,11 +198,25 @@ async fn scheduling_request_for_vm(
     //   - Local boot source beats everything (files must be on that exact node).
     //   - Otherwise, keep the root-disk constraint if it exists.
     //   - Fall back to a shared boot-source pool when there is no root-disk constraint.
-    let storage_pool_id = match (root_pool_id, boot_pool_id) {
+    let mut storage_pool_id = match (root_pool_id, boot_pool_id) {
         (_, Some(bp)) if boot_is_local => Some(bp),
         (Some(rp), _) => Some(rp),
         (None, bp) => bp,
     };
+    // When no stronger pool constraint is present and persistent_upper_pool_id
+    // refers to a valid active Local/NFS pool, steer scheduling to a host that
+    // actually has that upper pool attached.
+    if storage_pool_id.is_none()
+        && let Some(upper_pool_id) = vm.persistent_upper_pool_id
+        && let Ok(pool) = storage_pools::get(env.pool(), upper_pool_id).await
+        && pool.status == storage_pools::StoragePoolStatus::Active
+        && matches!(
+            pool.pool_type,
+            storage_pools::StoragePoolType::Local | storage_pools::StoragePoolType::Nfs
+        )
+    {
+        storage_pool_id = Some(upper_pool_id);
+    }
     let required_network_ids = vm
         .network_id
         .into_iter()
@@ -267,6 +282,7 @@ async fn select_preflight_host(
     env: &App,
     host_id: Option<Uuid>,
     architecture: &str,
+    image_boot: Option<ImageBoot>,
 ) -> Result<Host> {
     match host_id {
         Some(host_id) => {
@@ -281,25 +297,42 @@ async fn select_preflight_host(
             Ok(host)
         }
         None => {
-            let mut tx = env.pool().begin().await?;
-            pick_host(
-                &mut tx,
-                env,
-                &hosts::SchedulingRequest {
-                    memory_bytes: 0,
-                    vcpus: 0,
-                    disk_bytes: 0,
-                    architecture: Some(architecture.to_string()),
-                    storage_pool_id: None,
-                    required_network_ids: vec![],
-                    image_boot: Some(ImageBoot::Overlaybd),
-                    gpu: None,
-                    placement_policy: None,
-                    excluded_host_ids: vec![],
-                    required_host_id: None,
-                },
-            )
-            .await
+            let preferred = match image_boot {
+                Some(boot) => vec![boot],
+                None => vec![ImageBoot::Overlaybd, ImageBoot::Erofs],
+            };
+            let mut last_err = None;
+            for boot in preferred {
+                let mut tx = env.pool().begin().await?;
+                match pick_host(
+                    &mut tx,
+                    env,
+                    &hosts::SchedulingRequest {
+                        memory_bytes: 0,
+                        vcpus: 0,
+                        disk_bytes: 0,
+                        architecture: Some(architecture.to_string()),
+                        storage_pool_id: None,
+                        required_network_ids: vec![],
+                        image_boot: Some(boot),
+                        gpu: None,
+                        placement_policy: None,
+                        excluded_host_ids: vec![],
+                        required_host_id: None,
+                    },
+                )
+                .await
+                {
+                    Ok(host) => return Ok(host),
+                    Err(e) => last_err = Some(e),
+                }
+            }
+            Err(last_err.unwrap_or_else(|| {
+                crate::errors::Error::UnprocessableEntity(
+                    "no hosts in UP state with sufficient resources available for scheduling"
+                        .into(),
+                )
+            }))
         }
     }
 }
@@ -669,7 +702,7 @@ pub async fn preflight_image(
 
     let architecture = resolved_vm_architecture(&env, body.architecture.as_deref());
     let boot_mode = body.boot_mode.unwrap_or(BootMode::Kernel);
-    let host = select_preflight_host(&env, body.host_id, &architecture).await?;
+    let host = select_preflight_host(&env, body.host_id, &architecture, body.image_boot).await?;
 
     let overlaybd_pool = storage_pools::find_overlaybd_for_host(env.pool(), host.id)
         .await
@@ -678,26 +711,55 @@ pub async fn preflight_image(
             crate::errors::Error::InternalServerError
         })?;
 
-    let registry_url = match overlaybd_pool {
-        Some(pool) => {
-            OverlayBdPoolConfig::from_value(&pool.config)
-                .ok_or(crate::errors::Error::InternalServerError)?
-                .url
+    let (use_erofs, registry_url, cache_registry) = match body.image_boot {
+        Some(ImageBoot::Erofs) => {
+            if !host.erofs_image_boot {
+                return Err(crate::errors::Error::UnprocessableEntity(format!(
+                    "selected host {} does not support EROFS image boot",
+                    host.name
+                )));
+            }
+            (true, None, env.images().registry_url.clone())
         }
-        None => {
-            return Err(crate::errors::Error::UnprocessableEntity(
-                "no OverlayBD storage pool attached to the selected host".into(),
-            ));
-        }
+        Some(ImageBoot::Overlaybd) => match overlaybd_pool {
+            Some(pool) => {
+                let url = OverlayBdPoolConfig::from_value(&pool.config)
+                    .ok_or(crate::errors::Error::InternalServerError)?
+                    .url;
+                (false, Some(url), None)
+            }
+            None => {
+                return Err(crate::errors::Error::UnprocessableEntity(
+                    "no OverlayBD storage pool attached to the selected host".into(),
+                ));
+            }
+        },
+        None => match overlaybd_pool {
+            Some(pool) => {
+                let url = OverlayBdPoolConfig::from_value(&pool.config)
+                    .ok_or(crate::errors::Error::InternalServerError)?
+                    .url;
+                (false, Some(url), None)
+            }
+            None if host.erofs_image_boot => (true, None, env.images().registry_url.clone()),
+            None => {
+                return Err(crate::errors::Error::UnprocessableEntity(
+                    "selected host has neither an OverlayBD storage pool nor EROFS image boot"
+                        .into(),
+                ));
+            }
+        },
     };
 
     let node_client = NodeClient::new(&host.address, host.port as u16);
     let response = node_client
         .preflight_image(
             &body.image_ref,
-            Some(&registry_url),
+            registry_url.as_deref(),
             &architecture,
             &boot_mode.to_string(),
+            use_erofs,
+            cache_registry.as_deref(),
         )
         .await
         .map_err(|e| {
@@ -1107,6 +1169,8 @@ pub(crate) async fn create_vm_with_image_internal(
     .await?;
     let job_id = job.id;
 
+    let image_upper_size_bytes = vms::image_upper_size_bytes(&vm.config);
+
     // Spawn background task
     let db_pool = env.pool_arc();
 
@@ -1144,10 +1208,13 @@ pub(crate) async fn create_vm_with_image_internal(
                 run_erofs_import(
                     &node_client,
                     &db_pool,
+                    host.id,
                     vm_id,
                     job_id,
                     &image_ref,
                     registry_url.as_deref(),
+                    persistent_upper_pool_id,
+                    image_upper_size_bytes,
                 )
                 .await
             }
@@ -1211,15 +1278,20 @@ async fn fail_image_pull(db_pool: &sqlx::PgPool, vm_id: Uuid, job_id: Uuid, msg:
 /// Background task for an EROFS VM: its host makes the EROFS image of the
 /// VM's image (or downloads it from `registry_url`, which it pushes the
 /// image it makes to), and the VM records the ref the host pinned the image
-/// to, which it boots from then on. The image gets no storage object or disk:
-/// the host keeps it, and maps it into the VM when it starts.
+/// to, which it boots from then on. When `persistent_upper_pool_id` is set,
+/// also creates and formats a persistent ext4 raw disk on that pool and
+/// attaches it as `image-upper`.
+#[allow(clippy::too_many_arguments)]
 async fn run_erofs_import(
     node_client: &NodeClient,
     db_pool: &sqlx::PgPool,
+    host_id: Uuid,
     vm_id: Uuid,
     job_id: Uuid,
     image_ref: &str,
     registry_url: Option<&str>,
+    persistent_upper_pool_id: Option<Uuid>,
+    image_upper_size_bytes: Option<i64>,
 ) {
     let import = match node_client
         .import_erofs_image(image_ref, registry_url)
@@ -1232,7 +1304,74 @@ async fn run_erofs_import(
             return;
         }
     };
+
+    let _ = jobs::update_progress(db_pool, job_id, 50).await;
+
+    let mut created_upper_so: Option<Uuid> = None;
+    if let Some(upper_pool_id) = persistent_upper_pool_id {
+        let size_bytes = image_upper_size_bytes.unwrap_or(vms::DEFAULT_EROFS_UPPER_SIZE_BYTES);
+        let upper_so = match storage_objects::create_managed_owned_by_vm_returning(
+            db_pool,
+            NewStorageObject {
+                name: format!("erofs-upper-{vm_id}"),
+                storage_pool_id: Some(upper_pool_id),
+                object_type: StorageObjectType::Disk,
+                size_bytes,
+                config: serde_json::json!({ "format": storage_objects::ImageFormat::Raw }),
+                parent_id: None,
+            },
+            host_id,
+            vm_id,
+        )
+        .await
+        {
+            Ok(so) => so,
+            Err(e) => {
+                let msg = format!("Failed to create persistent EROFS upper storage object: {e}");
+                fail_image_pull(db_pool, vm_id, job_id, msg).await;
+                return;
+            }
+        };
+        created_upper_so = Some(upper_so.id);
+
+        let Some(upper_path) = storage_objects::get_path_from_config(&upper_so.config) else {
+            let _ = storage_objects::delete(db_pool, upper_so.id).await;
+            let msg = "Persistent EROFS upper storage object has no path in config".to_string();
+            fail_image_pull(db_pool, vm_id, job_id, msg).await;
+            return;
+        };
+
+        if let Err(e) = node_client
+            .create_disk_ext4(&upper_path, size_bytes, false)
+            .await
+        {
+            let _ = storage_objects::delete(db_pool, upper_so.id).await;
+            let msg = format!("Failed to format persistent EROFS upper ext4 disk: {e:#}");
+            fail_image_pull(db_pool, vm_id, job_id, msg).await;
+            return;
+        }
+
+        let upper_disk = NewVmDisk {
+            vm_id,
+            storage_object_id: Some(upper_so.id),
+            logical_name: vms::EROFS_UPPER_DISK_LOGICAL_NAME.to_string(),
+            device_path: "/dev/vda".to_string(),
+            boot_order: None,
+            read_only: Some(false),
+            ..Default::default()
+        };
+        if let Err(e) = vm_disks::create(db_pool, &upper_disk).await {
+            let _ = storage_objects::delete(db_pool, upper_so.id).await;
+            let msg = format!("Failed to attach persistent EROFS upper disk: {e}");
+            fail_image_pull(db_pool, vm_id, job_id, msg).await;
+            return;
+        }
+    }
+
     if let Err(e) = vms::set_image_resolved_ref(db_pool, vm_id, &import.image_ref).await {
+        if let Some(so_id) = created_upper_so {
+            let _ = storage_objects::delete(db_pool, so_id).await;
+        }
         let msg = format!("Failed to record the VM's imported image: {e}");
         fail_image_pull(db_pool, vm_id, job_id, msg).await;
         return;
@@ -2880,8 +3019,27 @@ async fn build_create_vm_request(env: &App, vm: &Vm) -> Result<CreateVmRequest> 
 
     let has_vhost_user_network = networks.iter().any(|n| n.vhost_user.unwrap_or(false));
 
+    let upper_disk_id = db_disks
+        .iter()
+        .find(|d| d.logical_name == vms::EROFS_UPPER_DISK_LOGICAL_NAME)
+        .map(|d| d.logical_name.clone());
+    let transport = match vms::image_transport(&vm.config).unwrap_or(ErofsTransport::Auto) {
+        ErofsTransport::Auto => ProtoErofsTransport::Auto as i32,
+        ErofsTransport::Pmem => ProtoErofsTransport::Pmem as i32,
+        ErofsTransport::VirtioBlk => ProtoErofsTransport::VirtioBlk as i32,
+    };
+    let ephemeral_upper_size_bytes = if upper_disk_id.is_none() {
+        vms::image_upper_size_bytes(&vm.config)
+    } else {
+        None
+    };
+
     let image = erofs_boot_ref(vm)?.map(|image_ref| ProtoImageBoot {
         image_ref: image_ref.to_string(),
+        transport,
+        upper_disk_id,
+        ephemeral_upper_size_bytes,
+        cache_registry: env.images().registry_url.clone(),
     });
 
     // Choose cmdline based on what's attached. A VM booting an image gets no
@@ -3894,6 +4052,7 @@ pub(crate) struct PlannedVmMigration {
     pub target_host: Host,
     pub original_status: VmStatus,
     pub create_req: CreateVmRequest,
+    pub cache_registry: Option<String>,
     pub options: MigrationOptions,
 }
 
@@ -3912,14 +4071,6 @@ pub(crate) async fn plan_vm_migration(
         ));
     }
 
-    // The destination would need the image's EROFS image before the VM
-    // arrives, and nothing makes it there yet.
-    if vm.image_boot == Some(ImageBoot::Erofs) {
-        return Err(crate::errors::Error::UnprocessableEntity(
-            "live migration is not supported yet for VMs booted from an EROFS image".into(),
-        ));
-    }
-
     let source_host = host_for_vm(env, vm_id).await?;
     let target_host = hosts::require_by_id(env.pool(), target_host_id).await?;
 
@@ -3927,6 +4078,16 @@ pub(crate) async fn plan_vm_migration(
         return Err(crate::errors::Error::UnprocessableEntity(
             "Source and destination hosts are the same".into(),
         ));
+    }
+
+    if vm.image_boot == Some(ImageBoot::Erofs) {
+        if !target_host.erofs_image_boot {
+            return Err(crate::errors::Error::UnprocessableEntity(format!(
+                "destination host '{}' does not support EROFS image boot",
+                target_host.name
+            )));
+        }
+        erofs_boot_ref(&vm)?;
     }
 
     if let Some(architecture) = persisted_vm_architecture(&vm) {
@@ -3941,6 +4102,19 @@ pub(crate) async fn plan_vm_migration(
 
     // Live migration requires all disks to be on shared storage pools.
     let db_disks = vm_disks::list_by_vm(env.pool(), vm_id).await?;
+
+    if vm.image_boot == Some(ImageBoot::Erofs)
+        && vms::image_upper_size_bytes(&vm.config).is_some()
+        && !db_disks
+            .iter()
+            .any(|d| d.logical_name == vms::EROFS_UPPER_DISK_LOGICAL_NAME)
+    {
+        return Err(crate::errors::Error::UnprocessableEntity(
+            "live migration is not supported for EROFS VMs with a host-local ephemeral upper disk; \
+             use persistent_upper_pool_id on an NFS pool or tmpfs upper instead"
+                .into(),
+        ));
+    }
 
     let so_ids: Vec<Uuid> = db_disks
         .iter()
@@ -4045,6 +4219,7 @@ pub(crate) async fn plan_vm_migration(
         target_host,
         original_status: vm.status,
         create_req,
+        cache_registry: env.images().registry_url.clone(),
         options,
     })
 }
@@ -4089,6 +4264,7 @@ pub(crate) async fn execute_planned_vm_migration(
         target_host,
         original_status,
         create_req,
+        cache_registry,
         options,
         ..
     } = plan;
@@ -4100,6 +4276,40 @@ pub(crate) async fn execute_planned_vm_migration(
         numa_placement: None,
         ..create_req.into()
     };
+
+    // Ensure the destination host has the pinned EROFS image imported locally
+    // and that its EROFS bytes are identical to the source host's image before
+    // Cloud Hypervisor opens its pmem/virtio-blk backing during receive.
+    if let Some(ref image) = vm_config.image {
+        let src_image = source_client
+            .import_erofs_image(&image.image_ref, cache_registry.as_deref())
+            .await
+            .map_err(|e| format!("source EROFS image check failed: {:#}", e))?;
+        let dst_image = dest_client
+            .import_erofs_image(&image.image_ref, cache_registry.as_deref())
+            .await
+            .map_err(|e| format!("destination EROFS image import failed: {:#}", e))?;
+        if src_image.image_sha256.is_empty() || dst_image.image_sha256.is_empty() {
+            return Err(
+                "cannot live-migrate EROFS VM: source or destination node did not report \
+                 EROFS image_sha256 for byte-identity verification"
+                    .into(),
+            );
+        }
+        if src_image.size_bytes != dst_image.size_bytes
+            || src_image.image_sha256 != dst_image.image_sha256
+        {
+            return Err(format!(
+                "cannot live-migrate EROFS VM: destination built a different EROFS image than \
+                 source (source {} [{} bytes] vs destination {} [{} bytes]); ensure both hosts \
+                 use the same cache registry or identical erofs-utils version",
+                src_image.image_sha256,
+                src_image.size_bytes,
+                dst_image.image_sha256,
+                dst_image.size_bytes,
+            ));
+        }
+    }
 
     let receiver_url = dest_client
         .receive_migration(vm_id, vm_config, 0)
@@ -4529,21 +4739,46 @@ pub async fn commit(
             "VM has no image_ref — only OCI image-based VMs can be committed".into(),
         ));
     }
-    if vm.image_boot == Some(ImageBoot::Erofs) {
-        return Err(crate::errors::Error::UnprocessableEntity(
-            "VM boots its image from EROFS, which keeps the root's writes in guest memory: \
-             there is no disk to commit"
-                .into(),
-        ));
-    }
 
     VmOp::Commit.check(vm.status)?;
 
     // VM must have a host assigned
     let host = host_for_vm(&env, vm_id).await?;
 
-    // Find the OCI image disk (storage object on an OverlayBD pool)
-    let oci_disk = find_oci_disk(env.pool(), vm_id).await?;
+    // Resolve the OCI source to flatten (OverlayBD or EROFS)
+    let commit_source = if vm.image_boot == Some(ImageBoot::Erofs) {
+        let image_ref = erofs_boot_ref(&vm)?.unwrap().to_string();
+        let upper_disk =
+            vm_disks::get_by_logical_name(env.pool(), vm_id, vms::EROFS_UPPER_DISK_LOGICAL_NAME)
+                .await?;
+        let (upper_disk_id, upper_storage_object_id, upper_disk_path) = match upper_disk {
+            Some(disk) => {
+                let so_id = disk.storage_object_id.ok_or_else(|| {
+                    crate::errors::Error::UnprocessableEntity(
+                        "EROFS upper disk has no backing storage object".into(),
+                    )
+                })?;
+                let so = storage_objects::get(env.pool(), so_id).await?;
+                let path = storage_objects::get_path_from_config(&so.config).ok_or_else(|| {
+                    crate::errors::Error::UnprocessableEntity(format!(
+                        "EROFS upper storage object {} has no path",
+                        so.id
+                    ))
+                })?;
+                (Some(disk.id), Some(so.id), Some(path))
+            }
+            None => (None, None, None),
+        };
+        CommitSource::Erofs(ErofsCommitInfo {
+            image_ref,
+            cache_registry: env.images().registry_url.clone(),
+            upper_disk_id,
+            upper_storage_object_id,
+            upper_disk_path,
+        })
+    } else {
+        CommitSource::Overlaybd(find_oci_disk(env.pool(), vm_id).await?)
+    };
 
     // Validate target pool: must be Local or NFS, Active, attached to host
     let target_pool = storage_pools::get(env.pool(), req.storage_pool_id)
@@ -4611,7 +4846,7 @@ pub async fn commit(
     };
 
     tokio::spawn(async move {
-        run_vm_commit(&db_pool, &commit_params, &host, &oci_disk).await;
+        run_vm_commit(&db_pool, &commit_params, &host, &commit_source).await;
     });
 
     Ok(ApiResponse {
@@ -4619,6 +4854,21 @@ pub async fn commit(
         code: StatusCode::ACCEPTED,
     }
     .into_response())
+}
+
+/// Source image + optional upper layer for a VM commit job.
+enum CommitSource {
+    Overlaybd(OciDiskInfo),
+    Erofs(ErofsCommitInfo),
+}
+
+/// Information about an EROFS VM being committed to a standalone raw disk.
+struct ErofsCommitInfo {
+    image_ref: String,
+    cache_registry: Option<String>,
+    upper_disk_id: Option<Uuid>,
+    upper_storage_object_id: Option<Uuid>,
+    upper_disk_path: Option<String>,
 }
 
 /// Information about the OCI image disk found on a VM.
@@ -4682,7 +4932,7 @@ async fn run_vm_commit(
     db_pool: &sqlx::PgPool,
     params: &CommitParams,
     host: &Host,
-    oci_disk: &OciDiskInfo,
+    source: &CommitSource,
 ) {
     let vm_id = params.vm_id;
     let job_id = params.job_id;
@@ -4702,7 +4952,7 @@ async fn run_vm_commit(
         vm_id,
         job_id,
         &node_client,
-        oci_disk,
+        source,
         params.target_pool_id,
         params.size_bytes,
     )
@@ -4741,7 +4991,7 @@ async fn run_vm_commit_inner(
     vm_id: Uuid,
     job_id: Uuid,
     node_client: &NodeClient,
-    oci_disk: &OciDiskInfo,
+    source: &CommitSource,
     target_pool_id: Uuid,
     size_bytes: i64,
 ) -> anyhow::Result<(Uuid, String)> {
@@ -4776,7 +5026,7 @@ async fn run_vm_commit_inner(
         vm_id,
         job_id,
         node_client,
-        oci_disk,
+        source,
         &disk_so,
         size_bytes,
     )
@@ -4794,7 +5044,7 @@ async fn run_vm_commit_copy_and_swap(
     vm_id: Uuid,
     job_id: Uuid,
     node_client: &NodeClient,
-    oci_disk: &OciDiskInfo,
+    source: &CommitSource,
     disk_so: &StorageObject,
     size_bytes: i64,
 ) -> anyhow::Result<(Uuid, String)> {
@@ -4806,85 +5056,181 @@ async fn run_vm_commit_copy_and_swap(
 
     let _ = jobs::update_progress(db_pool, job_id, 10).await;
 
-    // Step 2: Copy OverlayBD to raw disk with inline-awaited progress updates
-    info!(
-        vm_id = %vm_id,
-        job_id = %job_id,
-        image_ref = %oci_disk.image_ref,
-        dest = %disk_path,
-        "Starting OverlayBD to raw disk copy"
-    );
-
     let mut storage_tx = db_pool.begin().await?;
     storage_objects::get_for_update(&mut storage_tx, disk_so_id).await?;
     let mut last_pct = 0i32;
-    node_client
-        .create_disk_from_overlaybd(
-            &disk_path,
-            size_bytes,
-            crate::grpc_client::node::OverlayBdDiskSource {
-                image_ref: oci_disk.image_ref.clone(),
-                registry_url: oci_disk.registry_url.clone(),
-                upper_data: oci_disk.upper_data.clone(),
-                upper_index: oci_disk.upper_index.clone(),
-            },
-            |bytes_written| {
-                let pct = if size_bytes > 0 {
-                    10 + ((bytes_written as f64 / size_bytes as f64) * 70.0) as i32
-                } else {
-                    10
-                };
-                let should_update = pct != last_pct;
-                if should_update {
-                    last_pct = pct;
-                }
-                let pool = db_pool.clone();
-                async move {
-                    if should_update {
-                        let _ = jobs::update_progress(&pool, job_id, pct).await;
-                    }
-                }
-            },
-        )
-        .await
-        .context("Failed to copy OverlayBD to raw disk")?;
 
-    info!(vm_id = %vm_id, job_id = %job_id, "OverlayBD copy complete");
-    let _ = jobs::update_progress(db_pool, job_id, 80).await;
+    match source {
+        CommitSource::Overlaybd(oci_disk) => {
+            info!(
+                vm_id = %vm_id,
+                job_id = %job_id,
+                image_ref = %oci_disk.image_ref,
+                dest = %disk_path,
+                "Starting OverlayBD to raw disk copy"
+            );
 
-    // Step 3: Swap vm_disk to the new storage object
-    sqlx::query!(
-        "UPDATE vm_disks SET storage_object_id = $1, upper_storage_object_id = NULL WHERE id = $2",
-        disk_so_id,
-        oci_disk.disk_id
-    )
-    .execute(storage_tx.as_mut())
-    .await
-    .context("Failed to update vm_disk storage object")?;
-    // With its disk: a VM with an image_ref starts only with the image's disk.
-    vms::clear_image_ref(storage_tx.as_mut(), vm_id)
-        .await
-        .context("Failed to clear the VM's image_ref")?;
-    storage_tx.commit().await?;
+            node_client
+                .create_disk_from_overlaybd(
+                    &disk_path,
+                    size_bytes,
+                    crate::grpc_client::node::OverlayBdDiskSource {
+                        image_ref: oci_disk.image_ref.clone(),
+                        registry_url: oci_disk.registry_url.clone(),
+                        upper_data: oci_disk.upper_data.clone(),
+                        upper_index: oci_disk.upper_index.clone(),
+                    },
+                    |bytes_written| {
+                        let pct = if size_bytes > 0 {
+                            10 + ((bytes_written as f64 / size_bytes as f64) * 70.0) as i32
+                        } else {
+                            10
+                        };
+                        let should_update = pct != last_pct;
+                        if should_update {
+                            last_pct = pct;
+                        }
+                        let pool = db_pool.clone();
+                        async move {
+                            if should_update {
+                                let _ = jobs::update_progress(&pool, job_id, pct).await;
+                            }
+                        }
+                    },
+                )
+                .await
+                .context("Failed to copy OverlayBD to raw disk")?;
 
-    // Step 4: Clean up old OCI storage objects (non-fatal)
-    if let Err(e) = storage_objects::delete(db_pool, oci_disk.oci_storage_object_id).await {
-        warn!(
-            vm_id = %vm_id,
-            storage_object_id = %oci_disk.oci_storage_object_id,
-            error = %e,
-            "Failed to delete old OciImage storage object"
-        );
-    }
-    if let Some(upper_id) = oci_disk.upper_storage_object_id
-        && let Err(e) = storage_objects::delete(db_pool, upper_id).await
-    {
-        warn!(
-            vm_id = %vm_id,
-            storage_object_id = %upper_id,
-            error = %e,
-            "Failed to delete old OverlaybdUpper storage object"
-        );
+            info!(vm_id = %vm_id, job_id = %job_id, "OverlayBD copy complete");
+            let _ = jobs::update_progress(db_pool, job_id, 80).await;
+
+            // Step 3: Swap vm_disk to the new storage object
+            sqlx::query!(
+                "UPDATE vm_disks SET storage_object_id = $1, upper_storage_object_id = NULL WHERE id = $2",
+                disk_so_id,
+                oci_disk.disk_id
+            )
+            .execute(storage_tx.as_mut())
+            .await
+            .context("Failed to update vm_disk storage object")?;
+            vms::clear_image_ref(storage_tx.as_mut(), vm_id)
+                .await
+                .context("Failed to clear the VM's image_ref")?;
+            storage_tx.commit().await?;
+
+            // Step 4: Clean up old OCI storage objects (non-fatal)
+            if let Err(e) = storage_objects::delete(db_pool, oci_disk.oci_storage_object_id).await {
+                warn!(
+                    vm_id = %vm_id,
+                    storage_object_id = %oci_disk.oci_storage_object_id,
+                    error = %e,
+                    "Failed to delete old OciImage storage object"
+                );
+            }
+            if let Some(upper_id) = oci_disk.upper_storage_object_id
+                && let Err(e) = storage_objects::delete(db_pool, upper_id).await
+            {
+                warn!(
+                    vm_id = %vm_id,
+                    storage_object_id = %upper_id,
+                    error = %e,
+                    "Failed to delete old OverlaybdUpper storage object"
+                );
+            }
+        }
+        CommitSource::Erofs(erofs) => {
+            info!(
+                vm_id = %vm_id,
+                job_id = %job_id,
+                image_ref = %erofs.image_ref,
+                upper = ?erofs.upper_disk_path,
+                dest = %disk_path,
+                "Starting EROFS to raw ext4 disk commit"
+            );
+
+            node_client
+                .create_disk_from_erofs(
+                    &disk_path,
+                    size_bytes,
+                    ErofsDiskSource {
+                        image_ref: erofs.image_ref.clone(),
+                        upper_disk_path: erofs.upper_disk_path.clone(),
+                        cache_registry: erofs.cache_registry.clone(),
+                    },
+                    |bytes_written| {
+                        let pct = if size_bytes > 0 {
+                            10 + ((bytes_written as f64 / size_bytes as f64) * 70.0) as i32
+                        } else {
+                            10
+                        };
+                        let should_update = pct != last_pct;
+                        if should_update {
+                            last_pct = pct;
+                        }
+                        let pool = db_pool.clone();
+                        async move {
+                            if should_update {
+                                let _ = jobs::update_progress(&pool, job_id, pct).await;
+                            }
+                        }
+                    },
+                )
+                .await
+                .context("Failed to materialize EROFS image to raw ext4 disk")?;
+
+            info!(vm_id = %vm_id, job_id = %job_id, "EROFS commit disk ready");
+            let _ = jobs::update_progress(db_pool, job_id, 80).await;
+
+            // Step 3: Attach committed disk (replacing the persistent upper disk if present)
+            if let Some(upper_disk_id) = erofs.upper_disk_id {
+                sqlx::query!(
+                    "UPDATE vm_disks SET storage_object_id = $1, logical_name = 'rootfs', boot_order = 0, upper_storage_object_id = NULL WHERE id = $2",
+                    disk_so_id,
+                    upper_disk_id
+                )
+                .execute(storage_tx.as_mut())
+                .await
+                .context("Failed to swap EROFS upper vm_disk to committed disk")?;
+            } else {
+                vm_disks::create_tx(
+                    &mut storage_tx,
+                    &NewVmDisk {
+                        vm_id,
+                        storage_object_id: Some(disk_so_id),
+                        logical_name: "rootfs".to_string(),
+                        device_path: "/dev/vda".to_string(),
+                        boot_order: Some(0),
+                        read_only: Some(false),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .context("Failed to attach committed rootfs disk")?;
+            }
+            vms::clear_image_ref(storage_tx.as_mut(), vm_id)
+                .await
+                .context("Failed to clear the VM's image_ref")?;
+            let vm = vms::get(db_pool, vm_id).await?;
+            let mut config = vm.config;
+            vms::set_image_upper_size_bytes(&mut config, None);
+            vms::set_image_transport(&mut config, None);
+            vms::update_config(storage_tx.as_mut(), vm_id, &config)
+                .await
+                .context("Failed to clear EROFS config fields on committed VM")?;
+            storage_tx.commit().await?;
+
+            // Step 4: Clean up old persistent upper storage object (non-fatal)
+            if let Some(upper_id) = erofs.upper_storage_object_id
+                && let Err(e) = storage_objects::delete(db_pool, upper_id).await
+            {
+                warn!(
+                    vm_id = %vm_id,
+                    storage_object_id = %upper_id,
+                    error = %e,
+                    "Failed to delete old EROFS upper storage object"
+                );
+            }
+        }
     }
 
     Ok((disk_so_id, disk_path))

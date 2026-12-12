@@ -125,7 +125,9 @@ RUN --mount=type=bind,source=versions/node-artifacts.env,target=/tmp/node-artifa
     chmod 644 /usr/lib/qarax/images/vmlinux /usr/share/cloud-hypervisor/CLOUDHV.fd
 
 COPY --from=erofs-utils /out/usr/local/bin/mkfs.erofs /usr/local/bin/mkfs.erofs
-RUN mkfs.erofs --version
+COPY --from=erofs-utils /out/usr/local/bin/dump.erofs /usr/local/bin/dump.erofs
+COPY --from=erofs-utils /out/usr/local/bin/fsck.erofs /usr/local/bin/fsck.erofs
+RUN mkfs.erofs --version && dump.erofs --version && fsck.erofs --version
 
 # Copy qarax-node and qarax-init binaries (must be built before image build)
 # Build with: cargo build --release -p qarax-node && cargo build --release -p qarax-init

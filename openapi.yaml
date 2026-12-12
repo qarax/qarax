@@ -4150,6 +4150,13 @@ components:
           type: integer
           format: int64
           description: New disk size in bytes. Must be larger than the current size and a multiple of 1 MiB.
+    ErofsTransport:
+      type: string
+      description: How an EROFS image is attached to a VM.
+      enum:
+      - auto
+      - pmem
+      - virtio_blk
     ExecRequest:
       type: object
       description: A command to run in the guest. Give `command` or `argv`.
@@ -5468,8 +5475,8 @@ components:
             description: |-
               How to boot `image_ref` (the request's or its template's):
               `overlaybd` (the default) or `erofs`, which needs neither an
-              OverlayBD pool nor a registry of qarax's, but keeps the root's writes
-              in guest memory only. Needs `image_ref`, and boot mode `kernel`.
+              OverlayBD pool nor a registry of qarax's. Needs `image_ref`, and boot
+              mode `kernel`.
           - type: 'null'
         image_ref:
           type:
@@ -5479,6 +5486,25 @@ components:
             OCI image reference to use as root filesystem (e.g. "docker.io/library/ubuntu:22.04").
             When set, the handler will check whether the selected host has an OverlayBD storage pool
             and the image is served via lazy block loading (virtio-blk).
+        image_transport:
+          oneOf:
+          - $ref: '#/components/schemas/ErofsTransport'
+            description: |-
+              How to attach the read-only EROFS image to the VM: `auto` (default:
+              `virtio-pmem` with DAX where supported, `virtio-blk` fallback
+              otherwise), `pmem`, or `virtio_blk`. `erofs` only.
+          - type: 'null'
+        image_upper_size_bytes:
+          type:
+          - integer
+          - 'null'
+          format: int64
+          description: |-
+            Logical size in bytes of the writable ext4 upper disk for an `erofs`
+            VM. When `persistent_upper_pool_id` is set, sizes that persistent disk
+            (default 64 GiB sparse). When `persistent_upper_pool_id` is unset,
+            creates a host-local ephemeral sparse ext4 upper disk of this size
+            instead of keeping writes in guest RAM (`tmpfs`). `erofs` only.
         instance_type_id:
           type:
           - string
@@ -5561,10 +5587,11 @@ components:
           - 'null'
           format: uuid
           description: |-
-            When set alongside `image_ref`, the OverlayBD upper layer (upper.data +
-            upper.index) is stored as a persistent `OverlaybdUpper` StorageObject on
-            this pool instead of being ephemeral. The pool must be Local or NFS and
-            must be attached to the host running the VM. OverlayBD only.
+            When set alongside `image_ref`, the VM's writable upper layer is stored
+            persistently on this pool (Local or NFS, attached to the host running
+            the VM) instead of being ephemeral. Works with both `overlaybd`
+            (`OverlaybdUpper`) and `erofs` (sparse ext4 `Disk` mounted as overlayfs
+            `upperdir`).
         placement_policy:
           oneOf:
           - $ref: '#/components/schemas/PlacementPolicy'
@@ -6886,6 +6913,14 @@ components:
           - string
           - 'null'
           format: uuid
+        image_boot:
+          oneOf:
+          - $ref: '#/components/schemas/ImageBoot'
+            description: |-
+              Which image boot path to preflight (`overlaybd` or `erofs`). When
+              omitted, prefers `overlaybd` if the host has an OverlayBD pool and
+              falls back to `erofs` if the host supports EROFS image boot.
+          - type: 'null'
         image_ref:
           type: string
     VmImagePreflightResponse:

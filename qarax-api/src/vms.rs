@@ -164,10 +164,44 @@ pub enum ImageBoot {
     /// writable layer on the host, which a persistent upper keeps.
     Overlaybd,
     /// The image flattened into a read-only EROFS image on the VM's host and
-    /// mapped into the guest through virtio-pmem, under an overlay. The
-    /// root's writes go to guest memory and are lost when the VM stops; it
-    /// can't be committed or live-migrated.
+    /// mounted under an overlay. Ephemeral writes live in guest memory (tmpfs)
+    /// unless `image_upper_size_bytes` is set; persistent writes go to an
+    /// ext4 disk in `persistent_upper_pool_id`.
     Erofs,
+}
+
+/// How an EROFS image is attached to a VM.
+#[derive(
+    Deserialize,
+    Serialize,
+    Debug,
+    Clone,
+    Copy,
+    Default,
+    Eq,
+    PartialEq,
+    EnumString,
+    Display,
+    ToSchema,
+)]
+#[serde(rename_all = "snake_case")]
+#[strum(serialize_all = "snake_case")]
+#[cfg_attr(
+    feature = "clap",
+    derive(clap::ValueEnum),
+    value(rename_all = "snake_case")
+)]
+pub enum ErofsTransport {
+    /// Use `virtio-pmem` with DAX when supported, falling back to read-only
+    /// `virtio-blk` otherwise (e.g. Firecracker on `<40`-bit physical address
+    /// hosts or Firecracker booting a lazy ublk image).
+    #[default]
+    Auto,
+    /// Require `virtio-pmem` with DAX.
+    Pmem,
+    /// Attach the EROFS image read-only over `virtio-blk` (no shared host
+    /// page cache across VMs; clean guest I/O errors on lazy timeouts).
+    VirtioBlk,
 }
 
 /// How a live migration moves guest memory.
@@ -370,17 +404,32 @@ pub struct NewVm {
     /// is used instead and this field is ignored.
     pub numa_config: Option<serde_json::Value>,
 
-    /// When set alongside `image_ref`, the OverlayBD upper layer (upper.data +
-    /// upper.index) is stored as a persistent `OverlaybdUpper` StorageObject on
-    /// this pool instead of being ephemeral. The pool must be Local or NFS and
-    /// must be attached to the host running the VM. OverlayBD only.
+    /// When set alongside `image_ref`, the VM's writable upper layer is stored
+    /// persistently on this pool (Local or NFS, attached to the host running
+    /// the VM) instead of being ephemeral. Works with both `overlaybd`
+    /// (`OverlaybdUpper`) and `erofs` (sparse ext4 `Disk` mounted as overlayfs
+    /// `upperdir`).
     pub persistent_upper_pool_id: Option<Uuid>,
 
     /// How to boot `image_ref` (the request's or its template's):
     /// `overlaybd` (the default) or `erofs`, which needs neither an
-    /// OverlayBD pool nor a registry of qarax's, but keeps the root's writes
-    /// in guest memory only. Needs `image_ref`, and boot mode `kernel`.
+    /// OverlayBD pool nor a registry of qarax's. Needs `image_ref`, and boot
+    /// mode `kernel`.
     pub image_boot: Option<ImageBoot>,
+
+    /// Logical size in bytes of the writable ext4 upper disk for an `erofs`
+    /// VM. When `persistent_upper_pool_id` is set, sizes that persistent disk
+    /// (default 64 GiB sparse). When `persistent_upper_pool_id` is unset,
+    /// creates a host-local ephemeral sparse ext4 upper disk of this size
+    /// instead of keeping writes in guest RAM (`tmpfs`). `erofs` only.
+    #[serde(default)]
+    pub image_upper_size_bytes: Option<i64>,
+
+    /// How to attach the read-only EROFS image to the VM: `auto` (default:
+    /// `virtio-pmem` with DAX where supported, `virtio-blk` fallback
+    /// otherwise), `pmem`, or `virtio_blk`. `erofs` only.
+    #[serde(default)]
+    pub image_transport: Option<ErofsTransport>,
 
     /// Placement policy controlling host reservation classes, labels, affinity,
     /// anti-affinity, and spread preferences during scheduling.
@@ -443,6 +492,11 @@ pub struct VmImagePreflightRequest {
     pub host_id: Option<Uuid>,
     pub architecture: Option<String>,
     pub boot_mode: Option<BootMode>,
+    /// Which image boot path to preflight (`overlaybd` or `erofs`). When
+    /// omitted, prefers `overlaybd` if the host has an OverlayBD pool and
+    /// falls back to `erofs` if the host supports EROFS image boot.
+    #[serde(default)]
+    pub image_boot: Option<ImageBoot>,
 }
 
 #[derive(Debug, Serialize, Deserialize, ToSchema)]

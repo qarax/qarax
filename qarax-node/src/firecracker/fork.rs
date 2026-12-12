@@ -47,6 +47,7 @@ use crate::overlaybd::FrozenUpper;
 use crate::vmm::fork::{
     DataDisk, ForkDisks, SourceDisk, blocking, check_forkable, data_disks, fork_config,
     give_fork_its_initramfs, give_fork_its_seed, readdress_request, source_disk, tell_fork,
+    with_ephemeral_upper_copies,
 };
 use crate::vmm::seed::{SeedDir, SeedSnapshot};
 use crate::vmm::vms::Adding;
@@ -143,11 +144,13 @@ impl FirecrackerManager {
         // memory image.
         let mut memory = memory.lock().await;
         check_forkable(&source_config)?;
+        let forks =
+            with_ephemeral_upper_copies(&source_config, forks, |id| self.ephemeral_upper_path(id));
         let configs = forks
             .iter()
             .map(|fork| fork_config(&source_config, fork))
             .collect::<Result<Vec<_>, _>>()?;
-        let data = data_disks(&source_config, forks)?;
+        let data = data_disks(&source_config, &forks)?;
         let disk = self.oci_disk(source_id, &source_config, &data).await?;
 
         let snapshot_dir = self
@@ -195,11 +198,13 @@ impl FirecrackerManager {
                 }
             }
         };
+        let forks =
+            with_ephemeral_upper_copies(&seed.config, forks, |id| self.ephemeral_upper_path(id));
         let configs = forks
             .iter()
             .map(|fork| fork_config(&seed.config, fork))
             .collect::<Result<Vec<_>, _>>()?;
-        let devices = seed.give_disks(forks, &configs).await?;
+        let devices = seed.give_disks(&forks, &configs).await?;
         let snapshot = seed.vm();
         let forked = self
             .load_forks(
@@ -226,7 +231,8 @@ impl FirecrackerManager {
         forks: &[Fork],
     ) -> Result<SeedSnapshot, VmmError> {
         check_forkable(&config)?;
-        let data = data_disks(&config, forks)?;
+        let forks = with_ephemeral_upper_copies(&config, forks, |id| self.ephemeral_upper_path(id));
+        let data = data_disks(&config, &forks)?;
         let disk = self.oci_disk(seed_id, &config, &data).await?;
         let dir = SeedDir::new(&self.runtime_dir, seed_id).await?;
         let (disks, kept) = dir.disks(disk.as_ref(), &data);
@@ -762,6 +768,7 @@ impl FirecrackerManager {
             self.vsock_socket_path(fork_id),
             self.cloud_init_seed_path(fork_id),
             self.initramfs_path(fork_id),
+            self.ephemeral_upper_path(fork_id),
         ] {
             if let Err(e) = tokio::fs::remove_file(&path).await
                 && e.kind() != std::io::ErrorKind::NotFound

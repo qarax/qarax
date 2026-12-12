@@ -82,8 +82,33 @@ message PmemConfig {
   string path = 2;
 }
 
+// How an EROFS image is attached to a VM.
+enum ErofsTransport {
+  // Use virtio-pmem with DAX when the host and hypervisor support it, and fall
+  // back to read-only virtio-blk otherwise (e.g., Firecracker on <40-bit PA
+  // CPUs or Firecracker booting a lazy ublk image).
+  EROFS_TRANSPORT_AUTO = 0;
+  // Require virtio-pmem with DAX.
+  EROFS_TRANSPORT_PMEM = 1;
+  // Attach the EROFS image read-only over virtio-blk (no shared host page
+  // cache across VMs; clean guest I/O errors on lazy read timeout).
+  EROFS_TRANSPORT_VIRTIO_BLK = 2;
+}
+
 message ImageBoot {
   string image_ref = 1;   // pinned to its manifest digest, as ImportErofsImage answers
+  ErofsTransport transport = 2;
+  // Logical id of a writable ext4 disk in VmConfig.disks to mount as the
+  // overlayfs upper layer (persistent upper). When unset, ephemeral writes go
+  // to tmpfs unless ephemeral_upper_size_bytes is set.
+  optional string upper_disk_id = 3;
+  // When set (and upper_disk_id is unset), create a node-local sparse ext4
+  // upper disk of this size in bytes instead of using guest-RAM tmpfs.
+  optional int64 ephemeral_upper_size_bytes = 4;
+  // Cluster EROFS cache registry, if configured, so cold starts on another host
+  // (e.g. HA failover) or migration destination preparation can pull cached
+  // EROFS artifacts instead of rebuilding from the origin registry.
+  optional string cache_registry = 5;
 }
 
 message VsockConfig {
@@ -668,14 +693,16 @@ message CreateDiskRequest {
   int64  size_bytes  = 2;  // Logical size of the disk in bytes
   reserved 3, 4, 5, 6, 7, 8;  // previously flat optional fields, replaced by oneof
   oneof source {
-    BlankDiskSource    blank    = 9;
-    UrlDiskSource      url      = 10;
+    BlankDiskSource     blank     = 9;
+    UrlDiskSource       url       = 10;
     OverlayBdDiskSource overlaybd = 11;
+    ErofsDiskSource     erofs     = 12;
   }
 }
 
 message BlankDiskSource {
   bool preallocate = 1;  // If true, use fallocate to reserve blocks; default sparse
+  bool format_ext4 = 2;  // If true, format the new file as an empty ext4 filesystem
 }
 
 message UrlDiskSource {
@@ -687,6 +714,12 @@ message OverlayBdDiskSource {
   string registry_url = 2;  // e.g. "http://my-registry:5000"
   optional string upper_data  = 3;  // persistent upper data path (optional)
   optional string upper_index = 4;  // persistent upper index path (optional)
+}
+
+message ErofsDiskSource {
+  string image_ref = 1;               // pinned manifest ref for the EROFS image
+  optional string upper_disk_path = 2; // persistent ext4 upper disk to merge, if any
+  optional string cache_registry = 3;  // optional EROFS cache registry URL
 }
 
 message DeleteStorageFilesRequest {
@@ -754,6 +787,10 @@ message PreflightImageRequest {
   string registry_url = 2; // registry URL for OverlayBD imports
   string architecture = 3; // normalized target arch (e.g. "x86_64")
   string boot_mode = 4;    // "kernel" or "firmware"
+  // When true, preflight the image using the userspace EROFS path instead of OverlayBD.
+  bool erofs = 5;
+  // Optional EROFS cache registry URL (when erofs=true).
+  optional string cache_registry = 6;
 }
 
 message PreflightCheck {
@@ -787,9 +824,10 @@ message ImportErofsImageRequest {
 }
 
 message ImportErofsImageResponse {
-  string image_ref = 1;   // image_ref pinned to its manifest digest (repo@sha256:...)
-  string digest    = 2;   // the manifest digest, sha256:...
-  int64 size_bytes = 3;   // size of the EROFS image
+  string image_ref = 1;     // image_ref pinned to its manifest digest (repo@sha256:...)
+  string digest    = 2;     // the manifest digest, sha256:...
+  int64 size_bytes = 3;     // size of the EROFS image
+  string image_sha256 = 4;  // SHA-256 of the EROFS image bytes ("sha256:...")
 }
 
 // ============================================================================

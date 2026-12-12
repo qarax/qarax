@@ -25,7 +25,7 @@ use oci_client::secrets::RegistryAuth;
 use tokio::fs::File;
 use tokio::io::{AsyncReadExt, BufWriter};
 
-use super::lazy::BootTrace;
+use super::lazy::{BootTrace, CHUNK, ChunkDigests};
 use super::{ErofsError, ErofsImage, LAYER_WRITE_BUFFER, PMEM_ALIGN, file_name};
 use crate::oci_config::OciImageConfigDetails;
 use crate::overlaybd::manager::is_not_found;
@@ -37,6 +37,12 @@ const IMAGE_MEDIA_TYPE: &str = "application/vnd.qarax.erofs.image.v1";
 /// The layer that is the image's config: its Env, Entrypoint, Cmd and
 /// WorkingDir, as the node keeps them beside the image.
 const CONFIG_MEDIA_TYPE: &str = "application/vnd.qarax.erofs.config.v1+json";
+/// Per-chunk SHA-256 digests of the image layer, so lazy range reads are
+/// verified before being served to a guest.
+const CHUNK_DIGESTS_MEDIA_TYPE: &str = "application/vnd.qarax.erofs.chunk-digests.v1";
+/// Maximum size of a chunk-digests layer a node accepts: 16 MiB covers up to
+/// 128 GiB of 256 KiB chunks.
+const CHUNK_DIGESTS_MAX_BYTES: i64 = 16 * 1024 * 1024;
 /// The artifact type of a cached image's boot trace.
 const BOOT_TRACE_ARTIFACT_TYPE: &str = "application/vnd.qarax.erofs.boot-trace.v1";
 /// The layer that is the boot trace, as JSON.
@@ -112,6 +118,8 @@ impl fmt::Display for CacheRegistry {
 pub(super) struct Artifact {
     pub(super) image: OciDescriptor,
     config: OciDescriptor,
+    /// Optional per-chunk SHA-256 table (absent on artifacts pushed by older nodes).
+    pub(super) chunk_digests: Option<OciDescriptor>,
 }
 
 /// The cached image `reference` names, if the cache has it.
@@ -125,6 +133,11 @@ pub(super) async fn lookup(
     Ok(Some(Artifact {
         image: layer(reference, &manifest, IMAGE_MEDIA_TYPE)?,
         config: layer(reference, &manifest, CONFIG_MEDIA_TYPE)?,
+        chunk_digests: manifest
+            .layers
+            .iter()
+            .find(|layer| layer.media_type == CHUNK_DIGESTS_MEDIA_TYPE)
+            .cloned(),
     }))
 }
 
@@ -280,6 +293,26 @@ pub(super) async fn config(
     Ok(serde_json::from_slice(&config)?)
 }
 
+/// The per-chunk SHA-256 digests of the cached image, if its artifact has them.
+pub(super) async fn chunk_digests(
+    client: &Client,
+    reference: &Reference,
+    descriptor: &OciDescriptor,
+) -> Result<ChunkDigests, ErofsError> {
+    if descriptor.size > CHUNK_DIGESTS_MAX_BYTES {
+        return Err(ErofsError::Registry(format!(
+            "the chunk digests of {reference} are {} bytes, more than the {CHUNK_DIGESTS_MAX_BYTES} a node takes",
+            descriptor.size
+        )));
+    }
+    let mut raw = Vec::new();
+    client
+        .pull_blob(reference, descriptor, &mut raw)
+        .await
+        .map_err(|e| registry_error(&format!("pull chunk digests of {reference}"), e))?;
+    ChunkDigests::decode(&raw).map_err(ErofsError::Lazy)
+}
+
 /// Push `image` to the cache as `reference`.
 pub(super) async fn publish(
     client: &Client,
@@ -300,6 +333,16 @@ pub(super) async fn publish(
         one_chunk(serde_json::to_vec(&image.config)?),
     )
     .await?;
+    let digests = ChunkDigests::compute(image.path.clone(), CHUNK)
+        .await
+        .map_err(ErofsError::Lazy)?;
+    let chunk_digests_layer = push(
+        client,
+        reference,
+        CHUNK_DIGESTS_MEDIA_TYPE,
+        one_chunk(digests.encode()),
+    )
+    .await?;
     let file = File::open(&image.path).await?;
     let image_layer = push(client, reference, IMAGE_MEDIA_TYPE, file_chunks(file)).await?;
     push_manifest(
@@ -307,7 +350,7 @@ pub(super) async fn publish(
         reference,
         ARTIFACT_TYPE,
         empty,
-        vec![image_layer, config],
+        vec![image_layer, config, chunk_digests_layer],
     )
     .await
 }

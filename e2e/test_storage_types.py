@@ -39,6 +39,7 @@ from helpers import (
     up_hosts,
     vm_diagnostics,
     wait_for_job,
+    wait_for_status,
 )
 
 JOB_TIMEOUT = 120  # OCI image pull can take a while
@@ -651,3 +652,127 @@ async def test_vm_commit_converts_oci_to_raw_disk(client, oci_image_ref):
         )
         assert disk_objects[0]["object_type"] == "disk"
         assert disk_objects[0]["storage_pool_id"] == commit_pool_id
+
+
+async def test_erofs_persistent_upper_survives_restart(client, bootable_oci_image_ref):
+    """An EROFS VM with persistent_upper_pool_id writes its rootfs changes to an
+    ext4 upper disk that survives stop and restart."""
+    test_id = str(uuid.uuid4())[:8]
+    upper_path = f"/var/lib/qarax/e2e-erofs-upper-{test_id}"
+    async with (
+        _local_pool(client, f"e2e-erofs-upper-{test_id}", upper_path) as upper_pool_id,
+        _vms(client) as vm_ids,
+    ):
+        vm = await _create_erofs_vm(
+            client,
+            vm_ids,
+            bootable_oci_image_ref,
+            "cloud_hv",
+            f"e2e-erofs-pers-{test_id}",
+            persistent_upper_pool_id=upper_pool_id,
+            image_upper_size_bytes=64 * MIB,
+        )
+        await _boot(client, vm["id"])
+
+        write = await exec_when_ready(
+            client, vm["id"], "echo persisted-erofs > /etc/e2e-persisted && sync"
+        )
+        assert write["exit_code"] == 0, write["output"]["text"]
+
+        await client.post(f"/vms/{vm['id']}/stop", expect=200)
+        await wait_for_status(client, vm["id"], "shutdown")
+
+        await _boot(client, vm["id"])
+        read = await exec_when_ready(client, vm["id"], "cat /etc/e2e-persisted")
+        assert read["exit_code"] == 0, read["output"]["text"]
+        assert read["output"]["text"].strip() == "persisted-erofs"
+
+
+@pytest.mark.parametrize("hypervisor", ["cloud_hv", "firecracker"])
+async def test_erofs_ephemeral_disk_upper_and_virtio_blk_transport(
+    client, bootable_oci_image_ref, hypervisor
+):
+    """An EROFS VM with image_transport=virtio_blk and image_upper_size_bytes
+    boots its read-only EROFS root from /dev/vda and writes to a node-local
+    ephemeral ext4 upper disk without consuming guest RAM tmpfs."""
+    test_id = str(uuid.uuid4())[:8]
+    async with _vms(client) as vm_ids:
+        vm = await _create_erofs_vm(
+            client,
+            vm_ids,
+            bootable_oci_image_ref,
+            hypervisor,
+            f"e2e-erofs-vblk-{hypervisor}-{test_id}",
+            image_transport="virtio_blk",
+            image_upper_size_bytes=64 * MIB,
+        )
+        await _boot(client, vm["id"])
+
+        cmdline = await exec_when_ready(client, vm["id"], "cat /proc/cmdline")
+        assert cmdline["exit_code"] == 0, cmdline["output"]["text"]
+        params = cmdline["output"]["text"].split()
+        assert "root=/dev/vda" in params, cmdline["output"]["text"]
+        assert "rootfstype=erofs" in params, cmdline["output"]["text"]
+        assert "qarax.upper=/dev/vdb" in params, cmdline["output"]["text"]
+
+        written = await exec_when_ready(
+            client, vm["id"], "echo disk-upper > /etc/e2e-vblk && cat /etc/e2e-vblk"
+        )
+        assert written["exit_code"] == 0, written["output"]["text"]
+        assert written["output"]["text"].strip() == "disk-upper"
+
+
+async def test_erofs_preflight_and_commit(client, bootable_oci_image_ref):
+    """Userspace EROFS preflight marks the image bootable, and EROFS commit
+    flattens the EROFS lower + persistent ext4 upper into a standalone raw disk
+    completely in userspace."""
+    test_id = str(uuid.uuid4())[:8]
+    pool_path = f"/var/lib/qarax/e2e-erofs-commit-{test_id}"
+
+    preflight = await client.post(
+        "/vms/preflight",
+        json={"image_ref": bootable_oci_image_ref, "image_boot": "erofs"},
+        expect=200,
+    )
+    assert preflight["bootable"] is True, preflight
+    checks = {c["name"]: c for c in preflight["checks"]}
+    assert checks["erofs_import"]["ok"] is True, preflight
+    assert checks["guest_command"]["ok"] is True, preflight
+
+    async with (
+        _local_pool(client, f"e2e-erofs-commit-{test_id}", pool_path) as pool_id,
+        _vms(client) as vm_ids,
+    ):
+        vm = await _create_erofs_vm(
+            client,
+            vm_ids,
+            bootable_oci_image_ref,
+            "cloud_hv",
+            f"e2e-erofs-commit-{test_id}",
+            persistent_upper_pool_id=pool_id,
+            image_upper_size_bytes=64 * MIB,
+        )
+        await _boot(client, vm["id"])
+        write = await exec_when_ready(
+            client, vm["id"], "echo committed-from-erofs > /etc/e2e-committed && sync"
+        )
+        assert write["exit_code"] == 0, write["output"]["text"]
+        await client.post(f"/vms/{vm['id']}/stop", expect=200)
+        await wait_for_status(client, vm["id"], "shutdown")
+
+        commit = await client.post(
+            f"/vms/{vm['id']}/commit",
+            json={"storage_pool_id": pool_id, "size_bytes": 512 * MIB},
+            expect=202,
+        )
+        await wait_for_job(client, commit["job_id"], timeout=JOB_TIMEOUT)
+
+        vm_after = await client.get(f"/vms/{vm['id']}")
+        assert vm_after.get("image_ref") is None, vm_after
+        assert vm_after.get("image_boot") is None, vm_after
+        disk_objects = (
+            await client.get(f"/storage-objects?name=committed-{vm['id']}")
+        )["items"]
+        assert len(disk_objects) == 1, disk_objects
+        assert disk_objects[0]["object_type"] == "disk"
+        assert disk_objects[0]["storage_pool_id"] == pool_id

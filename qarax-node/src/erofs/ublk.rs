@@ -9,10 +9,14 @@
 //! under /run ([`ours`]), which a host restart clears, and [`recover`]s
 //! them.
 
-use std::os::unix::io::AsRawFd;
+use std::cell::RefCell;
+use std::future::Future;
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll, Waker};
 use std::time::{Duration, Instant};
 
 use io_uring::{opcode, squeue, types};
@@ -34,10 +38,11 @@ const IO_BUF_BYTES: u32 = 512 * 1024;
 /// waits for it instead of failing them.
 const RECOVERY: u64 = (sys::UBLK_F_USER_RECOVERY | sys::UBLK_F_USER_RECOVERY_REISSUE) as u64;
 
-/// How long a read waits for the chunks it needs before failing with EIO,
-/// and how often it looks.
+/// How long a read waits for the chunks it needs before failing with EIO.
 const READ_WAIT: Duration = Duration::from_secs(60);
-const READ_POLL: Duration = Duration::from_micros(200);
+/// Cadence of the single per-queue deadline timerfd that checks [`READ_WAIT`]
+/// when no chunk arrives.
+const DEADLINE_TICK_SECS: i64 = 1;
 
 /// How long udev may take to make a new device's node.
 const NODE_WAIT: Duration = Duration::from_secs(10);
@@ -128,12 +133,11 @@ pub(super) fn ours() -> Vec<(u32, Record)> {
         .collect()
 }
 
-/// Whether a process maps `device`, as Cloud Hypervisor maps the backing of
-/// a pmem device. A mapping names the device's node as the kernel resolved
-/// it, through any links.
+/// Whether any process has `device` memory-mapped (virtio-pmem) or open via
+/// a file descriptor (virtio-blk). Both resolve symlinks to the device's node.
 pub(super) fn mapped(device: &Path) -> bool {
     let device = std::fs::canonicalize(device).unwrap_or_else(|_| device.to_path_buf());
-    let Some(device) = device.to_str() else {
+    let Some(device_str) = device.to_str() else {
         return false;
     };
     let Ok(processes) = std::fs::read_dir("/proc") else {
@@ -144,10 +148,19 @@ pub(super) fn mapped(device: &Path) -> bool {
             .file_name()
             .to_str()
             .is_some_and(|name| name.bytes().all(|b| b.is_ascii_digit()));
-        // A process that exits meanwhile maps nothing.
-        is_pid
-            && std::fs::read_to_string(process.path().join("maps"))
-                .is_ok_and(|maps| maps.lines().any(|line| line.ends_with(device)))
+        if !is_pid {
+            return false;
+        }
+        // A process that exits meanwhile maps/opens nothing.
+        if std::fs::read_to_string(process.path().join("maps"))
+            .is_ok_and(|maps| maps.lines().any(|line| line.ends_with(device_str)))
+        {
+            return true;
+        }
+        std::fs::read_dir(process.path().join("fd")).is_ok_and(|fds| {
+            fds.flatten()
+                .any(|fd| std::fs::read_link(fd.path()).is_ok_and(|target| target == device))
+        })
     })
 }
 
@@ -202,7 +215,13 @@ fn run(
     record: serde_json::Value,
     image: Arc<LazyImage>,
     started: Started,
-) -> Result<(), UblkError> {
+) -> Result<(), String> {
+    // Allocate queue wake-up fds before creating or recovering the ublk device:
+    // libublk's queue closure cannot return an error, so fd exhaustion after
+    // `UblkQueue::new` would strand a live device with no thread serving it.
+    let efd = Arc::new(new_eventfd().map_err(|e| format!("create ublk eventfd: {e}"))?);
+    let tfd = Arc::new(new_deadline_timerfd().map_err(|e| format!("create ublk timerfd: {e}"))?);
+
     let (id, dev_flags) = match recover {
         Some(id) => (id as i32, UblkFlags::UBLK_DEV_F_RECOVER_DEV),
         None => (-1, UblkFlags::UBLK_DEV_F_ADD_DEV),
@@ -215,13 +234,14 @@ fn run(
         .io_buf_bytes(IO_BUF_BYTES)
         .ctrl_flags(RECOVERY)
         .dev_flags(dev_flags)
-        .build()?;
+        .build()
+        .map_err(|e| e.to_string())?;
     if recover.is_some() {
         // libublk's recovery sends END_USER_RECOVERY only. Without
         // START_USER_RECOVERY first, EL10's ublk_drv (6.12, without upstream
         // 432a9b2780c0) can go live before this server's queue is ready and
         // strand the requests the last server left, for good.
-        ctrl.start_user_recover()?;
+        ctrl.start_user_recover().map_err(|e| e.to_string())?;
     }
 
     let size = image.size;
@@ -251,7 +271,7 @@ fn run(
             dev.set_target_json(record);
             Ok(())
         },
-        move |qid, dev: &_| serve_queue(qid, dev, queue_image),
+        move |qid, dev: &_| serve_queue(qid, dev, queue_image, efd, tfd),
         move |ctrl: &UblkCtrl| {
             if let Some(started) = started.lock().unwrap().take() {
                 let _ = started.send(Ok(Device {
@@ -260,16 +280,114 @@ fn run(
                 }));
             }
         },
-    )?;
+    )
+    .map_err(|e| e.to_string())?;
     // Stopped by [`remove`]. A device this server added would also go when
     // `ctrl` drops; a recovered one wouldn't.
-    ctrl.del_dev()?;
+    ctrl.del_dev().map_err(|e| e.to_string())?;
     Ok(())
+}
+
+/// Per-queue wake-up hub driven by a single eventfd `PollAdd` SQE on the
+/// queue's io_uring, so tag tasks block without polling while chunks fetch.
+struct ChunkWaiters {
+    generation: RefCell<u64>,
+    wakers: RefCell<Vec<Waker>>,
+}
+
+impl ChunkWaiters {
+    fn new() -> Self {
+        Self {
+            generation: RefCell::new(0),
+            wakers: RefCell::new(Vec::new()),
+        }
+    }
+
+    fn generation(&self) -> u64 {
+        *self.generation.borrow()
+    }
+
+    fn wake_all(&self) {
+        *self.generation.borrow_mut() += 1;
+        for waker in self.wakers.borrow_mut().drain(..) {
+            waker.wake();
+        }
+    }
+
+    fn wait_after(self: &Rc<Self>, seen: u64) -> WaitNextChange {
+        WaitNextChange {
+            waiters: self.clone(),
+            seen,
+        }
+    }
+}
+
+struct WaitNextChange {
+    waiters: Rc<ChunkWaiters>,
+    seen: u64,
+}
+
+impl Future for WaitNextChange {
+    type Output = ();
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
+        if self.waiters.generation() != self.seen {
+            return Poll::Ready(());
+        }
+        self.waiters.wakers.borrow_mut().push(cx.waker().clone());
+        Poll::Pending
+    }
+}
+
+fn new_eventfd() -> std::io::Result<OwnedFd> {
+    // SAFETY: eventfd with valid flags returns a new fd or -1.
+    let raw = unsafe { libc::eventfd(0, libc::EFD_NONBLOCK | libc::EFD_CLOEXEC) };
+    if raw < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: `raw` is a fresh owned fd.
+    Ok(unsafe { OwnedFd::from_raw_fd(raw) })
+}
+
+fn new_deadline_timerfd() -> std::io::Result<OwnedFd> {
+    // SAFETY: timerfd_create with valid clock and flags returns a new fd or -1.
+    let raw = unsafe {
+        libc::timerfd_create(
+            libc::CLOCK_MONOTONIC,
+            libc::TFD_NONBLOCK | libc::TFD_CLOEXEC,
+        )
+    };
+    if raw < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: `raw` is a fresh owned fd.
+    let fd = unsafe { OwnedFd::from_raw_fd(raw) };
+    let spec = libc::itimerspec {
+        it_interval: libc::timespec {
+            tv_sec: DEADLINE_TICK_SECS,
+            tv_nsec: 0,
+        },
+        it_value: libc::timespec {
+            tv_sec: DEADLINE_TICK_SECS,
+            tv_nsec: 0,
+        },
+    };
+    // SAFETY: `fd` is a valid timerfd and `spec` is initialized.
+    if unsafe { libc::timerfd_settime(fd.as_raw_fd(), 0, &spec, std::ptr::null_mut()) } < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(fd)
 }
 
 /// Serve the queue `qid` of `dev`: a task per tag, each answering its
 /// requests one after another.
-fn serve_queue(qid: u16, dev: &UblkDev, image: Arc<LazyImage>) {
+fn serve_queue(
+    qid: u16,
+    dev: &UblkDev,
+    image: Arc<LazyImage>,
+    efd: Arc<OwnedFd>,
+    tfd: Arc<OwnedFd>,
+) {
     let queue = match UblkQueue::new(qid, dev) {
         Ok(queue) => Rc::new(queue),
         Err(e) => {
@@ -280,14 +398,58 @@ fn serve_queue(qid: u16, dev: &UblkDev, image: Arc<LazyImage>) {
             return;
         }
     };
+    image.register_notifier(Arc::downgrade(&efd));
+    let waiters = Rc::new(ChunkWaiters::new());
+
     let executor = Rc::new(smol::LocalExecutor::new());
+    let _notifier = {
+        let waiters = waiters.clone();
+        let efd = efd.clone();
+        executor.spawn(async move {
+            loop {
+                let sqe =
+                    opcode::PollAdd::new(types::Fd(efd.as_raw_fd()), libc::POLLIN as u32).build();
+                if ublk_submit_sqe_async(sqe, UblkUringData::Target as u64)
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
+                let mut val = 0u64;
+                // SAFETY: non-blocking read of 8 bytes from a live eventfd.
+                let _ = unsafe { libc::read(efd.as_raw_fd(), (&raw mut val).cast(), 8) };
+                waiters.wake_all();
+            }
+        })
+    };
+    let _timer = {
+        let waiters = waiters.clone();
+        executor.spawn(async move {
+            loop {
+                let sqe =
+                    opcode::PollAdd::new(types::Fd(tfd.as_raw_fd()), libc::POLLIN as u32).build();
+                if ublk_submit_sqe_async(sqe, UblkUringData::Target as u64)
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
+                let mut expirations = 0u64;
+                // SAFETY: non-blocking read of 8 bytes from a live timerfd.
+                let _ = unsafe { libc::read(tfd.as_raw_fd(), (&raw mut expirations).cast(), 8) };
+                waiters.wake_all();
+            }
+        })
+    };
+
     let tasks: Vec<_> = queue
         .tags()
         .map(|tag| {
             let queue = queue.clone();
             let image = image.clone();
+            let waiters = waiters.clone();
             executor.spawn(async move {
-                match serve_tag(&queue, tag, &image).await {
+                match serve_tag(&queue, tag, &image, &waiters).await {
                     Ok(()) | Err(UblkError::QueueIsDown) => {}
                     Err(e) => error!("ublk request {tag} failed: {e}"),
                 }
@@ -305,7 +467,12 @@ fn serve_queue(qid: u16, dev: &UblkDev, image: Arc<LazyImage>) {
     }));
 }
 
-async fn serve_tag(queue: &UblkQueue<'_>, tag: u16, image: &LazyImage) -> Result<(), UblkError> {
+async fn serve_tag(
+    queue: &UblkQueue<'_>,
+    tag: u16,
+    image: &LazyImage,
+    waiters: &Rc<ChunkWaiters>,
+) -> Result<(), UblkError> {
     let mut buf = IoBuf::<u8>::new(queue.dev.dev_info.max_io_buf_bytes as usize);
     queue
         .submit_io_prep_cmd(tag, BufDesc::Slice(buf.as_slice()), 0, Some(&buf))
@@ -316,6 +483,7 @@ async fn serve_tag(queue: &UblkQueue<'_>, tag: u16, image: &LazyImage) -> Result
             sys::UBLK_IO_OP_READ => {
                 read(
                     image,
+                    waiters,
                     iod.start_sector << 9,
                     iod.nr_sectors << 9,
                     buf.as_mut_slice().as_mut_ptr(),
@@ -332,18 +500,30 @@ async fn serve_tag(queue: &UblkQueue<'_>, tag: u16, image: &LazyImage) -> Result
 }
 
 /// Read `len` bytes at `offset` into `buf`, once the file has them.
-async fn read(image: &LazyImage, offset: u64, len: u32, buf: *mut u8) -> i32 {
+async fn read(
+    image: &LazyImage,
+    waiters: &Rc<ChunkWaiters>,
+    offset: u64,
+    len: u32,
+    buf: *mut u8,
+) -> i32 {
     let chunks = image.chunks(offset, len);
     image.note_read(chunks.clone());
     if !image.has(chunks.clone()) {
         image.want(chunks.clone());
         let started = Instant::now();
-        while !image.has(chunks.clone()) {
-            if image.failed() || started.elapsed() > READ_WAIT {
+        loop {
+            // Capture the notification generation BEFORE checking `has` so a
+            // wakeup racing between the check and registration can't be missed.
+            let seen = waiters.generation();
+            if image.has(chunks.clone()) {
+                break;
+            }
+            if image.failed() || started.elapsed() >= READ_WAIT {
                 warn!("Failing a read of {len} bytes at {offset}: its chunks didn't come");
                 return -libc::EIO;
             }
-            sleep(READ_POLL).await;
+            waiters.wait_after(seen).await;
         }
     }
     let sqe = opcode::Read::new(types::Fixed(1), buf, len)
@@ -353,14 +533,4 @@ async fn read(image: &LazyImage, offset: u64, len: u32, buf: *mut u8) -> i32 {
     ublk_submit_sqe_async(sqe, UblkUringData::Target as u64)
         .await
         .unwrap_or(-libc::EIO)
-}
-
-/// Sleep on the queue's ring, which goes on serving the other tags.
-async fn sleep(duration: Duration) {
-    let timespec = types::Timespec::new()
-        .sec(duration.as_secs())
-        .nsec(duration.subsec_nanos());
-    let sqe = opcode::Timeout::new(&timespec as *const types::Timespec).build();
-    // A timeout ends with -ETIME.
-    let _ = ublk_submit_sqe_async(sqe, UblkUringData::Target as u64).await;
 }

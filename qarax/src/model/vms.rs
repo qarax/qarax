@@ -14,9 +14,9 @@ use crate::{
 use crate::model::network_interfaces::RateLimiterConfig;
 use qarax_api::vms::default_vm_config;
 pub use qarax_api::vms::{
-    BootMode, CpuTopology, ForkVmRequest, Hypervisor, ImageBoot, MigrationMemoryMode,
-    MigrationOptions, MigrationTimeoutAction, NewVm, NewVmNetwork, PlacementPolicy, RunVmRequest,
-    Vm, VmStatus,
+    BootMode, CpuTopology, ErofsTransport, ForkVmRequest, Hypervisor, ImageBoot,
+    MigrationMemoryMode, MigrationOptions, MigrationTimeoutAction, NewVm, NewVmNetwork,
+    PlacementPolicy, RunVmRequest, Vm, VmStatus,
 };
 use validator::Validate;
 
@@ -25,6 +25,62 @@ const LEGACY_SANDBOX_EXEC_CONFIG_KEY: &str = "sandbox_exec";
 pub const HA_ENABLED_CONFIG_KEY: &str = "ha_enabled";
 pub const FAILED_OVER_FROM_CONFIG_KEY: &str = "failed_over_from";
 pub const DISK_RATE_LIMITER_CONFIG_KEY: &str = "disk_rate_limiter";
+pub const IMAGE_UPPER_SIZE_BYTES_CONFIG_KEY: &str = "image_upper_size_bytes";
+pub const IMAGE_TRANSPORT_CONFIG_KEY: &str = "image_transport";
+
+/// Logical name of the persistent ext4 upper disk attached to an EROFS VM.
+pub const EROFS_UPPER_DISK_LOGICAL_NAME: &str = "image-upper";
+/// Default virtual size for a persistent EROFS ext4 upper disk (64 GiB sparse).
+pub const DEFAULT_EROFS_UPPER_SIZE_BYTES: i64 = 64 * 1024 * 1024 * 1024;
+/// Minimum size for an ext4 upper disk (16 MiB so mke2fs can create a journal).
+pub const MIN_EROFS_UPPER_SIZE_BYTES: i64 = 16 * 1024 * 1024;
+
+pub fn image_upper_size_bytes(config: &serde_json::Value) -> Option<i64> {
+    config
+        .get(IMAGE_UPPER_SIZE_BYTES_CONFIG_KEY)
+        .and_then(|v| v.as_i64())
+}
+
+pub fn set_image_upper_size_bytes(config: &mut serde_json::Value, size_bytes: Option<i64>) {
+    if !config.is_object() {
+        *config = default_vm_config();
+    }
+    if let Some(map) = config.as_object_mut() {
+        match size_bytes {
+            Some(size) => {
+                map.insert(
+                    IMAGE_UPPER_SIZE_BYTES_CONFIG_KEY.to_string(),
+                    serde_json::json!(size),
+                );
+            }
+            None => {
+                map.remove(IMAGE_UPPER_SIZE_BYTES_CONFIG_KEY);
+            }
+        }
+    }
+}
+
+pub fn image_transport(config: &serde_json::Value) -> Option<ErofsTransport> {
+    config
+        .get(IMAGE_TRANSPORT_CONFIG_KEY)
+        .and_then(|v| serde_json::from_value(v.clone()).ok())
+}
+
+pub fn set_image_transport(config: &mut serde_json::Value, transport: Option<ErofsTransport>) {
+    if !config.is_object() {
+        *config = default_vm_config();
+    }
+    if let Some(map) = config.as_object_mut() {
+        match transport {
+            Some(t) => {
+                map.insert(IMAGE_TRANSPORT_CONFIG_KEY.to_string(), serde_json::json!(t));
+            }
+            None => {
+                map.remove(IMAGE_TRANSPORT_CONFIG_KEY);
+            }
+        }
+    }
+}
 
 /// The VM-wide disk limit recorded in a VM's config, if any (see
 /// [`NewVm::disk_rate_limiter`]).
@@ -443,6 +499,8 @@ pub async fn resolve_create_request(pool: &PgPool, request: NewVm) -> Result<Res
         numa_config,
         persistent_upper_pool_id,
         image_boot,
+        image_upper_size_bytes,
+        image_transport,
         placement_policy,
         guest_agent,
         ha_enabled,
@@ -554,6 +612,28 @@ pub async fn resolve_create_request(pool: &PgPool, request: NewVm) -> Result<Res
         boot_mode.as_ref(),
         persistent_upper_pool_id,
     )?;
+
+    if let Some(size) = image_upper_size_bytes {
+        if image_boot != Some(ImageBoot::Erofs) {
+            return Err(Error::UnprocessableEntity(
+                "image_upper_size_bytes is only supported for image_boot erofs".into(),
+            ));
+        }
+        if size < MIN_EROFS_UPPER_SIZE_BYTES {
+            return Err(Error::UnprocessableEntity(format!(
+                "image_upper_size_bytes must be at least {MIN_EROFS_UPPER_SIZE_BYTES} bytes (16 MiB)"
+            )));
+        }
+        set_image_upper_size_bytes(&mut config, Some(size));
+    }
+    if let Some(transport) = image_transport {
+        if image_boot != Some(ImageBoot::Erofs) {
+            return Err(Error::UnprocessableEntity(
+                "image_transport is only supported for image_boot erofs".into(),
+            ));
+        }
+        set_image_transport(&mut config, Some(transport));
+    }
 
     let vm = ResolvedNewVm {
         name,
@@ -754,7 +834,7 @@ pub(crate) fn resolve_image_boot(
     image_ref: Option<&str>,
     image_boot: Option<ImageBoot>,
     boot_mode: Option<&BootMode>,
-    persistent_upper_pool_id: Option<Uuid>,
+    _persistent_upper_pool_id: Option<Uuid>,
 ) -> Result<Option<ImageBoot>, Error> {
     match (image_ref, image_boot) {
         (None, None) => Ok(None),
@@ -763,13 +843,6 @@ pub(crate) fn resolve_image_boot(
         )),
         (Some(_), None | Some(ImageBoot::Overlaybd)) => Ok(Some(ImageBoot::Overlaybd)),
         (Some(_), Some(ImageBoot::Erofs)) => {
-            if persistent_upper_pool_id.is_some() {
-                return Err(Error::UnprocessableEntity(
-                    "persistent_upper_pool_id is for image_boot overlaybd: a VM booted from \
-                     EROFS keeps its root's writes in guest memory"
-                        .into(),
-                ));
-            }
             if boot_mode == Some(&BootMode::Firmware) {
                 return Err(Error::UnprocessableEntity(
                     "image_boot erofs boots the image with the VM's kernel: it needs boot_mode \

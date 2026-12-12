@@ -280,6 +280,17 @@ impl FirecrackerManager {
         &self.fc_binary
     }
 
+    /// Manifest digests (`sha256:<hex>`) of EROFS images currently referenced by
+    /// Firecracker VMs on this node (protected from cache GC eviction).
+    pub async fn active_erofs_digests(&self) -> std::collections::HashSet<String> {
+        self.list_vms()
+            .await
+            .into_iter()
+            .filter_map(|state| state.config)
+            .filter_map(|config| crate::image_boot::active_erofs_digest(&config))
+            .collect()
+    }
+
     /// Wait for `vm_id`'s lock (see [`ManagedVm`]).
     async fn lock_vm(&self, vm_id: &str) -> Result<VmGuard, VmmError> {
         let not_found = || VmmError::VmNotFound(vm_id.to_string());
@@ -398,7 +409,11 @@ impl FirecrackerManager {
         for disk in &config.disks {
             if let Some(path) = &disk.path {
                 let readonly = disk.readonly.unwrap_or(false);
-                let is_root = !readonly && !has_root;
+                // Never mark a drive as Firecracker's root_device on EROFS VMs:
+                // Firecracker rewrites/appends `root=/dev/vda` when is_root is
+                // true, which would collide with our explicit `root=/dev/pmem0`
+                // or `root=/dev/vda rootfstype=erofs qarax.upper=...` cmdline.
+                let is_root = config.image.is_none() && !readonly && !has_root;
                 if is_root {
                     has_root = true;
                 }
@@ -609,6 +624,26 @@ impl VmmManager for FirecrackerManager {
             self.resolve_vsock_config(&vm_id, vsock);
         }
 
+        let ephemeral_upper_path = self.ephemeral_upper_path(&vm_id);
+        let _image_pin = match crate::image_boot::prepare(
+            self.image_boot.as_deref(),
+            crate::image_boot::HypervisorCaps::FIRECRACKER,
+            &mut config,
+            &self.initramfs_path(&vm_id),
+            Some(&ephemeral_upper_path),
+        )
+        .await
+        {
+            Ok(pin) => pin,
+            Err(e) => {
+                for tap in &tap_devices {
+                    Self::delete_tap_device(tap).await;
+                }
+                let _ = tokio::fs::remove_file(&ephemeral_upper_path).await;
+                return Err(VmmError::StorageError(e.to_string()));
+            }
+        };
+
         if let Some(ci) = crate::cloud_init::seed_config(&config) {
             let seed_path = self.cloud_init_seed_path(&vm_id);
             crate::cloud_init::write_seed_image(&seed_path, ci).await?;
@@ -619,20 +654,6 @@ impl VmmManager for FirecrackerManager {
                 ..Default::default()
             });
             info!("FC: cloud-init seed disk attached for VM {}", vm_id);
-        }
-
-        if let Err(e) = crate::image_boot::prepare(
-            self.image_boot.as_deref(),
-            crate::image_boot::PmemBacking::File,
-            &mut config,
-            &self.initramfs_path(&vm_id),
-        )
-        .await
-        {
-            for tap in &tap_devices {
-                Self::delete_tap_device(tap).await;
-            }
-            return Err(VmmError::StorageError(e.to_string()));
         }
 
         let config_path = self.config_path(&vm_id);
@@ -853,6 +874,7 @@ impl VmmManager for FirecrackerManager {
             let _ = tokio::fs::remove_file(&seed_path).await;
         }
         let _ = tokio::fs::remove_file(self.initramfs_path(vm_id)).await;
+        let _ = tokio::fs::remove_file(self.ephemeral_upper_path(vm_id)).await;
 
         if let Some(vsock_socket_path) =
             Self::vsock_socket_path_from_config(&instance.proto_config.vsock)

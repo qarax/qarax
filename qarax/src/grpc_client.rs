@@ -1091,6 +1091,7 @@ impl NodeClient {
             })),
             None => Some(node::create_disk_request::Source::Blank(BlankDiskSource {
                 preallocate,
+                format_ext4: false,
             })),
         };
 
@@ -1106,6 +1107,70 @@ impl NodeClient {
             .await?;
 
         consume_create_disk_stream(&mut stream, "create_disk", |_| async {}).await
+    }
+
+    /// Create a blank raw disk file and format it as ext4 in userspace on the node
+    /// (used for persistent EROFS overlayfs upper disks).
+    #[instrument(skip(self))]
+    pub async fn create_disk_ext4(
+        &self,
+        path: &str,
+        size_bytes: i64,
+        preallocate: bool,
+    ) -> Result<i64> {
+        debug!(
+            "Creating ext4 disk on node {}: path={path} size={size_bytes}",
+            self.address
+        );
+
+        let mut stream = self
+            .send_create_disk_request(
+                CreateDiskRequest {
+                    path: path.to_string(),
+                    size_bytes,
+                    source: Some(node::create_disk_request::Source::Blank(BlankDiskSource {
+                        preallocate,
+                        format_ext4: true,
+                    })),
+                },
+                "create_disk (ext4)",
+            )
+            .await?;
+
+        consume_create_disk_stream(&mut stream, "create_disk (ext4)", |_| async {}).await
+    }
+
+    /// Materialize an EROFS OCI image (and optional persistent ext4 upper disk)
+    /// into a standalone raw ext4 disk completely in userspace on the node.
+    #[instrument(skip(self, on_progress))]
+    pub async fn create_disk_from_erofs<F, Fut>(
+        &self,
+        path: &str,
+        size_bytes: i64,
+        source: node::ErofsDiskSource,
+        mut on_progress: F,
+    ) -> Result<i64>
+    where
+        F: FnMut(i64) -> Fut,
+        Fut: std::future::Future<Output = ()>,
+    {
+        debug!(
+            "Creating disk from EROFS on node {}: path={path} image_ref={}",
+            self.address, source.image_ref
+        );
+
+        let mut stream = self
+            .send_create_disk_request(
+                CreateDiskRequest {
+                    path: path.to_string(),
+                    size_bytes,
+                    source: Some(node::create_disk_request::Source::Erofs(source)),
+                },
+                "create_disk (erofs)",
+            )
+            .await?;
+
+        consume_create_disk_stream(&mut stream, "create_disk (erofs)", &mut on_progress).await
     }
 
     /// Create a disk from an OverlayBD TCMU block device.
@@ -1234,8 +1299,13 @@ impl NodeClient {
         registry_url: Option<&str>,
         architecture: &str,
         boot_mode: &str,
+        erofs: bool,
+        cache_registry: Option<&str>,
     ) -> Result<PreflightImageResponse> {
-        debug!("Preflighting image {} on node {}", image_ref, self.address);
+        debug!(
+            "Preflighting image {} on node {} (erofs={})",
+            image_ref, self.address, erofs
+        );
 
         let mut client = self.connect_vm_service().await?;
 
@@ -1245,6 +1315,8 @@ impl NodeClient {
                 registry_url: registry_url.unwrap_or_default().to_string(),
                 architecture: architecture.to_string(),
                 boot_mode: boot_mode.to_string(),
+                erofs,
+                cache_registry: cache_registry.map(str::to_string),
             })
             .await
             .map_err(|s| {

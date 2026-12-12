@@ -139,11 +139,15 @@ fn setup_loopback() {
     log("loopback interface up");
 }
 
-fn parse_cmdline_param(key: &str) -> Option<String> {
-    let cmdline = std::fs::read_to_string("/proc/cmdline").ok()?;
+fn parse_cmdline_value(cmdline: &str, key: &str) -> Option<String> {
     cmdline
         .split_whitespace()
         .find_map(|param| param.strip_prefix(key).map(|value| value.to_string()))
+}
+
+fn parse_cmdline_param(key: &str) -> Option<String> {
+    let cmdline = std::fs::read_to_string("/proc/cmdline").ok()?;
+    parse_cmdline_value(&cmdline, key)
 }
 
 fn parse_root_device() -> Option<String> {
@@ -154,19 +158,36 @@ fn parse_root_fstype() -> String {
     parse_cmdline_param("rootfstype=").unwrap_or_else(|| "ext4".to_string())
 }
 
+fn parse_upper_device() -> Option<String> {
+    parse_cmdline_param("qarax.upper=")
+}
+
+fn parse_upper_fstype() -> String {
+    parse_cmdline_param("qarax.upper_fstype=").unwrap_or_else(|| "ext4".to_string())
+}
+
 /// The config the node put in the VM's initramfs, read where the workload
 /// will find it once the root is switched.
 const CONFIG_PATH: &str = "/.qarax-config.json";
 
+/// Mount options for the root overlayfs. Disable `metacopy` explicitly so upper
+/// files always hold full data regardless of guest kernel Kconfig; directory
+/// renames (`redirect_dir`) are supported and followed natively by the host
+/// read-only overlay mount during VM commit.
+const OVERLAY_OPTS: &str = "lowerdir=/lower,upperdir=/upper/data,workdir=/upper/work,metacopy=off";
+
 /// Mount `root_dev`, an EROFS image, as the root: read-only at /lower, under
-/// an overlay whose upper is a tmpfs, so the workload can write (into guest
-/// memory). The node maps the image through virtio-pmem and asks for
-/// `rootflags=dax=always`, so its pages are read from the host's page cache
-/// instead of being copied into the guest's.
+/// an overlay whose upper is either `upper_dev` (an ext4 disk for persistent
+/// or large scratch writes) or a tmpfs in guest memory.
 ///
 /// The initramfs, which holds the workload's config, is out of reach after
 /// the switch, so the config is copied into the overlay first.
-fn mount_overlay_root(root_dev: &str, root_flags: Option<&str>) -> Result<(), String> {
+fn mount_overlay_root(
+    root_dev: &str,
+    root_flags: Option<&str>,
+    upper_dev: Option<&str>,
+    upper_fstype: &str,
+) -> Result<(), String> {
     for dir in ["/lower", "/upper"] {
         std::fs::create_dir_all(dir).map_err(|e| format!("mkdir {dir}: {e}"))?;
     }
@@ -178,23 +199,38 @@ fn mount_overlay_root(root_dev: &str, root_flags: Option<&str>) -> Result<(), St
         root_flags,
     )
     .map_err(|e| format!("mount {root_dev} (erofs) on /lower: {e}"))?;
-    mount(
-        Some("tmpfs"),
-        "/upper",
-        Some("tmpfs"),
-        MsFlags::empty(),
-        Some("mode=0755"),
-    )
-    .map_err(|e| format!("mount tmpfs on /upper: {e}"))?;
+
+    if let Some(dev) = upper_dev {
+        wait_for_root_device(dev);
+        mount(
+            Some(dev),
+            "/upper",
+            Some(upper_fstype),
+            MsFlags::empty(),
+            None::<&str>,
+        )
+        .map_err(|e| format!("mount {dev} ({upper_fstype}) on /upper: {e}"))?;
+    } else {
+        mount(
+            Some("tmpfs"),
+            "/upper",
+            Some("tmpfs"),
+            MsFlags::empty(),
+            Some("mode=0755"),
+        )
+        .map_err(|e| format!("mount tmpfs on /upper: {e}"))?;
+    }
+
     for dir in ["/upper/data", "/upper/work"] {
         std::fs::create_dir_all(dir).map_err(|e| format!("mkdir {dir}: {e}"))?;
     }
+
     mount(
         Some("overlay"),
         "/newroot",
         Some("overlay"),
         MsFlags::empty(),
-        Some("lowerdir=/lower,upperdir=/upper/data,workdir=/upper/work"),
+        Some(OVERLAY_OPTS),
     )
     .map_err(|e| format!("mount overlay on /newroot: {e}"))?;
 
@@ -253,7 +289,14 @@ fn maybe_switch_root() -> bool {
     let _ = std::fs::create_dir_all("/newroot");
     // EROFS is read-only, so it gets a writable overlay on top.
     let mounted = if root_fstype == "erofs" {
-        mount_overlay_root(&root_dev, root_flags.as_deref())
+        let upper_dev = parse_upper_device();
+        let upper_fstype = parse_upper_fstype();
+        mount_overlay_root(
+            &root_dev,
+            root_flags.as_deref(),
+            upper_dev.as_deref(),
+            &upper_fstype,
+        )
     } else {
         mount(
             Some(root_dev.as_str()),
@@ -947,5 +990,27 @@ mod tests {
         for bad in ["abc", "zz", "+f"] {
             assert_eq!(decode_hex(bad), None, "{bad:?}");
         }
+    }
+
+    #[test]
+    fn cmdline_parses_erofs_root_and_optional_upper_device() {
+        let cmdline = "console=ttyS0 root=/dev/vda rootfstype=erofs qarax.upper=/dev/vdb qarax.upper_fstype=ext4 net.ifnames=0";
+        assert_eq!(
+            parse_cmdline_value(cmdline, "root=").as_deref(),
+            Some("/dev/vda")
+        );
+        assert_eq!(
+            parse_cmdline_value(cmdline, "rootfstype=").as_deref(),
+            Some("erofs")
+        );
+        assert_eq!(parse_cmdline_value(cmdline, "rootflags="), None);
+        assert_eq!(
+            parse_cmdline_value(cmdline, "qarax.upper=").as_deref(),
+            Some("/dev/vdb")
+        );
+        assert_eq!(
+            parse_cmdline_value(cmdline, "qarax.upper_fstype=").as_deref(),
+            Some("ext4")
+        );
     }
 }

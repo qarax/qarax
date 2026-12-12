@@ -80,6 +80,12 @@ pub struct Args {
     #[clap(long, default_value = "/var/lib/qarax/erofs")]
     erofs_image_dir: PathBuf,
 
+    /// Optional maximum disk budget in bytes for cached EROFS images; when set,
+    /// oldest unreferenced `.erofs` images are evicted periodically to stay
+    /// within budget.
+    #[clap(long, env = "EROFS_CACHE_MAX_BYTES")]
+    erofs_cache_max_bytes: Option<u64>,
+
     /// Path to firecracker binary (enables Firecracker backend when present)
     #[clap(long, default_value = "/usr/local/bin/firecracker")]
     firecracker_binary: PathBuf,
@@ -241,12 +247,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     None
                 }
             };
-            let images = Arc::new(ErofsImages::new(
-                args.erofs_image_dir.clone(),
-                args.mkfs_erofs_binary.clone(),
-                args.insecure_registries.clone(),
-                lazy,
-            ));
+            let images = Arc::new(
+                ErofsImages::new(
+                    args.erofs_image_dir.clone(),
+                    args.mkfs_erofs_binary.clone(),
+                    args.insecure_registries.clone(),
+                    lazy,
+                )
+                .with_max_cache_bytes(args.erofs_cache_max_bytes),
+            );
             images.resume_lazy().await;
             tokio::spawn(images.clone().collect_devices());
             Some(Arc::new(ImageBoot::new(images, qarax_init.clone())))
@@ -280,6 +289,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .migration_tls_dir
         .map(MigrationTlsDir::new)
         .transpose()?;
+    let image_boot_for_transfer = image_boot.clone();
+    let image_boot_for_gc = image_boot.clone();
     let overlaybd_manager_for_transfer = overlaybd_manager.clone();
     let vm_manager = Arc::new(
         VmManager::with_storage(
@@ -318,6 +329,26 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         None
     };
 
+    if args.erofs_cache_max_bytes.is_some()
+        && let Some(ib) = image_boot_for_gc
+    {
+        let ch_gc = vm_manager.clone();
+        let fc_gc = fc_manager.clone();
+        tokio::spawn(async move {
+            const GC_INTERVAL: std::time::Duration = std::time::Duration::from_secs(60);
+            loop {
+                tokio::time::sleep(GC_INTERVAL).await;
+                let mut protected = ch_gc.active_erofs_digests().await;
+                if let Some(fc) = &fc_gc {
+                    protected.extend(fc.active_erofs_digests().await);
+                }
+                if let Err(e) = ib.images().gc(&protected).await {
+                    tracing::warn!("EROFS cache GC failed: {e}");
+                }
+            }
+        });
+    }
+
     // Create the VM service with all available backends
     let vm_service = VmServiceImpl::new(vm_manager, fc_manager);
     // Without it, recovered VMs run unfiltered until their next change; new
@@ -328,8 +359,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     info!("Starting gRPC server with available hypervisor backends");
 
-    let file_transfer_service =
-        FileTransferServiceImpl::with_overlaybd(overlaybd_manager_for_transfer);
+    let file_transfer_service = FileTransferServiceImpl::with_backends(
+        overlaybd_manager_for_transfer,
+        image_boot_for_transfer,
+    );
     let snapshot_copy_service =
         SnapshotCopyServiceImpl::serve(&args.tls_dir, args.nbd_port).await?;
 

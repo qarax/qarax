@@ -18,6 +18,11 @@ impl VmManager {
         self.runtime_dir.join(format!("{vm_id}-initramfs.cpio"))
     }
 
+    /// The node-local ephemeral ext4 upper disk of an EROFS VM, when requested.
+    pub(super) fn ephemeral_upper_path(&self, vm_id: &str) -> PathBuf {
+        self.runtime_dir.join(format!("{vm_id}-upper.raw"))
+    }
+
     pub(super) fn vsock_socket_path(&self, vm_id: &str) -> PathBuf {
         self.runtime_dir.join(format!("{}.vsock", vm_id))
     }

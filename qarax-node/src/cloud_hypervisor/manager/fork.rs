@@ -26,7 +26,7 @@ use crate::rpc::node::Fork;
 use crate::vmm::VmmError;
 use crate::vmm::fork::{
     ForkDisks, SourceDisk, check_forkable, data_disks, fork_config, give_fork_its_initramfs,
-    give_fork_its_seed, readdress_request, source_disk, tell_fork,
+    give_fork_its_seed, readdress_request, source_disk, tell_fork, with_ephemeral_upper_copies,
 };
 use crate::vmm::seed::{SeedDir, SeedSnapshot};
 use crate::vmm::vms::Adding;
@@ -137,11 +137,13 @@ impl VmManager {
             )
         };
         check_forkable(&source_config)?;
+        let forks =
+            with_ephemeral_upper_copies(&source_config, forks, |id| self.ephemeral_upper_path(id));
         let configs = forks
             .iter()
             .map(|fork| fork_config(&source_config, fork))
             .collect::<Result<Vec<_>, _>>()?;
-        let data = data_disks(&source_config, forks)?;
+        let data = data_disks(&source_config, &forks)?;
         let oci = self.overlaybd_manager.clone().filter(|_| oci_mapped);
         let disk = source_disk(source_id, &source_config, &data, oci)?;
         let disks = ForkDisks::new(disk.as_ref(), &data, &configs);
@@ -178,11 +180,13 @@ impl VmManager {
     pub(super) async fn fork_seed(&self, seed_id: &str, forks: &[Fork]) -> Result<(), VmmError> {
         let (adding, _) = self.begin_fork(seed_id, forks)?;
         let seed = self.seed_snapshot(seed_id, forks).await?;
+        let forks =
+            with_ephemeral_upper_copies(&seed.config, forks, |id| self.ephemeral_upper_path(id));
         let configs = forks
             .iter()
             .map(|fork| fork_config(&seed.config, fork))
             .collect::<Result<Vec<_>, _>>()?;
-        let devices = seed.give_disks(forks, &configs).await?;
+        let devices = seed.give_disks(&forks, &configs).await?;
         let forked = self
             .restore_forks(seed_id, configs, seed.oci_disk(), &devices, &seed.vm())
             .await?;
@@ -210,7 +214,8 @@ impl VmManager {
             return Ok(snapshot.clone());
         }
         check_forkable(&config)?;
-        let data = data_disks(&config, forks)?;
+        let forks = with_ephemeral_upper_copies(&config, forks, |id| self.ephemeral_upper_path(id));
+        let data = data_disks(&config, &forks)?;
         let oci = self
             .overlaybd_manager
             .clone()
@@ -587,6 +592,7 @@ impl VmManager {
             self.vsock_socket_path(fork_id),
             self.cloud_init_seed_path(fork_id),
             self.initramfs_path(fork_id),
+            self.ephemeral_upper_path(fork_id),
         ] {
             if let Err(e) = tokio::fs::remove_file(&path).await
                 && e.kind() != std::io::ErrorKind::NotFound

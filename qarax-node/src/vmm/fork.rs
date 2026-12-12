@@ -34,8 +34,9 @@ use tracing::debug;
 
 use super::{VmmError, guest_agent};
 use crate::cloud_init;
+use crate::image_boot::IMAGE_UPPER_DISK_ID;
 use crate::overlaybd::{FrozenUpper, OverlayBdManager};
-use crate::rpc::node::{Fork, NetConfig as ProtoNetConfig, VmConfig as ProtoVmConfig};
+use crate::rpc::node::{DiskCopy, Fork, NetConfig as ProtoNetConfig, VmConfig as ProtoVmConfig};
 
 /// How long a fork's guest agent has to answer the fork notice once it resumes.
 const FORK_NOTICE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -59,6 +60,44 @@ pub(crate) fn check_forkable(config: &ProtoVmConfig) -> Result<(), VmmError> {
 pub(crate) struct DataDisk {
     pub(crate) drive_id: String,
     pub(crate) path: PathBuf,
+}
+
+/// If `source` has a node-local ephemeral EROFS upper disk (`IMAGE_UPPER_DISK_ID`
+/// with no corresponding control-plane `DiskCopy` entry), append a synthetic
+/// `DiskCopy` for each fork targeting `upper_path(&fork.vm_id)` so the standard
+/// `ForkDisks` / `SeedSnapshot` reflink path copies and rewires it cleanly.
+pub(crate) fn with_ephemeral_upper_copies(
+    source: &ProtoVmConfig,
+    forks: &[Fork],
+    upper_path: impl Fn(&str) -> PathBuf,
+) -> Vec<Fork> {
+    let has_ephemeral_upper =
+        source.image.as_ref().is_some_and(|img| {
+            img.upper_disk_id.is_none() && img.ephemeral_upper_size_bytes.is_some()
+        }) && source
+            .disks
+            .iter()
+            .any(|disk| disk.id == IMAGE_UPPER_DISK_ID && !disk.readonly.unwrap_or(false));
+    if !has_ephemeral_upper {
+        return forks.to_vec();
+    }
+    forks
+        .iter()
+        .cloned()
+        .map(|mut fork| {
+            if !fork
+                .disks
+                .iter()
+                .any(|copy| copy.drive_id == IMAGE_UPPER_DISK_ID)
+            {
+                fork.disks.push(DiskCopy {
+                    drive_id: IMAGE_UPPER_DISK_ID.to_string(),
+                    path: upper_path(&fork.vm_id).display().to_string(),
+                });
+            }
+            fork
+        })
+        .collect()
 }
 
 /// The source's data disks: the drives the forks copy, each fork the same.
@@ -845,6 +884,7 @@ mod tests {
 
         let mut config = booting(Some(ImageBoot {
             image_ref: "registry.invalid/img@sha256:00".into(),
+            ..Default::default()
         }));
         give_fork_its_initramfs(&mut config, &fork).await.unwrap();
         let payload = config.payload.unwrap();
@@ -913,5 +953,39 @@ mod tests {
                 Err(VmmError::InvalidConfig(_))
             ));
         }
+    }
+
+    #[test]
+    fn ephemeral_erofs_upper_disk_is_added_as_a_fork_copy() {
+        let source = ProtoVmConfig {
+            image: Some(ImageBoot {
+                image_ref: "registry.invalid/img@sha256:00".into(),
+                ephemeral_upper_size_bytes: Some(1024 * 1024 * 64),
+                ..Default::default()
+            }),
+            disks: vec![DiskConfig {
+                id: IMAGE_UPPER_DISK_ID.into(),
+                path: Some("/run/source-upper.raw".into()),
+                readonly: Some(false),
+                ..Default::default()
+            }],
+            ..with_guest_agent()
+        };
+        let forks = [Fork {
+            vm_id: "fork-1".into(),
+            ..Default::default()
+        }];
+        let augmented = with_ephemeral_upper_copies(&source, &forks, |id| {
+            PathBuf::from(format!("/run/{id}-upper.raw"))
+        });
+        let data = data_disks(&source, &augmented).unwrap();
+        assert_eq!(data.len(), 1);
+        assert_eq!(data[0].drive_id, IMAGE_UPPER_DISK_ID);
+        assert_eq!(data[0].path, Path::new("/run/source-upper.raw"));
+        let config = fork_config(&source, &augmented[0]).unwrap();
+        assert_eq!(
+            config.disks[0].path.as_deref(),
+            Some("/run/fork-1-upper.raw")
+        );
     }
 }

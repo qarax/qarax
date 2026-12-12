@@ -325,3 +325,80 @@ async def test_scheduler_placement_policy_reservation_anti_affinity_and_spread(
             await _set_reservation_class(client, host_id, None)
         for vm_id in vm_ids:
             await client.delete(f"/vms/{vm_id}")
+
+
+@pytest.mark.parametrize("persistent_upper", [False, True], ids=["tmpfs", "nfs-upper"])
+async def test_live_migration_erofs_vm(
+    client, two_hosts, bootable_oci_image_ref, persistent_upper
+):
+    """Cloud Hypervisor EROFS VMs live-migrate between two hosts with either a
+    tmpfs upper or a persistent ext4 upper on a shared NFS pool."""
+    host1_id, host2_id = two_hosts
+    pool_id = None
+    vm_id = None
+    try:
+        extra = {}
+        if persistent_upper:
+            pool_id = await client.post(
+                "/storage-pools",
+                json={
+                    "name": f"e2e-erofs-mig-nfs-{uuid.uuid4().hex[:6]}",
+                    "pool_type": "nfs",
+                    "config": {"url": f"{NFS_SERVER_HOST}:{NFS_EXPORT_PATH}"},
+                },
+                expect=201,
+            )
+            for host_id in (host1_id, host2_id):
+                await client.post(
+                    f"/storage-pools/{pool_id}/hosts",
+                    json={"host_id": host_id},
+                    expect=204,
+                )
+            extra["persistent_upper_pool_id"] = pool_id
+            extra["image_upper_size_bytes"] = 64 * MIB
+
+        created = await client.post(
+            "/vms",
+            json={
+                "name": f"e2e-erofs-mig-{uuid.uuid4().hex[:6]}",
+                "hypervisor": "cloud_hv",
+                "boot_vcpus": 1,
+                "max_vcpus": 1,
+                "memory_size": 256 * MIB,
+                "image_ref": bootable_oci_image_ref,
+                "image_boot": "erofs",
+                "guest_agent": True,
+                **extra,
+            },
+            expect=202,
+        )
+        vm_id = created["vm_id"]
+        await wait_for_job(client, created["job_id"], timeout=MIGRATION_TIMEOUT)
+
+        vm = await start_vm(client, vm_id, timeout=VM_OPERATION_TIMEOUT)
+        source_host_id = vm["host_id"]
+        target_host_id = host2_id if source_host_id == host1_id else host1_id
+
+        marker = f"erofs-migrated-{uuid.uuid4().hex[:8]}"
+        write = await exec_when_ready(client, vm_id, f"echo {marker} > /etc/e2e-mig")
+        assert write["exit_code"] == 0, write["output"]["text"]
+
+        job_id = await _migrate(client, vm_id, target_host_id)
+        await wait_for_job(client, job_id, timeout=MIGRATION_TIMEOUT)
+
+        vm = await client.get(f"/vms/{vm_id}")
+        assert vm["status"] == "running", vm
+        assert vm["host_id"] == target_host_id, vm
+
+        read = await exec_when_ready(client, vm_id, "cat /etc/e2e-mig")
+        assert read["exit_code"] == 0, read["output"]["text"]
+        assert read["output"]["text"].strip() == marker
+    finally:
+        if vm_id is not None:
+            await client.delete(f"/vms/{vm_id}")
+        if pool_id is not None:
+            for obj in (await client.get(f"/storage-objects?pool_id={pool_id}"))[
+                "items"
+            ]:
+                await client.delete(f"/storage-objects/{obj['id']}")
+            await client.delete(f"/storage-pools/{pool_id}")

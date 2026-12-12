@@ -894,9 +894,47 @@ impl VmService for VmServiceImpl {
         };
 
         info!(
-            "Preflighting OCI image {} with architecture={} boot_mode={}",
-            req.image_ref, architecture, boot_mode
+            "Preflighting OCI image {} with architecture={} boot_mode={} erofs={}",
+            req.image_ref, architecture, boot_mode, req.erofs
         );
+
+        if req.erofs {
+            let image_boot = self.ch_manager.image_boot().ok_or_else(|| {
+                Status::unimplemented("EROFS image boot is not configured on this node")
+            })?;
+            let cache = req
+                .cache_registry
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                .map(CacheRegistry::parse)
+                .transpose()
+                .map_err(|e| Status::invalid_argument(format!("invalid cache registry: {e}")))?;
+
+            let response = match image_boot
+                .images()
+                .preflight_boot(
+                    &req.image_ref,
+                    cache.as_ref(),
+                    &architecture,
+                    boot_mode,
+                    Some(image_boot.qarax_init()),
+                )
+                .await
+            {
+                Ok((resolved_image_ref, checks)) => {
+                    preflight_response(resolved_image_ref, architecture, checks)
+                }
+                Err(e) => preflight_response(
+                    req.image_ref,
+                    architecture,
+                    vec![crate::image_preflight::PreflightCheckResult::fail(
+                        "erofs_import",
+                        e.to_string(),
+                    )],
+                ),
+            };
+            return Ok(Response::new(response));
+        }
 
         if req.registry_url.trim().is_empty() {
             return Err(Status::invalid_argument(
@@ -1013,6 +1051,7 @@ impl VmService for VmServiceImpl {
             image_ref: pinned.whole(),
             digest: image.digest,
             size_bytes: i64::try_from(image.size_bytes).unwrap_or(i64::MAX),
+            image_sha256: image.image_sha256,
         }))
     }
 

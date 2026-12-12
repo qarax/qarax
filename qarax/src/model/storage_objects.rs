@@ -317,6 +317,17 @@ pub async fn create_managed_returning(
     insert_object(pool, new_object, Some(vec![host_id]), None).await
 }
 
+/// Register a managed storage object owned by `vm_id` on `host_id` so its
+/// on-disk files are cleaned up when the VM is deleted.
+pub async fn create_managed_owned_by_vm_returning(
+    pool: &PgPool,
+    new_object: NewStorageObject,
+    host_id: Uuid,
+    vm_id: Uuid,
+) -> Result<StorageObject, sqlx::Error> {
+    insert_object(pool, new_object, Some(vec![host_id]), Some(vm_id)).await
+}
+
 async fn insert_object(
     pool: &PgPool,
     new_object: NewStorageObject,

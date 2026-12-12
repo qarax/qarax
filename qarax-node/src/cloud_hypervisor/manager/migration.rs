@@ -235,6 +235,27 @@ impl VmManager {
             }
         }
 
+        // Ensure runtime directory exists before preparing EROFS initramfs and sockets.
+        tokio::fs::create_dir_all(&self.runtime_dir)
+            .await
+            .map_err(VmManagerError::SpawnError)?;
+
+        let _image_pin = match crate::image_boot::prepare_migration_destination(
+            self.image_boot.as_deref(),
+            &mut mutable_config,
+            &self.initramfs_path(vm_id),
+        )
+        .await
+        {
+            Ok(pin) => pin,
+            Err(e) => {
+                for tap in &tap_devices {
+                    Self::delete_tap_device(tap).await;
+                }
+                return Err(VmManagerError::StorageError(e.to_string()));
+            }
+        };
+
         // Resolve storage-backed disks before spawning CH — the OverlayBD
         // backend needs to mount a TCMU device on this host for the same image
         // the source node was using.
@@ -248,11 +269,6 @@ impl VmManager {
         .await
         .map_err(|e| VmManagerError::StorageError(e.to_string()))?
         .then_some(StoragePoolKind::Overlaybd);
-
-        // Ensure runtime directory exists.
-        tokio::fs::create_dir_all(&self.runtime_dir)
-            .await
-            .map_err(VmManagerError::SpawnError)?;
 
         let socket_path = self.socket_path(vm_id);
         let vsock_socket_path = Self::vsock_socket_path_from_config(&mutable_config.vsock);

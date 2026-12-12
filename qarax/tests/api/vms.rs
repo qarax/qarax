@@ -1526,8 +1526,8 @@ async fn test_vm_held_by_a_job_refuses_other_operations() {
 }
 
 /// A commit moves the VM to Committing only once the request has passed
-/// validation, so a rejected commit doesn't strand the VM there. A VM booted
-/// from EROFS has no disk to commit: its root's writes are in guest memory.
+/// validation, so a rejected commit doesn't strand the VM there. An EROFS VM
+/// whose image import hasn't resolved yet cannot be committed either.
 #[tokio::test]
 async fn test_rejected_commit_leaves_vm_status_alone() {
     let app = spawn_app().await;
@@ -1535,7 +1535,7 @@ async fn test_rejected_commit_leaves_vm_status_alone() {
     add_up_host(&client, &app.address, "test-host").await;
     for (image_boot, expected) in [
         ("OVERLAYBD", "VM has no OCI image disk to commit"),
-        ("EROFS", "there is no disk to commit"),
+        ("EROFS", "VM's EROFS image isn't on its host"),
     ] {
         let name = format!("vm-commit-rejected-{}", image_boot.to_lowercase());
         let vm_id = create_vm(&client, &app.address, vm_body(&name)).await;
@@ -1591,31 +1591,39 @@ async fn test_start_refuses_a_vm_without_its_image() {
     }
 }
 
-/// What a VM booted from an image's EROFS image can't be asked for: that
-/// boot without an image, a persistent writable layer (its root's writes are
-/// in guest memory), or a firmware boot (its node boots it with an initramfs
-/// of its own).
+/// What an EROFS image boot request refuses: `image_boot` without `image_ref`,
+/// firmware boot mode, EROFS-only fields (`image_upper_size_bytes`,
+/// `image_transport`) on OverlayBD, or an upper disk smaller than 16 MiB.
 #[tokio::test]
 async fn test_create_refuses_what_an_erofs_boot_cannot_do() {
     let app = spawn_app().await;
     let client = reqwest::Client::new();
     add_up_host(&client, &app.address, "test-host").await;
     let erofs = json!({"image_ref": "registry.invalid/img:latest", "image_boot": "erofs"});
+    let overlaybd = json!({"image_ref": "registry.invalid/img:latest", "image_boot": "overlaybd"});
     for (extra, expected) in [
         (
             json!({"image_boot": "erofs"}),
             "image_boot needs an image_ref",
         ),
         (
-            with(
-                erofs.clone(),
-                json!({"persistent_upper_pool_id": Uuid::new_v4()}),
-            ),
-            "persistent_upper_pool_id is for image_boot overlaybd",
-        ),
-        (
             with(erofs.clone(), json!({"boot_mode": "firmware"})),
             "it needs boot_mode kernel",
+        ),
+        (
+            with(erofs.clone(), json!({"image_upper_size_bytes": 4 * MIB})),
+            "image_upper_size_bytes must be at least",
+        ),
+        (
+            with(
+                overlaybd.clone(),
+                json!({"image_upper_size_bytes": 32 * MIB}),
+            ),
+            "image_upper_size_bytes is only supported for image_boot erofs",
+        ),
+        (
+            with(overlaybd, json!({"image_transport": "virtio_blk"})),
+            "image_transport is only supported for image_boot erofs",
         ),
     ] {
         let res = client
@@ -1967,27 +1975,23 @@ async fn test_migrate_rejects_invalid_requests() {
     )
     .await;
 
-    // The destination has no EROFS image of the VM's image to boot.
+    // EROFS migration requires an EROFS-capable destination and a resolved image ref.
     let erofs_vm = create_vm(&client, &app.address, vm_body("vm-migrate-erofs")).await;
     set_vm_image(&app.pool, erofs_vm, "EROFS").await;
     set_vm_status(&app.pool, erofs_vm, "RUNNING").await;
     let vm = get_json(&client, format!("{}/vms/{erofs_vm}", app.address)).await;
     let erofs_vm_host: Uuid = vm["host_id"].as_str().unwrap().parse().unwrap();
-    let res = migrate(
-        erofs_vm,
-        if erofs_vm_host == target {
-            source
-        } else {
-            target
-        },
-    )
-    .await
-    .unwrap();
-    assert_unprocessable(
-        res,
-        "live migration is not supported yet for VMs booted from an EROFS image",
-    )
-    .await;
+    let erofs_target = if erofs_vm_host == target {
+        source
+    } else {
+        target
+    };
+    let res = migrate(erofs_vm, erofs_target).await.unwrap();
+    assert_unprocessable(res, "does not support EROFS image boot").await;
+
+    set_erofs_image_boot(&app, erofs_target).await;
+    let res = migrate(erofs_vm, erofs_target).await.unwrap();
+    assert_unprocessable(res, "VM's EROFS image isn't on its host").await;
 }
 
 #[tokio::test]
@@ -2169,4 +2173,322 @@ async fn deleting_a_starting_vm_deletes_it_on_its_node() {
         assert_eq!(res.status(), StatusCode::NO_CONTENT);
     }
     assert_eq!(node.deleted(), [starting.to_string()]);
+}
+
+/// EROFS VMs support persistent ext4 upper disks (`persistent_upper_pool_id`),
+/// node-local ephemeral disk uppers (`image_upper_size_bytes`), and explicit
+/// transport selection (`image_transport: virtio_blk`).
+#[tokio::test]
+async fn test_erofs_persistent_upper_ephemeral_upper_and_transport() {
+    use qarax::grpc_client::node::{ErofsTransport as ProtoTransport, create_disk_request::Source};
+
+    let app = spawn_app().await;
+    let client = reqwest::Client::new();
+    let (host_id, node) = add_forking_node(&app, "erofs-upper-node").await;
+    set_erofs_image_boot(&app, host_id).await;
+    let pool_id = create_local_pool(&client, &app.address, &app.pool, host_id, "erofs-upper").await;
+
+    // 1. Persistent upper disk + explicit virtio_blk transport.
+    let res = client
+        .post(format!("{}/vms", app.address))
+        .json(&with(
+            vm_body("vm-erofs-persistent"),
+            json!({
+                "image_ref": "registry.invalid/img:latest",
+                "image_boot": "erofs",
+                "persistent_upper_pool_id": pool_id,
+                "image_upper_size_bytes": 32 * MIB,
+                "image_transport": "virtio_blk",
+            }),
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::ACCEPTED);
+    let created: Value = res.json().await.unwrap();
+    let persistent_vm_id: Uuid = created["vm_id"].as_str().unwrap().parse().unwrap();
+    let job = wait_for_job(&client, &app.address, created["job_id"].as_str().unwrap()).await;
+    assert_eq!(job["status"], "completed", "{job}");
+
+    // The node was asked to format a 32 MiB ext4 upper disk.
+    let disks = node.create_disks();
+    assert_eq!(disks.len(), 1);
+    assert_eq!(disks[0].size_bytes, 32 * MIB);
+    match disks[0].source.as_ref().unwrap() {
+        Source::Blank(blank) => {
+            assert!(!blank.preallocate);
+            assert!(blank.format_ext4);
+        }
+        other => panic!("expected Blank ext4 source, got {other:?}"),
+    }
+    assert_eq!(
+        count_for_vm(&app.pool, "vm_disks", persistent_vm_id).await,
+        1
+    );
+
+    // Starting passes upper_disk_id="image-upper", transport=VirtioBlk, and the disk itself.
+    let res = client
+        .post(format!("{}/vms/{persistent_vm_id}/start", app.address))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::ACCEPTED);
+    let started: Value = res.json().await.unwrap();
+    wait_for_job(&client, &app.address, started["job_id"].as_str().unwrap()).await;
+
+    let created_vms = node.created();
+    assert_eq!(created_vms.len(), 1);
+    let img = created_vms[0].image.as_ref().unwrap();
+    assert_eq!(img.image_ref, EROFS_PINNED_REF);
+    assert_eq!(img.transport, ProtoTransport::VirtioBlk as i32);
+    assert_eq!(img.upper_disk_id.as_deref(), Some("image-upper"));
+    assert_eq!(img.ephemeral_upper_size_bytes, None);
+    assert_eq!(created_vms[0].disks.len(), 1);
+    assert_eq!(created_vms[0].disks[0].id, "image-upper");
+
+    // 2. Node-local ephemeral disk upper (image_upper_size_bytes without persistent_upper_pool_id).
+    let res = client
+        .post(format!("{}/vms", app.address))
+        .json(&with(
+            vm_body("vm-erofs-ephemeral-disk"),
+            json!({
+                "image_ref": "registry.invalid/img:latest",
+                "image_boot": "erofs",
+                "image_upper_size_bytes": 64 * MIB,
+            }),
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::ACCEPTED);
+    let created: Value = res.json().await.unwrap();
+    let ephemeral_vm_id: Uuid = created["vm_id"].as_str().unwrap().parse().unwrap();
+    let job = wait_for_job(&client, &app.address, created["job_id"].as_str().unwrap()).await;
+    assert_eq!(job["status"], "completed", "{job}");
+    assert_eq!(
+        count_for_vm(&app.pool, "vm_disks", ephemeral_vm_id).await,
+        0
+    );
+
+    let res = client
+        .post(format!("{}/vms/{ephemeral_vm_id}/start", app.address))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::ACCEPTED);
+    let started: Value = res.json().await.unwrap();
+    wait_for_job(&client, &app.address, started["job_id"].as_str().unwrap()).await;
+
+    let created_vms = node.created();
+    assert_eq!(created_vms.len(), 2);
+    let img = created_vms[1].image.as_ref().unwrap();
+    assert_eq!(img.transport, ProtoTransport::Auto as i32);
+    assert_eq!(img.upper_disk_id, None);
+    assert_eq!(img.ephemeral_upper_size_bytes, Some(64 * MIB));
+}
+
+/// Live migration of EROFS VMs validates destination EROFS support and upper
+/// storage shareability, pre-imports the pinned EROFS image on the destination
+/// before `receive_migration`, and completes cleanly for tmpfs and NFS uppers.
+#[tokio::test]
+async fn test_erofs_live_migration_pre_imports_and_validates_upper() {
+    let app = spawn_app().await;
+    let client = reqwest::Client::new();
+    let (src_host_id, src_node) = add_forking_node(&app, "erofs-mig-src").await;
+    let (dst_host_id, dst_node) =
+        crate::support::fake_node::add_forking_node_at(&app, "erofs-mig-dst", "127.0.0.2").await;
+    set_erofs_image_boot(&app, src_host_id).await;
+
+    // Create a tmpfs-upper EROFS VM on src_host (only host with erofs_image_boot).
+    let res = client
+        .post(format!("{}/vms", app.address))
+        .json(&with(
+            vm_body("vm-erofs-mig-tmpfs"),
+            json!({
+                "image_ref": "registry.invalid/img:latest",
+                "image_boot": "erofs",
+            }),
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::ACCEPTED);
+    let created: Value = res.json().await.unwrap();
+    let tmpfs_vm_id: Uuid = created["vm_id"].as_str().unwrap().parse().unwrap();
+    let job = wait_for_job(&client, &app.address, created["job_id"].as_str().unwrap()).await;
+    assert_eq!(job["status"], "completed", "{job}");
+    set_vm_status(&app.pool, tmpfs_vm_id, "RUNNING").await;
+
+    // 1. Destination without erofs_image_boot is rejected (422).
+    let res = client
+        .post(format!("{}/vms/{tmpfs_vm_id}/migrate", app.address))
+        .json(&json!({"target_host_id": dst_host_id}))
+        .send()
+        .await
+        .unwrap();
+    assert_unprocessable(res, "does not support EROFS image boot").await;
+
+    // Enable EROFS on destination host.
+    set_erofs_image_boot(&app, dst_host_id).await;
+
+    // 2. Host-local ephemeral disk upper is rejected (422).
+    let eph_vm_id = create_vm(&client, &app.address, vm_body("vm-erofs-mig-eph")).await;
+    sqlx::query(
+        "UPDATE vms SET host_id = $1, status = 'RUNNING', image_ref = 'registry.invalid/img:latest', \
+         image_boot = 'EROFS', image_resolved_ref = $2, config = $3 WHERE id = $4",
+    )
+    .bind(src_host_id)
+    .bind(EROFS_PINNED_REF)
+    .bind(json!({"image_upper_size_bytes": 32 * MIB}))
+    .bind(eph_vm_id)
+    .execute(&app.pool)
+    .await
+    .unwrap();
+    let res = client
+        .post(format!("{}/vms/{eph_vm_id}/migrate", app.address))
+        .json(&json!({"target_host_id": dst_host_id}))
+        .send()
+        .await
+        .unwrap();
+    assert_unprocessable(res, "host-local ephemeral upper disk").await;
+
+    // 3. Mismatched EROFS image bytes between source and destination aborts
+    // migration BEFORE receive_migration is called.
+    dst_node.set_erofs_image_sha256(&format!("sha256:{}", "bb".repeat(32)));
+    let res = client
+        .post(format!("{}/vms/{tmpfs_vm_id}/migrate", app.address))
+        .json(&json!({"target_host_id": dst_host_id}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::ACCEPTED);
+    let bad_mig: Value = res.json().await.unwrap();
+    let bad_job = wait_for_job(&client, &app.address, bad_mig["job_id"].as_str().unwrap()).await;
+    assert_eq!(bad_job["status"], "failed", "{bad_job}");
+    assert!(
+        bad_job["error"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("different EROFS image"),
+        "{bad_job}"
+    );
+    assert!(dst_node.received_migrations().is_empty());
+    let vm_after_fail = get_json(&client, format!("{}/vms/{tmpfs_vm_id}", app.address)).await;
+    assert_eq!(vm_after_fail["status"], "running");
+    assert_eq!(vm_after_fail["host_id"], src_host_id.to_string());
+
+    // Restore matching EROFS image SHA-256 on destination.
+    dst_node.set_erofs_image_sha256(&format!("sha256:{}", "aa".repeat(32)));
+
+    // 4. tmpfs-upper EROFS VM migrates cleanly and pre-imports EROFS on destination.
+    let res = client
+        .post(format!("{}/vms/{tmpfs_vm_id}/migrate", app.address))
+        .json(&json!({"target_host_id": dst_host_id}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::ACCEPTED);
+    let mig: Value = res.json().await.unwrap();
+    let job = wait_for_job(&client, &app.address, mig["job_id"].as_str().unwrap()).await;
+    assert_eq!(job["status"], "completed", "{job}");
+
+    let vm = get_json(&client, format!("{}/vms/{tmpfs_vm_id}", app.address)).await;
+    assert_eq!(vm["status"], "running");
+    assert_eq!(vm["host_id"], dst_host_id.to_string());
+
+    let dst_imports = dst_node.erofs_imports();
+    assert_eq!(dst_imports.len(), 2);
+    assert_eq!(dst_imports[1].image_ref, EROFS_PINNED_REF);
+    assert_eq!(dst_node.received_migrations().len(), 1);
+    assert_eq!(src_node.sent_migrations().len(), 1);
+    assert_eq!(src_node.deleted(), [tmpfs_vm_id.to_string()]);
+}
+
+/// EROFS preflight dispatches with `erofs = true` (even without an OverlayBD
+/// pool), and EROFS commit flattens the pinned EROFS image + optional persistent
+/// upper disk into a standalone raw disk, clearing `image_ref`/`image_boot`.
+#[tokio::test]
+async fn test_erofs_preflight_and_commit() {
+    use qarax::grpc_client::node::create_disk_request::Source;
+
+    let app = spawn_app().await;
+    let client = reqwest::Client::new();
+    let (host_id, node) = add_forking_node(&app, "erofs-pf-commit").await;
+    set_erofs_image_boot(&app, host_id).await;
+    let pool_id =
+        create_local_pool(&client, &app.address, &app.pool, host_id, "erofs-commit").await;
+
+    // 1. Preflight with explicit image_boot=erofs AND implicit fallback on EROFS-only host.
+    for body in [
+        json!({"image_ref": "registry.invalid/img:latest", "image_boot": "erofs"}),
+        json!({"image_ref": "registry.invalid/img:latest"}),
+    ] {
+        let res = client
+            .post(format!("{}/vms/preflight", app.address))
+            .json(&body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let pf: Value = res.json().await.unwrap();
+        assert_eq!(pf["bootable"], true);
+        assert_eq!(pf["resolved_image_ref"], EROFS_PINNED_REF);
+    }
+    let preflights = node.preflights();
+    assert_eq!(preflights.len(), 2);
+    assert!(preflights.iter().all(|p| p.erofs));
+
+    // 2. Create EROFS VM with persistent upper disk and commit it.
+    let res = client
+        .post(format!("{}/vms", app.address))
+        .json(&with(
+            vm_body("vm-erofs-commit"),
+            json!({
+                "image_ref": "registry.invalid/img:latest",
+                "image_boot": "erofs",
+                "persistent_upper_pool_id": pool_id,
+                "image_upper_size_bytes": 32 * MIB,
+            }),
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::ACCEPTED);
+    let created: Value = res.json().await.unwrap();
+    let vm_id: Uuid = created["vm_id"].as_str().unwrap().parse().unwrap();
+    let job = wait_for_job(&client, &app.address, created["job_id"].as_str().unwrap()).await;
+    assert_eq!(job["status"], "completed", "{job}");
+
+    let res = client
+        .post(format!("{}/vms/{vm_id}/commit", app.address))
+        .json(&json!({"storage_pool_id": pool_id, "size_bytes": GIB}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::ACCEPTED);
+    let committed: Value = res.json().await.unwrap();
+    let job = wait_for_job(&client, &app.address, committed["job_id"].as_str().unwrap()).await;
+    assert_eq!(job["status"], "completed", "{job}");
+
+    // Verify the node received CreateDisk with Source::Erofs including upper_disk_path.
+    let disk_reqs = node.create_disks();
+    assert_eq!(disk_reqs.len(), 2); // 1 for ext4 upper, 1 for commit
+    match disk_reqs[1].source.as_ref().unwrap() {
+        Source::Erofs(src) => {
+            assert_eq!(src.image_ref, EROFS_PINNED_REF);
+            assert!(src.upper_disk_path.is_some());
+        }
+        other => panic!("expected Source::Erofs, got {other:?}"),
+    }
+
+    // Verify VM image fields were cleared and vm_disks now has a "rootfs" disk.
+    let vm_after = get_json(&client, format!("{}/vms/{vm_id}", app.address)).await;
+    assert_eq!(vm_after["status"], "created");
+    assert!(vm_after["image_ref"].is_null());
+    assert!(vm_after["image_boot"].is_null());
+    assert!(vm_after["image_resolved_ref"].is_null());
+    let disks_after = get_json(&client, format!("{}/vms/{vm_id}/disks", app.address)).await;
+    let items = disks_after.as_array().unwrap();
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0]["logical_name"], "rootfs");
 }
