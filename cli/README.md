@@ -75,7 +75,7 @@ qarax vm-template pool delete ubuntu-base
 
 The pool serves a run that takes the template as it is; one that changes it, with `--network` say, boots a VM of its own.
 
-With `--fork`, the pool makes its standbys by forking one booted VM of the template, its seed, and `vm run` forks the seed when no standby is ready. `--min-ready 0 --fork` keeps only the seed, so nothing else idles (see [docs/SANDBOX_FORKING.md](../docs/SANDBOX_FORKING.md)):
+With `--fork`, the pool makes its standbys by forking one booted VM of the template, its seed, and `vm run` forks the seed when no standby is ready. `--min-ready 0 --fork` keeps only the seed, so nothing else idles (see [docs/VM_FORKING.md](../docs/VM_FORKING.md)):
 
 ```bash
 qarax vm-template pool set ubuntu-base --min-ready 0 --fork

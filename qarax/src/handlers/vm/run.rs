@@ -22,11 +22,11 @@ use crate::{
     model::{
         audit_log::{AuditAction, AuditResourceType},
         jobs::{self, JobType, NewJob},
-        sandbox_pool_members,
+        template_pool_members,
         vms::{self, RunVmRequest},
     },
-    sandbox_pool_manager,
-    sandbox_runtime::{self, ReadyOutcome, ReadyWait, destroy_vm, resolve_template_vm},
+    template_pool_manager,
+    template_vms::{self, ReadyOutcome, ReadyWait, destroy_vm, resolve_template_vm},
 };
 
 #[utoipa::path(
@@ -96,7 +96,7 @@ async fn from_pool(
     // The pool makes up for what it handed out.
     let env = env.clone();
     tokio::spawn(async move {
-        let _ = sandbox_pool_manager::sync_pool_for_template(&env, vm_template_id).await;
+        let _ = template_pool_manager::sync_pool_for_template(&env, vm_template_id).await;
     });
     Ok(Some(started))
 }
@@ -119,7 +119,7 @@ async fn claim_ready_member(
 ) -> Result<Option<CreateVmResponse>> {
     let mut tx = env.pool().begin().await?;
     let Some(member) =
-        sandbox_pool_members::claim_ready_for_template_tx(&mut tx, vm_template_id).await?
+        template_pool_members::claim_ready_for_template_tx(&mut tx, vm_template_id).await?
     else {
         return Ok(None);
     };
@@ -134,7 +134,7 @@ async fn claim_ready_member(
     .await?;
     vms::update_name_tx(&mut tx, member.vm_id, &req.name).await?;
     vms::set_idle_timeout(tx.as_mut(), member.vm_id, req.idle_timeout_secs).await?;
-    sandbox_pool_members::delete_tx(&mut tx, member.id).await?;
+    template_pool_members::delete_tx(&mut tx, member.id).await?;
     tx.commit().await?;
 
     Ok(Some(CreateVmResponse {
@@ -157,7 +157,7 @@ async fn fork_pool_seed(
     req: &RunVmRequest,
 ) -> Result<Option<CreateVmResponse>> {
     let mut forked = None;
-    for seed in sandbox_pool_members::forkable_seeds(env.pool(), vm_template_id).await? {
+    for seed in template_pool_members::forkable_seeds(env.pool(), vm_template_id).await? {
         match start_seed_fork(env, req, seed.vm_id).await {
             Ok(vm_id) => {
                 forked = Some((seed.vm_id, vm_id));
@@ -274,7 +274,7 @@ async fn follow_boot(
     if let Err(e) = jobs::mark_running(pool, job_id).await {
         tracing::error!(job_id = %job_id, error = %e, "Failed to mark VM run job running");
     }
-    let outcome = match sandbox_runtime::watch_for_ready(&env, vm_id, wait).await {
+    let outcome = match template_vms::watch_for_ready(&env, vm_id, wait).await {
         ReadyOutcome::Ready => vms::set_idle_timeout(pool, vm_id, idle_timeout_secs)
             .await
             .map_err(|e| format!("failed to set the VM's idle timeout: {e}")),

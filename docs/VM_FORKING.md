@@ -264,7 +264,7 @@ qarax vm-template pool set agent-base --min-ready 8 --fork
   has and boots the rest once there are more.
 - A member continues from its seed's state when the seed's snapshot was
   taken (see below), not when the member was made. Seeds are never handed
-  out; `GET /v1/vm-templates/{id}/sandbox-pool` lists them in `seeds`
+  out; `GET /v1/vm-templates/{id}/pool` lists them in `seeds`
   (each one's VM, host and status), and its counts are of the members alone.
 - A seed that fails to boot, or whose VM stops running, is replaced, on a
   host without one. A seed whose host goes down or into maintenance stays

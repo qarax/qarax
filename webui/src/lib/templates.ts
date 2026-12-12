@@ -28,7 +28,7 @@ export function templateSize(template: VmTemplate): string | null {
 /**
  * What running a VM of a template makes, in a line: `Firecracker, 1 vCPU,
  * 256 MiB`. It is on Firecracker unless its template says otherwise
- * (`resolve_template_vm` in qarax/src/sandbox_runtime.rs); what the template
+ * (`resolve_template_vm` in qarax/src/template_vms.rs); what the template
  * leaves out comes from the control plane's VM defaults.
  */
 export function templateSummary(template: VmTemplate): string {

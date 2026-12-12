@@ -119,41 +119,41 @@ pub struct ImageSettings {
 }
 
 #[derive(Debug, Clone, serde::Deserialize, serde::Serialize, utoipa::ToSchema)]
-pub struct SandboxSettings {
-    #[serde(default = "default_sandbox_reaper_interval_secs")]
+pub struct VmRunSettings {
+    #[serde(default = "default_reaper_interval_secs")]
     pub reaper_interval_secs: u64,
-    #[serde(default = "default_sandbox_pool_manager_interval_secs")]
+    #[serde(default = "default_pool_manager_interval_secs")]
     pub pool_manager_interval_secs: u64,
-    #[serde(default = "default_sandbox_ready_watcher_interval_secs")]
+    #[serde(default = "default_ready_watcher_interval_secs")]
     pub ready_watcher_interval_secs: u64,
-    #[serde(default = "default_sandbox_ready_watcher_max_attempts")]
+    #[serde(default = "default_ready_watcher_max_attempts")]
     pub ready_watcher_max_attempts: u32,
 }
 
-impl Default for SandboxSettings {
+impl Default for VmRunSettings {
     fn default() -> Self {
         Self {
-            reaper_interval_secs: default_sandbox_reaper_interval_secs(),
-            pool_manager_interval_secs: default_sandbox_pool_manager_interval_secs(),
-            ready_watcher_interval_secs: default_sandbox_ready_watcher_interval_secs(),
-            ready_watcher_max_attempts: default_sandbox_ready_watcher_max_attempts(),
+            reaper_interval_secs: default_reaper_interval_secs(),
+            pool_manager_interval_secs: default_pool_manager_interval_secs(),
+            ready_watcher_interval_secs: default_ready_watcher_interval_secs(),
+            ready_watcher_max_attempts: default_ready_watcher_max_attempts(),
         }
     }
 }
 
-fn default_sandbox_reaper_interval_secs() -> u64 {
+fn default_reaper_interval_secs() -> u64 {
     10
 }
 
-fn default_sandbox_pool_manager_interval_secs() -> u64 {
+fn default_pool_manager_interval_secs() -> u64 {
     10
 }
 
-fn default_sandbox_ready_watcher_interval_secs() -> u64 {
+fn default_ready_watcher_interval_secs() -> u64 {
     2
 }
 
-fn default_sandbox_ready_watcher_max_attempts() -> u32 {
+fn default_ready_watcher_max_attempts() -> u32 {
     150
 }
 
@@ -218,7 +218,7 @@ pub struct Settings {
     #[serde(default)]
     pub scheduling: SchedulingSettings,
     #[serde(default)]
-    pub sandbox: SandboxSettings,
+    pub vm_run: VmRunSettings,
     #[serde(default)]
     pub images: ImageSettings,
     #[serde(default)]

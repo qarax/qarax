@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "\nSELECT m.id,\n       m.sandbox_pool_id,\n       m.vm_id,\n       m.status AS \"status: _\",\n       m.error_message,\n       m.created_at,\n       m.updated_at,\n       v.status AS \"vm_status: _\",\n       v.host_id,\n       COALESCE(h.status = 'UP', false) AS \"host_up!\"\nFROM sandbox_pool_members m\nJOIN vms v\n  ON v.id = m.vm_id\nLEFT JOIN hosts h\n  ON h.id = v.host_id\nWHERE m.sandbox_pool_id = $1 AND m.seed\nORDER BY m.created_at, m.id\n        ",
+  "query": "\nSELECT m.id,\n       m.template_pool_id,\n       m.vm_id,\n       m.status AS \"status: _\",\n       m.error_message,\n       m.created_at,\n       m.updated_at,\n       v.status AS \"vm_status: _\",\n       v.host_id,\n       COALESCE(h.status = 'UP', false) AS \"host_up!\"\nFROM template_pool_members m\nJOIN vms v\n  ON v.id = m.vm_id\nLEFT JOIN hosts h\n  ON h.id = v.host_id\nWHERE m.template_pool_id = $1 AND m.seed\nORDER BY m.created_at, m.id\n        ",
   "describe": {
     "columns": [
       {
@@ -10,7 +10,7 @@
       },
       {
         "ordinal": 1,
-        "name": "sandbox_pool_id",
+        "name": "template_pool_id",
         "type_info": "Uuid"
       },
       {
@@ -23,7 +23,7 @@
         "name": "status: _",
         "type_info": {
           "Custom": {
-            "name": "sandbox_pool_member_status",
+            "name": "template_pool_member_status",
             "kind": {
               "Enum": [
                 "PROVISIONING",
@@ -100,5 +100,5 @@
       null
     ]
   },
-  "hash": "5559aa86cd2c3922398094914251e45a7a789286fde55273144921b341009320"
+  "hash": "aeef3bee9b3d6a4ad6b9bd68ae66491df63a20a075a681e77ed697fb889614e5"
 }

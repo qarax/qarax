@@ -334,7 +334,7 @@ qarax vm-template create --name py --image-ref docker.io/library/python:3.13-sli
 Each host imports the image once, for the first VM of it there. A VM booted this way
 forks with nothing of the image copied: every fork maps the image file its source maps, and
 what the source wrote to its root is in its memory, so each fork has it
-([docs/SANDBOX_FORKING.md](SANDBOX_FORKING.md#what-forks)). Those writes take guest memory,
+([docs/VM_FORKING.md](VM_FORKING.md#what-forks)). Those writes take guest memory,
 up to half of it (the tmpfs default): give a VM that writes much, a package install or a
 build, the memory for it, or a disk.
 

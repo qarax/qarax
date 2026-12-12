@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE template_pool_members SET status = 'DESTROYING', updated_at = NOW() WHERE id = $1 AND status <> 'DESTROYING'",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "c866dd3f7e7a9d44030e1c0f13494809938caf535d27c49465321b193511a368"
+}

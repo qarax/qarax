@@ -72,7 +72,7 @@ async def transfer_object(client, pool_id, name, source, object_type):
     return transfer["storage_object_id"]
 
 
-async def create_bootable_sandbox_template(
+async def create_bootable_template(
     client,
     hypervisor,
     *,
@@ -80,7 +80,7 @@ async def create_bootable_sandbox_template(
     root_disk_bytes=None,
     kernel_params="console=ttyS0",
 ):
-    """Create a bootable sandbox template and return (template_id, cleanup_resources).
+    """Create a bootable template and return (template_id, cleanup_resources).
 
     With `root_disk_bytes`, its VMs get a blank raw disk of that size, /dev/vda,
     in the template's local pool: they still boot the test initramfs."""
@@ -89,11 +89,11 @@ async def create_bootable_sandbox_template(
     assert hosts, "Expected at least one UP host"
 
     # A local pool lives on one host.
-    pool_path = f"/var/lib/qarax/e2e-sandbox-{test_id}"
+    pool_path = f"/var/lib/qarax/e2e-run-{test_id}"
     pool_id = await local_pool(
-        client, f"e2e-sandbox-pool-{test_id}", pool_path, [hosts[0]["id"]]
+        client, f"e2e-run-pool-{test_id}", pool_path, [hosts[0]["id"]]
     )
-    kernel_name = f"e2e-sandbox-kernel-{test_id}"
+    kernel_name = f"e2e-run-kernel-{test_id}"
     kernel_id = await transfer_object(
         client, pool_id, kernel_name, "/var/lib/qarax/images/vmlinux", "kernel"
     )
@@ -104,7 +104,7 @@ async def create_bootable_sandbox_template(
     initrd_id = await transfer_object(
         client,
         pool_id,
-        f"e2e-sandbox-initrd-{test_id}",
+        f"e2e-run-initrd-{test_id}",
         "/var/lib/qarax/images/test-initramfs.gz",
         "initrd",
     )
@@ -117,7 +117,7 @@ async def create_bootable_sandbox_template(
         files.append(root_disk_path)
         root_disk_id = await create_disk(
             client,
-            f"e2e-sandbox-root-{test_id}",
+            f"e2e-run-root-{test_id}",
             pool_id,
             root_disk_path,
             root_disk_bytes,
@@ -128,7 +128,7 @@ async def create_bootable_sandbox_template(
     boot_source_id = await client.post(
         "/boot-sources",
         json={
-            "name": f"e2e-sandbox-boot-{uuid.uuid4().hex[:8]}",
+            "name": f"e2e-run-boot-{uuid.uuid4().hex[:8]}",
             "kernel_image_id": kernel_id,
             "kernel_params": kernel_params,
             "initrd_image_id": initrd_id,
@@ -137,7 +137,7 @@ async def create_bootable_sandbox_template(
     )
     template_id = await create_template(
         client,
-        "e2e-sandbox-template",
+        "e2e-run-template",
         hypervisor,
         boot_source_id=boot_source_id,
         **template,
@@ -163,7 +163,7 @@ async def delete_tolerating_404(client, path):
     )
 
 
-async def cleanup_bootable_sandbox_template(client, resources):
+async def cleanup_bootable_template(client, resources):
     for path in resources["paths"]:
         await delete_tolerating_404(client, path)
     for path in resources["files"]:
@@ -171,16 +171,16 @@ async def cleanup_bootable_sandbox_template(client, resources):
 
 
 @contextlib.asynccontextmanager
-async def bootable_sandbox_template(client, hypervisor, **options):
-    """create_bootable_sandbox_template as a context manager: yields the
+async def bootable_template(client, hypervisor, **options):
+    """create_bootable_template as a context manager: yields the
     template's id, and cleans up after the test's own cleanup."""
-    template_id, resources = await create_bootable_sandbox_template(
+    template_id, resources = await create_bootable_template(
         client, hypervisor, **options
     )
     try:
         yield template_id
     finally:
-        await cleanup_bootable_sandbox_template(client, resources)
+        await cleanup_bootable_template(client, resources)
 
 
 @contextlib.asynccontextmanager
@@ -195,14 +195,14 @@ async def vm_template(client, prefix, hypervisor, **fields):
 
 
 @contextlib.asynccontextmanager
-async def oci_sandbox_template(client, hypervisor, image_ref):
-    """A template of sandboxes that boot `image_ref` on `hypervisor`, with an
+async def oci_template(client, hypervisor, image_ref):
+    """A template of VMs that boot `image_ref` on `hypervisor`, with an
     OverlayBD storage pool on each UP host that takes one. Yields the
     template's id; deletes it and the pool after the test's own cleanup."""
     pool_id = await client.post(
         "/storage-pools",
         json={
-            "name": f"e2e-sandbox-obd-{uuid.uuid4().hex[:8]}",
+            "name": f"e2e-run-obd-{uuid.uuid4().hex[:8]}",
             "pool_type": "overlay_bd",
             "config": {"url": f"http://{REGISTRY_INTERNAL_URL}"},
         },
@@ -211,7 +211,7 @@ async def oci_sandbox_template(client, hypervisor, image_ref):
     try:
         await attach_overlaybd_pool(client, pool_id)
         async with vm_template(
-            client, "e2e-sandbox-oci", hypervisor, image_ref=image_ref
+            client, "e2e-run-oci", hypervisor, image_ref=image_ref
         ) as template_id:
             yield template_id
     finally:
@@ -221,11 +221,11 @@ async def oci_sandbox_template(client, hypervisor, image_ref):
 
 
 @contextlib.asynccontextmanager
-async def sandbox_pool(client, template_id, **config):
-    """Give a template a sandbox pool of config. Yields the pool as
+async def template_pool(client, template_id, **config):
+    """Give a template a pool of config. Yields the pool as
     configured; deletes it, which destroys its seeds and members, after the
     test's own cleanup."""
-    path = f"/vm-templates/{template_id}/sandbox-pool"
+    path = f"/vm-templates/{template_id}/pool"
     pool = await client.put(path, json=config)
     try:
         yield pool
@@ -234,7 +234,7 @@ async def sandbox_pool(client, template_id, **config):
 
 
 @contextlib.asynccontextmanager
-async def sandbox_cleanup(client):
+async def vm_cleanup(client):
     """Yields a list for the API paths of the VMs a test runs and of those it
     forks from them, which are deleted, newest first, when it ends:
     synchronously, so what they used can go next."""
@@ -247,15 +247,15 @@ async def sandbox_cleanup(client):
 
 
 @pytest_asyncio.fixture(scope="module", loop_scope="module")
-async def sandbox_template():
-    """Create an explicitly bootable Cloud Hypervisor template for sandbox tests.
+async def run_template():
+    """Create an explicitly bootable Cloud Hypervisor template for these tests.
 
-    Shared by the module: tests only create sandboxes from it, and the pool
-    test removes the sandbox pool it configures.
+    Shared by the module: tests only create VMs from it, and the pool
+    test removes the pool it configures.
     """
     async with (
         Api() as client,
-        bootable_sandbox_template(client, "cloud_hv") as template_id,
+        bootable_template(client, "cloud_hv") as template_id,
     ):
         yield template_id
 
@@ -330,22 +330,22 @@ async def root_fstype(client, vm_id):
     return await sh(client, vm_id, "awk '$2 == \"/\" { print $3 }' /proc/mounts")
 
 
-async def wait_for_sandbox_pool(client, template_id, done, what):
-    """Poll the template's sandbox pool until done(pool) holds, and return it;
+async def wait_for_pool(client, template_id, done, what):
+    """Poll the template's pool until done(pool) holds, and return it;
     `what` names the condition for the timeout's message."""
-    path = f"/vm-templates/{template_id}/sandbox-pool"
+    path = f"/vm-templates/{template_id}/pool"
     deadline = time.monotonic() + RUN_READY_TIMEOUT
     while not done(pool := await client.get(path)):
         assert time.monotonic() < deadline, (
-            f"Sandbox pool for template {template_id} did not reach {what}: {pool}"
+            f"Pool for template {template_id} did not reach {what}: {pool}"
         )
         await asyncio.sleep(2)
     return pool
 
 
-async def wait_for_sandbox_pool_ready(client, template_id, min_ready=1):
-    """Poll the sandbox pool endpoint until the requested number of warm members are ready."""
-    return await wait_for_sandbox_pool(
+async def wait_for_pool_ready(client, template_id, min_ready=1):
+    """Poll the pool endpoint until the requested number of warm members are ready."""
+    return await wait_for_pool(
         client,
         template_id,
         lambda pool: pool["current_ready"] >= min_ready,
@@ -354,8 +354,8 @@ async def wait_for_sandbox_pool_ready(client, template_id, min_ready=1):
 
 
 async def wait_for_ready_seeds(client, template_id, count=1):
-    """Poll the sandbox pool until it has count seeds, all ready."""
-    return await wait_for_sandbox_pool(
+    """Poll the pool until it has count seeds, all ready."""
+    return await wait_for_pool(
         client,
         template_id,
         lambda pool: [seed["status"] for seed in pool["seeds"]] == ["ready"] * count,
@@ -364,13 +364,13 @@ async def wait_for_ready_seeds(client, template_id, count=1):
 
 
 async def test_a_vm_run_of_a_template_is_ready_when_its_job_completes(
-    client, sandbox_template
+    client, run_template
 ):
     """Running a VM of a template that has no pool boots one of the name
     asked for: its job, a vm_run job of the VM, completes once the VM runs
     and takes commands, and its idle timeout counts only from then."""
     name = f"e2e-run-{uuid.uuid4().hex[:8]}"
-    created = await run_vm(client, name, sandbox_template, idle_timeout_secs=600)
+    created = await run_vm(client, name, run_template, idle_timeout_secs=600)
     path = f"/vms/{created['vm_id']}"
     try:
         booting = await client.get(path)
@@ -390,12 +390,10 @@ async def test_a_vm_run_of_a_template_is_ready_when_its_job_completes(
         await client.delete(path)
 
 
-async def test_deleting_a_vm_as_it_boots_fails_its_run_job(client, sandbox_template):
+async def test_deleting_a_vm_as_it_boots_fails_its_run_job(client, run_template):
     """A VM deleted before it was ready is gone, and its run job ends failed
     rather than waiting for it."""
-    created = await run_vm(
-        client, f"e2e-run-del-{uuid.uuid4().hex[:8]}", sandbox_template
-    )
+    created = await run_vm(client, f"e2e-run-del-{uuid.uuid4().hex[:8]}", run_template)
     await client.delete(f"/vms/{created['vm_id']}")
     await client.get(f"/vms/{created['vm_id']}", expect=404)
 
@@ -407,16 +405,18 @@ async def test_deleting_a_vm_as_it_boots_fails_its_run_job(client, sandbox_templ
     assert job["status"] == "failed", job
 
 
-async def test_sandbox_defaults_to_firecracker_when_template_omits_hypervisor(client):
+async def test_a_run_defaults_to_firecracker_when_its_template_omits_the_hypervisor(
+    client,
+):
     """A VM run from a template that leaves its hypervisor unset is on Firecracker."""
     async with (
-        bootable_sandbox_template(client, None) as template_id,
-        sandbox_cleanup(client) as made,
+        bootable_template(client, None) as template_id,
+        vm_cleanup(client) as made,
     ):
         created = await ready_vm(
             client,
             made,
-            f"e2e-sandbox-fc-default-{uuid.uuid4().hex[:8]}",
+            f"e2e-run-fc-default-{uuid.uuid4().hex[:8]}",
             template_id,
             idle_timeout_secs=120,
         )
@@ -425,16 +425,16 @@ async def test_sandbox_defaults_to_firecracker_when_template_omits_hypervisor(cl
 
         result = await client.post(
             f"/vms/{created['vm_id']}/exec",
-            json=shell("printf sandbox-fc-default && uname -s"),
+            json=shell("printf run-fc-default && uname -s"),
         )
         assert result["exit_code"] == 0
         assert result["timed_out"] is False
-        assert "sandbox-fc-default" in result["output"]["text"]
+        assert "run-fc-default" in result["output"]["text"]
         assert "Linux" in result["output"]["text"]
 
 
 @pytest.mark.parametrize("hypervisor", ["firecracker", "cloud_hv"])
-async def test_sandbox_fork_continues_from_its_source(client, hypervisor):
+async def test_vm_fork_continues_from_its_source(client, hypervisor):
     """A fork continues from its source's state, files and running processes
     included, with a random generator of its own; afterwards each one's
     changes are its own."""
@@ -447,11 +447,11 @@ async def test_sandbox_fork_continues_from_its_source(client, hypervisor):
     )
 
     async with (
-        bootable_sandbox_template(client, hypervisor) as template_id,
-        sandbox_cleanup(client) as made,
+        bootable_template(client, hypervisor) as template_id,
+        vm_cleanup(client) as made,
     ):
         source = await ready_vm(
-            client, made, f"e2e-sandbox-fork-{uuid.uuid4().hex[:8]}", template_id
+            client, made, f"e2e-run-fork-{uuid.uuid4().hex[:8]}", template_id
         )
         await sh(client, source["vm_id"], f"echo source > /root/state && {counter}")
 
@@ -480,9 +480,7 @@ async def test_sandbox_fork_continues_from_its_source(client, hypervisor):
 
 
 @pytest.mark.parametrize("hypervisor", ["firecracker", "cloud_hv"])
-async def test_sandbox_fork_is_charged_the_memory_it_holds_of_its_own(
-    client, hypervisor
-):
+async def test_vm_fork_is_charged_the_memory_it_holds_of_its_own(client, hypervisor):
     """A fork shares its source's memory: its host is charged what it holds of
     its own, as its node measures it, plus headroom, not its memory size."""
     # scheduling.fork_memory_headroom_ratio of the template's 256 MiB.
@@ -493,13 +491,13 @@ async def test_sandbox_fork_is_charged_the_memory_it_holds_of_its_own(
         return resources["allocated_memory_bytes"]
 
     async with (
-        bootable_sandbox_template(client, hypervisor) as template_id,
-        sandbox_cleanup(client) as made,
+        bootable_template(client, hypervisor) as template_id,
+        vm_cleanup(client) as made,
     ):
         source = await ready_vm(
             client,
             made,
-            f"e2e-sandbox-fork-mem-{uuid.uuid4().hex[:8]}",
+            f"e2e-run-fork-mem-{uuid.uuid4().hex[:8]}",
             template_id,
         )
         host_id = (await client.get(f"/vms/{source['vm_id']}"))["host_id"]
@@ -536,11 +534,9 @@ async def test_sandbox_fork_is_charged_the_memory_it_holds_of_its_own(
             await asyncio.sleep(2)
 
 
-async def test_sandbox_fork_of_an_oci_sandbox_forks_its_disk(
-    client, bootable_oci_image_ref
-):
-    """A fork of a sandbox booted from an OCI image gets the image with the
-    sandbox's changes as they were at the fork: synced files, a write still in
+async def test_vm_fork_of_an_oci_vm_forks_its_disk(client, bootable_oci_image_ref):
+    """A fork of a VM booted from an OCI image gets the image with the
+    VM's changes as they were at the fork: synced files, a write still in
     the page cache, a running process. Afterwards each one's disk is its own."""
     test_id = uuid.uuid4().hex[:8]
     counter = (
@@ -549,10 +545,8 @@ async def test_sandbox_fork_of_an_oci_sandbox_forks_its_disk(
     )
 
     async with (
-        oci_sandbox_template(
-            client, "firecracker", bootable_oci_image_ref
-        ) as template_id,
-        sandbox_cleanup(client) as made,
+        oci_template(client, "firecracker", bootable_oci_image_ref) as template_id,
+        vm_cleanup(client) as made,
     ):
         source = await ready_vm(client, made, f"e2e-fork-oci-{test_id}", template_id)
         # READY means its guest agent answers, however long the image's
@@ -596,7 +590,7 @@ async def test_sandbox_fork_of_an_oci_sandbox_forks_its_disk(
             await sh(client, fork["id"], "echo 3 > /proc/sys/vm/drop_caches")
             assert await sh(client, fork["id"], "cat /root/state") == fork["id"]
 
-        # Each sandbox has an image object of its own, which goes with it.
+        # Each VM has an image object of its own, which goes with it.
         vm_ids = [source["vm_id"]] + [fork["id"] for fork in forks]
         for vm_id in vm_ids:
             objects = await client.get(f"/storage-objects?name=overlaybd-{vm_id}")
@@ -611,10 +605,10 @@ async def test_sandbox_fork_of_an_oci_sandbox_forks_its_disk(
 
 
 @pytest.mark.parametrize("hypervisor", ["firecracker", "cloud_hv"])
-async def test_a_sandbox_booted_from_erofs_forks_with_its_files_and_processes(
+async def test_a_vm_booted_from_erofs_forks_with_its_files_and_processes(
     client, bootable_oci_image_ref, hypervisor
 ):
-    """A sandbox that boots its image from EROFS forks on either hypervisor:
+    """A VM that boots its image from EROFS forks on either hypervisor:
     each fork runs on its source's pinned image under an overlay root, with
     the files its source wrote there and the processes it ran as they were at
     the fork, since those writes are in guest memory. Its forks outlive it,
@@ -630,12 +624,12 @@ async def test_a_sandbox_booted_from_erofs_forks_with_its_files_and_processes(
     async with (
         vm_template(
             client,
-            "e2e-sandbox-erofs",
+            "e2e-run-erofs",
             hypervisor,
             image_ref=bootable_oci_image_ref,
             image_boot="erofs",
         ) as template_id,
-        sandbox_cleanup(client) as made,
+        vm_cleanup(client) as made,
     ):
         source = await ready_vm(client, made, f"e2e-fork-erofs-{test_id}", template_id)
         source_vm = await client.get(f"/vms/{source['vm_id']}")
@@ -684,8 +678,8 @@ async def test_a_sandbox_booted_from_erofs_forks_with_its_files_and_processes(
 
 
 @pytest.mark.parametrize("hypervisor", ["firecracker", "cloud_hv"])
-async def test_sandbox_fork_on_a_network_gets_addresses_of_its_own(client, hypervisor):
-    """Each fork of a sandbox on a network has a NIC of its own there: its
+async def test_vm_fork_on_a_network_gets_addresses_of_its_own(client, hypervisor):
+    """Each fork of a VM on a network has a NIC of its own there: its
     guest takes the fork's MAC and address in place of its source's, keeps its
     default route, and the source reaches it."""
     test_id = uuid.uuid4().hex[:8]
@@ -713,8 +707,8 @@ async def test_sandbox_fork_on_a_network_gets_addresses_of_its_own(client, hyper
 
     async with (
         isolated_network(client, test_id, await up_hosts(client), 95) as network_id,
-        bootable_sandbox_template(client, hypervisor) as template_id,
-        sandbox_cleanup(client) as made,
+        bootable_template(client, hypervisor) as template_id,
+        vm_cleanup(client) as made,
     ):
         source = await ready_vm(
             client,
@@ -746,14 +740,14 @@ async def test_sandbox_fork_on_a_network_gets_addresses_of_its_own(client, hyper
             await sh(client, fork["id"], f"ping -c 1 -W 3 {gateway}")
 
 
-async def test_sandbox_fork_with_cloud_init_has_a_seed_of_its_own(client):
-    """A fork of a sandbox with cloud-init gets a seed image of its own: it
+async def test_vm_fork_with_cloud_init_has_a_seed_of_its_own(client):
+    """A fork of a VM with cloud-init gets a seed image of its own: it
     boots again after its source, and the source's seed, are gone."""
     async with (
-        bootable_sandbox_template(
+        bootable_template(
             client, "firecracker", cloud_init_user_data="#cloud-config\n"
         ) as template_id,
-        sandbox_cleanup(client) as made,
+        vm_cleanup(client) as made,
     ):
         source = await ready_vm(
             client, made, f"e2e-fork-ci-{uuid.uuid4().hex[:8]}", template_id
@@ -770,8 +764,8 @@ async def test_sandbox_fork_with_cloud_init_has_a_seed_of_its_own(client):
         assert result["exit_code"] == 0 and int(result["output"]["text"]) > 0, result
 
 
-async def test_sandbox_fork_copies_its_data_disk(client):
-    """Each fork of a sandbox with a writable disk gets a copy of it as it was,
+async def test_vm_fork_copies_its_data_disk(client):
+    """Each fork of a VM with a writable disk gets a copy of it as it was,
     its own: what the source writes after the fork, or a fork writes, the
     others don't see. The copies go with the forks."""
     read = "echo 3 > /proc/sys/vm/drop_caches; /bin/busybox dd if=/dev/vda bs=8 count=1 2>/dev/null"
@@ -779,7 +773,7 @@ async def test_sandbox_fork_copies_its_data_disk(client):
     def write(text):
         return f"printf {text} | /bin/busybox dd of=/dev/vda bs=8 count=1 conv=fsync 2>/dev/null"
 
-    template_id, resources = await create_bootable_sandbox_template(
+    template_id, resources = await create_bootable_template(
         client, "firecracker", root_disk_bytes=64 * MIB
     )
 
@@ -789,7 +783,7 @@ async def test_sandbox_fork_copies_its_data_disk(client):
         return sorted(owner for owner in owners if owner in vm_ids)
 
     try:
-        async with sandbox_cleanup(client) as made:
+        async with vm_cleanup(client) as made:
             source = await ready_vm(
                 client,
                 made,
@@ -814,16 +808,16 @@ async def test_sandbox_fork_copies_its_data_disk(client):
                 made.remove(f"/vms/{fork['id']}")
             assert await disks_owned_by(fork_vm_ids) == []
     finally:
-        await cleanup_bootable_sandbox_template(client, resources)
+        await cleanup_bootable_template(client, resources)
 
 
-async def test_a_sandbox_forked_again_forks_from_a_diff(client):
-    """Forking a sandbox again writes only the memory it dirtied since its last
+async def test_a_vm_forked_again_forks_from_a_diff(client):
+    """Forking a VM again writes only the memory it dirtied since its last
     fork: the second round's fork has what the source did in between, the
     first round's doesn't."""
     async with (
-        bootable_sandbox_template(client, "firecracker") as template_id,
-        sandbox_cleanup(client) as made,
+        bootable_template(client, "firecracker") as template_id,
+        vm_cleanup(client) as made,
     ):
         source = await ready_vm(
             client, made, f"e2e-fork-diff-{uuid.uuid4().hex[:8]}", template_id
@@ -843,16 +837,14 @@ async def test_a_sandbox_forked_again_forks_from_a_diff(client):
         assert f"Forking VM {source['vm_id']} from a diff snapshot" in logs
 
 
-async def test_a_sandbox_runs_processes_through_its_guest_agent(
-    client, sandbox_template
-):
-    """A sandbox's processes, through its guest agent: a command's output and
+async def test_a_vm_runs_processes_through_its_guest_agent(client, run_template):
+    """A VM's processes, through its guest agent: a command's output and
     exit code, what it leaves running in the background, one that outlasts
     its wait and its output as it comes, signals and time limits."""
     created = await run_vm(
         client,
-        f"e2e-sandbox-processes-{uuid.uuid4().hex[:8]}",
-        sandbox_template,
+        f"e2e-run-processes-{uuid.uuid4().hex[:8]}",
+        run_template,
         idle_timeout_secs=120,
     )
     guest = f"/vms/{created['vm_id']}"
@@ -861,11 +853,11 @@ async def test_a_sandbox_runs_processes_through_its_guest_agent(
 
         # Ready means exec works, at once.
         first = await client.post(
-            f"{guest}/exec", json=shell("printf sandbox-exec && uname -s")
+            f"{guest}/exec", json=shell("printf guest-exec && uname -s")
         )
         assert (first["state"], first["exit_code"]) == ("exited", 0), first
         assert first["timed_out"] is False
-        assert first["output"]["text"] == "sandbox-execLinux\n"
+        assert first["output"]["text"] == "guest-execLinux\n"
 
         # What a command leaves running doesn't hold up its reply.
         started = time.monotonic()
@@ -927,14 +919,12 @@ async def test_a_sandbox_runs_processes_through_its_guest_agent(
         await client.delete(guest)
 
 
-async def test_a_sandbox_keeps_the_files_written_to_it(
-    client, sandbox_template, tmp_path
-):
-    """A sandbox's files, through its guest agent: a binary file far past what
+async def test_a_vm_keeps_the_files_written_to_it(client, run_template, tmp_path):
+    """A VM's files, through its guest agent: a binary file far past what
     a command line holds, written with its mode and read back whole, copies
     in and out with the CLI, and what isn't a file refused."""
-    name = f"e2e-sandbox-files-{uuid.uuid4().hex[:8]}"
-    created = await run_vm(client, name, sandbox_template, idle_timeout_secs=120)
+    name = f"e2e-run-files-{uuid.uuid4().hex[:8]}"
+    created = await run_vm(client, name, run_template, idle_timeout_secs=120)
     guest = f"/vms/{created['vm_id']}"
     try:
         await wait_until_ready(client, created)
@@ -995,19 +985,19 @@ async def test_a_sandbox_keeps_the_files_written_to_it(
         await client.delete(guest)
 
 
-async def test_sandbox_pool_claim_returns_completed_claim_job(client, sandbox_template):
+async def test_a_run_hands_out_a_ready_pool_member(client, run_template):
     """Running a VM of a template whose pool has one ready hands that one out:
     its job is complete in the answer, and the VM takes commands at once."""
     # The template is shared by the module: leave it without a pool.
     async with (
-        sandbox_pool(client, sandbox_template, min_ready=1) as configured,
-        sandbox_cleanup(client) as made,
+        template_pool(client, run_template, min_ready=1) as configured,
+        vm_cleanup(client) as made,
     ):
         assert configured["min_ready"] == 1
-        await wait_for_sandbox_pool_ready(client, sandbox_template)
+        await wait_for_pool_ready(client, run_template)
 
-        name = f"e2e-sandbox-pool-claim-{uuid.uuid4().hex[:8]}"
-        created = await run_vm(client, name, sandbox_template, idle_timeout_secs=120)
+        name = f"e2e-run-pool-claim-{uuid.uuid4().hex[:8]}"
+        created = await run_vm(client, name, run_template, idle_timeout_secs=120)
         made.append(f"/vms/{created['vm_id']}")
         job = await client.get(f"/jobs/{created['job_id']}")
         assert job["status"] == "completed"
@@ -1017,19 +1007,17 @@ async def test_sandbox_pool_claim_returns_completed_claim_job(client, sandbox_te
         assert await sh(client, created["vm_id"], "echo claimed") == "claimed"
 
 
-async def test_an_oci_sandbox_pool_hands_out_members_that_booted_its_image(
+async def test_an_oci_pool_hands_out_members_that_booted_its_image(
     client, bootable_oci_image_ref
 ):
     """A pool of a template that boots an OCI image keeps members that pulled
     and booted it: a claim gets one that runs the image at once."""
     async with (
-        oci_sandbox_template(
-            client, "firecracker", bootable_oci_image_ref
-        ) as template_id,
-        sandbox_pool(client, template_id, min_ready=1),
-        sandbox_cleanup(client) as made,
+        oci_template(client, "firecracker", bootable_oci_image_ref) as template_id,
+        template_pool(client, template_id, min_ready=1),
+        vm_cleanup(client) as made,
     ):
-        await wait_for_sandbox_pool_ready(client, template_id)
+        await wait_for_pool_ready(client, template_id)
         created = await claim(
             client, made, f"e2e-oci-pool-{uuid.uuid4().hex[:8]}", template_id
         )
@@ -1046,7 +1034,7 @@ async def test_an_oci_sandbox_pool_hands_out_members_that_booted_its_image(
     [(False, "firecracker"), (True, "firecracker"), (True, "cloud_hv")],
     ids=["kernel-firecracker", "oci-firecracker", "oci-cloud_hv"],
 )
-async def test_a_forking_sandbox_pool_fills_with_forks_of_its_seed(
+async def test_a_forking_pool_fills_with_forks_of_its_seed(
     client, bootable_oci_image_ref, image, hypervisor
 ):
     """A pool that forks keeps one booted VM of its template, its seed, and
@@ -1055,9 +1043,9 @@ async def test_a_forking_sandbox_pool_fills_with_forks_of_its_seed(
     files on its image's disk included, not as it was when the member was
     made, and the seed is never handed out."""
     template = (
-        oci_sandbox_template(client, hypervisor, bootable_oci_image_ref)
+        oci_template(client, hypervisor, bootable_oci_image_ref)
         if image
-        else bootable_sandbox_template(client, hypervisor)
+        else bootable_template(client, hypervisor)
     )
     # From the member's disk, not the page cache it inherited.
     read_marker = (
@@ -1065,11 +1053,11 @@ async def test_a_forking_sandbox_pool_fills_with_forks_of_its_seed(
     )
     async with (
         template as template_id,
-        sandbox_pool(client, template_id, min_ready=1, fork=True) as configured,
-        sandbox_cleanup(client) as made,
+        template_pool(client, template_id, min_ready=1, fork=True) as configured,
+        vm_cleanup(client) as made,
     ):
         assert configured["fork"] is True
-        pool = await wait_for_sandbox_pool_ready(client, template_id)
+        pool = await wait_for_pool_ready(client, template_id)
         [seed] = pool["seeds"]
         assert seed["status"] == "ready", pool
         seed_vm_id = seed["vm_id"]
@@ -1088,7 +1076,7 @@ async def test_a_forking_sandbox_pool_fills_with_forks_of_its_seed(
         assert first["vm_id"] != seed_vm_id
         assert await sh(client, first["vm_id"], read_marker) == "none"
 
-        await wait_for_sandbox_pool_ready(client, template_id)
+        await wait_for_pool_ready(client, template_id)
         second = await claim(
             client, made, f"e2e-fork-pool-{uuid.uuid4().hex[:8]}", template_id
         )
@@ -1103,15 +1091,15 @@ async def test_a_forking_sandbox_pool_fills_with_forks_of_its_seed(
         assert marker == "seeded"
 
 
-async def test_a_pool_that_keeps_only_its_seed_forks_it_for_each_sandbox(client):
+async def test_a_pool_that_keeps_only_its_seed_forks_it_for_each_run(client):
     """A forking pool with min_ready 0 keeps its seed and nothing else: each
-    sandbox asked for is forked from the seed on its request, from the
+    VM asked for is forked from the seed on its request, from the
     snapshot of the seed its node took for the first, and the seed keeps
     running."""
     async with (
-        bootable_sandbox_template(client, "firecracker") as template_id,
-        sandbox_pool(client, template_id, min_ready=0, fork=True),
-        sandbox_cleanup(client) as made,
+        bootable_template(client, "firecracker") as template_id,
+        template_pool(client, template_id, min_ready=0, fork=True),
+        vm_cleanup(client) as made,
     ):
         pool = await wait_for_ready_seeds(client, template_id)
         seed_vm_id = pool["seeds"][0]["vm_id"]
@@ -1138,29 +1126,29 @@ async def test_a_pool_that_keeps_only_its_seed_forks_it_for_each_sandbox(client)
             assert seen == "first"
 
         # It kept nothing ready, and the same seed.
-        pool = await client.get(f"/vm-templates/{template_id}/sandbox-pool")
+        pool = await client.get(f"/vm-templates/{template_id}/pool")
         assert pool["current_ready"] == 0, pool
         assert [seed["vm_id"] for seed in pool["seeds"]] == [seed_vm_id], pool
         seed = await client.get(f"/vms/{seed_vm_id}")
         assert seed["status"] == "running", seed["status"]
 
 
-async def test_a_forking_pool_of_erofs_sandboxes_hands_out_forks_of_its_seed(
+async def test_a_forking_pool_of_erofs_vms_hands_out_forks_of_its_seed(
     client, bootable_oci_image_ref
 ):
     """A forking pool whose template boots its image from EROFS keeps a seed
-    booted from the image on its host, and each sandbox asked for is a fork
+    booted from the image on its host, and each VM asked for is a fork
     of the seed that maps the image as the seed does."""
     async with (
         vm_template(
             client,
-            "e2e-sandbox-erofs",
+            "e2e-run-erofs",
             "firecracker",
             image_ref=bootable_oci_image_ref,
             image_boot="erofs",
         ) as template_id,
-        sandbox_pool(client, template_id, min_ready=0, fork=True),
-        sandbox_cleanup(client) as made,
+        template_pool(client, template_id, min_ready=0, fork=True),
+        vm_cleanup(client) as made,
     ):
         pool = await wait_for_ready_seeds(client, template_id)
         seed_vm_id = pool["seeds"][0]["vm_id"]
@@ -1204,15 +1192,15 @@ async def test_a_forking_pool_keeps_a_seed_on_each_of_its_seed_hosts(client):
 
     # The seeds first: a member made while only one runs would go to its host.
     config = {"min_ready": 0, "fork": True, "seed_hosts": 2}
-    # Its sandboxes boot the nodes' default kernel and initramfs (VM_KERNEL,
+    # Its VMs boot the nodes' default kernel and initramfs (VM_KERNEL,
     # VM_INITRAMFS), which every node has, so they run on any host: a boot
     # source's files are on one host's local pool.
     async with (
         vm_template(
-            client, "e2e-sandbox-default-boot", "firecracker", boot_mode="kernel"
+            client, "e2e-run-default-boot", "firecracker", boot_mode="kernel"
         ) as template_id,
-        sandbox_pool(client, template_id, **config),
-        sandbox_cleanup(client) as made,
+        template_pool(client, template_id, **config),
+        vm_cleanup(client) as made,
     ):
         pool = await wait_for_ready_seeds(client, template_id, 2)
         seeds = {seed["host_id"]: seed["vm_id"] for seed in pool["seeds"]}
@@ -1227,16 +1215,16 @@ async def test_a_forking_pool_keeps_a_seed_on_each_of_its_seed_hosts(client):
             )
 
         await client.put(
-            f"/vm-templates/{template_id}/sandbox-pool", json=config | {"min_ready": 2}
+            f"/vm-templates/{template_id}/pool", json=config | {"min_ready": 2}
         )
-        await wait_for_sandbox_pool_ready(client, template_id, min_ready=2)
+        await wait_for_pool_ready(client, template_id, min_ready=2)
 
         # The two members made first, one on each host; then the two
         # the pool makes up for them, one on each host too: each
         # forked from that host's seed.
         before = [await new_vm(), await new_vm()]
         assert {await host_of(created) for created in before} == set(seeds)
-        await wait_for_sandbox_pool_ready(client, template_id, min_ready=2)
+        await wait_for_pool_ready(client, template_id, min_ready=2)
         after = [await new_vm(), await new_vm()]
         after_hosts = [await host_of(created) for created in after]
         assert set(after_hosts) == set(seeds), after_hosts
@@ -1251,13 +1239,13 @@ async def test_a_forking_pool_keeps_a_seed_on_each_of_its_seed_hosts(client):
             assert seed["status"] == "running", seed["status"]
 
 
-async def test_sandbox_idle_timeout_reaping(client, sandbox_template):
+async def test_an_idle_vm_is_deleted(client, run_template):
     """A VM run with an idle timeout of 1 second is deleted once it has been
     ready, and unused, for that long."""
     created = await run_vm(
         client,
-        f"e2e-sandbox-reap-{uuid.uuid4().hex[:8]}",
-        sandbox_template,
+        f"e2e-run-reap-{uuid.uuid4().hex[:8]}",
+        run_template,
         idle_timeout_secs=1,
     )
     path = f"/vms/{created['vm_id']}"

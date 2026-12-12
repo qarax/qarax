@@ -40,11 +40,11 @@ mod job;
 mod lifecycle_hook;
 mod network;
 mod processes;
-pub(crate) mod sandbox;
 mod scheduling;
 mod security_group;
 mod storage_object;
 mod storage_pool;
+pub(crate) mod template_pool;
 mod transfer;
 mod ui;
 pub(crate) mod vm;
@@ -208,10 +208,10 @@ pub struct BackupListQuery {
         lifecycle_hook::handler::update,
         lifecycle_hook::handler::delete,
         lifecycle_hook::handler::list_executions,
-        sandbox::pool_handler::list,
-        sandbox::pool_handler::get,
-        sandbox::pool_handler::put,
-        sandbox::pool_handler::delete,
+        template_pool::handler::list,
+        template_pool::handler::get,
+        template_pool::handler::put,
+        template_pool::handler::delete,
         scheduling::handler::config,
     ),
     components(
@@ -319,9 +319,9 @@ pub struct BackupListQuery {
             crate::model::lifecycle_hooks::HookExecution,
             crate::model::lifecycle_hooks::HookScope,
             crate::model::lifecycle_hooks::HookExecutionStatus,
-            crate::model::sandbox_pools::SandboxPool,
-            crate::model::sandbox_pools::SandboxPoolSeed,
-            crate::model::sandbox_pools::ConfigureSandboxPoolRequest,
+            crate::model::template_pools::TemplatePool,
+            crate::model::template_pools::TemplatePoolSeed,
+            crate::model::template_pools::ConfigureTemplatePoolRequest,
             crate::configuration::SchedulingSettings,
         crate::model::audit_log::AuditLog,
         crate::model::audit_log::AuditAction,
@@ -342,7 +342,7 @@ pub struct BackupListQuery {
         (name = "networks", description = "Network management endpoints"),
         (name = "security-groups", description = "Security group management endpoints"),
         (name = "hooks", description = "Lifecycle hook management endpoints"),
-        (name = "sandbox-pools", description = "Prewarmed sandbox pool management endpoints"),
+        (name = "template-pools", description = "The pools of VMs kept ready for VM templates"),
         (name = "scheduling", description = "Scheduling observability endpoints"),
         (name = "audit-logs", description = "Audit log endpoints")
     ),
@@ -431,7 +431,7 @@ pub fn app(env: App, ui_dir: &std::path::Path) -> Router {
         .merge(jobs())
         .merge(networks())
         .merge(hooks())
-        .merge(sandboxes())
+        .merge(template_pools())
         .merge(scheduling())
         .merge(security_groups())
         .merge(audit_logs())
@@ -770,15 +770,15 @@ fn boot_sources() -> Router {
         )
 }
 
-fn sandboxes() -> Router {
+fn template_pools() -> Router {
     Router::new()
-        .route("/sandbox-pools", get(sandbox::pool_handler::list))
+        .route("/template-pools", get(template_pool::handler::list))
         .route("/vm-templates/{vm_template_id}/run", post(vm::run::run))
         .route(
-            "/vm-templates/{vm_template_id}/sandbox-pool",
-            get(sandbox::pool_handler::get)
-                .put(sandbox::pool_handler::put)
-                .delete(sandbox::pool_handler::delete),
+            "/vm-templates/{vm_template_id}/pool",
+            get(template_pool::handler::get)
+                .put(template_pool::handler::put)
+                .delete(template_pool::handler::delete),
         )
 }
 

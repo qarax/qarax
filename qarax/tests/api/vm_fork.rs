@@ -1,7 +1,7 @@
 //! Forking a VM, short of the node: what is refused before any node
 //! call, that a fork whose node call fails leaves no rows behind, and which
 //! fork the node is asked for. The fork itself needs a real node; it is in
-//! e2e/test_sandboxes.py.
+//! e2e/test_vm_run.py.
 
 use crate::support::{
     TestApp, add_up_host, create_vm, fake_node::add_forking_node, set_total_memory, set_vm_status,

@@ -27,10 +27,10 @@ from helpers import (
     start_vm,
     up_hosts,
 )
-from test_sandboxes import (
-    bootable_sandbox_template,
+from test_vm_run import (
+    bootable_template,
     run_vm,
-    sandbox_cleanup,
+    vm_cleanup,
     wait_until_ready,
 )
 
@@ -102,10 +102,10 @@ async def test_console_on_the_virtio_console(client):
     (console=hvc0), as one booting an image has, has its serial port off:
     attaching reaches the virtio console instead."""
     async with (
-        bootable_sandbox_template(
+        bootable_template(
             client, "cloud_hv", kernel_params="console=hvc0"
         ) as template_id,
-        sandbox_cleanup(client) as made,
+        vm_cleanup(client) as made,
     ):
         created = await run_vm(client, f"test-hvc0-{uuid.uuid4().hex[:8]}", template_id)
         made.append(f"/vms/{created['vm_id']}")

@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "\nINSERT INTO sandbox_pool_members (id, sandbox_pool_id, vm_id, seed)\nVALUES ($1, $2, $3, $4)\n        ",
+  "query": "\nINSERT INTO template_pool_members (id, template_pool_id, vm_id, seed)\nVALUES ($1, $2, $3, $4)\n        ",
   "describe": {
     "columns": [],
     "parameters": {
@@ -13,5 +13,5 @@
     },
     "nullable": []
   },
-  "hash": "639e520a4cc770600fb1127cf3b5105af1713b74a601f63e702cbdda0802c72d"
+  "hash": "56d9215232101786ed0f7e64240b137cfa3829bf7b5ac96ffa18ae53601d0382"
 }

@@ -1224,37 +1224,6 @@ paths:
                   $ref: '#/components/schemas/IpAllocation'
         '500':
           description: Internal server error
-  /v1/sandbox-pools:
-    get:
-      tags:
-      - sandbox-pools
-      operationId: list
-      parameters:
-      - name: limit
-        in: query
-        description: Maximum number of items to return, 1 to 1000 (default 100)
-        required: false
-        schema:
-          type: integer
-          format: int32
-          minimum: 0
-      - name: cursor
-        in: query
-        description: The `next_cursor` of the previous page; omit it for the first page
-        required: false
-        schema:
-          type: string
-      responses:
-        '200':
-          description: Configured sandbox pools, by template name
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/SandboxPoolPage'
-        '422':
-          description: Invalid limit or cursor
-        '500':
-          description: Internal server error
   /v1/scheduling/config:
     get:
       tags:
@@ -1987,6 +1956,37 @@ paths:
           description: Transfer not found
         '500':
           description: Internal server error
+  /v1/template-pools:
+    get:
+      tags:
+      - template-pools
+      operationId: list
+      parameters:
+      - name: limit
+        in: query
+        description: Maximum number of items to return, 1 to 1000 (default 100)
+        required: false
+        schema:
+          type: integer
+          format: int32
+          minimum: 0
+      - name: cursor
+        in: query
+        description: The `next_cursor` of the previous page; omit it for the first page
+        required: false
+        schema:
+          type: string
+      responses:
+        '200':
+          description: The templates' pools, by template name
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TemplatePoolPage'
+        '422':
+          description: Invalid limit or cursor
+        '500':
+          description: Internal server error
   /v1/vm-templates:
     get:
       tags:
@@ -2091,7 +2091,79 @@ paths:
         '404':
           description: VM template not found
         '409':
-          description: VM template still has a sandbox pool
+          description: VM template still has a pool
+        '500':
+          description: Internal server error
+  /v1/vm-templates/{vm_template_id}/pool:
+    get:
+      tags:
+      - template-pools
+      operationId: get
+      parameters:
+      - name: vm_template_id
+        in: path
+        description: VM template unique identifier
+        required: true
+        schema:
+          type: string
+          format: uuid
+      responses:
+        '200':
+          description: The template's pool
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TemplatePool'
+        '404':
+          description: The template has no pool
+        '500':
+          description: Internal server error
+    put:
+      tags:
+      - template-pools
+      operationId: put
+      parameters:
+      - name: vm_template_id
+        in: path
+        description: VM template unique identifier
+        required: true
+        schema:
+          type: string
+          format: uuid
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ConfigureTemplatePoolRequest'
+        required: true
+      responses:
+        '200':
+          description: Pool configured
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TemplatePool'
+        '422':
+          description: Invalid pool configuration
+        '500':
+          description: Internal server error
+    delete:
+      tags:
+      - template-pools
+      operationId: delete
+      parameters:
+      - name: vm_template_id
+        in: path
+        description: VM template unique identifier
+        required: true
+        schema:
+          type: string
+          format: uuid
+      responses:
+        '204':
+          description: Pool deleted
+        '404':
+          description: The template has no pool
         '500':
           description: Internal server error
   /v1/vm-templates/{vm_template_id}/run:
@@ -2124,78 +2196,6 @@ paths:
           description: VM template not found
         '422':
           description: Invalid input or no available hosts
-        '500':
-          description: Internal server error
-  /v1/vm-templates/{vm_template_id}/sandbox-pool:
-    get:
-      tags:
-      - sandbox-pools
-      operationId: get
-      parameters:
-      - name: vm_template_id
-        in: path
-        description: VM template unique identifier
-        required: true
-        schema:
-          type: string
-          format: uuid
-      responses:
-        '200':
-          description: Sandbox pool configuration
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/SandboxPool'
-        '404':
-          description: Sandbox pool not found
-        '500':
-          description: Internal server error
-    put:
-      tags:
-      - sandbox-pools
-      operationId: put
-      parameters:
-      - name: vm_template_id
-        in: path
-        description: VM template unique identifier
-        required: true
-        schema:
-          type: string
-          format: uuid
-      requestBody:
-        content:
-          application/json:
-            schema:
-              $ref: '#/components/schemas/ConfigureSandboxPoolRequest'
-        required: true
-      responses:
-        '200':
-          description: Sandbox pool configured
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/SandboxPool'
-        '422':
-          description: Invalid pool configuration
-        '500':
-          description: Internal server error
-    delete:
-      tags:
-      - sandbox-pools
-      operationId: delete
-      parameters:
-      - name: vm_template_id
-        in: path
-        description: VM template unique identifier
-        required: true
-        schema:
-          type: string
-          format: uuid
-      responses:
-        '204':
-          description: Sandbox pool deleted
-        '404':
-          description: Sandbox pool not found
         '500':
           description: Internal server error
   /v1/vms:
@@ -3913,7 +3913,7 @@ components:
         vm_id:
           type: string
           format: uuid
-    ConfigureSandboxPoolRequest:
+    ConfigureTemplatePoolRequest:
       type: object
       required:
       - min_ready
@@ -6098,105 +6098,6 @@ components:
           description: |-
             Attach the VM to this network instead of its template's. The
             template's pool has no such VM to give, so the VM is booted.
-    SandboxPool:
-      type: object
-      required:
-      - id
-      - vm_template_id
-      - vm_template_name
-      - min_ready
-      - fork
-      - seed_hosts
-      - seeds
-      - current_ready
-      - current_provisioning
-      - current_error
-      - created_at
-      - updated_at
-      properties:
-        created_at:
-          type: string
-          format: date-time
-        current_error:
-          type: integer
-          format: int64
-        current_provisioning:
-          type: integer
-          format: int64
-        current_ready:
-          type: integer
-          format: int64
-          description: Counts of the pool's members, not counting its seeds.
-        fork:
-          type: boolean
-          description: |-
-            The pool makes its members by forking its seeds, VMs of the template
-            it keeps booted, rather than booting each one, and forks a VM asked
-            for from a seed when it has no member ready.
-        id:
-          type: string
-          format: uuid
-        min_ready:
-          type: integer
-          format: int32
-        seed_hosts:
-          type: integer
-          format: int32
-          description: How many hosts the pool keeps a seed on, when it forks.
-        seeds:
-          type: array
-          items:
-            $ref: '#/components/schemas/SandboxPoolSeed'
-          description: 'The pool''s seeds, oldest first: at most one on a host.'
-        updated_at:
-          type: string
-          format: date-time
-        vm_template_id:
-          type: string
-          format: uuid
-        vm_template_name:
-          type: string
-    SandboxPoolMemberStatus:
-      type: string
-      enum:
-      - provisioning
-      - ready
-      - error
-      - destroying
-    SandboxPoolPage:
-      type: object
-      description: |-
-        One page of a list. Pass `next_cursor` as `cursor` to get the next
-        page; it is null on the last one.
-      required:
-      - items
-      properties:
-        items:
-          type: array
-          items:
-            $ref: '#/components/schemas/SandboxPool'
-        next_cursor:
-          type:
-          - string
-          - 'null'
-    SandboxPoolSeed:
-      type: object
-      description: A VM of the template a forking pool keeps booted and forks from.
-      required:
-      - vm_id
-      - status
-      properties:
-        host_id:
-          type:
-          - string
-          - 'null'
-          format: uuid
-          description: The host it runs on.
-        status:
-          $ref: '#/components/schemas/SandboxPoolMemberStatus'
-        vm_id:
-          type: string
-          format: uuid
     SchedulingSettings:
       type: object
       properties:
@@ -6461,6 +6362,105 @@ components:
       - nfs
       - overlay_bd
       - block
+    TemplatePool:
+      type: object
+      required:
+      - id
+      - vm_template_id
+      - vm_template_name
+      - min_ready
+      - fork
+      - seed_hosts
+      - seeds
+      - current_ready
+      - current_provisioning
+      - current_error
+      - created_at
+      - updated_at
+      properties:
+        created_at:
+          type: string
+          format: date-time
+        current_error:
+          type: integer
+          format: int64
+        current_provisioning:
+          type: integer
+          format: int64
+        current_ready:
+          type: integer
+          format: int64
+          description: Counts of the pool's members, not counting its seeds.
+        fork:
+          type: boolean
+          description: |-
+            The pool makes its members by forking its seeds, VMs of the template
+            it keeps booted, rather than booting each one, and forks a VM asked
+            for from a seed when it has no member ready.
+        id:
+          type: string
+          format: uuid
+        min_ready:
+          type: integer
+          format: int32
+        seed_hosts:
+          type: integer
+          format: int32
+          description: How many hosts the pool keeps a seed on, when it forks.
+        seeds:
+          type: array
+          items:
+            $ref: '#/components/schemas/TemplatePoolSeed'
+          description: 'The pool''s seeds, oldest first: at most one on a host.'
+        updated_at:
+          type: string
+          format: date-time
+        vm_template_id:
+          type: string
+          format: uuid
+        vm_template_name:
+          type: string
+    TemplatePoolMemberStatus:
+      type: string
+      enum:
+      - provisioning
+      - ready
+      - error
+      - destroying
+    TemplatePoolPage:
+      type: object
+      description: |-
+        One page of a list. Pass `next_cursor` as `cursor` to get the next
+        page; it is null on the last one.
+      required:
+      - items
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/TemplatePool'
+        next_cursor:
+          type:
+          - string
+          - 'null'
+    TemplatePoolSeed:
+      type: object
+      description: A VM of the template a forking pool keeps booted and forks from.
+      required:
+      - vm_id
+      - status
+      properties:
+        host_id:
+          type:
+          - string
+          - 'null'
+          format: uuid
+          description: The host it runs on.
+        status:
+          $ref: '#/components/schemas/TemplatePoolMemberStatus'
+        vm_id:
+          type: string
+          format: uuid
     TokenBucket:
       type: object
       description: |-
@@ -7190,8 +7190,8 @@ tags:
   description: Security group management endpoints
 - name: hooks
   description: Lifecycle hook management endpoints
-- name: sandbox-pools
-  description: Prewarmed sandbox pool management endpoints
+- name: template-pools
+  description: The pools of VMs kept ready for VM templates
 - name: scheduling
   description: Scheduling observability endpoints
 - name: audit-logs

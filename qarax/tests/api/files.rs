@@ -1,7 +1,7 @@
 //! The file routes, short of a guest: what qarax asks the guest agent for
 //! each request, what it sends it of a file, what it makes of each answer,
 //! and what it refuses before calling the agent. The agent itself is tested
-//! in qarax-init, and the whole path in e2e/test_sandboxes.py.
+//! in qarax-init, and the whole path in e2e/test_vm_run.py.
 
 use crate::support::{
     TestApp,

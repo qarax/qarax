@@ -91,7 +91,7 @@ The first release.
   continue from its state, with its idle timeout; forking a Firecracker VM
   again writes only the memory it changed since, and a fork counts against
   its host's memory for what it holds of its own, not its memory size
-  ([docs/SANDBOX_FORKING.md](docs/SANDBOX_FORKING.md)).
+  ([docs/VM_FORKING.md](docs/VM_FORKING.md)).
 - Lifecycle hooks (webhooks), a Server-Sent Events stream of VM changes, an
   audit log of API mutations, OpenTelemetry traces and metrics.
 - A CLI (`qarax`).
@@ -204,9 +204,13 @@ These need action if you ran a build from before them:
   - `POST /v1/vms/{id}/keepalive` (`qarax vm keepalive`) replaces a
     sandbox's keepalive; `qarax vm exec|ps|logs|kill|cp|fork` and `DELETE
     /v1/vms/{id}` its other calls.
-  - Pools are set with `qarax vm-template pool list|get|set|delete TEMPLATE`
-    (it was `qarax sandbox pool ... --template TEMPLATE`); their API paths
-    are unchanged.
+  - Pools are the templates' pools: set with `qarax vm-template pool
+    list|get|set|delete TEMPLATE` (it was `qarax sandbox pool ... --template
+    TEMPLATE`), at `/v1/vm-templates/{id}/pool` and `/v1/template-pools`
+    (they were `.../sandbox-pool` and `/v1/sandbox-pools`). The VMs a pool
+    makes from now on are named `pool-<template>-...`.
+  - The control plane's settings for the idle check, the pools and the wait
+    for a VM to be ready are under `vm_run` (it was `sandbox`).
   - The web UI has no Sandboxes section: "Run from a template" is on the
     Virtual machines page and on a template's, and a VM's page has what a
     sandbox's had (Commands, Fork, Keep alive).
