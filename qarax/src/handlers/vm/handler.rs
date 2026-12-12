@@ -1271,8 +1271,9 @@ async fn register_static_ips_tx(
 /// leaves `Pending` for `Unknown`.
 async fn fail_image_pull(db_pool: &sqlx::PgPool, vm_id: Uuid, job_id: Uuid, msg: String) {
     tracing::error!(vm_id = %vm_id, job_id = %job_id, error = %msg, "VM image pull failed");
-    let _ = jobs::mark_failed(db_pool, job_id, &msg).await;
+    // The VM first: whoever waited for the job reads the VM next.
     let _ = vms::transition(db_pool, vm_id, &[VmStatus::Pending], VmStatus::Unknown).await;
+    let _ = jobs::mark_failed(db_pool, job_id, &msg).await;
 }
 
 /// Background task for an EROFS VM: its host makes the EROFS image of the
@@ -1677,17 +1678,18 @@ pub(crate) async fn start_vm_internal(env: &App, vm_id: Uuid) -> Result<Uuid> {
             metrics.vm_start_jobs_total.add(1, &attrs);
         };
 
-        // Every failure fails the job and hands the VM back in the status
-        // it was started from.
+        // Every failure hands the VM back in the status it was started
+        // from, and then fails the job: whoever waited for the job reads the
+        // VM next.
         let fail = |msg: String| {
             let db_pool = &db_pool;
             #[cfg(feature = "otel")]
             let record_vm_start_metric = &record_vm_start_metric;
             async move {
                 tracing::error!(vm_id = %vm_id, job_id = %job_id, error = %msg, "VM start failed");
-                let _ = jobs::mark_failed(db_pool, job_id, &msg).await;
                 let _ =
                     vms::transition(db_pool, vm_id, &[VmStatus::Pending], original_status).await;
+                let _ = jobs::mark_failed(db_pool, job_id, &msg).await;
                 #[cfg(feature = "otel")]
                 record_vm_start_metric("failed");
             }
@@ -4490,8 +4492,9 @@ pub async fn migrate(
         };
         if let Err(msg) = result {
             tracing::error!(vm_id = %vm_id, job_id = %job_id, error = %msg);
-            let _ = jobs::mark_failed(&db_pool, job_id, &msg).await;
+            // The VM first: whoever waited for the job reads the VM next.
             let _ = vms::transition(&db_pool, vm_id, &[VmStatus::Migrating], original_status).await;
+            let _ = jobs::mark_failed(&db_pool, job_id, &msg).await;
             return;
         }
 
@@ -4927,7 +4930,8 @@ struct CommitParams {
 
 /// Background task that performs the actual commit operation.
 /// Restores `previous_status` when done (success or failure), since the handler
-/// atomically set the VM to `Committing` before spawning this task.
+/// atomically set the VM to `Committing` before spawning this task, and then
+/// ends the job: whoever waited for the job reads the VM next.
 async fn run_vm_commit(
     db_pool: &sqlx::PgPool,
     params: &CommitParams,
@@ -4939,15 +4943,15 @@ async fn run_vm_commit(
 
     if let Err(e) = jobs::mark_running(db_pool, job_id).await {
         error!(job_id = %job_id, error = %e, "Failed to mark commit job as running");
+        release_committing_vm(db_pool, params).await;
         let _ =
             jobs::mark_failed(db_pool, job_id, &format!("failed to start commit job: {e}")).await;
-        release_committing_vm(db_pool, params).await;
         return;
     }
 
     let node_client = NodeClient::new(&host.address, host.port as u16);
 
-    match run_vm_commit_inner(
+    let committed = run_vm_commit_inner(
         db_pool,
         vm_id,
         job_id,
@@ -4956,8 +4960,10 @@ async fn run_vm_commit(
         params.target_pool_id,
         params.size_bytes,
     )
-    .await
-    {
+    .await;
+    release_committing_vm(db_pool, params).await;
+
+    match committed {
         Ok((disk_so_id, disk_path)) => {
             let result = serde_json::json!({
                 "storage_object_id": disk_so_id,
@@ -4971,8 +4977,6 @@ async fn run_vm_commit(
             let _ = jobs::mark_failed(db_pool, job_id, &e.to_string()).await;
         }
     }
-
-    release_committing_vm(db_pool, params).await;
 }
 
 /// Hand a VM back in the status it was committed from.
