@@ -1,6 +1,7 @@
 """
 E2E tests for the web UI: the control-plane image serves its build at /ui, the
-console connection the UI makes reaches a VM's serial console, and in a real
+console connection the UI makes reaches a VM's console, on the serial port or
+on the virtio console, and in a real
 browser (headless Chromium) the UI signs in, creates, starts and deletes a VM,
 takes a VM's snapshot and restores it from it, runs a VM of a template, runs a
 command in it and deletes it, makes a VM from a VM template and deletes the
@@ -25,6 +26,12 @@ from helpers import (
     local_pool,
     start_vm,
     up_hosts,
+)
+from test_vm_run import (
+    bootable_template,
+    run_vm,
+    vm_cleanup,
+    wait_until_ready,
 )
 
 CONSOLE_DEADLINE_SECONDS = 90
@@ -56,33 +63,54 @@ async def test_console_with_token_subprotocol(client):
     vm_id = await create_vm(client, "test-webui-console")
     try:
         await start_vm(client, vm_id)
-
-        url = QARAX_URL.replace("http", "ws", 1) + f"/v1/vms/{vm_id}/console/attach"
-        token = QARAX_TEST_TOKEN.encode().hex()
-        async with connect(
-            url, subprotocols=["qarax.console", f"qarax.bearer.{token}"]
-        ) as ws:
-            assert ws.subprotocol == "qarax.console"
-            marker = f"qarax-ui-{uuid.uuid4().hex[:12]}".encode()
-            output = b""
-            deadline = asyncio.get_running_loop().time() + CONSOLE_DEADLINE_SECONDS
-            while marker not in output:
-                assert asyncio.get_running_loop().time() < deadline, (
-                    f"the guest didn't echo what was typed; the console said: {output[-800:]!r}"
-                )
-                # Again until the guest's console is open to take it.
-                await ws.send(marker + b"\r")
-                try:
-                    while marker not in output:
-                        frame = await asyncio.wait_for(ws.recv(), timeout=3)
-                        # A text frame is the server's: it couldn't attach.
-                        assert isinstance(frame, bytes), frame
-                        output += frame
-                except TimeoutError:
-                    pass
+        await assert_console_echoes(vm_id)
     finally:
         await client.post(f"/vms/{vm_id}/force-stop")
         await client.delete(f"/vms/{vm_id}")
+
+
+async def assert_console_echoes(vm_id):
+    """What is typed on the VM's console, as the UI attaches to it, reaches
+    the guest and comes back."""
+    url = QARAX_URL.replace("http", "ws", 1) + f"/v1/vms/{vm_id}/console/attach"
+    token = QARAX_TEST_TOKEN.encode().hex()
+    async with connect(
+        url, subprotocols=["qarax.console", f"qarax.bearer.{token}"]
+    ) as ws:
+        assert ws.subprotocol == "qarax.console"
+        marker = f"qarax-ui-{uuid.uuid4().hex[:12]}".encode()
+        output = b""
+        deadline = asyncio.get_running_loop().time() + CONSOLE_DEADLINE_SECONDS
+        while marker not in output:
+            assert asyncio.get_running_loop().time() < deadline, (
+                f"the guest didn't echo what was typed; the console said: {output[-800:]!r}"
+            )
+            # Again until the guest's console is open to take it.
+            await ws.send(marker + b"\r")
+            try:
+                while marker not in output:
+                    frame = await asyncio.wait_for(ws.recv(), timeout=3)
+                    # A text frame is the server's: it couldn't attach.
+                    assert isinstance(frame, bytes), frame
+                    output += frame
+            except TimeoutError:
+                pass
+
+
+async def test_console_on_the_virtio_console(client):
+    """A Cloud Hypervisor guest whose kernel console is the virtio console
+    (console=hvc0), as one booting an image has, has its serial port off:
+    attaching reaches the virtio console instead."""
+    async with (
+        bootable_template(
+            client, "cloud_hv", kernel_params="console=hvc0"
+        ) as template_id,
+        vm_cleanup(client) as made,
+    ):
+        created = await run_vm(client, f"test-hvc0-{uuid.uuid4().hex[:8]}", template_id)
+        made.append(f"/vms/{created['vm_id']}")
+        await wait_until_ready(client, created)
+        await assert_console_echoes(created["vm_id"])
 
 
 @pytest.fixture

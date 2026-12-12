@@ -24,6 +24,12 @@ from test_vm_run import (
 )
 
 HYPERVISORS = ["firecracker", "cloud_hv"]
+# Where each hypervisor's guest kernel logs as qarax boots an image: Cloud
+# Hypervisor on its virtio console, Firecracker, which has none, on the
+# serial port but only warnings and errors. Boots with the whole log on the
+# serial port are measured too, for what that costs.
+CONSOLE = {"cloud_hv": "console=hvc0", "firecracker": "console=ttyS0 quiet"}
+SERIAL_CONSOLE = "console=ttyS0"
 BOOTS = 5
 EXECS = 20
 FORKS = 10
@@ -82,7 +88,18 @@ async def measure(client, hypervisor):
     """The numbers for one hypervisor, of 1 vCPU, 256 MiB VMs booted
     from the test kernel and initramfs, without disks or NICs."""
     async with (
-        bootable_template(client, hypervisor) as template_id,
+        bootable_template(
+            client, hypervisor, kernel_params=SERIAL_CONSOLE
+        ) as template_id,
+        vm_cleanup(client) as made,
+    ):
+        serial_boots = [
+            (await boot(client, made, template_id))[1] for _ in range(BOOTS)
+        ]
+    async with (
+        bootable_template(
+            client, hypervisor, kernel_params=CONSOLE[hypervisor]
+        ) as template_id,
         vm_cleanup(client) as made,
     ):
         booted = [await boot(client, made, template_id) for _ in range(BOOTS)]
@@ -126,6 +143,7 @@ async def measure(client, hypervisor):
 
         return {
             "boot": boots,
+            "serial boot": serial_boots,
             "exec": execs,
             "first fork": single[:1],
             "later forks": single[1:],
@@ -147,6 +165,10 @@ def memory(samples, key):
 def table(results):
     rows = [
         (f"Boot to ready, ms: median of {BOOTS} (range)", lambda r: times(r["boot"])),
+        (
+            f"Boot to ready, whole kernel log on serial, ms: median of {BOOTS} (range)",
+            lambda r: times(r["serial boot"]),
+        ),
         (f"Exec of `true`, ms: median of {EXECS} (range)", lambda r: times(r["exec"])),
         ("First fork, ms", lambda r: f"{r['first fork'][0]:.0f}"),
         (

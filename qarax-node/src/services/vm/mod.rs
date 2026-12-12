@@ -1127,7 +1127,7 @@ impl VmService for VmServiceImpl {
         // Get PTY path from VM manager
         let pty_path = self
             .ch_manager
-            .get_serial_pty_path(&vm_id)
+            .get_console_pty_path(&vm_id)
             .await
             .map_err(|e| {
                 error!("Failed to get PTY path for VM {}: {}", vm_id, e);

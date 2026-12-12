@@ -73,7 +73,12 @@ async def transfer_object(client, pool_id, name, source, object_type):
 
 
 async def create_bootable_template(
-    client, hypervisor, *, cloud_init_user_data=None, root_disk_bytes=None
+    client,
+    hypervisor,
+    *,
+    cloud_init_user_data=None,
+    root_disk_bytes=None,
+    kernel_params="console=ttyS0",
 ):
     """Create a bootable template and return (template_id, cleanup_resources).
 
@@ -125,7 +130,7 @@ async def create_bootable_template(
         json={
             "name": f"e2e-run-boot-{uuid.uuid4().hex[:8]}",
             "kernel_image_id": kernel_id,
-            "kernel_params": "console=ttyS0",
+            "kernel_params": kernel_params,
             "initrd_image_id": initrd_id,
         },
         expect=201,

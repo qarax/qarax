@@ -372,6 +372,7 @@ impl From<CreateVmRequest> for VmConfig {
             rate_limit_groups,
             image,
         } = req;
+        let (serial, console) = guest_consoles(cmdline.as_deref());
 
         VmConfig {
             vm_id: vm_id.to_string(),
@@ -410,8 +411,8 @@ impl From<CreateVmRequest> for VmConfig {
             disks,
             networks,
             rng: None,
-            serial: Some(pty_console()),
-            console: None,
+            serial,
+            console,
             rate_limit_groups,
             cloud_init: cloud_init_user_data.map(|user_data| CloudInitConfig {
                 user_data,
@@ -428,10 +429,36 @@ impl From<CreateVmRequest> for VmConfig {
     }
 }
 
-/// The serial console every VM gets: a PTY, which `AttachConsole` reads.
-pub(crate) fn pty_console() -> ConsoleConfig {
+/// The guest's console, a PTY, which `AttachConsole` reads: the virtio
+/// console when the kernel puts its console there alone (`console=hvc0`),
+/// otherwise the serial port. With the serial port off the kernel's log costs
+/// nothing to write, where the emulated UART takes one exit per byte.
+/// Firecracker has no virtio console: its node puts the serial port on the
+/// VMM's log whatever this says.
+fn guest_consoles(cmdline: Option<&str>) -> (Option<ConsoleConfig>, Option<ConsoleConfig>) {
+    let consoles: Vec<&str> = cmdline
+        .unwrap_or_default()
+        .split_whitespace()
+        .filter_map(|param| param.strip_prefix("console="))
+        .collect();
+    let virtio_only = !consoles.is_empty() && consoles.iter().all(|c| c.starts_with("hvc"));
+    if virtio_only {
+        (
+            Some(console_mode(node::ConsoleMode::Off)),
+            Some(pty_console()),
+        )
+    } else {
+        (Some(pty_console()), None)
+    }
+}
+
+fn pty_console() -> ConsoleConfig {
+    console_mode(node::ConsoleMode::Pty)
+}
+
+fn console_mode(mode: node::ConsoleMode) -> ConsoleConfig {
     ConsoleConfig {
-        mode: node::ConsoleMode::Pty as i32,
+        mode: mode as i32,
         file: None,
         socket: None,
         iommu: None,
@@ -1934,5 +1961,25 @@ mod tests {
 
         let silent = NodeError(tonic::Status::new(tonic::Code::Unavailable, ""));
         assert_eq!(silent.to_string(), "The service is currently unavailable");
+    }
+
+    #[test]
+    fn a_kernel_console_on_hvc0_alone_turns_the_serial_port_off() {
+        let modes = |cmdline: Option<&str>| {
+            let (serial, console) = guest_consoles(cmdline);
+            (serial.map(|c| c.mode), console.map(|c| c.mode))
+        };
+        let pty = node::ConsoleMode::Pty as i32;
+        let off = node::ConsoleMode::Off as i32;
+
+        assert_eq!(
+            modes(Some("console=hvc0 root=/dev/pmem0")),
+            (Some(off), Some(pty))
+        );
+        // The serial port stays while the kernel writes to it at all.
+        assert_eq!(modes(Some("console=ttyS0 quiet")), (Some(pty), None));
+        assert_eq!(modes(Some("console=hvc0 console=ttyS0")), (Some(pty), None));
+        assert_eq!(modes(Some("root=/dev/vda")), (Some(pty), None));
+        assert_eq!(modes(None), (Some(pty), None));
     }
 }

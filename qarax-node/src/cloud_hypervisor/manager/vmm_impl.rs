@@ -202,11 +202,11 @@ impl crate::vmm::VmmManager for VmManager {
             .map_err(Into::into)
     }
 
-    async fn get_serial_pty_path(
+    async fn get_console_pty_path(
         &self,
         vm_id: &str,
     ) -> Result<Option<String>, crate::vmm::VmmError> {
-        VmManager::get_serial_pty_path(self, vm_id)
+        VmManager::get_console_pty_path(self, vm_id)
             .await
             .map_err(Into::into)
     }

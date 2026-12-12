@@ -241,8 +241,8 @@ pub trait VmmManager: Send + Sync + 'static {
         Err(VmmError::Unsupported("get_vm_counters"))
     }
 
-    async fn get_serial_pty_path(&self, _vm_id: &str) -> Result<Option<String>, VmmError> {
-        Err(VmmError::Unsupported("get_serial_pty_path"))
+    async fn get_console_pty_path(&self, _vm_id: &str) -> Result<Option<String>, VmmError> {
+        Err(VmmError::Unsupported("get_console_pty_path"))
     }
 
     async fn is_vm_process_alive(&self, _vm_id: &str) -> bool {

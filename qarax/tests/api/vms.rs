@@ -5,6 +5,7 @@ use crate::support::{
     fake_node::{EROFS_PINNED_REF, add_forking_node},
     running_vm, set_erofs_image_boot, set_vm_status, spawn_app, spawn_app_on_one_connection,
 };
+use qarax::grpc_client::node::ConsoleMode;
 use qarax::model::{
     networks as network_model, storage_pools, vm_disks,
     vms::{self, VmStatus},
@@ -1692,12 +1693,22 @@ async fn test_erofs_vm_boots_the_image_its_host_pinned() {
     let [config]: [_; 1] = node.created().try_into().unwrap();
     assert_eq!(config.image.unwrap().image_ref, EROFS_PINNED_REF);
     assert!(config.pmem.is_empty(), "the node adds the image's device");
+    // The kernel's log goes to the virtio console, which attach reads, and
+    // not through the emulated serial port, which is off.
+    assert_eq!(
+        config.serial.map(|serial| serial.mode),
+        Some(ConsoleMode::Off as i32)
+    );
+    assert_eq!(
+        config.console.map(|console| console.mode),
+        Some(ConsoleMode::Pty as i32)
+    );
     let payload = config.payload.unwrap();
     assert_eq!(payload.initramfs, None);
     let cmdline = payload.cmdline.unwrap();
     let params: Vec<&str> = cmdline.split_whitespace().collect();
     for param in [
-        "console=ttyS0",
+        "console=hvc0",
         "root=/dev/pmem0",
         "rootfstype=erofs",
         "rootflags=dax=always",
