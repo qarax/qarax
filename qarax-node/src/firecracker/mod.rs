@@ -14,7 +14,7 @@
 //!   pause_vm    — MicroVm::patch_vm(Paused)
 //!   resume_vm   — MicroVm::patch_vm(Resumed)
 //!   delete_vm   — kill + cleanup
-//!   snapshot_vm — MicroVm::create_snapshot()
+//!   snapshot_vm — MicroVm::create_snapshot(), paused meanwhile
 //!   restore_vm  — spawn + Machine::load_and_resume()
 //!   fork_vm     — snapshot, then load it into new processes (see `fork`)
 
@@ -161,6 +161,47 @@ impl FcVmInstance {
             }
         }
     }
+
+    /// Have the VM's Firecracker write a snapshot as `params` say, then run
+    /// `then`, both with its guest paused. A running VM is paused for as
+    /// long as they take and resumed even when they fail; a paused one stays
+    /// paused. No status query reports this pause: the VM's lock, which the
+    /// caller holds, keeps them from asking Firecracker, and the status the
+    /// VM last published stays until the lock is released.
+    async fn snapshot_paused<T>(
+        &mut self,
+        params: &SnapshotCreateParams,
+        then: impl AsyncFnOnce() -> Result<T, VmmError>,
+    ) -> Result<T, VmmError> {
+        let (micro_vm, state) = self.live("VM is not running")?;
+        let was_running = match *state {
+            LiveState::Running => true,
+            LiveState::Paused => false,
+            LiveState::NotStarted | LiveState::Unknown => {
+                return Err(VmmError::ProcessError("VM is not running".into()));
+            }
+        };
+        if was_running {
+            micro_vm
+                .patch_vm(&Vm::new(FcVmState::Paused))
+                .await
+                .map_err(sdk_err)?;
+            *state = LiveState::Paused;
+        }
+        let done = async {
+            micro_vm.create_snapshot(params).await.map_err(sdk_err)?;
+            then().await
+        }
+        .await;
+        if was_running {
+            micro_vm
+                .patch_vm(&Vm::new(FcVmState::Resumed))
+                .await
+                .map_err(sdk_err)?;
+            *state = LiveState::Running;
+        }
+        done
+    }
 }
 
 /// A VM the manager knows. Operations on it hold its lock to use or change its
@@ -169,7 +210,8 @@ impl FcVmInstance {
 /// [`VMM_ANSWER_TIMEOUT`](crate::vmm::VMM_ANSWER_TIMEOUT); a fork's snapshot
 /// of its source), so a Firecracker that is slow or hung holds up its own VM's
 /// operations only. Reads of all the node's VMs take each one's config and
-/// last published status from here, without the lock.
+/// last published status from here, without the lock, and so does a
+/// `get_vm_info` that has waited that long for the lock.
 struct ManagedVm {
     /// A copy of the instance's: nothing changes a Firecracker VM's config.
     config: ProtoVmConfig,
@@ -894,7 +936,17 @@ impl VmmManager for FirecrackerManager {
     }
 
     async fn get_vm_info(&self, vm_id: &str) -> Result<VmState, VmmError> {
-        let mut guard = self.lock_vm(vm_id).await?;
+        // An operation that holds the VM for longer, such as a snapshot
+        // copying its disks, isn't waited for: the VM is as it last was.
+        let Ok(guard) =
+            tokio::time::timeout(crate::vmm::VMM_ANSWER_TIMEOUT, self.lock_vm(vm_id)).await
+        else {
+            return self
+                .vms
+                .get(vm_id, ManagedVm::to_vm_state)
+                .ok_or_else(|| VmmError::VmNotFound(vm_id.to_string()));
+        };
+        let mut guard = guard?;
         let instance = &mut *guard;
 
         // Only a live VM is asked: a stopped one recovered after a node
@@ -913,7 +965,12 @@ impl VmmManager for FirecrackerManager {
         self.vms.list(ManagedVm::to_vm_state)
     }
 
-    async fn snapshot_vm(&self, vm_id: &str, destination_url: &str) -> Result<(), VmmError> {
+    async fn snapshot_vm(
+        &self,
+        vm_id: &str,
+        destination_url: &str,
+        disks: Vec<String>,
+    ) -> Result<(), VmmError> {
         info!("FC: Snapshotting VM {} to {}", vm_id, destination_url);
 
         // A snapshot resets the dirty-page log a fork diffs against: wait for
@@ -924,18 +981,6 @@ impl VmmManager for FirecrackerManager {
         };
         if let Some(forking) = forking {
             forking.lock().await.forget_base();
-        }
-
-        let mut instance = self.lock_vm(vm_id).await?;
-
-        let (micro_vm, state) = instance.live("VM is not running")?;
-        // Only pause if not already paused — FC returns 400 on a redundant pause.
-        if *state != LiveState::Paused {
-            micro_vm
-                .patch_vm(&Vm::new(FcVmState::Paused))
-                .await
-                .map_err(sdk_err)?;
-            *state = LiveState::Paused;
         }
 
         let dest = destination_url
@@ -952,12 +997,16 @@ impl VmmManager for FirecrackerManager {
         let mem_path = format!("{}/mem.snap", dest);
         let state_path = format!("{}/vm.snap", dest);
 
-        let (micro_vm, _) = instance.live("VM is not running")?;
-
-        micro_vm
-            .create_snapshot(&SnapshotCreateParams::new(mem_path, state_path))
-            .await
-            .map_err(sdk_err)?;
+        let mut instance = self.lock_vm(vm_id).await?;
+        let params = SnapshotCreateParams::new(mem_path, state_path);
+        instance
+            .snapshot_paused(&params, async || {
+                // With the VM still paused: the copies hold what its guest
+                // wrote up to the snapshot of its memory.
+                crate::snapshot::capture_disks(destination_url, disks).await?;
+                Ok(())
+            })
+            .await?;
 
         info!("FC: VM {} snapshotted to {}", vm_id, destination_url);
         Ok(())

@@ -194,10 +194,11 @@ impl VmInstance {
 
 /// A VM the manager knows. Operations on it hold its lock to use or change its
 /// instance, some of them across requests to its VMM (`get_vm_info`, for at
-/// most [`VMM_ANSWER_TIMEOUT`]; adding a device; a fork's snapshot of its
-/// source), so a VMM that is slow or hung holds up its own VM's operations
+/// most [`VMM_ANSWER_TIMEOUT`]; adding a device; a snapshot of it, a fork's
+/// or its own), so a VMM that is slow or hung holds up its own VM's operations
 /// only. Reads of all the node's VMs take each one's last known config and
-/// status from `summary`, without the lock.
+/// status from `summary`, without the lock, and so does a `get_vm_info`
+/// that has waited [`VMM_ANSWER_TIMEOUT`] for the lock.
 struct ManagedVm {
     summary: watch::Receiver<VmSummary>,
     /// `None` once the VM is deleted, for the operations that were waiting.

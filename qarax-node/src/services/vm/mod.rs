@@ -453,11 +453,9 @@ impl VmService for VmServiceImpl {
             // Before the hypervisor writes anything: a VM with a disk that
             // can't be captured isn't snapshotted at all.
             let disks = crate::snapshot::disks_to_capture(&config)?;
-            manager.snapshot_vm(&req.vm_id, &req.snapshot_url).await?;
-            // The VM is still paused, so the copies hold what its guest wrote
-            // up to the snapshot of its memory.
-            crate::snapshot::capture_disks(&req.snapshot_url, disks).await?;
-            Ok::<_, VmmError>(())
+            manager
+                .snapshot_vm(&req.vm_id, &req.snapshot_url, disks)
+                .await
         }
         .await;
         match result {

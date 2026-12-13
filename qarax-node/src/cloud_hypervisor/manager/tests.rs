@@ -2,7 +2,10 @@ use super::*;
 use std::assert_matches;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-use crate::vmm::testing::{PAST_VMM_ANSWER_TIMEOUT, serve_vmm};
+use crate::vmm::testing::{
+    Asked, PAST_VMM_ANSWER_TIMEOUT, PausableVm, serve_pausable_vmm, serve_vmm,
+};
+use std::sync::atomic::Ordering;
 
 use crate::rpc::node::{CpuPinning as ProtoCpuPinning, NumaPlacement as ProtoNumaPlacement};
 use tempfile::TempDir;
@@ -1088,4 +1091,84 @@ fn serial_port_config_keeps_mode_and_target() {
     let json = serde_json::to_value(VmManager::proto_serial_to_sdk(&serial)).unwrap();
     assert_eq!(json["mode"], "File");
     assert_eq!(json["file"], "/var/log/vm-serial.log");
+}
+
+/// Serve `vm_id`'s API socket as a Cloud Hypervisor that pauses and resumes
+/// its VM when asked.
+fn serve_pausable_cloud_hypervisor(manager: &VmManager, vm_id: &str) -> Arc<PausableVm> {
+    let vm = Arc::new(PausableVm::default());
+    serve_pausable_vmm(
+        tokio::net::UnixListener::bind(manager.socket_path(vm_id)).unwrap(),
+        vm.clone(),
+        |method, path, _| match (method, path.rsplit('/').next().unwrap()) {
+            ("PUT", "vm.pause") => Asked::Pause,
+            ("PUT", "vm.resume") => Asked::Resume,
+            ("PUT", "vm.snapshot") => Asked::Snapshot,
+            ("GET", "vm.info") => Asked::Status,
+            _ => panic!("unexpected request: {method} {path}"),
+        },
+        |paused| {
+            vm_info(if paused {
+                models::VmState::Paused
+            } else {
+                models::VmState::Running
+            })
+        },
+    );
+    vm
+}
+
+/// A snapshot pauses a running VM for as long as it takes. A status query
+/// made meanwhile doesn't report that pause, which the VM monitor would
+/// record as the VM's status, and doesn't wait for a long snapshot either: it
+/// reports the VM as it last was, running.
+#[tokio::test]
+async fn a_status_query_during_a_snapshot_finds_the_vm_running() {
+    let directory = TempDir::new().unwrap();
+    let manager = Arc::new(test_manager(&directory));
+    let vm_id = Uuid::new_v4().to_string();
+    let vmm = serve_pausable_cloud_hypervisor(&manager, &vm_id);
+    add_running_vm(&manager, &vm_id).await;
+    let snapshot_url = format!("file://{}", directory.path().join("snapshot").display());
+
+    let snapshot = tokio::spawn({
+        let (manager, vm_id) = (manager.clone(), vm_id.clone());
+        async move { manager.snapshot_vm(&vm_id, &snapshot_url, Vec::new()).await }
+    });
+    vmm.snapshot_asked.notified().await;
+    assert!(vmm.paused.load(Ordering::SeqCst));
+
+    let info = tokio::time::timeout(PAST_VMM_ANSWER_TIMEOUT, manager.get_vm_info(&vm_id))
+        .await
+        .expect("asking for the VM's status waited for its snapshot")
+        .unwrap();
+    assert_eq!(info.status(), VmStatus::Running);
+
+    vmm.finish_snapshot.notify_one();
+    snapshot.await.unwrap().unwrap();
+    assert!(!vmm.paused.load(Ordering::SeqCst));
+    let info = manager.get_vm_info(&vm_id).await.unwrap();
+    assert_eq!(info.status(), VmStatus::Running);
+}
+
+/// A snapshot leaves a paused VM paused: it doesn't pause it again, which
+/// Cloud Hypervisor refuses, and doesn't resume it.
+#[tokio::test]
+async fn a_snapshot_leaves_a_paused_vm_paused() {
+    let directory = TempDir::new().unwrap();
+    let manager = test_manager(&directory);
+    let vm_id = Uuid::new_v4().to_string();
+    let vmm = serve_pausable_cloud_hypervisor(&manager, &vm_id);
+    add_running_vm(&manager, &vm_id).await;
+    manager.pause_vm(&vm_id).await.unwrap();
+    let snapshot_url = format!("file://{}", directory.path().join("snapshot").display());
+
+    vmm.finish_snapshot.notify_one();
+    manager
+        .snapshot_vm(&vm_id, &snapshot_url, Vec::new())
+        .await
+        .unwrap();
+
+    let info = manager.get_vm_info(&vm_id).await.unwrap();
+    assert_eq!(info.status(), VmStatus::Paused);
 }

@@ -1,4 +1,5 @@
 use super::*;
+use crate::vmm::VmmError;
 
 impl VmManager {
     async fn load_persisted_vm_config(
@@ -628,6 +629,32 @@ impl VmManager {
         Ok(())
     }
 
+    /// Run `work` with the guest of `vm`, whose lock the caller holds,
+    /// paused. A running VM is paused for as long as `work` takes and resumed
+    /// even when it fails; a paused one stays paused. No status query reports
+    /// this pause: the lock keeps them from asking the VMM, and the VM's
+    /// published status stays as it was, unless the VM isn't resumed.
+    pub(super) async fn while_paused<T>(
+        vm: &VmInstance,
+        work: impl AsyncFnOnce() -> Result<T, VmmError>,
+    ) -> Result<T, VmmError> {
+        let was_running = match vm.status() {
+            VmStatus::Running => true,
+            VmStatus::Paused => false,
+            _ => return Err(VmmError::ProcessError("VM is not running".into())),
+        };
+        if was_running {
+            Self::send_api_request(&vm.socket_path, "PUT", "/api/v1/vm.pause", None).await?;
+        }
+        let done = work().await;
+        if was_running {
+            Self::send_api_request(&vm.socket_path, "PUT", "/api/v1/vm.resume", None)
+                .await
+                .inspect_err(|_| vm.set_status(VmStatus::Paused))?;
+        }
+        done
+    }
+
     /// Delete a VM
     pub async fn delete_vm(&self, vm_id: &str) -> Result<(), VmManagerError> {
         info!("Deleting VM: {}", vm_id);
@@ -710,7 +737,16 @@ impl VmManager {
 
     /// Get VM info
     pub async fn get_vm_info(&self, vm_id: &str) -> Result<VmState, VmManagerError> {
-        let instance = self.lock_vm(vm_id).await?;
+        // An operation that holds the VM for longer, such as a snapshot
+        // copying its disks, isn't waited for: the VM is as it last was.
+        let Ok(instance) = tokio::time::timeout(VMM_ANSWER_TIMEOUT, self.lock_vm(vm_id)).await
+        else {
+            return self
+                .vms
+                .get(vm_id, |vm| vm.summary.borrow().to_vm_state())
+                .ok_or_else(|| VmManagerError::VmNotFound(vm_id.to_string()));
+        };
+        let instance = instance?;
 
         // Live status from CH; the last known one if it can't be had.
         let mut memory_actual_size = None;

@@ -2050,6 +2050,12 @@ pub(crate) async fn create_vm_snapshot(
     vm_id: Uuid,
     body: &CreateSnapshotRequest,
 ) -> Result<Snapshot> {
+    let vm = vms::get(env.pool(), vm_id).await?;
+    if !matches!(vm.status, VmStatus::Running | VmStatus::Paused) {
+        return Err(crate::errors::Error::UnprocessableEntity(
+            "only a running or paused VM can be snapshotted".into(),
+        ));
+    }
     let host = host_for_vm(env, vm_id).await?;
 
     // Resolve the storage pool: explicit → VM's primary disk's pool → any active non-OverlayBD.
@@ -2119,36 +2125,10 @@ pub(crate) async fn create_vm_snapshot(
 
     let node_client = NodeClient::new(&host.address, host.port as u16);
 
-    // Pause the VM before snapshotting
-    if let Err(e) = node_client.pause_vm(vm_id).await {
-        error!("Failed to pause VM before snapshot: {}", e);
-        let _ = snapshots::update_status(env.pool(), id, SnapshotStatus::Failed).await;
-        return Err(crate::errors::Error::InternalServerError);
-    }
-
-    // Take the snapshot
-    let snap_result = node_client.snapshot_vm(vm_id, &snapshot_url).await;
-
-    // Always attempt to resume, but capture the result — a failed resume means
-    // the VM is stuck Paused and the client must be informed even if the
-    // snapshot data itself is valid.
-    let resume_result = node_client.resume_vm(vm_id).await;
-    if let Err(e) = &resume_result {
-        error!("Failed to resume VM after snapshot: {}", e);
-        // The VM monitor takes a running VM's pause on its node for a
-        // snapshot's, so the pause that stays is recorded here.
-        let _ = vms::transition(env.pool(), vm_id, &[VmStatus::Running], VmStatus::Paused).await;
-    }
-
-    match snap_result {
+    // The node pauses a running VM for as long as the snapshot takes.
+    match node_client.snapshot_vm(vm_id, &snapshot_url).await {
         Ok(()) => {
             snapshots::update_status(env.pool(), id, SnapshotStatus::Ready).await?;
-
-            // Snapshot succeeded but VM is stuck Paused — return an error so
-            // the client knows manual intervention is needed.
-            if resume_result.is_err() {
-                return Err(crate::errors::Error::InternalServerError);
-            }
         }
         Err(e) => {
             error!("Failed to snapshot VM: {:#}", e);
@@ -2165,9 +2145,10 @@ pub(crate) async fn create_vm_snapshot(
     snapshots::get(env.pool(), id).await.map_err(Into::into)
 }
 
-/// Snapshot a running VM: its memory, its devices and its writable disks, so
-/// that a restore brings back the disks as they were too. The VM is paused
-/// while its disks are copied (a reflink where their filesystem has them).
+/// Snapshot a running or paused VM: its memory, its devices and its writable
+/// disks, so that a restore brings back the disks as they were too. A running
+/// VM is paused while its disks are copied (a reflink where their filesystem
+/// has them); a paused one stays paused.
 /// Refused for a VM with a writable disk that can't be copied whole while it
 /// runs: a qcow2 disk, an OCI image's, or one on an iSCSI pool.
 #[utoipa::path(
@@ -2180,7 +2161,7 @@ pub(crate) async fn create_vm_snapshot(
     responses(
         (status = 201, description = "Snapshot created", body = Snapshot),
         (status = 404, description = "VM not found"),
-        (status = 422, description = "The VM has a writable disk a snapshot can't capture"),
+        (status = 422, description = "The VM is neither running nor paused, or has a writable disk a snapshot can't capture"),
         (status = 500, description = "Internal server error")
     ),
     tag = "vms"

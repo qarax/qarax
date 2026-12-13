@@ -1,10 +1,17 @@
 use super::*;
+use crate::vmm::VmmError;
 
 impl VmManager {
-    /// Snapshot a VM
-    pub async fn snapshot_vm(&self, vm_id: &str, snapshot_url: &str) -> Result<(), VmManagerError> {
+    /// Snapshot a VM into the directory `snapshot_url` names, with copies of
+    /// `disks`, the image files of its writable disks. A running VM is paused
+    /// for as long as that takes; a paused one stays paused.
+    pub async fn snapshot_vm(
+        &self,
+        vm_id: &str,
+        snapshot_url: &str,
+        disks: Vec<String>,
+    ) -> Result<(), VmmError> {
         info!("Snapshotting VM: {}", vm_id);
-        let socket_path = self.lock_vm(vm_id).await?.socket_path.clone();
 
         // Cloud Hypervisor requires the destination to be an existing directory.
         let dest_path = snapshot_url.trim_prefix("file://");
@@ -15,8 +22,17 @@ impl VmManager {
             ))
         })?;
 
-        let body = format!(r#"{{"destination_url":"{}"}}"#, snapshot_url);
-        Self::send_api_request(&socket_path, "PUT", "/api/v1/vm.snapshot", Some(&body)).await?;
+        let vm = self.lock_vm(vm_id).await?;
+        Self::while_paused(&vm, async || {
+            let body = format!(r#"{{"destination_url":"{}"}}"#, snapshot_url);
+            Self::send_api_request(&vm.socket_path, "PUT", "/api/v1/vm.snapshot", Some(&body))
+                .await?;
+            // With the VM still paused: the copies hold what its guest wrote
+            // up to the snapshot of its memory.
+            crate::snapshot::capture_disks(snapshot_url, disks).await?;
+            Ok(())
+        })
+        .await?;
         info!("VM {} snapshotted successfully to {}", vm_id, snapshot_url);
         Ok(())
     }

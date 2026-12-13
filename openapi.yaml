@@ -3450,9 +3450,10 @@ paths:
       tags:
       - vms
       summary: |-
-        Snapshot a running VM: its memory, its devices and its writable disks, so
-        that a restore brings back the disks as they were too. The VM is paused
-        while its disks are copied (a reflink where their filesystem has them).
+        Snapshot a running or paused VM: its memory, its devices and its writable
+        disks, so that a restore brings back the disks as they were too. A running
+        VM is paused while its disks are copied (a reflink where their filesystem
+        has them); a paused one stays paused.
         Refused for a VM with a writable disk that can't be copied whole while it
         runs: a qcow2 disk, an OCI image's, or one on an iSCSI pool.
       operationId: create_snapshot
@@ -3480,7 +3481,7 @@ paths:
         '404':
           description: VM not found
         '422':
-          description: The VM has a writable disk a snapshot can't capture
+          description: The VM is neither running nor paused, or has a writable disk a snapshot can't capture
         '500':
           description: Internal server error
   /v1/vms/{vm_id}/snapshots/{snapshot_id}:
