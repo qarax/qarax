@@ -332,30 +332,20 @@ impl VmManager {
         disks: &ForkDisks<'_>,
         dir: &Path,
     ) -> Result<Option<FrozenUpper>, VmmError> {
-        let was_running = match source.status() {
-            VmStatus::Running => true,
-            VmStatus::Paused => false,
-            _ => return Err(VmmError::ProcessError("VM is not running".into())),
-        };
-        let socket = source.socket_path.clone();
-        if was_running {
-            Self::send_api_request(&socket, "PUT", "/api/v1/vm.pause", None).await?;
-            source.set_status(VmStatus::Paused);
-        }
-        let snapshot = async {
+        Self::while_paused(source, async || {
             let body =
                 serde_json::json!({ "destination_url": format!("file://{}", dir.display()) })
                     .to_string();
-            Self::send_api_request(&socket, "PUT", "/api/v1/vm.snapshot", Some(&body)).await?;
+            Self::send_api_request(
+                &source.socket_path,
+                "PUT",
+                "/api/v1/vm.snapshot",
+                Some(&body),
+            )
+            .await?;
             disks.freeze(source_id).await
-        }
-        .await;
-        if was_running {
-            // Even when the snapshot failed: a fork mustn't leave its source paused.
-            Self::send_api_request(&socket, "PUT", "/api/v1/vm.resume", None).await?;
-            source.set_status(VmStatus::Running);
-        }
-        snapshot
+        })
+        .await
     }
 
     /// Restore every fork, `configs`, from the snapshot in `dir`, paused, each

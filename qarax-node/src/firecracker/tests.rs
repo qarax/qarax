@@ -1,6 +1,9 @@
 use super::*;
-use crate::vmm::testing::{PAST_VMM_ANSWER_TIMEOUT, serve_vmm};
+use crate::vmm::testing::{
+    Asked, PAST_VMM_ANSWER_TIMEOUT, PausableVm, serve_pausable_vmm, serve_vmm,
+};
 use firecracker_rust_sdk::models::InstanceInfo;
+use std::sync::atomic::Ordering;
 use tempfile::TempDir;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::UnixListener;
@@ -325,4 +328,84 @@ async fn a_vm_id_is_added_once_at_a_time() {
         .map(|vm| vm.config.unwrap().vm_id)
         .collect();
     assert_eq!(listed, [vm_id]);
+}
+
+/// Serve `vm_id`'s API socket as a Firecracker that pauses and resumes its
+/// VM when asked.
+fn serve_pausable_firecracker(manager: &FirecrackerManager, vm_id: &str) -> Arc<PausableVm> {
+    let vm = Arc::new(PausableVm::default());
+    serve_pausable_vmm(
+        UnixListener::bind(manager.socket_path(vm_id)).unwrap(),
+        vm.clone(),
+        |method, path, body| match (method, path.trim_start_matches("http://localhost")) {
+            ("PATCH", "/vm") if body.contains("Paused") => Asked::Pause,
+            ("PATCH", "/vm") => Asked::Resume,
+            ("PUT", "/snapshot/create") => Asked::Snapshot,
+            ("GET", "/") => Asked::Status,
+            _ => panic!("unexpected request: {method} {path}"),
+        },
+        |paused| {
+            instance_info(if paused {
+                FcInstanceState::Paused
+            } else {
+                FcInstanceState::Running
+            })
+        },
+    );
+    vm
+}
+
+/// A snapshot pauses a running VM for as long as it takes. A status query
+/// made meanwhile doesn't report that pause, which the VM monitor would
+/// record as the VM's status, and doesn't wait for a long snapshot either: it
+/// reports the VM as it last was, running.
+#[tokio::test]
+async fn a_status_query_during_a_snapshot_finds_the_vm_running() {
+    let directory = TempDir::new().unwrap();
+    let manager = Arc::new(test_manager(&directory));
+    let vm_id = uuid::Uuid::new_v4().to_string();
+    let vmm = serve_pausable_firecracker(&manager, &vm_id);
+    add_running_vm(&manager, &vm_id).await;
+    let snapshot_url = format!("file://{}", directory.path().join("snapshot").display());
+
+    let snapshot = tokio::spawn({
+        let (manager, vm_id) = (manager.clone(), vm_id.clone());
+        async move { manager.snapshot_vm(&vm_id, &snapshot_url, Vec::new()).await }
+    });
+    vmm.snapshot_asked.notified().await;
+    assert!(vmm.paused.load(Ordering::SeqCst));
+
+    let info = tokio::time::timeout(PAST_VMM_ANSWER_TIMEOUT, manager.get_vm_info(&vm_id))
+        .await
+        .expect("asking for the VM's status waited for its snapshot")
+        .unwrap();
+    assert_eq!(info.status(), VmStatus::Running);
+
+    vmm.finish_snapshot.notify_one();
+    snapshot.await.unwrap().unwrap();
+    assert!(!vmm.paused.load(Ordering::SeqCst));
+    let info = manager.get_vm_info(&vm_id).await.unwrap();
+    assert_eq!(info.status(), VmStatus::Running);
+}
+
+/// A snapshot leaves a paused VM paused: it doesn't pause it again, which
+/// Firecracker refuses, and doesn't resume it.
+#[tokio::test]
+async fn a_snapshot_leaves_a_paused_vm_paused() {
+    let directory = TempDir::new().unwrap();
+    let manager = test_manager(&directory);
+    let vm_id = uuid::Uuid::new_v4().to_string();
+    let vmm = serve_pausable_firecracker(&manager, &vm_id);
+    add_running_vm(&manager, &vm_id).await;
+    manager.pause_vm(&vm_id).await.unwrap();
+    let snapshot_url = format!("file://{}", directory.path().join("snapshot").display());
+
+    vmm.finish_snapshot.notify_one();
+    manager
+        .snapshot_vm(&vm_id, &snapshot_url, Vec::new())
+        .await
+        .unwrap();
+
+    let info = manager.get_vm_info(&vm_id).await.unwrap();
+    assert_eq!(info.status(), VmStatus::Paused);
 }

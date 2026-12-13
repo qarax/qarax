@@ -525,45 +525,17 @@ impl FirecrackerManager {
             ))
         })?;
 
-        let mut instance = self.lock_vm(source_id).await?;
-        let (micro_vm, state) = instance.live("VM is not running")?;
-        let was_running = match *state {
-            LiveState::Running => true,
-            LiveState::Paused => false,
-            LiveState::NotStarted | LiveState::Unknown => {
-                return Err(VmmError::ProcessError("VM is not running".into()));
-            }
+        let params = SnapshotCreateParams {
+            mem_file_path: mem_file.display().to_string(),
+            snapshot_path: dir.join("vm.snap").display().to_string(),
+            snapshot_type: Some(snapshot_type),
+            // The forks read them on this host, from the page cache.
+            sync_snapshot_files: Some(false),
         };
-        if was_running {
-            micro_vm
-                .patch_vm(&Vm::new(FcVmState::Paused))
-                .await
-                .map_err(sdk_err)?;
-            *state = LiveState::Paused;
-        }
-        let snapshot = async {
-            micro_vm
-                .create_snapshot(&SnapshotCreateParams {
-                    mem_file_path: mem_file.display().to_string(),
-                    snapshot_path: dir.join("vm.snap").display().to_string(),
-                    snapshot_type: Some(snapshot_type),
-                    // The forks read them on this host, from the page cache.
-                    sync_snapshot_files: Some(false),
-                })
-                .await
-                .map_err(sdk_err)?;
-            disks.freeze(source_id).await
-        }
-        .await;
-        if was_running {
-            // Even when the snapshot failed: a fork mustn't leave its source paused.
-            micro_vm
-                .patch_vm(&Vm::new(FcVmState::Resumed))
-                .await
-                .map_err(sdk_err)?;
-            *state = LiveState::Running;
-        }
-        snapshot
+        let mut instance = self.lock_vm(source_id).await?;
+        instance
+            .snapshot_paused(&params, async || disks.freeze(source_id).await)
+            .await
     }
 
     /// The full memory image of a fork round's `snapshot`, which its forks

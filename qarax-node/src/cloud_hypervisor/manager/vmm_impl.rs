@@ -52,10 +52,9 @@ impl crate::vmm::VmmManager for VmManager {
         &self,
         vm_id: &str,
         destination_url: &str,
+        disks: Vec<String>,
     ) -> Result<(), crate::vmm::VmmError> {
-        VmManager::snapshot_vm(self, vm_id, destination_url)
-            .await
-            .map_err(Into::into)
+        VmManager::snapshot_vm(self, vm_id, destination_url, disks).await
     }
 
     async fn restore_vm(&self, vm_id: &str, source_url: &str) -> Result<(), crate::vmm::VmmError> {

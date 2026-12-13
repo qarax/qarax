@@ -26,8 +26,9 @@ pub(crate) mod vms;
 /// longer than one takes on a loaded host. One busy with a long request (a
 /// snapshot, an incoming migration) can take longer still, and the callers
 /// carry on without the answer: a status query keeps the VM's last known
-/// status. The control plane's VM monitor asks for a host's VMs in turn, so
-/// each VMM there that has stopped answering adds this much to its tick.
+/// status. A status query also waits this long, and no longer, for an
+/// operation that holds its VM. The control plane's VM monitor asks for a
+/// host's VMs in turn, so each of these adds this much to its tick.
 pub const VMM_ANSWER_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Debug, thiserror::Error)]
@@ -132,7 +133,17 @@ pub trait VmmManager: Send + Sync + 'static {
 
     // ── Snapshots ───────────────────────────────────────────────────────────
 
-    async fn snapshot_vm(&self, vm_id: &str, destination_url: &str) -> Result<(), VmmError>;
+    /// Write the VM's memory and device state to the directory
+    /// `destination_url` names, and copies of `disks`, the image files of its
+    /// writable disks, with them. A running VM is paused for as long as that
+    /// takes, and [`Self::get_vm_info`] doesn't report that pause; a paused
+    /// one stays paused.
+    async fn snapshot_vm(
+        &self,
+        vm_id: &str,
+        destination_url: &str,
+        disks: Vec<String>,
+    ) -> Result<(), VmmError>;
     async fn restore_vm(&self, vm_id: &str, source_url: &str) -> Result<(), VmmError>;
 
     // ── Recovery ────────────────────────────────────────────────────────────
@@ -255,8 +266,10 @@ pub(crate) mod testing {
     use std::sync::Arc;
     use std::time::Duration;
 
+    use std::sync::atomic::{AtomicBool, Ordering};
+
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    use tokio::net::UnixListener;
+    use tokio::net::{UnixListener, UnixStream};
     use tokio::sync::{Notify, watch};
 
     /// Longer than a request to a VMM that doesn't answer takes to be given
@@ -298,5 +311,106 @@ pub(crate) mod testing {
             }
         });
         asked
+    }
+
+    /// The VM of a VMM that [`serve_pausable_vmm`] serves.
+    #[derive(Default)]
+    pub(crate) struct PausableVm {
+        pub(crate) paused: AtomicBool,
+        /// Notified when the VMM is asked for a snapshot, which it answers
+        /// once `finish_snapshot` is notified.
+        pub(crate) snapshot_asked: Notify,
+        pub(crate) finish_snapshot: Notify,
+    }
+
+    /// What a request asks a VMM that [`serve_pausable_vmm`] serves.
+    pub(crate) enum Asked {
+        Pause,
+        Resume,
+        Snapshot,
+        Status,
+    }
+
+    /// Serves `listener` as a VMM that pauses and resumes `vm` when asked,
+    /// refusing to pause a paused VM or resume a running one as the real ones
+    /// do, and answers a status query with `status(paused)`. `asked` reads
+    /// a request's method, path and body.
+    pub(crate) fn serve_pausable_vmm(
+        listener: UnixListener,
+        vm: Arc<PausableVm>,
+        asked: fn(&str, &str, &str) -> Asked,
+        status: fn(bool) -> String,
+    ) {
+        tokio::spawn(async move {
+            loop {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let vm = vm.clone();
+                tokio::spawn(async move {
+                    let mut received = Vec::new();
+                    // One connection can carry several requests (an SDK handle's does).
+                    while let Some((method, path, body)) =
+                        read_request(&mut stream, &mut received).await
+                    {
+                        let answer = match asked(&method, &path, &body) {
+                            Asked::Pause => vm
+                                .paused
+                                .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+                                .map(|_| String::new()),
+                            Asked::Resume => vm
+                                .paused
+                                .compare_exchange(true, false, Ordering::SeqCst, Ordering::SeqCst)
+                                .map(|_| String::new()),
+                            Asked::Snapshot => {
+                                vm.snapshot_asked.notify_one();
+                                vm.finish_snapshot.notified().await;
+                                Ok(String::new())
+                            }
+                            Asked::Status => Ok(status(vm.paused.load(Ordering::SeqCst))),
+                        };
+                        let (code, body) = match answer {
+                            Ok(body) => ("200 OK", body),
+                            Err(_) => ("400 Bad Request", String::new()),
+                        };
+                        let response = format!(
+                            "HTTP/1.1 {code}\r\nContent-Length: {}\r\n\r\n{body}",
+                            body.len()
+                        );
+                        stream.write_all(response.as_bytes()).await.unwrap();
+                    }
+                });
+            }
+        });
+    }
+
+    /// The method, path and body of the next HTTP request on `stream`, of
+    /// which `received` holds what was read past the last one.
+    async fn read_request(
+        stream: &mut UnixStream,
+        received: &mut Vec<u8>,
+    ) -> Option<(String, String, String)> {
+        loop {
+            if let Some(head_end) = received.windows(4).position(|w| w == b"\r\n\r\n") {
+                let head = String::from_utf8_lossy(&received[..head_end]).into_owned();
+                let length = head
+                    .lines()
+                    .filter_map(|line| line.split_once(':'))
+                    .find(|(name, _)| name.eq_ignore_ascii_case("content-length"))
+                    .map_or(0, |(_, value)| value.trim().parse::<usize>().unwrap());
+                let end = head_end + 4 + length;
+                if received.len() >= end {
+                    let body = String::from_utf8_lossy(&received[head_end + 4..end]).into_owned();
+                    received.drain(..end);
+                    let mut request_line = head.split_whitespace();
+                    let method = request_line.next().unwrap().to_string();
+                    let path = request_line.next().unwrap().to_string();
+                    return Some((method, path, body));
+                }
+            }
+            let mut chunk = [0; 4096];
+            match stream.read(&mut chunk).await {
+                Ok(size @ 1..) => received.extend_from_slice(&chunk[..size]),
+                _ => return None,
+            }
+        }
     }
 }
