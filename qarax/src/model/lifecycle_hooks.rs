@@ -360,9 +360,35 @@ LIMIT $4
 #[cfg(test)]
 mod tests {
     use serde_json::json;
+
+    use super::UpdateLifecycleHook;
+
+    #[test]
+    fn update_request_distinguishes_missing_and_null_nullable_fields() {
+        let omitted: UpdateLifecycleHook = serde_json::from_value(json!({})).unwrap();
+        assert_eq!(omitted.secret, None);
+        assert_eq!(omitted.scope_value, None);
+
+        let nulls: UpdateLifecycleHook =
+            serde_json::from_value(json!({"secret": null, "scope_value": null})).unwrap();
+        assert_eq!(nulls.secret, Some(None));
+        assert_eq!(nulls.scope_value, Some(None));
+
+        let values: UpdateLifecycleHook = serde_json::from_value(json!({
+            "secret": "new-secret",
+            "scope_value": "tag-a"
+        }))
+        .unwrap();
+        assert_eq!(values.secret, Some(Some("new-secret".to_string())));
+        assert_eq!(values.scope_value, Some(Some("tag-a".to_string())));
+    }
+}
+
+#[cfg(test)]
+mod db_tests {
     use uuid::Uuid;
 
-    use super::{HookScope, NewLifecycleHook, UpdateLifecycleHook};
+    use super::{HookScope, NewLifecycleHook};
     use crate::{
         model::vms::{self, ResolvedNewVm, VmStatus},
         test_support::{TestDatabase, resolved_vm},
@@ -445,25 +471,5 @@ mod tests {
         enqueued.sort();
         expected.sort();
         assert_eq!(enqueued, expected);
-    }
-
-    #[test]
-    fn update_request_distinguishes_missing_and_null_nullable_fields() {
-        let omitted: UpdateLifecycleHook = serde_json::from_value(json!({})).unwrap();
-        assert_eq!(omitted.secret, None);
-        assert_eq!(omitted.scope_value, None);
-
-        let nulls: UpdateLifecycleHook =
-            serde_json::from_value(json!({"secret": null, "scope_value": null})).unwrap();
-        assert_eq!(nulls.secret, Some(None));
-        assert_eq!(nulls.scope_value, Some(None));
-
-        let values: UpdateLifecycleHook = serde_json::from_value(json!({
-            "secret": "new-secret",
-            "scope_value": "tag-a"
-        }))
-        .unwrap();
-        assert_eq!(values.secret, Some(Some("new-secret".to_string())));
-        assert_eq!(values.scope_value, Some(Some("tag-a".to_string())));
     }
 }

@@ -370,7 +370,7 @@ LIMIT 1
 }
 
 #[cfg(test)]
-mod tests {
+mod db_tests {
     use super::*;
     use crate::{
         model::{hosts::HostStatus, vms},

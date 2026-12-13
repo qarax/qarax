@@ -498,7 +498,7 @@ async fn pick_failover_host(
 }
 
 #[cfg(test)]
-mod tests {
+mod db_tests {
     use uuid::Uuid;
 
     use super::{collect_failover_candidates, gpu_request_for_vm, reallocate_vm_gpus};

@@ -98,7 +98,7 @@
       "groupName": "rust-netlink crates"
     },
     {
-      "description": "sqlx and the sqlx-cli CI builds (SQLX_CLI_VERSION in rust-ci.yml) for the offline query cache",
+      "description": "sqlx and the sqlx-cli CI builds (SQLX_CLI_VERSION in versions/verify.env) for the offline query cache",
       "matchDatasources": [
         "crate"
       ],
@@ -205,6 +205,16 @@
       ],
       "matchStrings": [
         "# renovate: datasource=(?<datasource>\\S+) depName=(?<depName>\\S+) packageName=(?<packageName>\\S+) extractVersion=(?<extractVersion>\\S+)\\n\\w+_VERSION=(?<currentValue>\\S+)"
+      ]
+    },
+    {
+      "customType": "regex",
+      "description": "Pinned verification tools in versions/verify.env under '# renovate:' comments",
+      "managerFilePatterns": [
+        "/^versions/verify\\.env$/"
+      ],
+      "matchStrings": [
+        "# renovate: datasource=(?<datasource>\\S+) depName=(?<depName>\\S+) versioning=(?<versioning>\\S+)\\n\\w+_VERSION=(?<currentValue>\\S+)"
       ]
     }
   ],

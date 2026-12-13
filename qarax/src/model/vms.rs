@@ -1510,9 +1510,30 @@ pub async fn delete(pool: &PgPool, vm_id: Uuid) -> Result<Vec<Uuid>, sqlx::Error
 
 #[cfg(test)]
 mod tests {
+    use super::{ha_enabled, set_ha_enabled_config};
+
+    #[test]
+    fn ha_enabled_defaults_to_false() {
+        assert!(!ha_enabled(&serde_json::json!({})));
+        assert!(!ha_enabled(&serde_json::Value::Null));
+        assert!(ha_enabled(&serde_json::json!({"ha_enabled": true})));
+    }
+
+    #[test]
+    fn set_ha_enabled_config_replaces_non_object_config() {
+        let mut config = serde_json::Value::Null;
+        set_ha_enabled_config(&mut config, true);
+        assert!(ha_enabled(&config));
+        set_ha_enabled_config(&mut config, false);
+        assert!(!ha_enabled(&config));
+    }
+}
+
+#[cfg(test)]
+mod db_tests {
     use serde_json::json;
 
-    use super::{create_tx, delete, ha_enabled, set_ha_enabled_config};
+    use super::{create_tx, delete};
     use crate::model::{
         storage_objects::{self, NewStorageObject, StorageObjectType},
         storage_pools::{self, NewStoragePool, StoragePoolType},
@@ -1580,21 +1601,5 @@ mod tests {
                 .owner_vm_id,
             None
         );
-    }
-
-    #[test]
-    fn ha_enabled_defaults_to_false() {
-        assert!(!ha_enabled(&serde_json::json!({})));
-        assert!(!ha_enabled(&serde_json::Value::Null));
-        assert!(ha_enabled(&serde_json::json!({"ha_enabled": true})));
-    }
-
-    #[test]
-    fn set_ha_enabled_config_replaces_non_object_config() {
-        let mut config = serde_json::Value::Null;
-        set_ha_enabled_config(&mut config, true);
-        assert!(ha_enabled(&config));
-        set_ha_enabled_config(&mut config, false);
-        assert!(!ha_enabled(&config));
     }
 }

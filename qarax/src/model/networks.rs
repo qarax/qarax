@@ -539,9 +539,31 @@ ORDER BY ip_address
 
 #[cfg(test)]
 mod tests {
+    use super::Ipv4Subnet;
+
+    #[test]
+    fn ipv4_subnets_give_their_mask_and_first_host() {
+        let subnet = Ipv4Subnet::parse("10.1.2.0/23").unwrap();
+        assert_eq!(subnet.netmask().to_string(), "255.255.254.0");
+        assert_eq!(subnet.first_host().to_string(), "10.1.2.1");
+        assert_eq!(
+            Ipv4Subnet::parse("10.0.0.0/0")
+                .unwrap()
+                .netmask()
+                .to_string(),
+            "0.0.0.0"
+        );
+        for not_ipv4 in ["fd00::/64", "10.0.0.0", "10.0.0.0/33"] {
+            assert_eq!(Ipv4Subnet::parse(not_ipv4), None, "{not_ipv4}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod db_tests {
     use uuid::Uuid;
 
-    use super::{Ipv4Subnet, NewNetwork, allocate_ip_tx, release_ip_by_network_and_address};
+    use super::{NewNetwork, allocate_ip_tx, release_ip_by_network_and_address};
     use crate::{
         model::vms,
         test_support::{TestDatabase, resolved_vm},
@@ -584,23 +606,6 @@ mod tests {
             .expect("allocation failed");
         tx.commit().await.unwrap();
         host(allocation)
-    }
-
-    #[test]
-    fn ipv4_subnets_give_their_mask_and_first_host() {
-        let subnet = Ipv4Subnet::parse("10.1.2.0/23").unwrap();
-        assert_eq!(subnet.netmask().to_string(), "255.255.254.0");
-        assert_eq!(subnet.first_host().to_string(), "10.1.2.1");
-        assert_eq!(
-            Ipv4Subnet::parse("10.0.0.0/0")
-                .unwrap()
-                .netmask()
-                .to_string(),
-            "0.0.0.0"
-        );
-        for not_ipv4 in ["fd00::/64", "10.0.0.0", "10.0.0.0/33"] {
-            assert_eq!(Ipv4Subnet::parse(not_ipv4), None, "{not_ipv4}");
-        }
     }
 
     #[tokio::test]
