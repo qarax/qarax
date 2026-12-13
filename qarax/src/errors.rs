@@ -45,6 +45,13 @@ pub enum Error {
     Unauthorized,
 }
 
+/// A delete or update refused because another row's foreign key refers to the
+/// row: foreign_key_violation (23503), or restrict_violation (23001), which
+/// PostgreSQL 18 reports instead for a key declared ON DELETE RESTRICT.
+fn is_foreign_key_violation(db_err: &dyn sqlx::error::DatabaseError) -> bool {
+    matches!(db_err.code().as_deref(), Some("23503" | "23001"))
+}
+
 fn unique_violation_message(db_err: &dyn sqlx::error::DatabaseError) -> String {
     // Constraint names follow the pattern `{table}_{column}_key`.
     // Parse them to produce a human-friendly message.
@@ -85,7 +92,7 @@ impl From<sqlx::Error> for Error {
                 Error::Conflict(msg)
             }
             sqlx::Error::Database(ref db_err)
-                if db_err.code().as_deref() == Some("23503")
+                if is_foreign_key_violation(db_err.as_ref())
                     && db_err.constraint() == Some("vm_disks_upper_storage_object_id_fkey") =>
             {
                 Error::Conflict(
@@ -93,13 +100,13 @@ impl From<sqlx::Error> for Error {
                 )
             }
             sqlx::Error::Database(ref db_err)
-                if db_err.code().as_deref() == Some("23503")
+                if is_foreign_key_violation(db_err.as_ref())
                     && db_err.constraint() == Some("storage_objects_storage_pool_id_fkey") =>
             {
                 Error::Conflict("Storage pool still has storage objects; delete them first".into())
             }
             sqlx::Error::Database(ref db_err)
-                if db_err.code().as_deref() == Some("23503")
+                if is_foreign_key_violation(db_err.as_ref())
                     && matches!(
                         db_err.constraint(),
                         Some("vm_disks_storage_object_id_fkey" | "storage_cleanup_pool_id_fkey")
