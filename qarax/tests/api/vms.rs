@@ -2113,6 +2113,9 @@ async fn an_idle_running_vm_is_deleted() {
     let idle = running_vm(&app, host_id, true).await;
     let stopped = running_vm(&app, host_id, true).await;
     let no_timeout = running_vm(&app, host_id, true).await;
+    // Stopped before it is past its idle timeout: the reaper, which deletes
+    // running VMs past theirs, must not find it running in between.
+    set_vm_status(&app.pool, stopped, "SHUTDOWN").await;
     for vm_id in [idle, stopped] {
         sqlx::query(
             "UPDATE vms SET idle_timeout_secs = 1, last_activity_at = NOW() - INTERVAL '1 hour' \
@@ -2128,7 +2131,6 @@ async fn an_idle_running_vm_is_deleted() {
         .execute(&app.pool)
         .await
         .unwrap();
-    set_vm_status(&app.pool, stopped, "SHUTDOWN").await;
 
     let status_of = async |vm_id: Uuid| {
         client
