@@ -1172,3 +1172,13 @@ async fn a_snapshot_leaves_a_paused_vm_paused() {
     let info = manager.get_vm_info(&vm_id).await.unwrap();
     assert_eq!(info.status(), VmStatus::Paused);
 }
+
+/// A TCP socket is found by its port while it listens, and not after.
+#[tokio::test]
+async fn a_listening_socket_is_found_by_its_port() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    assert!(helpers::listening_on(port).await);
+    drop(listener);
+    assert!(!helpers::listening_on(port).await);
+}

@@ -157,6 +157,34 @@ impl VmManager {
         }
     }
 
+    /// Wait until something listens on TCP `port`: Cloud Hypervisor, once it
+    /// handles the `vm.receive-migration` that `receiving` sent it. Fails if
+    /// `receiving` ends first, or nothing listens within
+    /// [`VMM_ANSWER_TIMEOUT`].
+    pub(super) async fn wait_for_migration_listener(
+        port: u16,
+        receiving: &tokio::task::JoinHandle<()>,
+    ) -> Result<(), VmManagerError> {
+        let deadline = tokio::time::Instant::now() + VMM_ANSWER_TIMEOUT;
+        loop {
+            if listening_on(port).await {
+                return Ok(());
+            }
+            if receiving.is_finished() {
+                return Err(VmManagerError::MigrationError(format!(
+                    "Cloud Hypervisor answered vm.receive-migration without listening on port {port}"
+                )));
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return Err(VmManagerError::MigrationError(format!(
+                    "Cloud Hypervisor did not listen on port {port} within {}s of vm.receive-migration",
+                    VMM_ANSWER_TIMEOUT.as_secs()
+                )));
+            }
+            sleep(SOCKET_POLL_INTERVAL).await;
+        }
+    }
+
     pub(super) async fn create_tap_device(name: &str) -> Result<(), VmManagerError> {
         let add = Command::new("ip")
             .args(["tuntap", "add", name, "mode", "tap"])
@@ -366,4 +394,34 @@ impl VmManager {
             }
         }
     }
+}
+
+/// Whether a TCP socket listens on `port`, per /proc/net/tcp and, on a
+/// kernel with IPv6, /proc/net/tcp6.
+pub(super) async fn listening_on(port: u16) -> bool {
+    for table in ["/proc/net/tcp", "/proc/net/tcp6"] {
+        let Ok(sockets) = tokio::fs::read_to_string(table).await else {
+            continue;
+        };
+        if sockets.lines().skip(1).any(|line| listens_on(line, port)) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Whether a line of /proc/net/tcp is a socket listening on `port`: its
+/// fields are `sl local_address rem_address st ...`, with the local port and
+/// the state (0A for LISTEN) in hex.
+fn listens_on(line: &str, port: u16) -> bool {
+    let mut fields = line.split_whitespace();
+    let (Some(local), Some(_remote), Some(state)) = (fields.nth(1), fields.next(), fields.next())
+    else {
+        return false;
+    };
+    state == "0A"
+        && local
+            .rsplit_once(':')
+            .and_then(|(_, port)| u16::from_str_radix(port, 16).ok())
+            == Some(port)
 }
