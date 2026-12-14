@@ -383,7 +383,7 @@ impl VmManager {
         .map_err(|e| VmManagerError::InvalidConfig(e.to_string()))?;
         let socket_path_bg = socket_path.clone();
         let vm_id_bg = vm_id.to_string();
-        tokio::spawn(async move {
+        let receiving = tokio::spawn(async move {
             match Self::send_api_request(
                 &socket_path_bg,
                 "PUT",
@@ -399,6 +399,19 @@ impl VmManager {
                 ),
             }
         });
+
+        // The source connects as soon as it has the URL, and Cloud Hypervisor
+        // only listens once it handles that request: until then, a connection
+        // is refused and the migration fails.
+        if let Err(e) = Self::wait_for_migration_listener(port, &receiving).await {
+            if let Err(e) = self.delete_vm(vm_id).await {
+                warn!(
+                    "Failed to remove VM {} after it did not listen: {}",
+                    vm_id, e
+                );
+            }
+            return Err(e);
+        }
 
         info!(
             "VM {} ready to receive migration on {}",
