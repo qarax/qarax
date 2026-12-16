@@ -453,7 +453,7 @@ WHERE vm_id = $1 AND logical_name = $2
 }
 
 #[cfg(test)]
-mod tests {
+mod db_tests {
     use serde_json::json;
 
     use super::*;

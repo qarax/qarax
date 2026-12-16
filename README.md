@@ -21,10 +21,10 @@ Communication flow: control plane -> gRPC (`proto/node.proto`) -> qarax-node -> 
 
 ```bash
 make build       # build all packages and generate OpenAPI spec
-make test        # run tests (auto-starts Postgres via Docker)
-make lint        # cargo clippy --workspace -- -D warnings
+make test        # run tests (the DB tests in a throwaway Postgres container)
+make lint        # clippy and the e2e lint
 make webui       # build the web UI (needs pnpm)
-make ci-checks   # run every CI check (make test-deps first)
+make ci-checks   # run every CI check but E2E (cargo xtask verify, fast and integration tiers)
 ```
 
 Building qarax-node needs libclang: the ublk bindings it uses are generated at build time.

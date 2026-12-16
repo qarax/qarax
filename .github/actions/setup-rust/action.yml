@@ -11,10 +11,15 @@ inputs:
     description: Extra rustup components, comma-separated.
     required: false
     default: ""
+  install-sys-deps:
+    description: Install musl-tools and protobuf-compiler (set to "false" for xtask-only jobs).
+    required: false
+    default: "true"
 runs:
   using: composite
   steps:
     - name: Install build dependencies
+      if: inputs.install-sys-deps == 'true'
       shell: bash
       run: sudo apt-get update && sudo apt-get install -y --no-install-recommends musl-tools protobuf-compiler libprotobuf-dev
 

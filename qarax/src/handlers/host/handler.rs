@@ -826,7 +826,7 @@ pub async fn init(
 }
 
 #[cfg(test)]
-mod tests {
+mod db_tests {
     use uuid::Uuid;
 
     use super::fail_host_evacuation;

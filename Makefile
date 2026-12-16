@@ -1,4 +1,4 @@
-.PHONY: build build-release test test-deps clean openapi help lint fmt shfmt shellcheck ruff-fmt ci-checks sqlx-prepare check-fmt check-clippy check-test check-sqlx check-openapi check-e2e-lint check-audit check-shell check-conventions check-webui webui appliance-build appliance-push run-local stop-local
+.PHONY: build build-release test test-deps clean openapi help lint fmt shfmt shellcheck ruff-fmt ci-checks verify-fast verify-integration verify-kvm verify-changed sqlx-prepare check-fmt check-clippy check-test check-sqlx check-openapi check-e2e-lint check-audit check-shell check-conventions check-webui webui appliance-build appliance-push run-local stop-local
 
 # On macOS, override default musl target (linker fails cross-compiling from Mac)
 UNAME_S := $(shell uname -s)
@@ -22,12 +22,16 @@ help:
 	@echo "  make build      - Build all packages and generate OpenAPI spec"
 	@echo "  make openapi    - Generate OpenAPI spec only"
 	@echo "  make sqlx-prepare - Regenerate .sqlx, the offline query cache, after changing a query"
-	@echo "  make test       - Run all tests (requires Postgres, see test-deps)"
-	@echo "  make test-deps  - Start Postgres in Docker for tests"
+	@echo "  make test       - Run all tests (the DB tests in a throwaway Postgres container)"
+	@echo "  make test-deps  - Start Postgres on localhost:5432 (sqlx-prepare needs it)"
 	@echo "  make clean      - Clean build artifacts"
-	@echo "  make lint       - Run cargo clippy (lint)"
+	@echo "  make lint       - Run clippy + e2e lint (same flags as CI)"
 	@echo "  make fmt        - Run cargo fmt + shfmt (format)"
-	@echo "  make ci-checks  - Run every CI check (CI jobs run the check-* targets; needs make test-deps)"
+	@echo "  make verify-fast        - Fast verification tier (zero DB, zero /dev/kvm)"
+	@echo "  make verify-integration - Integration tier (ephemeral Postgres + migrations + DB/HTTP tests)"
+	@echo "  make verify-kvm         - KVM E2E tier (requires /dev/kvm), then a check for leftover Compose resources"
+	@echo "  make verify-changed     - Fast verification routed to files changed since origin/master"
+	@echo "  make ci-checks  - Run every non-KVM CI check (verify-fast + verify-integration)"
 	@echo "  make webui      - Build the web UI (webui/build, served at /ui with UI_DIR=webui/build)"
 	@echo "  make ruff-fmt   - Run ruff format on the e2e tests"
 	@echo "  make appliance-build - Build bootc appliance image locally"
@@ -36,9 +40,13 @@ help:
 	@echo "  make run-local VM=1  - Same, but the node is the appliance image as a bootc microVM"
 	@echo "  make stop-local      - Stop and remove the local Docker stack and volumes"
 
+# Unified verification entrypoint (cargo xtask verify ...). Using CARGO_TARGET
+# keeps it working on macOS where the workspace musl default cannot link.
+XTASK = cargo run $(CARGO_TARGET) --package xtask --
+
 # Writes openapi.yaml. Naming no package resolves features as a --workspace
 # build does, so with that build's features (OPENAPI_FEATURES) it reuses it.
-GENERATE_OPENAPI = cargo run $(CARGO_TARGET) $(OPENAPI_FEATURES) --bin generate-openapi
+GENERATE_OPENAPI = SQLX_OFFLINE=true cargo run $(CARGO_TARGET) $(OPENAPI_FEATURES) --bin generate-openapi
 
 build:
 	cargo build --workspace $(CARGO_TARGET)
@@ -51,67 +59,63 @@ build-release:
 openapi:
 	$(GENERATE_OPENAPI)
 
-# Database env vars point config to localhost (overrides local.yaml's host: postgres)
-# Credentials match both the standalone start_db.sh postgres and the E2E compose postgres.
-DB_ENV = DATABASE_HOST=localhost DATABASE_PORT=5432 \
-	DATABASE_USERNAME=qarax DATABASE_PASSWORD=qarax DATABASE_NAME=qarax
+# The Postgres sqlx-prepare makes its throwaway database in (make test-deps).
 DATABASE_URL ?= postgres://qarax:qarax@localhost:5432/qarax
 
-test: test-deps
-	$(DB_ENV) cargo nextest run $(CARGO_TARGET)
+# The unit tests, then the DB-backed ones against a throwaway Postgres container.
+test:
+	$(XTASK) verify --tier fast --only unit
+	$(XTASK) verify --tier integration --only db-tests
 
-# Start Postgres in Docker for integration tests. Run before 'make test' if needed.
-# Skip with SKIP_DOCKER=1 if Postgres is already running (e.g. via Docker Compose).
+# Postgres on localhost:5432 (scripts/start_db.sh), for sqlx-prepare.
 test-deps:
-	@if [ -n "$$SKIP_DOCKER" ]; then echo "Skipping (SKIP_DOCKER=1)"; exit 0; fi; \
-	if nc -z localhost 5432 2>/dev/null; then \
+	@if nc -z localhost 5432 2>/dev/null; then \
 		echo "Postgres appears to be running on 5432"; \
-	elif command -v docker >/dev/null 2>&1; then \
-		echo "Starting Postgres..."; \
-		./scripts/start_db.sh || { echo "Docker failed. If Postgres is running elsewhere, use: SKIP_DOCKER=1 make test"; exit 1; }; \
 	else \
-		echo "Postgres required. Start Docker and run 'make test', or run: SKIP_DOCKER=1 make test (if Postgres is already running)"; exit 1; \
+		./scripts/start_db.sh; \
 	fi
 
 clean:
 	cargo clean
 
 # Linting and formatting
-lint: check-e2e-lint
-	cargo clippy --workspace -- -D warnings
+lint:
+	$(XTASK) verify --tier fast --only clippy,e2e-lint
 
 fmt: ruff-fmt shfmt
 	cargo +nightly fmt --all
 
-# The CI checks. The GitHub Actions jobs run these targets, so a failing job
-# is reproduced by running its target. check-test and check-sqlx need
-# Postgres (make test-deps). CI builds with the OpenTelemetry features.
+# Unified verification tiers and thin CI check aliases (single source of truth:
+# `xtask/`, invoked identically locally and in .github/workflows/*).
 OTEL_FEATURES = --features qarax/otel,qarax-node/otel
 
-ci-checks: check-conventions check-fmt check-clippy check-test check-openapi check-sqlx check-e2e-lint check-audit check-shell check-webui
+verify-fast:
+	$(XTASK) verify --tier fast
+
+verify-integration:
+	$(XTASK) verify --tier integration
+
+verify-kvm:
+	$(XTASK) verify --tier kvm
+
+verify-changed:
+	$(XTASK) verify --tier fast --changed
+
+ci-checks: verify-fast verify-integration
 
 check-fmt:
-	cargo +nightly fmt --all -- --check
+	$(XTASK) verify --tier fast --only fmt
 
 check-clippy:
-	SQLX_OFFLINE=true cargo clippy --workspace --all-targets $(OTEL_FEATURES) $(CARGO_TARGET) -- -D warnings
+	$(XTASK) verify --tier fast --only clippy
 
-check-test:
-	SQLX_OFFLINE=true $(DB_ENV) cargo nextest run --workspace $(OTEL_FEATURES) $(CARGO_TARGET)
+check-test: test
 
-# The committed spec is what the source generates. The generator is the one
-# check-test built, so this runs right after it.
-check-openapi: OPENAPI_FEATURES = $(OTEL_FEATURES)
+check-openapi:
+	$(XTASK) verify --tier fast --only openapi
 
-check-openapi: openapi
-	@git diff --exit-code -- openapi.yaml || \
-		(echo "openapi.yaml is out of date: run 'make openapi' and commit it"; exit 1)
-
-# The committed offline query cache (.sqlx) matches the queries in the source.
-# Last of the checks that build: it makes cargo rebuild every crate with
-# queries, for whatever builds next.
 check-sqlx:
-	$(call sqlx_prepare,--check)
+	$(XTASK) verify --tier integration --only sqlx
 
 # Writes .sqlx, the offline query cache SQLX_OFFLINE builds check the queries
 # against.
@@ -129,34 +133,24 @@ define sqlx_prepare
 	cargo sqlx prepare --workspace $(1) -D "$$url"
 endef
 
-# Ruff over the e2e tests, with the version and lint rules (Pyflakes) that
-# e2e/pyproject.toml pins, plus its format check. E2E only runs on master and
-# labelled PRs, so without this an undefined name first fails after merging.
 check-e2e-lint:
-	cd e2e && uv run ruff check . && uv run ruff format --check .
+	$(XTASK) verify --tier fast --only e2e-lint
 
 check-audit:
-	cargo audit
+	$(XTASK) verify --tier fast --only audit
 
-# Rules no compiler checks: docs name files and make targets that exist, raw
-# API calls go to /v1, and the Cloud Hypervisor SDK tag matches versions/. See
-# the script's docstring.
 check-conventions:
-	python3 scripts/check-conventions.py
+	$(XTASK) verify --tier fast --only conventions
 
-# The web UI against the committed spec: formatting, types (its API types are
-# generated from openapi.yaml, so an API change it doesn't follow fails here)
-# and the build.
 check-webui:
-	cd webui && pnpm install --frozen-lockfile && pnpm lint && pnpm check && pnpm build
+	$(XTASK) verify --tier fast --only webui
 
 # The web UI's static build, in webui/build.
 webui:
 	cd webui && pnpm install --frozen-lockfile && pnpm build
 
 check-shell:
-	shellcheck --severity=warning $(SHELL_SCRIPTS)
-	@shfmt -d -i 0 $(SHELL_SCRIPTS) || (echo "shell scripts need formatting: run 'make shfmt'"; exit 1)
+	$(XTASK) verify --tier fast --only shell
 
 # Tracked and new shell scripts that still exist (a deleted file stays in the
 # index until it's staged).

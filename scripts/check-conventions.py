@@ -7,6 +7,8 @@ python3 scripts/check-conventions.py
   /api-docs are served at the root.
 - versions/cloud-hypervisor-version is the release the Cloud Hypervisor SDK
   tag in qarax-node/Cargo.toml was generated from.
+- TestDatabase in qarax/src/ is only used inside `mod db_tests` so fast
+  unit tests stay free of PostgreSQL.
 """
 
 import os
@@ -104,9 +106,36 @@ def check_hypervisor_sdk():
         )
 
 
+def check_db_test_isolation():
+    # rustfmt (the fmt check) puts a top-level module's `mod name {` and its
+    # closing `}` alone at column 0 and indents everything between them, so
+    # braces in strings and comments can't throw this off.
+    for f in tracked("qarax/src"):
+        if (
+            f.suffix != ".rs"
+            or f.name == "test_support.rs"
+            or "db_tests" in f.with_suffix("").parts  # `mod db_tests;` in a file of its own
+            or not f.exists()
+        ):
+            continue
+        module = None
+        for n, line in enumerate(f.read_text().splitlines(), 1):
+            m = re.match(r"(?:pub(?:\([^)]*\))? )?mod (\w+) \{$", line)
+            if m:
+                module = m.group(1)
+            elif line == "}":
+                module = None
+            elif module != "db_tests" and re.search(r"\bTestDatabase\b", line):
+                errors.append(
+                    f"{f.relative_to(ROOT)}:{n}: TestDatabase must be inside `mod db_tests` "
+                    "(so `--tier fast` runs without Postgres)"
+                )
+
+
 check_markdown_references()
 check_api_prefix()
 check_hypervisor_sdk()
+check_db_test_isolation()
 for e in errors:
     print(e)
 sys.exit(1 if errors else 0)

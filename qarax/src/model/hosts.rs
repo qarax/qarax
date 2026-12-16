@@ -839,12 +839,70 @@ WHERE h.id = $1
 mod tests {
     use std::collections::BTreeMap;
 
+    use super::{
+        DeployHostRequest, UpdateHostPlacementRequest, validate_deploy_request, validate_placement,
+    };
+
+    #[test]
+    fn deploy_request_rejects_empty_image() {
+        let request = DeployHostRequest {
+            image: "   ".to_string(),
+            ssh_port: None,
+            ssh_user: None,
+            ssh_password: None,
+            ssh_private_key_path: None,
+            install_bootc: None,
+            reboot: None,
+        };
+
+        assert!(validate_deploy_request(&request).is_err());
+    }
+
+    #[test]
+    fn deploy_request_rejects_multiple_auth_methods() {
+        let request = DeployHostRequest {
+            image: "quay.io/example/qarax-vmm:v1".to_string(),
+            ssh_port: Some(22),
+            ssh_user: Some("root".to_string()),
+            ssh_password: Some("secret".to_string()),
+            ssh_private_key_path: Some("/tmp/id_rsa".to_string()),
+            install_bootc: Some(true),
+            reboot: Some(true),
+        };
+
+        assert!(validate_deploy_request(&request).is_err());
+    }
+
+    #[test]
+    fn placement_validation_rejects_empty_reservation_class() {
+        let request = UpdateHostPlacementRequest {
+            reservation_class: Some("   ".to_string()),
+            placement_labels: BTreeMap::new(),
+        };
+
+        assert!(validate_placement(&request).is_err());
+    }
+
+    #[test]
+    fn placement_validation_rejects_empty_label_values() {
+        let mut placement_labels = BTreeMap::new();
+        placement_labels.insert("zone".to_string(), " ".to_string());
+        let request = UpdateHostPlacementRequest {
+            reservation_class: Some("general".to_string()),
+            placement_labels,
+        };
+
+        assert!(validate_placement(&request).is_err());
+    }
+}
+
+#[cfg(test)]
+mod db_tests {
+    use std::collections::BTreeMap;
+
     use uuid::Uuid;
 
-    use super::{
-        DeployHostRequest, GpuRequest, HostStatus, SchedulingRequest, UpdateHostPlacementRequest,
-        validate_deploy_request, validate_placement,
-    };
+    use super::{GpuRequest, HostStatus, SchedulingRequest, UpdateHostPlacementRequest};
     use crate::{
         configuration::SchedulingSettings,
         model::{
@@ -935,58 +993,6 @@ mod tests {
             memory_size,
             ..crate::test_support::resolved_vm(name)
         }
-    }
-
-    #[test]
-    fn deploy_request_rejects_empty_image() {
-        let request = DeployHostRequest {
-            image: "   ".to_string(),
-            ssh_port: None,
-            ssh_user: None,
-            ssh_password: None,
-            ssh_private_key_path: None,
-            install_bootc: None,
-            reboot: None,
-        };
-
-        assert!(validate_deploy_request(&request).is_err());
-    }
-
-    #[test]
-    fn deploy_request_rejects_multiple_auth_methods() {
-        let request = DeployHostRequest {
-            image: "quay.io/example/qarax-vmm:v1".to_string(),
-            ssh_port: Some(22),
-            ssh_user: Some("root".to_string()),
-            ssh_password: Some("secret".to_string()),
-            ssh_private_key_path: Some("/tmp/id_rsa".to_string()),
-            install_bootc: Some(true),
-            reboot: Some(true),
-        };
-
-        assert!(validate_deploy_request(&request).is_err());
-    }
-
-    #[test]
-    fn placement_validation_rejects_empty_reservation_class() {
-        let request = UpdateHostPlacementRequest {
-            reservation_class: Some("   ".to_string()),
-            placement_labels: BTreeMap::new(),
-        };
-
-        assert!(validate_placement(&request).is_err());
-    }
-
-    #[test]
-    fn placement_validation_rejects_empty_label_values() {
-        let mut placement_labels = BTreeMap::new();
-        placement_labels.insert("zone".to_string(), " ".to_string());
-        let request = UpdateHostPlacementRequest {
-            reservation_class: Some("general".to_string()),
-            placement_labels,
-        };
-
-        assert!(validate_placement(&request).is_err());
     }
 
     #[tokio::test]
