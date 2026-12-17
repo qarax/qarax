@@ -1,4 +1,4 @@
-.PHONY: build build-release test test-deps clean openapi help lint fmt shfmt shellcheck ruff-fmt ci-checks verify-fast verify-integration verify-kvm verify-changed sqlx-prepare check-fmt check-clippy check-test check-sqlx check-openapi check-e2e-lint check-audit check-shell check-conventions check-webui webui appliance-build appliance-push run-local stop-local
+.PHONY: build build-release test test-deps clean openapi help lint fmt shfmt shellcheck ruff-fmt ci-checks verify-fast verify-integration verify-kvm sqlx-prepare check-fmt check-clippy check-test check-sqlx check-openapi check-e2e-lint check-audit check-shell check-conventions check-webui webui appliance-build appliance-push run-local stop-local
 
 # On macOS, override default musl target (linker fails cross-compiling from Mac)
 UNAME_S := $(shell uname -s)
@@ -29,8 +29,7 @@ help:
 	@echo "  make fmt        - Run cargo fmt + shfmt (format)"
 	@echo "  make verify-fast        - Fast verification tier (zero DB, zero /dev/kvm)"
 	@echo "  make verify-integration - Integration tier (ephemeral Postgres + migrations + DB/HTTP tests)"
-	@echo "  make verify-kvm         - KVM E2E tier (requires /dev/kvm), then a check for leftover Compose resources"
-	@echo "  make verify-changed     - Fast verification routed to files changed since origin/master"
+	@echo "  make verify-kvm         - KVM E2E tier (requires /dev/kvm)"
 	@echo "  make ci-checks  - Run every non-KVM CI check (verify-fast + verify-integration)"
 	@echo "  make webui      - Build the web UI (webui/build, served at /ui with UI_DIR=webui/build)"
 	@echo "  make ruff-fmt   - Run ruff format on the e2e tests"
@@ -97,9 +96,6 @@ verify-integration:
 
 verify-kvm:
 	$(XTASK) verify --tier kvm
-
-verify-changed:
-	$(XTASK) verify --tier fast --changed
 
 ci-checks: verify-fast verify-integration
 

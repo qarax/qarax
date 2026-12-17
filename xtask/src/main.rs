@@ -1,4 +1,3 @@
-mod changed;
 mod checks;
 mod cmd;
 mod manifest;

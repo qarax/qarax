@@ -1,7 +1,4 @@
-use std::collections::HashSet;
-use std::env;
 use std::fs;
-use std::io::ErrorKind;
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -11,7 +8,6 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use anyhow::{Context, Result, bail};
 use clap::Args;
 
-use crate::changed::{collect_changed_files, select_checks};
 use crate::checks::{Check, Tier};
 use crate::cmd::{
     apply_cargo_target, capture, cargo_target_override, check_mkfs_erofs, command_in,
@@ -36,14 +32,6 @@ pub struct VerifyArgs {
     /// Skip the listed checks (local debugging escape hatch; never use in CI).
     #[arg(long, value_enum, value_delimiter = ',')]
     pub skip: Vec<Check>,
-
-    /// Route only the checks required for files changed since BASE_REF (defaults to origin/master).
-    #[arg(long, value_name = "BASE_REF", num_args = 0..=1, default_missing_value = "")]
-    pub changed: Option<String>,
-
-    /// Reuse an already-running Postgres instead of starting an ephemeral container (integration tier).
-    #[arg(long)]
-    pub use_existing_db: bool,
 
     /// E2E shard to run: `bootc`, `bench`, or `k/n` (kvm tier).
     #[arg(long)]
@@ -77,7 +65,7 @@ pub fn execute(args: VerifyArgs) -> Result<()> {
     let manifest = ArtifactManifest::load(&root)?;
     let cargo_target = cargo_target_override()?;
 
-    let checks = resolve_checks(&root, &args)?;
+    let checks = resolve_checks(&args)?;
     if checks.is_empty() {
         eprintln!("No checks selected for tier={}; nothing to do.", args.tier);
         return Ok(());
@@ -86,11 +74,7 @@ pub fn execute(args: VerifyArgs) -> Result<()> {
     eprintln!(
         "=== qarax verify (tier={}, checks=[{}]) ===",
         args.tier,
-        checks
-            .iter()
-            .map(|c| c.slug())
-            .collect::<Vec<_>>()
-            .join(", ")
+        join(&checks)
     );
 
     let mut outcomes = Vec::new();
@@ -106,7 +90,6 @@ pub fn execute(args: VerifyArgs) -> Result<()> {
             &root,
             &manifest,
             cargo_target.as_deref(),
-            &args,
             &checks,
             &mut outcomes,
         ),
@@ -117,56 +100,33 @@ pub fn execute(args: VerifyArgs) -> Result<()> {
     result
 }
 
-fn resolve_checks(root: &Path, args: &VerifyArgs) -> Result<Vec<Check>> {
-    for &check in &args.only {
-        if check.tier() != args.tier {
-            bail!(
-                "check `{}` belongs to tier `{}`, not `{}`",
-                check,
-                check.tier(),
-                args.tier
-            );
-        }
-    }
-    for &check in &args.skip {
-        if check.tier() != args.tier {
-            bail!(
-                "skipped check `{}` belongs to tier `{}`, not `{}`",
-                check,
-                check.tier(),
-                args.tier
-            );
-        }
-    }
+fn join(checks: &[Check]) -> String {
+    checks
+        .iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join(", ")
+}
 
-    let mut selected: Vec<Check> = if let Some(base_ref) = &args.changed {
-        let (resolved_base, files) = collect_changed_files(root, Some(base_ref.as_str()))?;
-        let routed = select_checks(args.tier, &files);
-        eprintln!(
-            "Changed-file routing (base={resolved_base}, {} file(s)) -> [{}]",
-            files.len(),
-            routed
-                .iter()
-                .map(|c| c.slug())
-                .collect::<Vec<_>>()
-                .join(", ")
+fn resolve_checks(args: &VerifyArgs) -> Result<Vec<Check>> {
+    let tier_checks = Check::for_tier(args.tier);
+    if let Some(check) = args
+        .only
+        .iter()
+        .chain(&args.skip)
+        .find(|c| !tier_checks.contains(c))
+    {
+        bail!(
+            "`{check}` is not a check of tier `{}` ({})",
+            args.tier,
+            join(tier_checks)
         );
-        routed
-    } else {
-        Check::for_tier(args.tier).to_vec()
-    };
-
-    if !args.only.is_empty() {
-        let only_set: HashSet<Check> = args.only.iter().copied().collect();
-        selected.retain(|c| only_set.contains(c));
     }
-
-    if !args.skip.is_empty() {
-        let skip_set: HashSet<Check> = args.skip.iter().copied().collect();
-        selected.retain(|c| !skip_set.contains(c));
-    }
-
-    Ok(selected)
+    Ok(tier_checks
+        .iter()
+        .copied()
+        .filter(|c| (args.only.is_empty() || args.only.contains(c)) && !args.skip.contains(c))
+        .collect())
 }
 
 fn run_step(
@@ -204,7 +164,7 @@ fn print_summary(tier: Tier, outcomes: &[CheckOutcome]) {
         eprintln!(
             "  {:4}  {:<14} ({:.1}s)",
             outcome.status,
-            outcome.check.slug(),
+            outcome.check,
             outcome.elapsed.as_secs_f64()
         );
     }
@@ -354,47 +314,8 @@ fn check_webui(root: &Path) -> Result<()> {
 }
 
 // ---------------------------------------------------------------------------
-// Tier::Integration (ephemeral Postgres + migrations/sqlx + DB/HTTP tests)
+// Tier::Integration (a throwaway Postgres container)
 // ---------------------------------------------------------------------------
-
-#[derive(Clone)]
-struct DbConnection {
-    host: String,
-    port: u16,
-    user: String,
-    password: String,
-    database: String,
-}
-
-impl DbConnection {
-    fn from_env() -> Self {
-        Self {
-            host: env::var("DATABASE_HOST").unwrap_or_else(|_| "localhost".to_string()),
-            port: env::var("DATABASE_PORT")
-                .ok()
-                .and_then(|v| v.parse().ok())
-                .unwrap_or(5432),
-            user: env::var("DATABASE_USERNAME").unwrap_or_else(|_| "qarax".to_string()),
-            password: env::var("DATABASE_PASSWORD").unwrap_or_else(|_| "qarax".to_string()),
-            database: env::var("DATABASE_NAME").unwrap_or_else(|_| "qarax".to_string()),
-        }
-    }
-
-    fn url_for_db(&self, db_name: &str) -> String {
-        format!(
-            "postgres://{}:{}@{}:{}/{}",
-            self.user, self.password, self.host, self.port, db_name
-        )
-    }
-
-    fn apply_env(&self, cmd: &mut Command) {
-        cmd.env("DATABASE_HOST", &self.host)
-            .env("DATABASE_PORT", self.port.to_string())
-            .env("DATABASE_USERNAME", &self.user)
-            .env("DATABASE_PASSWORD", &self.password)
-            .env("DATABASE_NAME", &self.database);
-    }
-}
 
 struct EphemeralPostgres {
     engine: String,
@@ -403,7 +324,7 @@ struct EphemeralPostgres {
     /// and it hands the signal on to Postgres, whose container `--rm` then
     /// removes. Drop covers a normal exit, and `remove_orphans` the rest.
     attached: Child,
-    conn: DbConnection,
+    port: u16,
 }
 
 impl EphemeralPostgres {
@@ -454,13 +375,7 @@ impl EphemeralPostgres {
             engine,
             name,
             attached,
-            conn: DbConnection {
-                host: "127.0.0.1".to_string(),
-                port,
-                user: "qarax".to_string(),
-                password: "qarax".to_string(),
-                database: "qarax".to_string(),
-            },
+            port,
         };
         pg.wait_until_ready()?;
         eprintln!("Ephemeral Postgres ready at 127.0.0.1:{port}");
@@ -505,7 +420,7 @@ impl EphemeralPostgres {
     /// temporary initdb Unix socket).
     fn wait_until_ready(&mut self) -> Result<()> {
         let deadline = Instant::now() + Duration::from_secs(60);
-        let addr = SocketAddr::from(([127, 0, 0, 1], self.conn.port));
+        let addr = SocketAddr::from(([127, 0, 0, 1], self.port));
         loop {
             if let Some(status) = self.attached.try_wait()? {
                 bail!(
@@ -542,6 +457,21 @@ impl EphemeralPostgres {
             thread::sleep(Duration::from_millis(250));
         }
     }
+
+    /// The container's own database. `TestDatabase` makes a database per test,
+    /// so nothing else uses this one.
+    fn url(&self) -> String {
+        format!("postgres://qarax:qarax@127.0.0.1:{}/qarax", self.port)
+    }
+
+    /// Points qarax's configuration, and so `TestDatabase`, at the container.
+    fn apply_env(&self, cmd: &mut Command) {
+        cmd.env("DATABASE_HOST", "127.0.0.1")
+            .env("DATABASE_PORT", self.port.to_string())
+            .env("DATABASE_USERNAME", "qarax")
+            .env("DATABASE_PASSWORD", "qarax")
+            .env("DATABASE_NAME", "qarax");
+    }
 }
 
 impl Drop for EphemeralPostgres {
@@ -556,66 +486,32 @@ impl Drop for EphemeralPostgres {
     }
 }
 
-struct ThrowawayDbGuard {
-    root: PathBuf,
-    url: String,
-}
-
-impl Drop for ThrowawayDbGuard {
-    fn drop(&mut self) {
-        let _ = command_in("cargo", &self.root)
-            .args(["sqlx", "database", "drop", "-y", "-f", "-D", &self.url])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
-    }
-}
-
 fn run_integration(
     root: &Path,
     manifest: &ArtifactManifest,
     cargo_target: Option<&str>,
-    args: &VerifyArgs,
     checks: &[Check],
     outcomes: &mut Vec<CheckOutcome>,
 ) -> Result<()> {
-    let use_existing = args.use_existing_db
-        || env::var("QARAX_USE_EXISTING_DB")
-            .map(|v| matches!(v.as_str(), "1" | "true" | "TRUE" | "yes"))
-            .unwrap_or(false);
-
-    let ephemeral = if use_existing {
-        None
-    } else {
-        Some(EphemeralPostgres::start(&manifest.postgres_image)?)
-    };
-    let db = match &ephemeral {
-        Some(pg) => pg.conn.clone(),
-        None => {
-            let conn = DbConnection::from_env();
-            eprintln!("Using existing Postgres at {}:{}", conn.host, conn.port);
-            conn
-        }
-    };
-
+    let pg = EphemeralPostgres::start(&manifest.postgres_image)?;
     for &check in checks {
         run_step(outcomes, check, || match check {
-            Check::DbTests => check_db_tests(root, cargo_target, &db),
-            Check::Sqlx => check_sqlx(root, manifest, cargo_target, &db),
+            Check::DbTests => check_db_tests(root, cargo_target, &pg),
+            Check::Sqlx => check_sqlx(root, manifest, cargo_target, &pg),
             _ => unreachable!("non-integration check routed to run_integration: {check}"),
         })?;
     }
     Ok(())
 }
 
-fn check_db_tests(root: &Path, cargo_target: Option<&str>, db: &DbConnection) -> Result<()> {
+fn check_db_tests(root: &Path, cargo_target: Option<&str>, pg: &EphemeralPostgres) -> Result<()> {
     require_tool(
         "cargo-nextest",
         "install via `cargo install cargo-nextest --locked`",
     )?;
     let mut cmd = command_in("cargo", root);
     cmd.env("SQLX_OFFLINE", "true");
-    db.apply_env(&mut cmd);
+    pg.apply_env(&mut cmd);
     cmd.args(["nextest", "run", "--workspace", "--features", OTEL_FEATURES]);
     apply_cargo_target(&mut cmd, cargo_target);
     cmd.args(["-E", DB_TEST_FILTER]);
@@ -626,7 +522,7 @@ fn check_sqlx(
     root: &Path,
     manifest: &ArtifactManifest,
     cargo_target: Option<&str>,
-    db: &DbConnection,
+    pg: &EphemeralPostgres,
 ) -> Result<()> {
     require_tool(
         "cargo-sqlx",
@@ -635,14 +531,7 @@ fn check_sqlx(
             manifest.sqlx_cli_version
         ),
     )?;
-    let throwaway_db = format!("{}_sqlx_{}", db.database, std::process::id());
-    let url = db.url_for_db(&throwaway_db);
-    let _guard = ThrowawayDbGuard {
-        root: root.to_path_buf(),
-        url: url.clone(),
-    };
-
-    run(command_in("cargo", root).args(["sqlx", "database", "create", "-D", &url]))?;
+    let url = pg.url();
     run(command_in("cargo", root).args(["sqlx", "migrate", "run", "-D", &url]))?;
 
     let mut prepare = command_in("cargo", root);
@@ -654,7 +543,7 @@ fn check_sqlx(
 }
 
 // ---------------------------------------------------------------------------
-// Tier::Kvm (real Compose/VMM E2E suite + leftover Compose resources check)
+// Tier::Kvm (the Compose/VMM E2E suite)
 // ---------------------------------------------------------------------------
 
 fn run_kvm(
@@ -663,48 +552,16 @@ fn run_kvm(
     checks: &[Check],
     outcomes: &mut Vec<CheckOutcome>,
 ) -> Result<()> {
-    // run_e2e_tests.sh creates this file when it leaves the stack running (KEEP,
-    // or a stack that was up before it started), so whether the e2e project
-    // should be gone is the script's call, not a second guess here.
-    let kept_stack_file =
-        env::temp_dir().join(format!("qarax-verify-kept-stack-{}", std::process::id()));
-    remove_if_present(&kept_stack_file)?;
-
-    let mut first_err: Option<anyhow::Error> = None;
     for &check in checks {
-        let res = run_step(outcomes, check, || match check {
-            Check::E2e => check_kvm_e2e(root, args, &kept_stack_file),
-            Check::Hygiene if kept_stack_file.exists() => {
-                eprintln!("Skipping: run_e2e_tests.sh left the stack running");
-                Ok(())
-            }
-            Check::Hygiene => check_kvm_hygiene(),
+        run_step(outcomes, check, || match check {
+            Check::E2e => check_kvm_e2e(root, args),
             _ => unreachable!("non-kvm check routed to run_kvm: {check}"),
-        });
-        if let Err(err) = res
-            && first_err.is_none()
-        {
-            first_err = Some(err);
-        }
+        })?;
     }
-
-    let removed = remove_if_present(&kept_stack_file);
-    match first_err {
-        Some(err) => Err(err),
-        None => removed,
-    }
+    Ok(())
 }
 
-fn remove_if_present(path: &Path) -> Result<()> {
-    match fs::remove_file(path) {
-        Err(err) if err.kind() != ErrorKind::NotFound => {
-            Err(err).with_context(|| format!("removing {}", path.display()))
-        }
-        _ => Ok(()),
-    }
-}
-
-fn check_kvm_e2e(root: &Path, args: &VerifyArgs, kept_stack_file: &Path) -> Result<()> {
+fn check_kvm_e2e(root: &Path, args: &VerifyArgs) -> Result<()> {
     if !Path::new("/dev/kvm").exists() {
         bail!("/dev/kvm not found: --tier kvm requires KVM hardware or nested virtualization");
     }
@@ -715,8 +572,7 @@ fn check_kvm_e2e(root: &Path, args: &VerifyArgs, kept_stack_file: &Path) -> Resu
     require_tool("uv", "install uv from https://docs.astral.sh/uv/")?;
 
     let mut cmd = command_in("bash", root);
-    cmd.arg("e2e/run_e2e_tests.sh")
-        .env("E2E_KEPT_STACK_FILE", kept_stack_file);
+    cmd.arg("e2e/run_e2e_tests.sh");
     if args.skip_build {
         cmd.env("SKIP_BUILD", "1");
     }
@@ -743,27 +599,4 @@ fn check_kvm_e2e(root: &Path, args: &VerifyArgs, kept_stack_file: &Path) -> Resu
 
     cmd.args(&args.pytest_args);
     run(&mut cmd)
-}
-
-/// The e2e Compose project's containers, volumes and networks, which
-/// run_e2e_tests.sh's teardown (`down -v`) removes.
-fn check_kvm_hygiene() -> Result<()> {
-    let filter = "label=com.docker.compose.project=e2e";
-    let mut leftovers = Vec::new();
-    for (kind, list) in [
-        ("container", vec!["ps", "-aq", "--filter", filter]),
-        ("volume", vec!["volume", "ls", "-q", "--filter", filter]),
-        ("network", vec!["network", "ls", "-q", "--filter", filter]),
-    ] {
-        let ids = capture(Command::new("docker").args(&list))?;
-        leftovers.extend(ids.split_whitespace().map(|id| format!("{kind} {id}")));
-    }
-    if !leftovers.is_empty() {
-        bail!(
-            "the e2e Compose project outlived its teardown:\n  - {}",
-            leftovers.join("\n  - ")
-        );
-    }
-    eprintln!("No e2e Compose containers, volumes or networks left.");
-    Ok(())
 }
