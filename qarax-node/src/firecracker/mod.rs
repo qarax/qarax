@@ -24,8 +24,8 @@ use std::time::Duration;
 
 use firecracker_rust_sdk::machine::{Machine, MicroVm};
 use firecracker_rust_sdk::models::{
-    BootSource, Drive, MachineConfiguration, MemoryBackend, NetworkInterface, Pmem, RateLimiter,
-    SnapshotCreateParams, SnapshotLoadParams, TokenBucket, Vm, Vsock,
+    Balloon, BootSource, Drive, MachineConfiguration, MemoryBackend, NetworkInterface, Pmem,
+    RateLimiter, SnapshotCreateParams, SnapshotLoadParams, TokenBucket, Vm, Vsock,
     instance_info::State as FcInstanceState, memory_backend::BackendType, vm::State as FcVmState,
 };
 use prost::Message;
@@ -494,6 +494,12 @@ impl FirecrackerManager {
             Self::put_vsock_device(api_socket_path, &fc_vsock).await?;
             debug!("FC vsock configured (cid={guest_cid})");
         }
+
+        // As on Cloud Hypervisor: a balloon that never inflates, through which
+        // the guest reports the pages it frees for Firecracker to drop.
+        let mut balloon = Balloon::new(0, false);
+        balloon.free_page_reporting = Some(true);
+        Self::api_request(api_socket_path, "PUT", "/balloon", &balloon).await?;
 
         Ok(())
     }

@@ -452,7 +452,8 @@ async def test_vm_fork_continues_from_its_source(client, hypervisor):
 @pytest.mark.parametrize("hypervisor", ["firecracker", "cloud_hv"])
 async def test_vm_fork_is_charged_the_memory_it_holds_of_its_own(client, hypervisor):
     """A fork shares its source's memory: its host is charged what it holds of
-    its own, as its node measures it, plus headroom, not its memory size."""
+    its own, as its node measures it, plus headroom, not its memory size. What
+    its guest frees it gives back."""
     # scheduling.fork_memory_headroom_ratio of the template's 256 MiB.
     headroom = 64 * MIB
 
@@ -500,6 +501,22 @@ async def test_vm_fork_is_charged_the_memory_it_holds_of_its_own(client, hypervi
         while (grown := await allocated(host_id) - forked) < 90 * MIB:
             assert time.time() < deadline, (
                 f"the fork's charge grew by {grown // MIB} MiB, not by what it wrote"
+            )
+            await asyncio.sleep(2)
+
+        # Its guest reports the pages it frees through its balloon, and its
+        # hypervisor drops them: half or more of what it wrote comes off its
+        # charge.
+        await run(
+            client,
+            f"/vms/{forks[0]['id']}/exec",
+            program("/bin/busybox", "rm", "/root/fill"),
+        )
+        deadline = time.time() + 75
+        while grown - (kept := await allocated(host_id) - forked) < 48 * MIB:
+            assert time.time() < deadline, (
+                f"the fork's charge is still up {kept // MIB} MiB "
+                f"of {grown // MIB} MiB after it deleted what it wrote"
             )
             await asyncio.sleep(2)
 
