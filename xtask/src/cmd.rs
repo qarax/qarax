@@ -21,15 +21,9 @@ pub fn repo_root() -> PathBuf {
         .to_path_buf()
 }
 
-/// Returns a `--target` override when the workspace default (`x86_64-unknown-linux-musl`)
-/// cannot link on the host (macOS), or when `QARAX_CARGO_TARGET` is explicitly set.
+/// The host as `--target` on macOS, where the workspace default
+/// (`x86_64-unknown-linux-musl`) cannot link.
 pub fn cargo_target_override() -> Result<Option<String>> {
-    if let Ok(explicit) = env::var("QARAX_CARGO_TARGET") {
-        let trimmed = explicit.trim();
-        if !trimmed.is_empty() {
-            return Ok(Some(trimmed.to_string()));
-        }
-    }
     if cfg!(target_os = "macos") {
         let out = capture(Command::new("rustc").arg("-vV"))?;
         for line in out.lines() {
@@ -131,7 +125,7 @@ pub fn detect_container_engine() -> Result<String> {
         }
     }
     Err(anyhow!(
-        "no usable container engine found (tried `docker` and `podman`); start Docker/Podman, set CONTAINER_ENGINE, or pass --use-existing-db"
+        "no usable container engine found (tried `docker` and `podman`); start Docker or Podman, or set CONTAINER_ENGINE"
     ))
 }
 

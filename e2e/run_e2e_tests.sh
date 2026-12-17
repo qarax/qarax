@@ -23,10 +23,6 @@ cd "$(dirname "$0")"
 #                     groups of the other test modules
 #   E2E_LOG_DIR=... - Directory to save Compose ps and service logs on failure
 #                     before teardown (used by `cargo xtask verify --tier kvm`)
-#   E2E_KEPT_STACK_FILE=...
-#                   - File to create when the stack is left running (KEEP, or a
-#                     stack that was already up), so `cargo xtask verify --tier
-#                     kvm` doesn't expect it gone
 #
 # A stack that was already up when this started (e.g. from `make run-local`,
 # which shares the compose project) is left running afterwards, as with KEEP=1.
@@ -136,9 +132,6 @@ cleanup() {
 	rm -rf "$BACKGROUND_DIR"
 
 	if [ -n "$KEEP" ] || [ -n "${PREEXISTING_STACK:-}" ]; then
-		if [ -n "${E2E_KEPT_STACK_FILE:-}" ]; then
-			: >"${E2E_KEPT_STACK_FILE}"
-		fi
 		echo ""
 		echo -e "${GREEN}Services kept running${NC}"
 		echo ""
