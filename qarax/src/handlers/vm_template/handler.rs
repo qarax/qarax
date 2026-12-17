@@ -81,16 +81,12 @@ pub async fn create(
     Extension(env): Extension<App>,
     Json(new_vm_template): Json<NewVmTemplate>,
 ) -> Result<(StatusCode, String)> {
-    // The checks a VM create makes of how it boots its image, for the VMs the
+    // The check a VM create makes of how it boots its image, for the VMs the
     // template makes.
-    if new_vm_template.image_boot.is_some() {
-        crate::model::vms::resolve_image_boot(
-            new_vm_template.image_ref.as_deref(),
-            new_vm_template.image_boot,
-            new_vm_template.boot_mode.as_ref(),
-            None,
-        )?;
-    }
+    crate::model::vms::check_image_boot_mode(
+        new_vm_template.image_ref.as_deref(),
+        new_vm_template.boot_mode.as_ref(),
+    )?;
     let id = vm_templates::create(env.pool(), new_vm_template).await?;
     Ok((StatusCode::CREATED, id.to_string()))
 }

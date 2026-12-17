@@ -6,9 +6,8 @@
 #
 # Networking inside the VM: the runner container is the guest's gateway at
 # 10.0.2.2, and its port 5000 is the compose registry. The hosts entry below
-# names that address "registry", so the stack's OverlayBD pool URL
-# (http://registry:5000) works from this node as it does from the container
-# node.
+# names that address "registry", so the stack's image references
+# (registry:5000/...) work from this node as they do from the container node.
 
 ARG BASE_IMAGE
 # The test-initramfs stage of Dockerfile.qarax-node, built by build-bootc-node.sh.

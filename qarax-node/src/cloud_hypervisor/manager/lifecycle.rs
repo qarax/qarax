@@ -134,15 +134,6 @@ impl VmManager {
 
             let vsock_socket_path = Self::vsock_socket_path_from_config(&proto_config.vsock);
 
-            // create_vm persists resolved /dev paths after clearing OCI fields.
-            // Recover ownership from the backend's durable state instead.
-            let storage_backend_kind = match self.storage_backends.get(StoragePoolKind::Overlaybd) {
-                Some(backend) if backend.has_mapping(&vm_id).await => {
-                    Some(StoragePoolKind::Overlaybd)
-                }
-                _ => None,
-            };
-
             let instance = VmInstance {
                 summary: watch::Sender::new(VmSummary {
                     config: proto_config,
@@ -156,7 +147,6 @@ impl VmManager {
                 serial_pty_path: None,
                 console_pty_path: None,
                 vsock_socket_path,
-                storage_backend_kind,
                 seed_snapshot: None,
             };
 
@@ -256,19 +246,6 @@ impl VmManager {
                 return Err(VmManagerError::StorageError(e.to_string()));
             }
         };
-
-        // Resolve storage-backed disks: map each disk that has oci_image_ref set
-        // through the appropriate storage backend.
-        let storage_backend_kind = crate::storage::overlaybd::map_oci_disks(
-            self.storage_backends
-                .get(StoragePoolKind::Overlaybd)
-                .map(|backend| backend.as_ref()),
-            &vm_id,
-            &mut config.disks,
-        )
-        .await
-        .map_err(|e| VmManagerError::StorageError(e.to_string()))?
-        .then_some(StoragePoolKind::Overlaybd);
 
         // Generate a cloud-init NoCloud seed image and attach it as a read-only
         // disk if the VM has cloud-init data configured.
@@ -433,7 +410,6 @@ impl VmManager {
             serial_pty_path: serial_pty,
             console_pty_path: console_pty,
             vsock_socket_path,
-            storage_backend_kind,
             seed_snapshot: None,
         };
 
@@ -722,14 +698,6 @@ impl VmManager {
 
         // Stop passt backends created by qarax-node
         Self::cleanup_passt_processes(&mut instance.passt_processes).await;
-
-        // Unmap storage backend device if this VM used one
-        if let Some(kind) = instance.storage_backend_kind
-            && let Some(backend) = self.storage_backends.get(kind)
-            && let Err(e) = backend.unmap(vm_id).await
-        {
-            warn!("Failed to unmap storage for VM {}: {}", vm_id, e);
-        }
 
         info!("VM {} deleted successfully", vm_id);
         Ok(())

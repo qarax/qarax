@@ -448,11 +448,6 @@ vm_service! {
             request: Request<node::PreflightImageRequest>,
         ) -> Result<Response<node::PreflightImageResponse>, Status> {
             let req = request.into_inner();
-            let check_name = if req.erofs {
-                "erofs_import"
-            } else {
-                "overlaybd_import"
-            };
             let architecture = req.architecture.clone();
             self.preflights.lock().unwrap().push(req);
             Ok(Response::new(node::PreflightImageResponse {
@@ -460,7 +455,7 @@ vm_service! {
                 resolved_image_ref: EROFS_PINNED_REF.to_string(),
                 architecture,
                 checks: vec![node::PreflightCheck {
-                    name: check_name.to_string(),
+                    name: "erofs_import".to_string(),
                     ok: true,
                     detail: "ok".to_string(),
                 }],
@@ -545,7 +540,6 @@ vm_service! {
     resize_vm(node::ResizeVmRequest) -> ();
     resize_disk(node::ResizeDiskRequest) -> ();
     probe_image_format(node::ProbeImageFormatRequest) -> node::ProbeImageFormatResponse;
-    import_overlay_bd_image(node::ImportOverlayBdRequest) -> node::ImportOverlayBdResponse;
     attach_storage_pool(node::AttachStoragePoolRequest) -> node::AttachStoragePoolResponse;
     detach_storage_pool(node::DetachStoragePoolRequest) -> ();
     attach_network(node::AttachNetworkRequest) -> node::AttachNetworkResponse;

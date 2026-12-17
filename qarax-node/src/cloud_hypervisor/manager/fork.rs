@@ -21,12 +21,11 @@
 use futures::future::join_all;
 
 use super::*;
-use crate::overlaybd::FrozenUpper;
 use crate::rpc::node::Fork;
 use crate::vmm::VmmError;
 use crate::vmm::fork::{
-    ForkDisks, SourceDisk, check_forkable, data_disks, fork_config, give_fork_its_initramfs,
-    give_fork_its_seed, readdress_request, source_disk, tell_fork, with_ephemeral_upper_copies,
+    ForkDisks, check_fork_disks, check_forkable, data_disks, fork_config, give_fork_its_initramfs,
+    give_fork_its_seed, readdress_request, tell_fork, with_ephemeral_upper_copies,
 };
 use crate::vmm::seed::{SeedDir, SeedSnapshot};
 use crate::vmm::vms::Adding;
@@ -128,14 +127,8 @@ impl VmManager {
     }
 
     pub(super) async fn fork(&self, source_id: &str, forks: &[Fork]) -> Result<(), VmmError> {
-        let (adding, fork_ids) = self.begin_fork(source_id, forks)?;
-        let (source_config, oci_mapped) = {
-            let source = self.lock_vm(source_id).await?;
-            (
-                source.config(),
-                source.storage_backend_kind == Some(StoragePoolKind::Overlaybd),
-            )
-        };
+        let adding = self.begin_fork(source_id, forks)?;
+        let source_config = self.lock_vm(source_id).await?.config();
         check_forkable(&source_config)?;
         let forks =
             with_ephemeral_upper_copies(&source_config, forks, |id| self.ephemeral_upper_path(id));
@@ -144,21 +137,18 @@ impl VmManager {
             .map(|fork| fork_config(&source_config, fork))
             .collect::<Result<Vec<_>, _>>()?;
         let data = data_disks(&source_config, &forks)?;
-        let oci = self.overlaybd_manager.clone().filter(|_| oci_mapped);
-        let disk = source_disk(source_id, &source_config, &data, oci)?;
-        let disks = ForkDisks::new(disk.as_ref(), &data, &configs);
+        check_fork_disks(&source_config, &data)?;
+        let disks = ForkDisks::new(&data, &configs);
 
         let snapshot_dir = self
             .runtime_dir
             .join(format!("{source_id}.fork-{}", Uuid::new_v4()));
         let forked = async {
-            disks.write_back(source_id).await?;
-            let frozen = self
-                .snapshot_for_fork(source_id, &disks, &snapshot_dir)
+            disks.write_back().await?;
+            self.snapshot_for_fork(source_id, &disks, &snapshot_dir)
                 .await?;
-            let devices = disks.finish(frozen, &fork_ids).await?;
-            self.restore_forks(source_id, configs, disk.as_ref(), &devices, &snapshot_dir)
-                .await
+            disks.finish().await?;
+            self.restore_forks(source_id, configs, &snapshot_dir).await
         }
         .await;
         // Each fork has links to the snapshot's files in a directory of its own.
@@ -178,7 +168,7 @@ impl VmManager {
     /// Fork `seed_id`, a seed, into `forks`, paused: from the snapshot of it
     /// the node keeps, which its first fork as a seed takes.
     pub(super) async fn fork_seed(&self, seed_id: &str, forks: &[Fork]) -> Result<(), VmmError> {
-        let (adding, _) = self.begin_fork(seed_id, forks)?;
+        let adding = self.begin_fork(seed_id, forks)?;
         let seed = self.seed_snapshot(seed_id, forks).await?;
         let forks =
             with_ephemeral_upper_copies(&seed.config, forks, |id| self.ephemeral_upper_path(id));
@@ -186,10 +176,8 @@ impl VmManager {
             .iter()
             .map(|fork| fork_config(&seed.config, fork))
             .collect::<Result<Vec<_>, _>>()?;
-        let devices = seed.give_disks(&forks, &configs).await?;
-        let forked = self
-            .restore_forks(seed_id, configs, seed.oci_disk(), &devices, &seed.vm())
-            .await?;
+        seed.give_disks(&forks, &configs).await?;
+        let forked = self.restore_forks(seed_id, configs, &seed.vm()).await?;
         self.add_forks(seed_id, adding, forked).await;
         Ok(())
     }
@@ -216,16 +204,12 @@ impl VmManager {
         check_forkable(&config)?;
         let forks = with_ephemeral_upper_copies(&config, forks, |id| self.ephemeral_upper_path(id));
         let data = data_disks(&config, &forks)?;
-        let oci = self
-            .overlaybd_manager
-            .clone()
-            .filter(|_| seed.storage_backend_kind == Some(StoragePoolKind::Overlaybd));
-        let disk = source_disk(seed_id, &config, &data, oci)?;
+        check_fork_disks(&config, &data)?;
         let dir = SeedDir::new(&self.runtime_dir, seed_id).await?;
-        let (disks, kept) = dir.disks(disk.as_ref(), &data);
-        disks.write_back(seed_id).await?;
-        let frozen = Self::pause_for_snapshot(seed_id, &seed, &disks, &dir.vm()).await?;
-        let snapshot = Arc::new(dir.keep(config, disk, frozen, kept).await?);
+        let (disks, kept) = dir.disks(&data);
+        disks.write_back().await?;
+        Self::pause_for_snapshot(&seed, &disks, &dir.vm()).await?;
+        let snapshot = Arc::new(dir.keep(config, kept));
         info!("Took the snapshot of VM {seed_id} its forks as a seed restore");
         seed.seed_snapshot = Some(snapshot.clone());
         Ok(snapshot)
@@ -236,17 +220,15 @@ impl VmManager {
         &self,
         source_id: &str,
         forks: &[Fork],
-    ) -> Result<(Adding<'_, ManagedVm>, Vec<String>), VmmError> {
+    ) -> Result<Adding<'_, ManagedVm>, VmmError> {
         let fork_ids: Vec<String> = forks.iter().map(|fork| fork.vm_id.clone()).collect();
         info!("Forking VM {} into {:?}", source_id, fork_ids);
         if fork_ids.is_empty() {
             return Err(VmmError::InvalidConfig("no VMs to fork into".into()));
         }
-        let adding = self
-            .vms
-            .reserve(fork_ids.clone())
-            .map_err(VmmError::VmAlreadyExists)?;
-        Ok((adding, fork_ids))
+        self.vms
+            .reserve(fork_ids)
+            .map_err(VmmError::VmAlreadyExists)
     }
 
     /// Make `forks`, restored from `source_id`, the manager's VMs.
@@ -309,9 +291,9 @@ impl VmManager {
     async fn snapshot_for_fork(
         &self,
         source_id: &str,
-        disks: &ForkDisks<'_>,
+        disks: &ForkDisks,
         dir: &Path,
-    ) -> Result<Option<FrozenUpper>, VmmError> {
+    ) -> Result<(), VmmError> {
         tokio::fs::create_dir_all(dir).await.map_err(|e| {
             VmmError::ProcessError(format!(
                 "Failed to create snapshot directory {}: {}",
@@ -321,17 +303,16 @@ impl VmManager {
         })?;
 
         let source = self.lock_vm(source_id).await?;
-        Self::pause_for_snapshot(source_id, &source, disks, dir).await
+        Self::pause_for_snapshot(&source, disks, dir).await
     }
 
-    /// Pause `source`, VM `source_id` with its lock held, if it runs,
-    /// snapshot it into `dir`, freeze its `disks`, and resume it.
+    /// Pause `source`, a VM with its lock held, if it runs, snapshot it into
+    /// `dir`, freeze its `disks`, and resume it.
     async fn pause_for_snapshot(
-        source_id: &str,
         source: &VmInstance,
-        disks: &ForkDisks<'_>,
+        disks: &ForkDisks,
         dir: &Path,
-    ) -> Result<Option<FrozenUpper>, VmmError> {
+    ) -> Result<(), VmmError> {
         Self::while_paused(source, async || {
             let body =
                 serde_json::json!({ "destination_url": format!("file://{}", dir.display()) })
@@ -343,27 +324,25 @@ impl VmManager {
                 Some(&body),
             )
             .await?;
-            disks.freeze(source_id).await
+            disks.freeze().await
         })
         .await
     }
 
-    /// Restore every fork, `configs`, from the snapshot in `dir`, paused, each
-    /// with its OCI disk on its own `devices` entry. Either all of them are
-    /// restored, or none is left.
+    /// Restore every fork, `configs`, from the snapshot in `dir`, paused.
+    /// Either all of them are restored, or none is left.
     async fn restore_forks(
         &self,
         source_id: &str,
         configs: Vec<ProtoVmConfig>,
-        disk: Option<&SourceDisk>,
-        devices: &[Option<String>],
         dir: &Path,
     ) -> Result<Vec<(String, VmInstance)>, VmmError> {
         let fork_ids: Vec<String> = configs.iter().map(|config| config.vm_id.clone()).collect();
-        let restored = join_all(configs.into_iter().zip(devices).map(|(config, device)| {
-            let disk = disk.zip(device.as_deref());
-            self.restore_fork(source_id, config, disk, dir)
-        }))
+        let restored = join_all(
+            configs
+                .into_iter()
+                .map(|config| self.restore_fork(source_id, config, dir)),
+        )
         .await;
         let mut forks = Vec::with_capacity(restored.len());
         let mut first_error = None;
@@ -387,20 +366,14 @@ impl VmManager {
     }
 
     /// Restore one fork, `config`, paused, from the snapshot in `dir`: onto
-    /// TAPs of its own, with `disk`'s drive on the fork's own device.
+    /// TAPs of its own.
     async fn restore_fork(
         &self,
         source_id: &str,
         mut config: ProtoVmConfig,
-        disk: Option<(&SourceDisk, &str)>,
         dir: &Path,
     ) -> Result<VmInstance, VmmError> {
         let fork_id = config.vm_id.clone();
-        if let Some((disk, device)) = disk {
-            for drive in config.disks.iter_mut().filter(|d| d.id == disk.drive_id) {
-                drive.path = Some(device.to_string());
-            }
-        }
         let vsock_path = self.vsock_socket_path(&fork_id);
         if let Some(vsock) = config.vsock.as_mut() {
             vsock.socket = Some(vsock_path.display().to_string());
@@ -465,7 +438,6 @@ impl VmManager {
                 serial_pty_path,
                 console_pty_path,
                 vsock_socket_path: Some(vsock_path),
-                storage_backend_kind: disk.map(|_| StoragePoolKind::Overlaybd),
                 seed_snapshot: None,
             }),
             Err(e) => {
@@ -562,7 +534,7 @@ impl VmManager {
     }
 
     /// Stop a fork that won't be kept, and remove its TAPs, sockets, snapshot
-    /// directory, seed and OCI disk. Its log stays, as a deleted VM's does.
+    /// directory and seed. Its log stays, as a deleted VM's does.
     async fn discard_fork(&self, fork_id: &str, process: Option<Child>, taps: &[String]) {
         if let Some(mut process) = process
             && let Err(e) = process.kill().await
@@ -571,11 +543,6 @@ impl VmManager {
         }
         for tap in taps {
             Self::delete_tap_device(tap).await;
-        }
-        if let Some(backend) = self.storage_backends.get(StoragePoolKind::Overlaybd)
-            && let Err(e) = backend.unmap(fork_id).await
-        {
-            warn!("Failed to unmap the OCI disk of fork {}: {}", fork_id, e);
         }
         for path in [
             self.socket_path(fork_id),

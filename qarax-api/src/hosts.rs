@@ -23,9 +23,9 @@ pub struct Host {
     pub kernel_version: Option<String>,
     /// Version of the qarax-node agent running on this host.
     pub node_version: Option<String>,
-    /// Whether the host's node boots OCI images from EROFS (`image_boot:
-    /// erofs`): it has mkfs.erofs from erofs-utils 1.9.4 or later, and
-    /// qarax-init. Only such hosts get EROFS VMs.
+    /// Whether the host's node boots OCI images (from EROFS): it has
+    /// mkfs.erofs from erofs-utils 1.9.4 or later, and qarax-init. Only such
+    /// hosts get VMs made from an OCI image.
     pub erofs_image_boot: bool,
     /// Last bootc image deployed to this host via the `/deploy` endpoint.
     pub last_deployed_image: Option<String>,

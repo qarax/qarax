@@ -195,16 +195,6 @@ message DiskConfig {
   optional int32 pci_segment = 11;
   optional string serial = 12;         // Disk serial number
 
-  // OverlayBD lazy-loading support
-  optional string oci_image_ref = 13;  // OCI image ref in local registry
-  optional string registry_url  = 14;  // e.g. "http://my-registry:5000"
-
-  // Persistent upper layer paths (linked-persistent OverlayBD VMs).
-  // When set, the overlaybd manager uses these paths instead of deriving
-  // ephemeral paths inside the cache directory (which would be deleted on stop).
-  optional string upper_data_path  = 15;
-  optional string upper_index_path = 16;
-
   // How to read the image at path. Recorded on the storage object before any
   // guest could write to the image: probing it on every boot would let a guest
   // turn its raw disk into a qcow2 one by writing a header.
@@ -647,13 +637,11 @@ service VmService {
   // OCI image management
   rpc PreflightImage(PreflightImageRequest) returns (PreflightImageResponse) {}
 
-  // OverlayBD image import (convert OCI image for lazy block loading)
-  rpc ImportOverlayBdImage(ImportOverlayBdRequest) returns (ImportOverlayBdResponse) {}
   // Flatten an OCI image into an EROFS image on this node, which a VM boots
   // through VmConfig.image.
   rpc ImportErofsImage(ImportErofsImageRequest) returns (ImportErofsImageResponse) {}
 
-  // Storage pool lifecycle (mount NFS, verify OverlayBD registry, create local dir, etc.)
+  // Storage pool lifecycle (mount NFS, log in to an iSCSI target, create a local dir)
   rpc AttachStoragePool(AttachStoragePoolRequest) returns (AttachStoragePoolResponse) {}
   rpc DetachStoragePool(DetachStoragePoolRequest) returns (google.protobuf.Empty) {}
 
@@ -694,10 +682,9 @@ message CreateDiskRequest {
   int64  size_bytes  = 2;  // Logical size of the disk in bytes
   reserved 3, 4, 5, 6, 7, 8;  // previously flat optional fields, replaced by oneof
   oneof source {
-    BlankDiskSource     blank     = 9;
-    UrlDiskSource       url       = 10;
-    OverlayBdDiskSource overlaybd = 11;
-    ErofsDiskSource     erofs     = 12;
+    BlankDiskSource blank = 9;
+    UrlDiskSource   url   = 10;
+    ErofsDiskSource erofs = 12;
   }
 }
 
@@ -708,13 +695,6 @@ message BlankDiskSource {
 
 message UrlDiskSource {
   string url = 1;  // HTTP(S) URL to download disk contents from
-}
-
-message OverlayBdDiskSource {
-  string image_ref    = 1;  // OCI image ref in local registry
-  string registry_url = 2;  // e.g. "http://my-registry:5000"
-  optional string upper_data  = 3;  // persistent upper data path (optional)
-  optional string upper_index = 4;  // persistent upper index path (optional)
 }
 
 message ErofsDiskSource {
@@ -728,7 +708,6 @@ message DeleteStorageFilesRequest {
   StoragePoolKind pool_kind = 2;
   string config_json = 3;
   string object_id = 4;
-  bool upper_layer = 5;
 }
 
 message DeleteStorageFilesResponse {}
@@ -738,8 +717,8 @@ service FileTransferService {
   rpc DeleteStorageFiles(DeleteStorageFilesRequest) returns (DeleteStorageFilesResponse) {}
   rpc DownloadFile(DownloadFileRequest) returns (TransferResponse) {}
   rpc CopyFile(CopyFileRequest) returns (TransferResponse) {}
-  // Create a disk file: blank, downloaded from a URL, or copied from an OverlayBD
-  // block device (determined by the oneof source in CreateDiskRequest).
+  // Create a disk file: blank, downloaded from a URL, or flattened from an
+  // EROFS image and its upper (determined by the oneof source in CreateDiskRequest).
   // Server-streaming: intermediate messages (is_final=false) carry bytes_written
   // progress; the terminal message (is_final=true) has success and/or error.
   rpc CreateDisk(CreateDiskRequest) returns (stream TransferResponse) {}
@@ -785,12 +764,9 @@ message ResizeDiskRequest {
 
 message PreflightImageRequest {
   string image_ref = 1;    // OCI image reference to validate
-  string registry_url = 2; // registry URL for OverlayBD imports
   string architecture = 3; // normalized target arch (e.g. "x86_64")
   string boot_mode = 4;    // "kernel" or "firmware"
-  // When true, preflight the image using the userspace EROFS path instead of OverlayBD.
-  bool erofs = 5;
-  // Optional EROFS cache registry URL (when erofs=true).
+  // Optional EROFS cache registry URL.
   optional string cache_registry = 6;
 }
 
@@ -798,22 +774,6 @@ message PreflightCheck {
   string name = 1;
   bool ok = 2;
   string detail = 3;
-}
-
-// ============================================================================
-// OverlayBD Image Import
-// ============================================================================
-
-message ImportOverlayBdRequest {
-  string image_ref    = 1;   // source: e.g. "docker.io/library/ubuntu:22.04"
-  string registry_url = 2;   // target registry URL, e.g. "http://my-registry:5000"
-}
-
-message ImportOverlayBdResponse {
-  string image_ref = 1;   // converted ref in target registry
-  string digest    = 2;   // sha256:...
-  bool available   = 3;
-  int64 size_bytes = 4;   // virtual block device size in bytes
 }
 
 message ImportErofsImageRequest {
@@ -836,17 +796,15 @@ message ImportErofsImageResponse {
 // ============================================================================
 
 enum StoragePoolKind {
-  STORAGE_POOL_KIND_LOCAL    = 0;
-  STORAGE_POOL_KIND_NFS      = 1;
-  STORAGE_POOL_KIND_OVERLAYBD = 2;
-  STORAGE_POOL_KIND_BLOCK    = 3;
+  STORAGE_POOL_KIND_LOCAL = 0;
+  STORAGE_POOL_KIND_NFS   = 1;
+  STORAGE_POOL_KIND_BLOCK = 3;
 }
 
 // Request to physically attach a storage pool on a node.
 // The config_json field carries pool-type-specific configuration:
 //   LOCAL:     {"path": "/var/lib/qarax/storage/..."}
 //   NFS:       {"url": "nfs-server:/export/path"}
-//   OVERLAYBD: {"url": "http://registry:5000"}
 //   BLOCK:     {"portal": "10.0.0.5:3260", "iqn": "iqn.2024-01.qarax:target0"}
 message AttachStoragePoolRequest {
   string pool_id    = 1;   // UUID of the storage pool

@@ -158,7 +158,6 @@ mod tests {
             "/bin/true",
             Duration::from_secs(1),
             None,
-            None,
         );
         let mut vsock = crate::rpc::node::VsockConfig::default();
 

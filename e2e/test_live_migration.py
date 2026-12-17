@@ -7,8 +7,8 @@ These tests verify VM migration between two qarax-node hosts:
 - Evacuating a host moves its VMs off and puts it in maintenance
 - Reservation classes, anti-affinity and spread tags steer placement
 
-Live migration requires every disk to be on shared storage — OverlayBD and
-local disks are not supported. The migration test creates a shared NFS pool,
+Live migration requires every disk to be on shared storage: local disks are
+not supported. The migration test creates a shared NFS pool,
 attaches it to both hosts and attaches a disk from it before starting the VM.
 
 Prerequisites (provided by docker-compose.yml):
@@ -366,7 +366,6 @@ async def test_live_migration_erofs_vm(
                 "max_vcpus": 1,
                 "memory_size": 256 * MIB,
                 "image_ref": bootable_oci_image_ref,
-                "image_boot": "erofs",
                 "guest_agent": True,
                 **extra,
             },

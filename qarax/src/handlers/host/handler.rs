@@ -116,7 +116,7 @@ pub(crate) async fn evacuation_scheduling_request(
         architecture: persisted_vm_architecture(vm),
         storage_pool_id: None,
         required_network_ids,
-        image_boot: vm.image_boot,
+        boots_image: vm.image_ref.is_some(),
         gpu,
         placement_policy: persisted_vm_placement_policy(vm),
         excluded_host_ids: vec![source_host_id],
@@ -746,7 +746,7 @@ pub async fn init(
     let updated_host = hosts::require_by_id(env.pool(), host_id).await?;
 
     // Background: re-attach pools this host already belongs to (including local pools),
-    // attach any shared pools (NFS, OverlayBD) that it hasn't joined yet, and
+    // attach any shared pools (NFS, iSCSI) that it hasn't joined yet, and
     // re-create its network attachments.
     let db_pool = env.pool_arc();
     let task_env = env.clone();

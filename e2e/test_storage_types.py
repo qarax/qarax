@@ -1,16 +1,14 @@
 """
-E2E tests for OCI image storage (OverlayBD).
+E2E tests for OCI images, which VMs boot from EROFS.
 
 These tests verify:
-- Creating VMs with an OCI image_ref (async job path)
-- Booting an OCI image on each hypervisor
-- Booting an OCI image from its EROFS image (no OverlayBD) on each hypervisor
+- Booting an OCI image from its EROFS image on each hypervisor
 - Hosts sharing the EROFS images they build through the image registry
 - A host serving an image from the registry over ublk while it downloads
 - A lazy boot's trace, which the next host to serve the image fetches first
-- Image preflight marks the test image bootable
-- Persistent OverlayBD upper layers and their resize/delete guards
-- Committing an OCI-backed VM to a raw disk
+- A persistent upper disk that keeps the root's writes across a restart
+- An ephemeral upper disk, and the virtio-blk transport
+- Image preflight, and committing an image VM to a raw disk
 """
 
 import asyncio
@@ -28,13 +26,11 @@ from helpers import (
     NODE_CONTAINER_PREFIX,
     REGISTRY_INTERNAL_URL,
     REGISTRY_PUSH_URL,
-    attach_overlaybd_pool,
     compose_container,
     containers,
     docker,
     exec_when_ready,
     get_host,
-    node_storage_diagnostics,
     start_vm,
     up_hosts,
     vm_diagnostics,
@@ -60,16 +56,6 @@ async def _pool(client, name, pool_type, config):
         for obj in (await client.get(f"/storage-objects?pool_id={pool_id}"))["items"]:
             await client.delete(f"/storage-objects/{obj['id']}")
         await client.delete(f"/storage-pools/{pool_id}")
-
-
-@contextlib.asynccontextmanager
-async def _overlaybd_pool(client, name):
-    """An OverlayBD pool of the test registry's images, attached to the hosts
-    that take it."""
-    config = {"url": f"http://{REGISTRY_INTERNAL_URL}"}
-    async with _pool(client, name, "overlay_bd", config) as pool_id:
-        await attach_overlaybd_pool(client, pool_id)
-        yield pool_id
 
 
 @contextlib.asynccontextmanager
@@ -122,76 +108,22 @@ async def _create_erofs_vm(client, vm_ids, image_ref, hypervisor, tag, **placeme
         f"{tag}-{uuid.uuid4().hex[:6]}",
         image_ref,
         hypervisor=hypervisor,
-        image_boot="erofs",
         guest_agent=True,
         tags=[tag],
         **placement,
     )
 
 
-@pytest.fixture(scope="session")
-def oci_image_ref():
-    """Push a minimal image to the local test registry; return its internal ref."""
-    tag = f"{REGISTRY_PUSH_URL}/test/busybox:latest"
-    docker("pull", "busybox:latest")
-    docker("tag", "busybox:latest", tag)
-    docker("push", tag)
-    return f"{REGISTRY_INTERNAL_URL}/test/busybox:latest"
-
-
 # OCI image tests
-
-
-async def test_create_vm_with_oci_image(client, oci_image_ref):
-    """VM created with image_ref should trigger an async job and reach CREATED state."""
-    test_id = str(uuid.uuid4())[:8]
-    async with (
-        _overlaybd_pool(client, f"e2e-oci-obd-{test_id}"),
-        _vms(client) as vm_ids,
-    ):
-        vm = await _create_image_vm(
-            client, vm_ids, f"e2e-oci-image-vm-{test_id}", oci_image_ref
-        )
-        assert vm["status"] == "created", f"Expected 'created', got {vm['status']}"
-
-
-@pytest.mark.parametrize("hypervisor", ["cloud_hv", "firecracker"])
-async def test_vm_boots_an_oci_image(client, bootable_oci_image_ref, hypervisor):
-    """A VM boots an OCI image on either hypervisor: its root disk is the
-    image through OverlayBD, with qarax-init, the guest agent, injected."""
-    test_id = str(uuid.uuid4())[:8]
-    async with (
-        _overlaybd_pool(client, f"e2e-oci-boot-obd-{test_id}"),
-        _vms(client) as vm_ids,
-    ):
-        vm = await _create_image_vm(
-            client,
-            vm_ids,
-            f"e2e-oci-boot-{hypervisor}-{test_id}",
-            bootable_oci_image_ref,
-            hypervisor=hypervisor,
-            guest_agent=True,
-        )
-        try:
-            await start_vm(client, vm["id"])
-        except TimeoutError as e:
-            raise TimeoutError(f"{e}\n{node_storage_diagnostics()}") from e
-
-        try:
-            os_release = await exec_when_ready(client, vm["id"], "cat /etc/os-release")
-        except AssertionError as e:
-            raise AssertionError(f"{e}\n{vm_diagnostics(vm['id'])}") from e
-        assert os_release["exit_code"] == 0, os_release["output"]["text"]
-        assert "Alpine" in os_release["output"]["text"], os_release["output"]["text"]
 
 
 @pytest.mark.parametrize("hypervisor", ["cloud_hv", "firecracker"])
 async def test_vm_boots_an_oci_image_from_erofs(
     client, bootable_oci_image_ref, hypervisor
 ):
-    """A VM boots an OCI image from its EROFS image on either hypervisor, with
-    no OverlayBD pool: its host pins and flattens the image, which the guest
-    maps read-only as /dev/pmem0 with DAX, under an overlay root it can write."""
+    """A VM boots an OCI image from its EROFS image on either hypervisor: its
+    host pins and flattens the image, which the guest maps read-only as
+    /dev/pmem0 with DAX, under an overlay root it can write."""
     test_id = str(uuid.uuid4())[:8]
     async with _vms(client) as vm_ids:
         vm = await _create_erofs_vm(
@@ -201,7 +133,6 @@ async def test_vm_boots_an_oci_image_from_erofs(
             hypervisor,
             f"e2e-erofs-boot-{hypervisor}-{test_id}",
         )
-        assert vm["image_boot"] == "erofs", vm["image_boot"]
         assert "@sha256:" in str(vm["image_resolved_ref"]), vm["image_resolved_ref"]
 
         await _boot(client, vm["id"])
@@ -538,121 +469,6 @@ async def test_the_next_lazy_host_fetches_first_what_a_lazy_boot_read(
         ), f"{node} didn't fetch the boot trace of {digest}"
 
 
-async def test_preflight_oci_image(client, oci_image_ref):
-    """Preflight should mark the test image bootable via OverlayBD."""
-    test_id = str(uuid.uuid4())[:8]
-    async with _overlaybd_pool(client, f"e2e-preflight-obd-{test_id}"):
-        body = await client.post(
-            "/vms/preflight", json={"image_ref": oci_image_ref, "boot_mode": "kernel"}
-        )
-        assert body["architecture"]
-        assert body["checks"], "expected preflight checks"
-
-        failing_checks = [
-            f"{check['name']}: {check['detail']}"
-            for check in body["checks"]
-            if not check["ok"]
-        ]
-        assert body["bootable"] is True, (
-            f"Image preflight marked the test image non-bootable: {failing_checks}"
-        )
-        assert any(
-            check["name"] == "guest_command" and check["ok"] for check in body["checks"]
-        )
-
-
-async def test_create_vm_with_persistent_overlaybd_upper_has_storage_object(
-    client, oci_image_ref
-):
-    """Persistent OverlayBD upper layers should be provisioned on the requested pool and resize should fail explicitly."""
-    test_id = str(uuid.uuid4())[:8]
-    upper_path = f"/var/lib/qarax/e2e-overlaybd-upper-{test_id}"
-    async with (
-        _local_pool(
-            client, f"e2e-overlaybd-upper-{test_id}", upper_path
-        ) as upper_pool_id,
-        _overlaybd_pool(client, f"e2e-overlaybd-{test_id}"),
-        _vms(client) as vm_ids,
-    ):
-        vm = await _create_image_vm(
-            client,
-            vm_ids,
-            f"e2e-oci-persistent-upper-{test_id}",
-            oci_image_ref,
-            persistent_upper_pool_id=upper_pool_id,
-        )
-
-        upper_name = f"overlaybd-upper-{vm['id']}"
-        named = f"/storage-objects?name={upper_name}"
-        upper_objects = (await client.get(named))["items"]
-        assert len(upper_objects) == 1, (
-            f"Expected one persistent upper storage object named {upper_name}"
-        )
-        upper_object = upper_objects[0]
-        assert upper_object["object_type"] == "overlaybd_upper"
-        assert upper_object["config"]["upper_data"].endswith(".upper.data")
-        assert upper_object["config"]["upper_index"].endswith(".upper.index")
-        assert upper_object["config"]["upper_data"].startswith(f"{upper_path}/")
-
-        await client.delete(f"/storage-objects/{upper_object['id']}", expect=409)
-        remaining = (await client.get(named))["items"]
-        assert remaining and remaining[0]["id"] == upper_object["id"]
-
-        resize = await client.put(
-            f"/vms/{vm['id']}/disks/disk0/resize",
-            json={"new_size_bytes": 512 * MIB},
-            expect=422,
-        )
-        assert "OverlayBD" in resize["message"], resize
-
-
-# VM commit tests
-
-
-async def test_vm_commit_converts_oci_to_raw_disk(client, oci_image_ref):
-    """Commit should convert an OCI image VM to a standalone raw disk VM."""
-    test_id = str(uuid.uuid4())[:8]
-    commit_path = f"/var/lib/qarax/e2e-commit-{test_id}"
-    async with (
-        _overlaybd_pool(client, f"e2e-commit-obd-{test_id}"),
-        _local_pool(
-            client, f"e2e-commit-local-{test_id}", commit_path
-        ) as commit_pool_id,
-        _vms(client) as vm_ids,
-    ):
-        # Create the OCI-backed VM
-        vm = await _create_image_vm(
-            client, vm_ids, f"e2e-commit-vm-{test_id}", oci_image_ref
-        )
-
-        # Verify VM has image_ref set before commit
-        assert vm.get("image_ref") is not None, "VM should have image_ref before commit"
-
-        # Commit the VM
-        commit = await client.post(
-            f"/vms/{vm['id']}/commit",
-            json={"storage_pool_id": commit_pool_id, "size_bytes": 1024 * MIB},  # 1 GiB
-            expect=202,
-        )
-        await wait_for_job(client, commit["job_id"], timeout=JOB_TIMEOUT)
-
-        # Verify VM no longer has image_ref
-        vm_after = await client.get(f"/vms/{vm['id']}")
-        assert vm_after.get("image_ref") is None, (
-            f"VM image_ref should be cleared after commit, got {vm_after['image_ref']}"
-        )
-
-        # Verify a Disk storage object exists on the commit pool
-        disk_objects = (
-            await client.get(f"/storage-objects?name=committed-{vm['id']}")
-        )["items"]
-        assert len(disk_objects) == 1, (
-            f"Expected exactly one committed disk object, got {len(disk_objects)}"
-        )
-        assert disk_objects[0]["object_type"] == "disk"
-        assert disk_objects[0]["storage_pool_id"] == commit_pool_id
-
-
 async def test_erofs_persistent_upper_survives_restart(client, bootable_oci_image_ref):
     """An EROFS VM with persistent_upper_pool_id writes its rootfs changes to an
     ext4 upper disk that survives stop and restart."""
@@ -732,7 +548,7 @@ async def test_erofs_preflight_and_commit(client, bootable_oci_image_ref):
 
     preflight = await client.post(
         "/vms/preflight",
-        json={"image_ref": bootable_oci_image_ref, "image_boot": "erofs"},
+        json={"image_ref": bootable_oci_image_ref},
         expect=200,
     )
     assert preflight["bootable"] is True, preflight
@@ -770,7 +586,6 @@ async def test_erofs_preflight_and_commit(client, bootable_oci_image_ref):
 
         vm_after = await client.get(f"/vms/{vm['id']}")
         assert vm_after.get("image_ref") is None, vm_after
-        assert vm_after.get("image_boot") is None, vm_after
         disk_objects = (
             await client.get(f"/storage-objects?name=committed-{vm['id']}")
         )["items"]

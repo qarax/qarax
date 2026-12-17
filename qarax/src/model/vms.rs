@@ -14,9 +14,9 @@ use crate::{
 use crate::model::network_interfaces::RateLimiterConfig;
 use qarax_api::vms::default_vm_config;
 pub use qarax_api::vms::{
-    BootMode, CpuTopology, ErofsTransport, ForkVmRequest, Hypervisor, ImageBoot,
-    MigrationMemoryMode, MigrationOptions, MigrationTimeoutAction, NewVm, NewVmNetwork,
-    PlacementPolicy, RunVmRequest, Vm, VmStatus,
+    BootMode, CpuTopology, ErofsTransport, ForkVmRequest, Hypervisor, MigrationMemoryMode,
+    MigrationOptions, MigrationTimeoutAction, NewVm, NewVmNetwork, PlacementPolicy, RunVmRequest,
+    Vm, VmStatus,
 };
 use validator::Validate;
 
@@ -269,7 +269,6 @@ pub struct VmRow {
     pub last_activity_at: DateTime<Utc>,
 
     pub image_ref: Option<String>,
-    pub image_boot: Option<ImageBoot>,
     pub image_resolved_ref: Option<String>,
 
     pub cloud_init_user_data: Option<String>,
@@ -314,7 +313,6 @@ impl From<VmRow> for Vm {
             last_activity_at: row.last_activity_at,
 
             image_ref: row.image_ref,
-            image_boot: row.image_boot,
             image_resolved_ref: row.image_resolved_ref,
 
             cloud_init_user_data: row.cloud_init_user_data,
@@ -431,8 +429,6 @@ pub struct ResolvedNewVm {
     pub boot_mode: Option<BootMode>,
     pub description: Option<String>,
     pub image_ref: Option<String>,
-    /// Set exactly when `image_ref` is.
-    pub image_boot: Option<ImageBoot>,
     pub cloud_init_user_data: Option<String>,
     pub cloud_init_meta_data: Option<String>,
     pub cloud_init_network_config: Option<String>,
@@ -499,7 +495,6 @@ pub async fn resolve_create_request(pool: &PgPool, request: NewVm) -> Result<Res
         accelerator_config,
         numa_config,
         persistent_upper_pool_id,
-        image_boot,
         image_upper_size_bytes,
         image_transport,
         placement_policy,
@@ -603,21 +598,12 @@ pub async fn resolve_create_request(pool: &PgPool, request: NewVm) -> Result<Res
             .as_ref()
             .and_then(|template| template.boot_mode.clone())
     });
-    let image_boot = resolve_image_boot(
-        image_ref.as_deref(),
-        image_boot.or_else(|| {
-            vm_template
-                .as_ref()
-                .and_then(|template| template.image_boot)
-        }),
-        boot_mode.as_ref(),
-        persistent_upper_pool_id,
-    )?;
+    check_image_boot_mode(image_ref.as_deref(), boot_mode.as_ref())?;
 
     if let Some(size) = image_upper_size_bytes {
-        if image_boot != Some(ImageBoot::Erofs) {
+        if image_ref.is_none() {
             return Err(Error::UnprocessableEntity(
-                "image_upper_size_bytes is only supported for image_boot erofs".into(),
+                "image_upper_size_bytes needs an image_ref".into(),
             ));
         }
         if size < MIN_EROFS_UPPER_SIZE_BYTES {
@@ -628,9 +614,9 @@ pub async fn resolve_create_request(pool: &PgPool, request: NewVm) -> Result<Res
         set_image_upper_size_bytes(&mut config, Some(size));
     }
     if let Some(transport) = image_transport {
-        if image_boot != Some(ImageBoot::Erofs) {
+        if image_ref.is_none() {
             return Err(Error::UnprocessableEntity(
-                "image_transport is only supported for image_boot erofs".into(),
+                "image_transport needs an image_ref".into(),
             ));
         }
         set_image_transport(&mut config, Some(transport));
@@ -728,7 +714,6 @@ pub async fn resolve_create_request(pool: &PgPool, request: NewVm) -> Result<Res
                 .and_then(|template| template.description.clone())
         }),
         image_ref,
-        image_boot,
         cloud_init_user_data: cloud_init_user_data.or_else(|| {
             vm_template
                 .as_ref()
@@ -829,31 +814,18 @@ fn check_tuning(vm: &ResolvedNewVm) -> Result<(), Error> {
     Ok(())
 }
 
-/// How a VM boots its image: as asked, through OverlayBD by default. A VM
-/// without an image has none.
-pub(crate) fn resolve_image_boot(
+/// Refuse an image for a VM that boots firmware: the image's EROFS root is
+/// mounted by an initramfs the VM's kernel boots.
+pub(crate) fn check_image_boot_mode(
     image_ref: Option<&str>,
-    image_boot: Option<ImageBoot>,
     boot_mode: Option<&BootMode>,
-    _persistent_upper_pool_id: Option<Uuid>,
-) -> Result<Option<ImageBoot>, Error> {
-    match (image_ref, image_boot) {
-        (None, None) => Ok(None),
-        (None, Some(_)) => Err(Error::UnprocessableEntity(
-            "image_boot needs an image_ref, from the request or its VM template".into(),
-        )),
-        (Some(_), None | Some(ImageBoot::Overlaybd)) => Ok(Some(ImageBoot::Overlaybd)),
-        (Some(_), Some(ImageBoot::Erofs)) => {
-            if boot_mode == Some(&BootMode::Firmware) {
-                return Err(Error::UnprocessableEntity(
-                    "image_boot erofs boots the image with the VM's kernel: it needs boot_mode \
-                     kernel"
-                        .into(),
-                ));
-            }
-            Ok(Some(ImageBoot::Erofs))
-        }
+) -> Result<(), Error> {
+    if image_ref.is_some() && boot_mode == Some(&BootMode::Firmware) {
+        return Err(Error::UnprocessableEntity(
+            "an image_ref is booted with the VM's kernel: it needs boot_mode kernel".into(),
+        ));
     }
+    Ok(())
 }
 
 /// Ordered by name.
@@ -890,7 +862,6 @@ SELECT id,
         idle_timeout_secs as "idle_timeout_secs?",
         last_activity_at,
         image_ref as "image_ref?",
-        image_boot as "image_boot: _",
         image_resolved_ref as "image_resolved_ref?",
         cloud_init_user_data as "cloud_init_user_data?",
         cloud_init_meta_data as "cloud_init_meta_data?",
@@ -944,7 +915,6 @@ SELECT id,
         idle_timeout_secs as "idle_timeout_secs?",
         last_activity_at,
         image_ref as "image_ref?",
-        image_boot as "image_boot: _",
         image_resolved_ref as "image_resolved_ref?",
         cloud_init_user_data as "cloud_init_user_data?",
         cloud_init_meta_data as "cloud_init_meta_data?",
@@ -990,7 +960,6 @@ SELECT id,
         idle_timeout_secs as "idle_timeout_secs?",
         last_activity_at,
         image_ref as "image_ref?",
-        image_boot as "image_boot: _",
         image_resolved_ref as "image_resolved_ref?",
         cloud_init_user_data as "cloud_init_user_data?",
         cloud_init_meta_data as "cloud_init_meta_data?",
@@ -1074,7 +1043,7 @@ INSERT INTO vms (
     boot_vcpus, max_vcpus, cpu_topology, kvm_hyperv,
     memory_size, memory_hotplug_size, memory_mergeable, memory_shared,
     memory_hugepages, memory_hugepage_size, memory_prefault, memory_thp,
-    boot_source_id, boot_mode, description, image_ref, image_boot,
+    boot_source_id, boot_mode, description, image_ref,
     cloud_init_user_data, cloud_init_meta_data, cloud_init_network_config,
     config
 )
@@ -1083,9 +1052,9 @@ VALUES (
     $7, $8, $9, $10,
     $11, $12, $13, $14,
     $15, $16, $17, $18,
-    $19, $20, $21, $22, $23,
-    $24, $25, $26,
-    $27
+    $19, $20, $21, $22,
+    $23, $24, $25,
+    $26
 )
         "#,
         id,
@@ -1111,7 +1080,6 @@ VALUES (
         vm.boot_mode.clone().unwrap_or(BootMode::Kernel) as BootMode,
         vm.description.as_deref(),
         vm.image_ref.as_deref(),
-        vm.image_boot as Option<ImageBoot>,
         vm.cloud_init_user_data.as_deref(),
         vm.cloud_init_meta_data.as_deref(),
         vm.cloud_init_network_config.as_deref(),
@@ -1124,7 +1092,7 @@ VALUES (
 }
 
 /// A row for a VM forked from `source_id`: the source's host,
-/// configuration and idle timeout, its image and how it boots it included, under a new name,
+/// configuration and idle timeout, its image included, under a new name,
 /// `PENDING` until its node has started it.
 /// `memory_copy_on_write`: the fork's memory maps its source's memory image
 /// (see [`transition_tx`]).
@@ -1143,7 +1111,7 @@ INSERT INTO vms (
     memory_size, memory_hotplug_size, memory_mergeable, memory_shared,
     memory_hugepages, memory_hugepage_size, memory_prefault, memory_thp,
     idle_timeout_secs, memory_copy_on_write,
-    boot_source_id, boot_mode, description, image_ref, image_boot, image_resolved_ref,
+    boot_source_id, boot_mode, description, image_ref, image_resolved_ref,
     cloud_init_user_data, cloud_init_meta_data, cloud_init_network_config,
     config
 )
@@ -1153,7 +1121,7 @@ SELECT
     memory_size, memory_hotplug_size, memory_mergeable, memory_shared,
     memory_hugepages, memory_hugepage_size, memory_prefault, memory_thp,
     idle_timeout_secs, $4,
-    boot_source_id, boot_mode, description, image_ref, image_boot, image_resolved_ref,
+    boot_source_id, boot_mode, description, image_ref, image_resolved_ref,
     cloud_init_user_data, cloud_init_meta_data, cloud_init_network_config,
     config
 FROM vms
@@ -1336,8 +1304,7 @@ pub async fn clear_image_ref<'e>(
     vm_id: Uuid,
 ) -> Result<(), sqlx::Error> {
     sqlx::query!(
-        "UPDATE vms SET image_ref = NULL, image_boot = NULL, image_resolved_ref = NULL \
-         WHERE id = $1",
+        "UPDATE vms SET image_ref = NULL, image_resolved_ref = NULL WHERE id = $1",
         vm_id
     )
     .execute(executor)
@@ -1407,7 +1374,6 @@ SELECT id,
         idle_timeout_secs as "idle_timeout_secs?",
         last_activity_at,
         image_ref as "image_ref?",
-        image_boot as "image_boot: _",
         image_resolved_ref as "image_resolved_ref?",
         cloud_init_user_data as "cloud_init_user_data?",
         cloud_init_meta_data as "cloud_init_meta_data?",
@@ -1547,8 +1513,8 @@ mod db_tests {
             &db.pool,
             NewStoragePool {
                 name: "images".into(),
-                pool_type: StoragePoolType::OverlayBd,
-                config: json!({"url": "http://registry:5000"}),
+                pool_type: StoragePoolType::Local,
+                config: json!({"path": "/var/lib/qarax/storage"}),
                 capacity_bytes: None,
             },
         )
@@ -1560,7 +1526,7 @@ mod db_tests {
         let image = |name: &str| NewStorageObject {
             name: name.into(),
             storage_pool_id: Some(pool_id),
-            object_type: StorageObjectType::OciImage,
+            object_type: StorageObjectType::Disk,
             size_bytes: 1,
             config: json!({}),
             parent_id: None,

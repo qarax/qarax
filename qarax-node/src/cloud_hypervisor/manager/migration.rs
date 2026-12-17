@@ -166,7 +166,6 @@ impl VmManager {
             serial_pty_path: serial_pty,
             console_pty_path: console_pty,
             vsock_socket_path,
-            storage_backend_kind: None,
             seed_snapshot: None,
         };
 
@@ -272,20 +271,6 @@ impl VmManager {
             }
         };
 
-        // Resolve storage-backed disks before spawning CH — the OverlayBD
-        // backend needs to mount a TCMU device on this host for the same image
-        // the source node was using.
-        let storage_backend_kind = crate::storage::overlaybd::map_oci_disks(
-            self.storage_backends
-                .get(StoragePoolKind::Overlaybd)
-                .map(|backend| backend.as_ref()),
-            vm_id,
-            &mut mutable_config.disks,
-        )
-        .await
-        .map_err(|e| VmManagerError::StorageError(e.to_string()))?
-        .then_some(StoragePoolKind::Overlaybd);
-
         let socket_path = self.socket_path(vm_id);
         let vsock_socket_path = Self::vsock_socket_path_from_config(&mutable_config.vsock);
         let log_path = self.log_path(vm_id);
@@ -363,7 +348,6 @@ impl VmManager {
             serial_pty_path: None,
             console_pty_path: None,
             vsock_socket_path,
-            storage_backend_kind,
             seed_snapshot: None,
         };
 

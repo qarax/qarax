@@ -131,12 +131,10 @@ pub struct SchedulingRequest {
     pub architecture: Option<String>,
     pub storage_pool_id: Option<Uuid>,
     pub required_network_ids: Vec<Uuid>,
-    /// How the VM boots its OCI image, which only some hosts can: through
-    /// OverlayBD, hosts with an active OverlayBD pool (and so an
-    /// overlaybd-tcmu daemon); from EROFS, hosts whose node makes EROFS
-    /// images.
+    /// Whether the VM boots an OCI image, which only hosts whose node makes
+    /// EROFS images can.
     #[serde(default)]
-    pub image_boot: Option<crate::model::vms::ImageBoot>,
+    pub boots_image: bool,
     pub gpu: Option<GpuRequest>,
     pub placement_policy: Option<crate::model::vms::PlacementPolicy>,
     #[serde(default)]
@@ -543,19 +541,8 @@ LEFT JOIN (
         qb.push(") ");
     }
 
-    match request.image_boot {
-        Some(crate::model::vms::ImageBoot::Overlaybd) => {
-            qb.push(
-                "AND EXISTS (SELECT 1 FROM host_storage_pools obd_hsp \
-                 JOIN storage_pools obd_sp ON obd_sp.id = obd_hsp.storage_pool_id \
-                 WHERE obd_hsp.host_id = h.id AND obd_sp.pool_type = 'OVERLAYBD' \
-                 AND obd_sp.status = 'ACTIVE') ",
-            );
-        }
-        Some(crate::model::vms::ImageBoot::Erofs) => {
-            qb.push("AND h.erofs_image_boot ");
-        }
-        None => {}
+    if request.boots_image {
+        qb.push("AND h.erofs_image_boot ");
     }
 
     if let Some(architecture) = request.architecture.as_deref() {
@@ -1015,7 +1002,7 @@ mod db_tests {
                 architecture: Some("aarch64".to_string()),
                 storage_pool_id: None,
                 required_network_ids: vec![],
-                image_boot: None,
+                boots_image: false,
                 gpu: None,
                 placement_policy: None,
                 excluded_host_ids: vec![],
@@ -1051,7 +1038,7 @@ mod db_tests {
                 architecture: Some("x86_64".to_string()),
                 storage_pool_id: None,
                 required_network_ids: vec![],
-                image_boot: None,
+                boots_image: false,
                 gpu: None,
                 placement_policy: None,
                 excluded_host_ids: vec![],
@@ -1080,7 +1067,7 @@ mod db_tests {
             architecture: Some("x86_64".to_string()),
             storage_pool_id: None,
             required_network_ids: vec![],
-            image_boot: None,
+            boots_image: false,
             gpu: None,
             placement_policy: None,
             excluded_host_ids: vec![],
@@ -1168,7 +1155,7 @@ mod db_tests {
             architecture: None,
             storage_pool_id: None,
             required_network_ids: vec![],
-            image_boot: None,
+            boots_image: false,
             gpu: None,
             placement_policy: None,
             excluded_host_ids: vec![],
@@ -1244,7 +1231,7 @@ mod db_tests {
             architecture: None,
             storage_pool_id: None,
             required_network_ids: vec![],
-            image_boot: None,
+            boots_image: false,
             gpu: None,
             placement_policy: None,
             excluded_host_ids: vec![],
@@ -1287,7 +1274,7 @@ mod db_tests {
             architecture: None,
             storage_pool_id: None,
             required_network_ids: vec![],
-            image_boot: None,
+            boots_image: false,
             gpu: None,
             placement_policy: None,
             excluded_host_ids: vec![],
@@ -1374,7 +1361,7 @@ mod db_tests {
                     architecture: None,
                     storage_pool_id: None,
                     required_network_ids: vec![],
-                    image_boot: None,
+                    boots_image: false,
                     gpu: None,
                     placement_policy: None,
                     excluded_host_ids: vec![],
@@ -1457,7 +1444,7 @@ mod db_tests {
                 architecture: Some("x86_64".to_string()),
                 storage_pool_id: None,
                 required_network_ids: vec![network_id],
-                image_boot: None,
+                boots_image: false,
                 gpu: None,
                 placement_policy: None,
                 excluded_host_ids: vec![],
@@ -1476,9 +1463,6 @@ mod db_tests {
     #[tokio::test]
     async fn pick_host_places_image_vms_on_hosts_that_can_boot_them() {
         let db = TestDatabase::new().await;
-        let with_pool = db
-            .insert_up_host("obd-host", Some("x86_64"), 8, 16 * 1024, 10_000, 1.0)
-            .await;
         let with_erofs = db
             .insert_up_host("erofs-host", Some("x86_64"), 8, 16 * 1024, 10_000, 1.0)
             .await;
@@ -1486,48 +1470,30 @@ mod db_tests {
         let plain = db
             .insert_up_host("plain-host", Some("x86_64"), 8, 16 * 1024, 10_000, 0.1)
             .await;
-        let pool_id = crate::model::storage_pools::create(
-            &db.pool,
-            crate::model::storage_pools::NewStoragePool {
-                name: "obd-pool".into(),
-                pool_type: crate::model::storage_pools::StoragePoolType::OverlayBd,
-                config: serde_json::json!({"url": "http://registry:5000"}),
-                capacity_bytes: None,
-            },
-        )
-        .await
-        .expect("create pool");
-        crate::model::storage_pools::attach_host(&db.pool, pool_id, with_pool)
-            .await
-            .expect("attach pool");
         super::update_software(&db.pool, with_erofs, "48.0", None, "6.16.9", "0.1.0", true)
             .await
             .expect("record the node's software");
 
-        let request = |image_boot| SchedulingRequest {
+        let request = |boots_image| SchedulingRequest {
             memory_bytes: 1024,
             vcpus: 1,
             disk_bytes: 100,
             architecture: Some("x86_64".to_string()),
             storage_pool_id: None,
             required_network_ids: vec![],
-            image_boot,
+            boots_image,
             gpu: None,
             placement_policy: None,
             excluded_host_ids: vec![],
             required_host_id: None,
         };
-        for (image_boot, expected) in [
-            (Some(crate::model::vms::ImageBoot::Overlaybd), with_pool),
-            (Some(crate::model::vms::ImageBoot::Erofs), with_erofs),
-            (None, plain),
-        ] {
+        for (boots_image, expected) in [(true, with_erofs), (false, plain)] {
             let mut tx = db.pool.begin().await.expect("begin tx");
-            let host = super::pick_host_tx(&mut tx, &request(image_boot), &scheduling_config())
+            let host = super::pick_host_tx(&mut tx, &request(boots_image), &scheduling_config())
                 .await
                 .expect("pick host")
                 .expect("expected host");
-            assert_eq!(host.id, expected, "image_boot={image_boot:?}");
+            assert_eq!(host.id, expected, "boots_image={boots_image}");
         }
     }
 
@@ -1551,7 +1517,7 @@ mod db_tests {
                 architecture: Some("x86_64".to_string()),
                 storage_pool_id: None,
                 required_network_ids: vec![],
-                image_boot: None,
+                boots_image: false,
                 gpu: None,
                 placement_policy: None,
                 excluded_host_ids: vec![excluded_host_id],
@@ -1591,7 +1557,7 @@ mod db_tests {
                 architecture: Some("x86_64".to_string()),
                 storage_pool_id: None,
                 required_network_ids: vec![],
-                image_boot: None,
+                boots_image: false,
                 gpu: None,
                 placement_policy: Some(PlacementPolicy {
                     reservation_class: Some("batch".to_string()),
@@ -1642,7 +1608,7 @@ mod db_tests {
                 architecture: Some("x86_64".to_string()),
                 storage_pool_id: None,
                 required_network_ids: vec![],
-                image_boot: None,
+                boots_image: false,
                 gpu: None,
                 placement_policy: Some(PlacementPolicy {
                     reservation_class: None,
@@ -1693,7 +1659,7 @@ mod db_tests {
                 architecture: Some("x86_64".to_string()),
                 storage_pool_id: None,
                 required_network_ids: vec![],
-                image_boot: None,
+                boots_image: false,
                 gpu: None,
                 placement_policy: Some(PlacementPolicy {
                     reservation_class: None,
@@ -1744,7 +1710,7 @@ mod db_tests {
                 architecture: Some("x86_64".to_string()),
                 storage_pool_id: None,
                 required_network_ids: vec![],
-                image_boot: None,
+                boots_image: false,
                 gpu: None,
                 placement_policy: Some(PlacementPolicy {
                     reservation_class: None,
@@ -1797,7 +1763,7 @@ mod db_tests {
                 architecture: Some("x86_64".to_string()),
                 storage_pool_id: None,
                 required_network_ids: vec![],
-                image_boot: None,
+                boots_image: false,
                 gpu: None,
                 placement_policy: Some(PlacementPolicy {
                     reservation_class: None,
@@ -1856,7 +1822,7 @@ mod db_tests {
                         architecture: None,
                         storage_pool_id: None,
                         required_network_ids: vec![],
-                        image_boot: None,
+                        boots_image: false,
                         gpu: Some(gpu),
                         placement_policy: None,
                         excluded_host_ids: vec![],

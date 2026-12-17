@@ -28,7 +28,7 @@ use tokio::io::{AsyncReadExt, BufWriter};
 use super::lazy::{BootTrace, CHUNK, ChunkDigests};
 use super::{ErofsError, ErofsImage, LAYER_WRITE_BUFFER, PMEM_ALIGN, file_name};
 use crate::oci_config::OciImageConfigDetails;
-use crate::overlaybd::manager::is_not_found;
+use crate::registry::is_not_found;
 
 /// The artifact type of a cached image's manifest.
 pub(super) const ARTIFACT_TYPE: &str = "application/vnd.qarax.erofs.v1";

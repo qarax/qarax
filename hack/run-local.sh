@@ -13,7 +13,7 @@
 #
 # Requires Docker with Compose, /dev/kvm and a Rust toolchain. Afterwards the
 # API is on http://localhost:8000 (token: $QARAX_TOKEN, default e2e-test-token),
-# host "local-node" is UP and the shared OverlayBD pool "overlaybd-pool" exists.
+# and host "local-node" is UP.
 #
 # --vm runs the node the way a real host does instead: the appliance image
 # installed with bootc, booted as a Cloud Hypervisor microVM (compose service
@@ -181,22 +181,6 @@ start_services() {
 	fi
 }
 
-# Create the shared OverlayBD pool OCI images (vm create --image-ref) are
-# imported into, and attach every UP host. Attaching is idempotent, so re-runs
-# pick up new hosts.
-ensure_overlaybd_pool() {
-	local registry_url="$1" existing_url
-	existing_url=$(qarax storage-pool list -o json |
-		jq -r '.[] | select(.name == "overlaybd-pool") | .config.url')
-	if [[ -z "$existing_url" ]]; then
-		qarax storage-pool create overlaybd --name overlaybd-pool --url "$registry_url" >/dev/null
-	elif [[ "$existing_url" != "$registry_url" ]]; then
-		warn "overlaybd-pool points at ${existing_url}, not ${registry_url}."
-		warn "It was created for the other node mode; run 'make stop-local' to start fresh."
-	fi
-	qarax storage-pool attach-host overlaybd-pool --all >/dev/null
-}
-
 # Each mode has one node: stop the other mode's node (SERVICE) if an earlier
 # run left it up, and mark its host down so nothing gets scheduled there.
 stop_other_node() {
@@ -270,9 +254,6 @@ if [[ "$VM_MODE" -eq 1 ]]; then
 	"${COMPOSE[@]}" up -d --build --force-recreate --wait --wait-timeout 300 bootc-vm
 	stop_other_node qarax-node
 	bash "${E2E_DIR}/setup_host.sh" "$SERVER" bootc-vm 50051 local-node-vm
-	# The node resolves "registry" to its gateway, which proxies the
-	# registry, so the pool URL is the same as in container mode.
-	ensure_overlaybd_pool "http://registry:5000"
 else
 	NODE_SERVICE=qarax-node
 	services=(registry postgres qarax-node qarax)
@@ -289,7 +270,6 @@ else
 		# Init re-creates the networks and pools a recreated container lost.
 		bash "${E2E_DIR}/setup_host.sh" "$SERVER" qarax-node-2 50051 local-node-2
 	fi
-	ensure_overlaybd_pool "http://registry:5000"
 fi
 
 print_summary

@@ -13,7 +13,6 @@ use crate::{
 
 struct Cleanup {
     pool_id: Uuid,
-    upper_layer: bool,
     host_ids: Vec<Uuid>,
 }
 
@@ -27,7 +26,7 @@ pub async fn process(pool: &PgPool, object_id: Uuid) -> Result<bool, sqlx::Error
     let mut tx = pool.begin().await?;
     let task = sqlx::query_as!(
         Cleanup,
-        "SELECT pool_id, upper_layer, host_ids FROM storage_cleanup
+        "SELECT pool_id, host_ids FROM storage_cleanup
          WHERE object_id = $1 FOR UPDATE",
         object_id
     )
@@ -52,7 +51,7 @@ pub async fn process(pool: &PgPool, object_id: Uuid) -> Result<bool, sqlx::Error
         let client = NodeClient::new(&host.address, host.port as u16);
         match tokio::time::timeout(
             Duration::from_secs(5),
-            client.delete_storage_files(&storage_pool, object_id, task.upper_layer),
+            client.delete_storage_files(&storage_pool, object_id),
         )
         .await
         {

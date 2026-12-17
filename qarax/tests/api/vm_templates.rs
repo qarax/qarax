@@ -394,11 +394,10 @@ async fn create_vm_from_template_attaches_root_disk_object() {
     );
 }
 
-/// The VMs made from a template boot its image the way the template says
-/// (EROFS here, so they go only to a host that boots EROFS images), unless
-/// the request to create one says otherwise.
+/// The VMs made from a template with an image boot it, so they go only to a
+/// host that boots EROFS images.
 #[tokio::test]
-async fn a_vm_boots_its_template_s_image_the_way_the_template_says() {
+async fn a_vm_made_from_a_template_s_image_goes_to_a_host_that_boots_it() {
     let app = spawn_app().await;
     let client = reqwest::Client::new();
     let host_id = add_up_host(&client, &app.address, "test-host").await;
@@ -411,23 +410,13 @@ async fn a_vm_boots_its_template_s_image_the_way_the_template_says() {
             "boot_vcpus": 1,
             "max_vcpus": 1,
             "memory_size": 268435456,
-            "image_ref": "registry.invalid/img:latest",
-            "image_boot": "erofs"
+            "image_ref": "registry.invalid/img:latest"
         }))
         .send()
         .await
         .unwrap();
     assert_eq!(res.status(), StatusCode::CREATED);
     let vm_template_id = res.text().await.unwrap();
-    let template: serde_json::Value = client
-        .get(format!("{}/vm-templates/{vm_template_id}", app.address))
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-    assert_eq!(template["image_boot"], "erofs");
 
     let from_template = json!({"name": "vm-erofs", "vm_template_id": vm_template_id});
     let res = client
@@ -459,53 +448,26 @@ async fn a_vm_boots_its_template_s_image_the_way_the_template_says() {
         .json()
         .await
         .unwrap();
-    assert_eq!(vm["image_boot"], "erofs");
+    assert_eq!(vm["image_ref"], "registry.invalid/img:latest");
+}
 
-    // Asked for OverlayBD, it needs an OverlayBD pool, which the host lacks.
+/// A template's image is booted with its VMs' kernel: a template with an
+/// image and firmware boot is refused.
+#[tokio::test]
+async fn a_template_s_image_needs_kernel_boot() {
+    let app = spawn_app().await;
+    let client = reqwest::Client::new();
     let res = client
-        .post(format!("{}/vms", app.address))
+        .post(format!("{}/vm-templates", app.address))
         .json(&json!({
-            "name": "vm-overlaybd",
-            "vm_template_id": vm_template_id,
-            "image_boot": "overlaybd"
+            "name": "firmware",
+            "image_ref": "registry.invalid/img:latest",
+            "boot_mode": "firmware"
         }))
         .send()
         .await
         .unwrap();
     assert_eq!(res.status(), StatusCode::UNPROCESSABLE_ENTITY);
     let body = res.text().await.unwrap();
-    assert!(body.contains("no hosts in UP state"), "{body}");
-}
-
-/// A template can't say how its VMs boot an image they couldn't boot that
-/// way: one it doesn't name, or from EROFS with firmware.
-#[tokio::test]
-async fn a_template_s_image_boot_needs_an_image_its_vms_can_boot_that_way() {
-    let app = spawn_app().await;
-    let client = reqwest::Client::new();
-    for (template, expected) in [
-        (
-            json!({"name": "no-image", "image_boot": "erofs"}),
-            "image_boot needs an image_ref",
-        ),
-        (
-            json!({
-                "name": "firmware",
-                "image_ref": "registry.invalid/img:latest",
-                "image_boot": "erofs",
-                "boot_mode": "firmware"
-            }),
-            "it needs boot_mode kernel",
-        ),
-    ] {
-        let res = client
-            .post(format!("{}/vm-templates", app.address))
-            .json(&template)
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(res.status(), StatusCode::UNPROCESSABLE_ENTITY);
-        let body = res.text().await.unwrap();
-        assert!(body.contains(expected), "{body}");
-    }
+    assert!(body.contains("it needs boot_mode kernel"), "{body}");
 }

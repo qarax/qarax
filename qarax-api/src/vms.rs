@@ -94,13 +94,11 @@ pub struct Vm {
     /// When its guest was last called, or else when the VM was made.
     pub last_activity_at: DateTime<Utc>,
 
-    // OCI image boot support
+    /// The OCI image the VM boots: flattened into a read-only EROFS image on
+    /// its host and mounted under an overlay.
     pub image_ref: Option<String>,
-    /// How the VM boots `image_ref`; set exactly when it is.
-    pub image_boot: Option<ImageBoot>,
-    /// The image an EROFS-booted VM boots: `image_ref` pinned to its
-    /// manifest digest by the import on the VM's host, once that has
-    /// finished.
+    /// The image the VM boots: `image_ref` pinned to its manifest digest by
+    /// the import on the VM's host, once that has finished.
     pub image_resolved_ref: Option<String>,
 
     // Cloud-init NoCloud seed data
@@ -142,32 +140,6 @@ pub enum Hypervisor {
 pub enum BootMode {
     Kernel,
     Firmware,
-}
-
-/// How a VM made from an OCI image boots it.
-#[derive(
-    Deserialize, Serialize, Debug, Clone, Copy, Eq, PartialEq, EnumString, Display, ToSchema,
-)]
-#[cfg_attr(feature = "sqlx", derive(sqlx::Type))]
-#[cfg_attr(feature = "sqlx", sqlx(rename_all = "SCREAMING_SNAKE_CASE"))]
-#[cfg_attr(feature = "sqlx", sqlx(type_name = "image_boot"))]
-#[serde(rename_all = "snake_case")]
-#[strum(serialize_all = "snake_case")]
-#[cfg_attr(
-    feature = "clap",
-    derive(clap::ValueEnum),
-    value(rename_all = "snake_case")
-)]
-pub enum ImageBoot {
-    /// The image as a block device, loaded lazily from the registry of an
-    /// OverlayBD pool attached to the VM's host. The root's writes go to a
-    /// writable layer on the host, which a persistent upper keeps.
-    Overlaybd,
-    /// The image flattened into a read-only EROFS image on the VM's host and
-    /// mounted under an overlay. Ephemeral writes live in guest memory (tmpfs)
-    /// unless `image_upper_size_bytes` is set; persistent writes go to an
-    /// ext4 disk in `persistent_upper_pool_id`.
-    Erofs,
 }
 
 /// How an EROFS image is attached to a VM.
@@ -367,9 +339,12 @@ pub struct NewVm {
     pub boot_mode: Option<BootMode>,
     pub description: Option<String>,
 
-    /// OCI image reference to use as root filesystem (e.g. "docker.io/library/ubuntu:22.04").
-    /// When set, the handler will check whether the selected host has an OverlayBD storage pool
-    /// and the image is served via lazy block loading (virtio-blk).
+    /// OCI image to boot (e.g. "docker.io/library/ubuntu:22.04"), the
+    /// request's or its template's: flattened into a read-only EROFS image on
+    /// the VM's host and mounted under an overlay. Ephemeral writes live in
+    /// guest memory (tmpfs) unless `image_upper_size_bytes` is set; persistent
+    /// writes go to an ext4 disk in `persistent_upper_pool_id`. Needs boot
+    /// mode `kernel`.
     pub image_ref: Option<String>,
 
     /// Cloud-init user-data (raw YAML). When provided a NoCloud seed image is
@@ -406,28 +381,21 @@ pub struct NewVm {
 
     /// When set alongside `image_ref`, the VM's writable upper layer is stored
     /// persistently on this pool (Local or NFS, attached to the host running
-    /// the VM) instead of being ephemeral. Works with both `overlaybd`
-    /// (`OverlaybdUpper`) and `erofs` (sparse ext4 `Disk` mounted as overlayfs
-    /// `upperdir`).
+    /// the VM) instead of being ephemeral: a sparse ext4 `Disk` mounted as
+    /// the overlay's `upperdir`.
     pub persistent_upper_pool_id: Option<Uuid>,
 
-    /// How to boot `image_ref` (the request's or its template's):
-    /// `overlaybd` (the default) or `erofs`, which needs neither an
-    /// OverlayBD pool nor a registry of qarax's. Needs `image_ref`, and boot
-    /// mode `kernel`.
-    pub image_boot: Option<ImageBoot>,
-
-    /// Logical size in bytes of the writable ext4 upper disk for an `erofs`
-    /// VM. When `persistent_upper_pool_id` is set, sizes that persistent disk
-    /// (default 64 GiB sparse). When `persistent_upper_pool_id` is unset,
-    /// creates a host-local ephemeral sparse ext4 upper disk of this size
-    /// instead of keeping writes in guest RAM (`tmpfs`). `erofs` only.
+    /// Logical size in bytes of the writable ext4 upper disk of a VM booting
+    /// `image_ref`. When `persistent_upper_pool_id` is set, sizes that
+    /// persistent disk (default 64 GiB sparse). When `persistent_upper_pool_id`
+    /// is unset, creates a host-local ephemeral sparse ext4 upper disk of this
+    /// size instead of keeping writes in guest RAM (`tmpfs`).
     #[serde(default)]
     pub image_upper_size_bytes: Option<i64>,
 
     /// How to attach the read-only EROFS image to the VM: `auto` (default:
     /// `virtio-pmem` with DAX where supported, `virtio-blk` fallback
-    /// otherwise), `pmem`, or `virtio_blk`. `erofs` only.
+    /// otherwise), `pmem`, or `virtio_blk`. Needs `image_ref`.
     #[serde(default)]
     pub image_transport: Option<ErofsTransport>,
 
@@ -492,11 +460,6 @@ pub struct VmImagePreflightRequest {
     pub host_id: Option<Uuid>,
     pub architecture: Option<String>,
     pub boot_mode: Option<BootMode>,
-    /// Which image boot path to preflight (`overlaybd` or `erofs`). When
-    /// omitted, prefers `overlaybd` if the host has an OverlayBD pool and
-    /// falls back to `erofs` if the host supports EROFS image boot.
-    #[serde(default)]
-    pub image_boot: Option<ImageBoot>,
 }
 
 #[derive(Debug, Serialize, Deserialize, ToSchema)]
@@ -521,7 +484,7 @@ pub struct CreateSnapshotRequest {
     /// Human-readable name for the snapshot (auto-generated if omitted).
     pub name: Option<String>,
     /// Storage pool to place the snapshot in. Defaults to the pool of the
-    /// VM's primary disk, or any active non-OverlayBD pool.
+    /// VM's primary disk, or any active pool.
     pub storage_pool_id: Option<Uuid>,
 }
 
@@ -532,7 +495,7 @@ pub struct RestoreRequest {
 
 #[derive(Serialize, Debug, Deserialize, ToSchema)]
 pub struct AttachDiskRequest {
-    /// Storage object ID (any type: disk, oci_image, iso, etc.).
+    /// Storage object ID (any type: disk, iso, etc.).
     pub storage_object_id: Uuid,
     /// Logical device name inside the VM (e.g. "vda"); auto-generated if omitted.
     pub logical_name: Option<String>,

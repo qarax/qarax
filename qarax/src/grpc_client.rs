@@ -271,13 +271,12 @@ use node::{
     CopyFileRequest, CpusConfig, CreateDiskRequest, DeleteSnapshotRequest, DetachNetworkRequest,
     DetachStoragePoolRequest, DiskConfig, DownloadFileRequest, Fork, ForkVmRequest, GuestCallInput,
     GuestCallOpen, GuestCallOutput, HypervisorType, ImageBoot, ImportErofsImageRequest,
-    ImportErofsImageResponse, ImportOverlayBdRequest, ImportOverlayBdResponse, MemoryConfig,
-    NetConfig, NodeInfo, NumaPlacement, OverlayBdDiskSource, PayloadConfig, PreflightImageRequest,
-    PreflightImageResponse, ReceiveMigrationRequest, RemoveDeviceRequest, ResizeDiskRequest,
-    ResizeVmRequest, RestoreVmRequest, SendMigrationRequest, SnapshotVmRequest, StoragePoolKind,
-    SyncNetworkIsolationRequest, SyncVmFirewallRequest, SyncVpcOverlaysRequest, TransferResponse,
-    UrlDiskSource, VfioDeviceConfig, VmConfig, VmCounters, VmFirewallInterface, VmId, VmState,
-    VpcOverlayConfig, VsockConfig, WaitForGuestAgentRequest,
+    ImportErofsImageResponse, MemoryConfig, NetConfig, NodeInfo, NumaPlacement, PayloadConfig,
+    PreflightImageRequest, PreflightImageResponse, ReceiveMigrationRequest, RemoveDeviceRequest,
+    ResizeDiskRequest, ResizeVmRequest, RestoreVmRequest, SendMigrationRequest, SnapshotVmRequest,
+    StoragePoolKind, SyncNetworkIsolationRequest, SyncVmFirewallRequest, SyncVpcOverlaysRequest,
+    TransferResponse, UrlDiskSource, VfioDeviceConfig, VmConfig, VmCounters, VmFirewallInterface,
+    VmId, VmState, VpcOverlayConfig, VsockConfig, WaitForGuestAgentRequest,
     file_transfer_service_client::FileTransferServiceClient, guest_call_input,
     vm_service_client::VmServiceClient,
 };
@@ -1173,41 +1172,6 @@ impl NodeClient {
         consume_create_disk_stream(&mut stream, "create_disk (erofs)", &mut on_progress).await
     }
 
-    /// Create a disk from an OverlayBD TCMU block device.
-    /// Mounts the OverlayBD device on the node, copies its contents to a raw file, unmounts.
-    /// Calls `on_progress(bytes_written)` for each intermediate progress update from the node.
-    /// The returned future from `on_progress` is awaited inline, so DB updates are serialized.
-    #[instrument(skip(self, on_progress))]
-    pub async fn create_disk_from_overlaybd<F, Fut>(
-        &self,
-        path: &str,
-        size_bytes: i64,
-        source: OverlayBdDiskSource,
-        mut on_progress: F,
-    ) -> Result<i64>
-    where
-        F: FnMut(i64) -> Fut,
-        Fut: std::future::Future<Output = ()>,
-    {
-        debug!(
-            "Creating disk from OverlayBD on node {}: path={path} image_ref={}",
-            self.address, source.image_ref
-        );
-
-        let mut stream = self
-            .send_create_disk_request(
-                CreateDiskRequest {
-                    path: path.to_string(),
-                    size_bytes,
-                    source: Some(node::create_disk_request::Source::Overlaybd(source)),
-                },
-                "create_disk (overlaybd)",
-            )
-            .await?;
-
-        consume_create_disk_stream(&mut stream, "create_disk (overlaybd)", &mut on_progress).await
-    }
-
     async fn send_create_disk_request(
         &self,
         request: CreateDiskRequest,
@@ -1225,37 +1189,6 @@ impl NodeClient {
                 )
             })?
             .into_inner())
-    }
-
-    /// Import (convert + push) an OCI image for OverlayBD lazy loading
-    #[instrument(skip(self))]
-    pub async fn import_overlaybd_image(
-        &self,
-        image_ref: &str,
-        registry_url: &str,
-    ) -> Result<ImportOverlayBdResponse> {
-        debug!(
-            "Importing OverlayBD image {} to {} on node {}",
-            image_ref, registry_url, self.address
-        );
-
-        let mut client = self.connect_vm_service().await?;
-
-        let response = client
-            .import_overlay_bd_image(ImportOverlayBdRequest {
-                image_ref: image_ref.to_string(),
-                registry_url: registry_url.to_string(),
-            })
-            .await
-            .map_err(|s| {
-                anyhow::anyhow!(
-                    "gRPC import_overlaybd_image failed: code={:?} message={}",
-                    s.code(),
-                    s.message()
-                )
-            })?;
-
-        Ok(response.into_inner())
     }
 
     /// Make the EROFS image of an OCI image on the node, which a VM boots
@@ -1296,26 +1229,19 @@ impl NodeClient {
     pub async fn preflight_image(
         &self,
         image_ref: &str,
-        registry_url: Option<&str>,
         architecture: &str,
         boot_mode: &str,
-        erofs: bool,
         cache_registry: Option<&str>,
     ) -> Result<PreflightImageResponse> {
-        debug!(
-            "Preflighting image {} on node {} (erofs={})",
-            image_ref, self.address, erofs
-        );
+        debug!("Preflighting image {} on node {}", image_ref, self.address);
 
         let mut client = self.connect_vm_service().await?;
 
         let response = client
             .preflight_image(PreflightImageRequest {
                 image_ref: image_ref.to_string(),
-                registry_url: registry_url.unwrap_or_default().to_string(),
                 architecture: architecture.to_string(),
                 boot_mode: boot_mode.to_string(),
-                erofs,
                 cache_registry: cache_registry.map(str::to_string),
             })
             .await
@@ -1349,7 +1275,6 @@ impl NodeClient {
         &self,
         pool: &crate::model::storage_pools::StoragePool,
         object_id: Uuid,
-        upper_layer: bool,
     ) -> Result<()> {
         use crate::model::storage_pools::StoragePoolType;
         let pool_kind = match pool.pool_type {
@@ -1364,13 +1289,12 @@ impl NodeClient {
                 pool_kind: pool_kind as i32,
                 config_json: pool.config.to_string(),
                 object_id: object_id.to_string(),
-                upper_layer,
             })
             .await?;
         Ok(())
     }
 
-    /// Attach a storage pool on the node (mount NFS, verify OverlayBD registry, create local dir).
+    /// Attach a storage pool on the node (mount NFS, log in to an iSCSI target, create a local dir).
     /// Returns an error if the pool kind is unrecognised or the underlying operation fails.
     #[instrument(skip(self))]
     pub async fn attach_storage_pool(
@@ -1387,7 +1311,6 @@ impl NodeClient {
         let pool_kind = match pool.pool_type {
             StoragePoolType::Local => StoragePoolKind::Local,
             StoragePoolType::Nfs => StoragePoolKind::Nfs,
-            StoragePoolType::OverlayBd => StoragePoolKind::Overlaybd,
             StoragePoolType::Block => StoragePoolKind::Block,
         };
 
@@ -1435,7 +1358,6 @@ impl NodeClient {
         let pool_kind = match pool.pool_type {
             StoragePoolType::Local => StoragePoolKind::Local,
             StoragePoolType::Nfs => StoragePoolKind::Nfs,
-            StoragePoolType::OverlayBd => StoragePoolKind::Overlaybd,
             StoragePoolType::Block => StoragePoolKind::Block,
         };
 
