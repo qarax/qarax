@@ -317,7 +317,7 @@ impl VmManager {
             let body =
                 serde_json::json!({ "destination_url": format!("file://{}", dir.display()) })
                     .to_string();
-            Self::send_api_request(
+            Self::send_api_request_without_deadline(
                 &source.socket_path,
                 "PUT",
                 "/api/v1/vm.snapshot",
@@ -408,7 +408,13 @@ impl VmManager {
                 "resume": false,
             })
             .to_string();
-            Self::send_api_request(&socket_path, "PUT", "/api/v1/vm.restore", Some(&body)).await?;
+            Self::send_api_request_without_deadline(
+                &socket_path,
+                "PUT",
+                "/api/v1/vm.restore",
+                Some(&body),
+            )
+            .await?;
 
             let vm = Machine::connect(MachineConfig {
                 vm_id: Uuid::parse_str(&fork_id)

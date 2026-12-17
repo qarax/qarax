@@ -99,6 +99,7 @@ impl From<crate::cloud_hypervisor::VmManagerError> for VmmError {
             E::SpawnError(e) => VmmError::SpawnError(e),
             E::InvalidConfig(msg) => VmmError::InvalidConfig(msg),
             E::ProcessError(msg) => VmmError::ProcessError(msg),
+            e @ E::NoAnswer(_) => VmmError::ProcessError(e.to_string()),
             E::TapError(msg) => VmmError::TapError(msg),
             E::MigrationError(msg) => VmmError::MigrationError(msg),
             E::StorageError(msg) => VmmError::StorageError(msg),
