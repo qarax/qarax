@@ -433,7 +433,8 @@ impl VmManager {
         };
 
         // Use raw API for boot so we get the full error response body
-        Self::send_api_request(&socket_path, "PUT", "/api/v1/vm.boot", None).await?;
+        Self::send_api_request_without_deadline(&socket_path, "PUT", "/api/v1/vm.boot", None)
+            .await?;
 
         if let Ok(instance) = self.lock_vm(vm_id).await {
             instance.set_status(VmStatus::Running);
@@ -474,9 +475,11 @@ impl VmManager {
         ) && Self::keeps_vm_after_guest_power_off(&socket_path).await;
         if !(takes_power_button && self.power_off_guest(vm_id, &socket_path).await) {
             // Best-effort: if CH is already gone (socket missing, connection refused),
-            // log a warning and continue — the VM is effectively stopped.
+            // log a warning and continue — the VM is effectively stopped. One
+            // that doesn't answer may still run the guest, which a force stop ends.
             match Self::send_api_request(&socket_path, "PUT", "/api/v1/vm.shutdown", None).await {
                 Ok(_) => {}
+                Err(e @ VmManagerError::NoAnswer(_)) => return Err(e),
                 Err(e) => {
                     warn!(
                         "VM {} CH shutdown request failed (treating as already stopped): {}",

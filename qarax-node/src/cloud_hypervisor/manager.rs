@@ -103,6 +103,12 @@ pub enum VmManagerError {
     #[error("Process error: {0}")]
     ProcessError(String),
 
+    /// Cloud Hypervisor took a request, named by its method and path, and
+    /// didn't answer it within [`VMM_ANSWER_TIMEOUT`]. It may still carry
+    /// the request out.
+    #[error("Cloud Hypervisor did not answer {0} within {secs}s", secs = VMM_ANSWER_TIMEOUT.as_secs())]
+    NoAnswer(String),
+
     #[error("TAP device error: {0}")]
     TapError(String),
 
@@ -186,10 +192,11 @@ impl VmInstance {
 }
 
 /// A VM the manager knows. Operations on it hold its lock to use or change its
-/// instance, some of them across requests to its VMM (`get_vm_info`, for at
-/// most [`VMM_ANSWER_TIMEOUT`]; adding a device; a snapshot of it, a fork's
-/// or its own), so a VMM that is slow or hung holds up its own VM's operations
-/// only. Reads of all the node's VMs take each one's last known config and
+/// instance, some of them across requests to its VMM (one it answers at
+/// once, such as `get_vm_info` or adding a device, for at most
+/// [`VMM_ANSWER_TIMEOUT`]; a snapshot of it, a fork's or its own, for as long
+/// as that takes), so a VMM that is slow or hung holds up its own VM's
+/// operations only. Reads of all the node's VMs take each one's last known config and
 /// status from `summary`, without the lock, and so does a `get_vm_info`
 /// that has waited [`VMM_ANSWER_TIMEOUT`] for the lock.
 struct ManagedVm {

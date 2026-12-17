@@ -179,11 +179,12 @@ fn resolve_vsock_config_sets_defaults() {
 }
 
 /// Answers Cloud Hypervisor API requests on `listener` with the body
-/// `respond(method, endpoint, request body)` returns. Aborting the returned
-/// task closes the listener, as the VMM exiting would.
-fn serve_fake_cloud_hypervisor(
+/// `respond(method, endpoint, request body)` returns, and leaves one it
+/// returns `None` for unanswered, as a VMM that has stopped answering does.
+/// Aborting the returned task closes the listener, as the VMM exiting would.
+fn serve_fake_cloud_hypervisor<Answer: Into<Option<String>>>(
     listener: tokio::net::UnixListener,
-    respond: impl Fn(&str, &str, &str) -> String + Send + Sync + 'static,
+    respond: impl Fn(&str, &str, &str) -> Answer + Send + Sync + 'static,
 ) -> tokio::task::JoinHandle<()> {
     let respond = Arc::new(respond);
     tokio::spawn(async move {
@@ -199,7 +200,9 @@ fn serve_fake_cloud_hypervisor(
                     let method = parts.next().unwrap();
                     let endpoint = parts.next().unwrap().rsplit('/').next().unwrap();
                     let request_body = request.split_once("\r\n\r\n").map_or("", |(_, b)| b);
-                    let body = respond(method, endpoint, request_body);
+                    let Some(body) = respond(method, endpoint, request_body).into() else {
+                        return std::future::pending().await;
+                    };
                     let response = format!(
                         "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{}",
                         body.len(),
@@ -424,6 +427,34 @@ async fn a_vm_whose_vmm_does_not_answer_is_recovered_with_an_unknown_status() {
     let recovered = manager.list_vms().await;
     assert_eq!(recovered.len(), 1);
     assert_eq!(recovered[0].status(), VmStatus::Unknown);
+}
+
+/// Stopping a VM whose VMM doesn't answer fails, and the VM isn't reported
+/// stopped: the VMM may still run its guest. A force stop ends it.
+#[tokio::test]
+async fn stopping_a_vm_whose_vmm_does_not_answer_fails() {
+    let directory = TempDir::new().unwrap();
+    let manager = test_manager(&directory);
+    let vm_id = Uuid::new_v4().to_string();
+    serve_vmm(
+        tokio::net::UnixListener::bind(manager.socket_path(&vm_id)).unwrap(),
+        watch::channel(None).1,
+    );
+    add_running_vm(&manager, &vm_id).await;
+
+    // A status query, then vm.shutdown, each given up on.
+    let error = tokio::time::timeout(
+        PAST_VMM_ANSWER_TIMEOUT + VMM_ANSWER_TIMEOUT,
+        manager.stop_vm(&vm_id),
+    )
+    .await
+    .expect("stopping the VM waited for its VMM")
+    .expect_err("a VM whose VMM does not answer was reported stopped");
+    assert_matches!(error, VmManagerError::NoAnswer(_));
+    assert_eq!(
+        manager.lock_vm(&vm_id).await.unwrap().status(),
+        VmStatus::Running
+    );
 }
 
 #[tokio::test]
@@ -731,6 +762,56 @@ async fn send_migration_waits_for_the_migration_to_end() {
             }
         }
     }
+}
+
+/// A VMM slow to answer a ping while it migrates its VM out is still up, and
+/// so is the migration: `send_migration` goes on waiting for its outcome
+/// rather than taking the VMM to have exited.
+#[tokio::test]
+async fn send_migration_waits_for_a_vmm_slow_to_answer() {
+    let directory = TempDir::new().unwrap();
+    let manager = test_manager(&directory);
+    let vm_id = Uuid::new_v4().to_string();
+    let events_path = manager.events_path(&vm_id);
+    std::fs::write(&events_path, "").unwrap();
+
+    let (pinged, mut pings) = tokio::sync::mpsc::unbounded_channel();
+    serve_fake_cloud_hypervisor(
+        tokio::net::UnixListener::bind(manager.socket_path(&vm_id)).unwrap(),
+        move |method, endpoint, _| match (method, endpoint) {
+            ("PUT", "vm.send-migration") => Some(String::new()),
+            ("GET", "vmm.ping") => {
+                pinged.send(()).unwrap();
+                None
+            }
+            _ => panic!("unexpected request: {method} {endpoint}"),
+        },
+    );
+    add_running_vm(&manager, &vm_id).await;
+
+    // Finished once the first ping has gone unanswered and the second is
+    // asked, after send_migration has seen no outcome yet.
+    tokio::spawn(async move {
+        for _ in 0..2 {
+            pings.recv().await.unwrap();
+        }
+        let finished = serde_json::json!({"source": "vm", "event": "migration-starting"})
+            .to_string()
+            + &serde_json::json!({"source": "vm", "event": "migration-finished"}).to_string();
+        std::fs::write(&events_path, finished).unwrap();
+    });
+    let request = ProtoSendMigrationRequest {
+        vm_id: vm_id.clone(),
+        destination_url: "tcp:destination:49152".to_string(),
+        ..Default::default()
+    };
+    tokio::time::timeout(
+        PAST_VMM_ANSWER_TIMEOUT + VMM_ANSWER_TIMEOUT,
+        manager.send_migration(&request),
+    )
+    .await
+    .expect("send_migration went on waiting after the migration finished")
+    .expect("send_migration took a VMM slow to answer for one that had exited");
 }
 
 /// The migration's settings and this node's TLS certificates reach Cloud

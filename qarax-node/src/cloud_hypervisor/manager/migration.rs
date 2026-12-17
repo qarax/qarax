@@ -25,8 +25,13 @@ impl VmManager {
         let vm = self.lock_vm(vm_id).await?;
         Self::while_paused(&vm, async || {
             let body = format!(r#"{{"destination_url":"{}"}}"#, snapshot_url);
-            Self::send_api_request(&vm.socket_path, "PUT", "/api/v1/vm.snapshot", Some(&body))
-                .await?;
+            Self::send_api_request_without_deadline(
+                &vm.socket_path,
+                "PUT",
+                "/api/v1/vm.snapshot",
+                Some(&body),
+            )
+            .await?;
             // With the VM still paused: the copies hold what its guest wrote
             // up to the snapshot of its memory.
             crate::snapshot::capture_disks(snapshot_url, disks).await?;
@@ -120,8 +125,13 @@ impl VmManager {
         // Call vm.restore — Cloud Hypervisor reads all config from the snapshot.
         // After vm.restore, CH leaves the VM in paused state; vm.resume is required.
         let body = format!(r#"{{"source_url":"{}","prefault":false}}"#, source_url);
-        if let Err(e) =
-            Self::send_api_request(&socket_path, "PUT", "/api/v1/vm.restore", Some(&body)).await
+        if let Err(e) = Self::send_api_request_without_deadline(
+            &socket_path,
+            "PUT",
+            "/api/v1/vm.restore",
+            Some(&body),
+        )
+        .await
         {
             // Kill the CH process if restore fails.
             let _ = tokio::fs::remove_file(&socket_path).await;
@@ -368,7 +378,7 @@ impl VmManager {
         let socket_path_bg = socket_path.clone();
         let vm_id_bg = vm_id.to_string();
         let receiving = tokio::spawn(async move {
-            match Self::send_api_request(
+            match Self::send_api_request_without_deadline(
                 &socket_path_bg,
                 "PUT",
                 "/api/v1/vm.receive-migration",
@@ -488,9 +498,7 @@ impl VmManager {
         loop {
             // Checked before reading the events: the VMM exits right after
             // reporting success.
-            let vmm_alive = Self::send_api_request(socket_path, "GET", "/api/v1/vmm.ping", None)
-                .await
-                .is_ok();
+            let vmm_alive = Self::vmm_is_up(socket_path).await;
             let events = tokio::fs::read(events_path).await.map_err(|e| {
                 VmManagerError::MigrationError(format!(
                     "failed to read {}: {e}",
@@ -527,10 +535,7 @@ impl VmManager {
         let timeout_secs = timeout_secs.unwrap_or(3600);
         let deadline =
             tokio::time::Instant::now() + Duration::from_secs(timeout_secs.unsigned_abs() + 60);
-        while Self::send_api_request(socket_path, "GET", "/api/v1/vmm.ping", None)
-            .await
-            .is_ok()
-        {
+        while Self::vmm_is_up(socket_path).await {
             if tokio::time::Instant::now() >= deadline {
                 return Err(VmManagerError::MigrationError(format!(
                     "VM {vm_id} is still on this node {timeout_secs}s after its migration started"
@@ -539,6 +544,16 @@ impl VmManager {
             sleep(MIGRATION_POLL_INTERVAL).await;
         }
         Ok(())
+    }
+
+    /// Whether the Cloud Hypervisor at `socket_path` is still up: one that has
+    /// exited refuses the connection, while one slow to answer a ping is still
+    /// there, and so is its migration.
+    async fn vmm_is_up(socket_path: &PathBuf) -> bool {
+        match Self::send_api_request(socket_path, "GET", "/api/v1/vmm.ping", None).await {
+            Ok(_) | Err(VmManagerError::NoAnswer(_)) => true,
+            Err(_) => false,
+        }
     }
 
     fn migration_tls_dir(&self) -> Option<String> {
