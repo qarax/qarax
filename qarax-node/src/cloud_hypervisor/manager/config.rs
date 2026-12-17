@@ -110,6 +110,14 @@ impl VmManager {
             sdk_config.vsock = Some(Box::new(Self::proto_vsock_to_sdk(vsock)?));
         }
 
+        // A balloon that never inflates, for its free page reporting: the
+        // guest reports the pages it frees and Cloud Hypervisor drops them, so
+        // a VM holds the memory it uses, not the most it has ever used.
+        sdk_config.balloon = Some(Box::new(models::BalloonConfig {
+            free_page_reporting: Some(true),
+            ..models::BalloonConfig::new(0)
+        }));
+
         // NUMA placement (optional)
         if let Some(placement) = &config.numa_placement {
             Self::apply_numa_placement(&mut sdk_config, placement);

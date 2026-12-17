@@ -159,7 +159,11 @@ Measured with Firecracker on a laptop with a 256 MiB guest, the node in a contai
 
 A fork's memory grows by what it writes. Data it reads from a disk or
 re-reads after its page cache drops also becomes its own; the page cache it
-inherits stays shared.
+inherits stays shared. It shrinks again by what its guest frees: every VM has
+a balloon device that never inflates, through which the guest kernel reports
+the pages it frees (free page reporting, `CONFIG_PAGE_REPORTING`), and the
+hypervisor drops them. On a fork it drops only the fork's own copy of a page:
+the memory image the fork shares with its siblings is never written.
 
 ## What a fork counts against its host
 
