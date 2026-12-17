@@ -8,7 +8,7 @@
 # VM_* boot defaults.
 
 # Node 24 still ships corepack, which runs the pnpm that webui/package.json pins.
-FROM node:24-alpine AS webui
+FROM node:26-alpine AS webui
 RUN corepack enable
 WORKDIR /src/webui
 COPY webui/package.json webui/pnpm-lock.yaml webui/pnpm-workspace.yaml webui/.npmrc ./
