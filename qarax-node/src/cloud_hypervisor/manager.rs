@@ -28,7 +28,6 @@ use tokio::net::UnixStream;
 use prost::Message;
 
 use crate::image_boot::ImageBoot;
-use crate::overlaybd::OverlayBdManager;
 use crate::rpc::node::StoragePoolKind;
 use crate::rpc::node::{
     ConsoleConfig as ProtoConsoleConfig, ConsoleMode as ProtoConsoleMode,
@@ -107,9 +106,6 @@ pub enum VmManagerError {
     #[error("TAP device error: {0}")]
     TapError(String),
 
-    #[error("OverlayBD error: {0}")]
-    OverlayBdError(#[from] crate::overlaybd::OverlayBdError),
-
     #[error("Migration error: {0}")]
     MigrationError(String),
 
@@ -158,9 +154,6 @@ struct VmInstance {
     console_pty_path: Option<String>,
     /// Host-side UNIX socket used for virtio-vsock guest-agent access
     vsock_socket_path: Option<PathBuf>,
-    /// Which storage backend mapped a disk for this VM (if any).
-    /// Used by delete_vm to call the correct backend's unmap().
-    storage_backend_kind: Option<StoragePoolKind>,
     /// Its snapshot as a seed, which its forks as a seed load
     /// ([`VmManager::fork_seed`]): taken at the first, dropped when it stops.
     seed_snapshot: Option<Arc<SeedSnapshot>>,
@@ -225,11 +218,8 @@ pub struct VmManager {
     ch_binary: PathBuf,
     /// The VMs, and the ids of those being added.
     vms: Vms<ManagedVm>,
-    /// Storage backend registry for attach/detach/map/unmap operations
+    /// Storage backend registry for attach/detach operations
     storage_backends: StorageBackendRegistry,
-    /// Direct reference to OverlayBdManager for import operations
-    /// (shared Arc with the OverlayBD storage backend)
-    overlaybd_manager: Option<Arc<OverlayBdManager>>,
     /// Path to qarax-init used for OCI boot injection and preflight checks.
     qarax_init_binary: Option<PathBuf>,
     /// How long `stop_vm` waits for a guest to power off after pressing its
@@ -248,7 +238,6 @@ impl VmManager {
         runtime_dir: impl Into<PathBuf>,
         ch_binary: impl Into<PathBuf>,
         storage_backends: StorageBackendRegistry,
-        overlaybd_manager: Option<Arc<OverlayBdManager>>,
         qarax_init_binary: Option<PathBuf>,
         graceful_stop_timeout: Duration,
         migration_tls: Option<MigrationTlsDir>,
@@ -267,7 +256,6 @@ impl VmManager {
             ch_binary,
             vms: Vms::default(),
             storage_backends,
-            overlaybd_manager,
             qarax_init_binary,
             graceful_stop_timeout,
             migration_tls,
@@ -288,11 +276,6 @@ impl VmManager {
     /// Whether migrations in and out of this node use TLS.
     pub fn has_migration_tls(&self) -> bool {
         self.migration_tls.is_some()
-    }
-
-    /// Get the OverlayBD manager if configured (used for import operations)
-    pub fn overlaybd_manager(&self) -> Option<&Arc<OverlayBdManager>> {
-        self.overlaybd_manager.as_ref()
     }
 
     pub fn qarax_init_binary(&self) -> Option<&Path> {

@@ -17,8 +17,8 @@ use qarax_api::{
     vms::{
         AttachDiskRequest, AttachSecurityGroupRequest, BootMode, CommitVmRequest, CommitVmResponse,
         CreateSnapshotRequest, CreateVmResponse, DiskResizeRequest, ErofsTransport, ForkVmRequest,
-        Hypervisor, ImageBoot, MigrationMemoryMode, MigrationOptions, MigrationTimeoutAction,
-        NewVm, NewVmNetwork, RestoreRequest, RunVmRequest, Vm, VmImagePreflightRequest,
+        Hypervisor, MigrationMemoryMode, MigrationOptions, MigrationTimeoutAction, NewVm,
+        NewVmNetwork, RestoreRequest, RunVmRequest, Vm, VmImagePreflightRequest,
         VmImagePreflightResponse, VmMigrateRequest, VmMigrateResponse, VmResizeRequest,
         VmStartResponse, VmStatus,
     },
@@ -108,9 +108,6 @@ enum VmCommand {
         /// Boot mode (default: kernel)
         #[arg(long, value_enum)]
         boot_mode: Option<BootMode>,
-        /// OCI image boot backend to preflight against (overlaybd or erofs)
-        #[arg(long, value_enum)]
-        image_boot: Option<ImageBoot>,
     },
     /// Stop a VM, letting the guest shut down first (forced off after the
     /// node's graceful stop timeout)
@@ -144,7 +141,7 @@ enum VmCommand {
     Process(ProcessCommand),
     #[command(flatten)]
     Files(FileCommand),
-    /// Attach a storage object as a disk on a VM (local, NFS, or OverlayBD)
+    /// Attach a storage object as a disk on a VM (local, NFS, or iSCSI)
     AttachDisk {
         /// VM name or ID
         vm: String,
@@ -344,16 +341,12 @@ struct CreateArgs {
     /// Description
     #[arg(long)]
     description: Option<String>,
-    /// OCI image reference (triggers async creation)
+    /// OCI image reference (triggers async creation). The host flattens the
+    /// image into a read-only EROFS image mapped into the guest; its writes
+    /// live in guest tmpfs by default, or on a disk with --image-upper-size or
+    /// --persistent-upper-pool
     #[arg(long)]
     image_ref: Option<String>,
-    /// How to boot the image (the --image-ref or the template's):
-    /// overlaybd (default; needs an OverlayBD pool on the host) or erofs (the
-    /// host flattens the image into a read-only EROFS image mapped into the
-    /// guest; ephemeral writes live in guest tmpfs by default, or on a disk
-    /// with --image-upper-size or --persistent-upper-pool)
-    #[arg(long, value_enum)]
-    image_boot: Option<ImageBoot>,
     /// Size of the ext4 overlayfs upper disk for EROFS VMs (e.g. 10GiB; min 16MiB).
     /// With --persistent-upper-pool, sizes the persistent upper disk (default 64GiB);
     /// without it, creates a node-local ephemeral sparse ext4 upper disk instead of tmpfs.
@@ -416,8 +409,7 @@ struct CreateArgs {
     #[arg(long)]
     numa_node: Option<i32>,
     /// Storage pool name or ID for a persistent OCI upper layer (requires --image-ref).
-    /// Supported for both OverlayBD and EROFS; pool must be Local or NFS and
-    /// attached to the host running the VM.
+    /// The pool must be Local or NFS and attached to the host running the VM.
     #[arg(long, requires = "image_ref")]
     persistent_upper_pool: Option<String>,
     #[command(flatten)]
@@ -495,10 +487,7 @@ row!(Vm, |vm| {
     "Host": or_dash(vm.host_id),
     "vCPUs": format!("{}/{}", vm.boot_vcpus, vm.max_vcpus),
     "Memory": bytes(vm.memory_size),
-    "Image": or_dash(vm.image_ref.as_ref().map(|image| match vm.image_boot {
-        Some(boot) => format!("{image} ({boot})"),
-        None => image.clone(),
-    })),
+    "Image": or_dash(vm.image_ref.as_ref()),
     "Tags": vm.tags.join(","),
 });
 
@@ -581,14 +570,12 @@ pub async fn run(args: VmArgs, client: &Client, output: OutputFormat) -> anyhow:
             host,
             architecture,
             boot_mode,
-            image_boot,
         } => {
             let request = VmImagePreflightRequest {
                 image_ref,
                 host_id: resolve_opt::<Host>(client, host.as_deref()).await?,
                 architecture,
                 boot_mode,
-                image_boot,
             };
             let response: VmImagePreflightResponse =
                 client.post("/vms/preflight").json(&request).fetch().await?;
@@ -892,7 +879,6 @@ async fn create(client: &Client, args: CreateArgs, output: OutputFormat) -> anyh
         boot_mode: args.boot_mode,
         description: args.description,
         image_ref: args.image_ref,
-        image_boot: args.image_boot,
         image_upper_size_bytes: args.image_upper_size,
         image_transport: args.image_transport,
         network_id,

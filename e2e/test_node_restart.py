@@ -7,17 +7,13 @@ again, stopped or killed while running, defines it on the node from its
 record first.
 
 The test restarts qarax-node containers, so it must run against the standard
-e2e compose project. A container restart, unlike a host reboot, also leaves
-an image VM's OverlayBD device in the host kernel's configfs, which its new
-definition has to replace.
+e2e compose project.
 """
 
 import uuid
 
 from helpers import (
     MIB,
-    REGISTRY_INTERNAL_URL,
-    attach_overlaybd_pool,
     compose,
     create_vm,
     get_host,
@@ -40,7 +36,6 @@ async def test_vms_start_again_after_their_node_restarts(
     again."""
     suffix = uuid.uuid4().hex[:6]
     vm_ids = []
-    pool_id = None
     try:
         stopped_id = await create_vm(client, f"e2e-restart-stopped-{suffix}")
         vm_ids.append(stopped_id)
@@ -56,16 +51,6 @@ async def test_vms_start_again_after_their_node_restarts(
         vm_ids.append(firecracker_id)
         await start_vm(client, firecracker_id, timeout=VM_OPERATION_TIMEOUT)
 
-        pool_id = await client.post(
-            "/storage-pools",
-            json={
-                "name": f"e2e-restart-obd-{suffix}",
-                "pool_type": "overlay_bd",
-                "config": {"url": f"http://{REGISTRY_INTERNAL_URL}"},
-            },
-            expect=201,
-        )
-        await attach_overlaybd_pool(client, pool_id)
         image = await client.post(
             "/vms",
             json={
@@ -100,5 +85,3 @@ async def test_vms_start_again_after_their_node_restarts(
     finally:
         for vm_id in vm_ids:
             await client.delete(f"/vms/{vm_id}")
-        if pool_id is not None:
-            await client.delete(f"/storage-pools/{pool_id}")

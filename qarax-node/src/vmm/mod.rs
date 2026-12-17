@@ -51,9 +51,6 @@ pub enum VmmError {
     #[error("TAP device error: {0}")]
     TapError(String),
 
-    #[error("OverlayBD error: {0}")]
-    OverlayBdError(String),
-
     #[error("Migration error: {0}")]
     MigrationError(String),
 
@@ -103,7 +100,6 @@ impl From<crate::cloud_hypervisor::VmManagerError> for VmmError {
             E::InvalidConfig(msg) => VmmError::InvalidConfig(msg),
             E::ProcessError(msg) => VmmError::ProcessError(msg),
             E::TapError(msg) => VmmError::TapError(msg),
-            E::OverlayBdError(e) => VmmError::OverlayBdError(e.to_string()),
             E::MigrationError(msg) => VmmError::MigrationError(msg),
             E::StorageError(msg) => VmmError::StorageError(msg),
             E::GuestAgentUnavailable(msg) => VmmError::GuestAgentUnavailable(msg),
@@ -114,7 +110,7 @@ impl From<crate::cloud_hypervisor::VmManagerError> for VmmError {
 
 /// Core VM lifecycle operations that all hypervisor backends must implement.
 ///
-/// Infrastructure concerns (storage backends, OverlayBD, networking, node info)
+/// Infrastructure concerns (storage backends, networking, node info)
 /// stay in `VmServiceImpl` since they are either VMM-agnostic or CH-specific.
 #[async_trait]
 pub trait VmmManager: Send + Sync + 'static {

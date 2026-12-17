@@ -16,7 +16,6 @@ fn test_manager(runtime_dir: &TempDir) -> VmManager {
         "/bin/true",
         StorageBackendRegistry::new(),
         None,
-        None,
         // Short, so stop_vm tests reach the forced stop quickly.
         Duration::from_secs(1),
         None,
@@ -179,107 +178,6 @@ fn resolve_vsock_config_sets_defaults() {
     );
 }
 
-#[tokio::test]
-async fn recovered_vm_deletion_cleans_overlaybd_state_and_preserves_external_upper() {
-    use crate::storage::overlaybd::OverlayBdBackend;
-    use tokio::net::UnixListener;
-
-    // Cover both historical device-path results and daemon status messages,
-    // plus a plain disk VM that has no OverlayBD state.
-    for result in [Some("/dev/sdz"), Some("success"), None] {
-        let directory = TempDir::new().unwrap();
-        let runtime = directory.path().join("vms");
-        tokio::fs::create_dir(&runtime).await.unwrap();
-        let cache = directory.path().join("overlaybd");
-        let vm_id = Uuid::new_v4().to_string();
-        let mapping_dir = cache.join(&vm_id);
-        let upper = directory.path().join("persistent.upper.data");
-        tokio::fs::write(&upper, b"guest data").await.unwrap();
-        if let Some(result) = result {
-            tokio::fs::create_dir_all(&mapping_dir).await.unwrap();
-            tokio::fs::write(
-                mapping_dir.join("config.json"),
-                serde_json::json!({
-                    "upper": {"data": upper}, "lowers": [],
-                })
-                .to_string(),
-            )
-            .await
-            .unwrap();
-            tokio::fs::write(mapping_dir.join("result"), result)
-                .await
-                .unwrap();
-        }
-        let overlaybd = Arc::new(OverlayBdManager::new(
-            "unused-convertor",
-            &cache,
-            Vec::new(),
-        ));
-        overlaybd.recover().await;
-        assert_eq!(overlaybd.has_mapping(&vm_id).await, result.is_some());
-        let mut backends = StorageBackendRegistry::new();
-        backends.register(
-            StoragePoolKind::Overlaybd,
-            Arc::new(OverlayBdBackend::new(overlaybd.clone(), None)),
-        );
-        let manager = VmManager::with_storage(
-            &runtime,
-            "unused-cloud-hypervisor",
-            backends,
-            Some(overlaybd.clone()),
-            None,
-            Duration::from_secs(1),
-            None,
-        );
-        let config = ProtoVmConfig {
-            vm_id: vm_id.clone(),
-            disks: vec![ProtoDiskConfig {
-                id: "rootfs".into(),
-                path: Some("/dev/sdz".into()),
-                ..Default::default()
-            }],
-            ..Default::default()
-        };
-        tokio::fs::write(manager.config_path(&vm_id), config.encode_to_vec())
-            .await
-            .unwrap();
-        let socket = manager.socket_path(&vm_id);
-        let requests = Arc::new(std::sync::Mutex::new(Vec::new()));
-        let served = requests.clone();
-        serve_fake_cloud_hypervisor(
-            UnixListener::bind(&socket).unwrap(),
-            move |method, endpoint, _| {
-                served.lock().unwrap().push(format!("{method} {endpoint}"));
-                match endpoint {
-                    "vm.info" => vm_info(models::VmState::Running),
-                    _ => String::new(),
-                }
-            },
-        );
-        manager.recover_vms().await;
-        {
-            let instance = manager.lock_vm(&vm_id).await.unwrap();
-            assert_eq!(instance.status(), VmStatus::Running);
-            assert_eq!(
-                instance.storage_backend_kind,
-                result.map(|_| StoragePoolKind::Overlaybd)
-            );
-        }
-        manager.delete_vm(&vm_id).await.unwrap();
-        // Its process isn't the node's to kill: Cloud Hypervisor is asked to
-        // stop the VM.
-        assert_eq!(
-            *requests.lock().unwrap(),
-            ["GET vm.info", "PUT vm.shutdown"]
-        );
-        assert!(!mapping_dir.exists());
-        assert!(!overlaybd.has_mapping(&vm_id).await);
-        assert!(!socket.exists());
-        assert!(!manager.config_path(&vm_id).exists());
-        assert_eq!(tokio::fs::read(&upper).await.unwrap(), b"guest data");
-    }
-}
-
 /// Answers Cloud Hypervisor API requests on `listener` with the body
 /// `respond(method, endpoint, request body)` returns. Aborting the returned
 /// task closes the listener, as the VMM exiting would.
@@ -341,7 +239,6 @@ async fn add_running_vm(manager: &VmManager, vm_id: &str) {
         serial_pty_path: None,
         console_pty_path: None,
         vsock_socket_path: None,
-        storage_backend_kind: None,
         seed_snapshot: None,
     };
     manager
@@ -856,7 +753,6 @@ async fn send_migration_passes_tls_and_settings_to_cloud_hypervisor() {
         directory.path(),
         "/bin/true",
         StorageBackendRegistry::new(),
-        None,
         None,
         Duration::from_secs(1),
         Some(MigrationTlsDir::new(tls_dir.clone()).unwrap()),

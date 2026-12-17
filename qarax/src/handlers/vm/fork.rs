@@ -140,7 +140,7 @@ pub(crate) async fn create_forks_tx(
             architecture: None,
             storage_pool_id: None,
             required_network_ids: vec![],
-            image_boot: None,
+            boots_image: false,
             gpu: None,
             placement_policy: None,
             excluded_host_ids: vec![],
@@ -161,9 +161,6 @@ pub(crate) async fn create_forks_tx(
         let mut disk_copies = Vec::new();
         for disk in &disks {
             let object_id = match disk {
-                ForkDisk::Image { image_id, .. } => {
-                    storage_objects::copy_oci_image_for_fork_tx(tx, *image_id, fork_vm_id).await?
-                }
                 ForkDisk::Shared { object_id, .. } => *object_id,
                 ForkDisk::Copied {
                     drive_id, object, ..
@@ -388,9 +385,6 @@ async fn forkable_nics(tx: &mut Transaction<'_, Postgres>, vm: &Vm) -> Result<Ve
 
 /// A disk of a VM, as its forks get it.
 enum ForkDisk {
-    /// Its OCI image's: each fork gets the image and the VM's writable layer
-    /// as it was, and an image object and a writable layer of its own.
-    Image { id: Uuid, image_id: Uuid },
     /// A read-only disk, which the forks share.
     Shared { id: Uuid, object_id: Uuid },
     /// A writable disk on a local or NFS pool: each fork gets a copy of it as
@@ -405,27 +399,17 @@ enum ForkDisk {
 impl ForkDisk {
     fn id(&self) -> Uuid {
         match self {
-            ForkDisk::Image { id, .. }
-            | ForkDisk::Shared { id, .. }
-            | ForkDisk::Copied { id, .. } => *id,
+            ForkDisk::Shared { id, .. } | ForkDisk::Copied { id, .. } => *id,
         }
     }
 }
 
-/// The disks of `vm`, as its forks get them. A persistent OverlayBD writable
-/// layer belongs to its storage object, a disk outside a storage pool or on
-/// another kind of pool can't be copied: the forks would write to the same
-/// file. Those are refused.
+/// The disks of `vm`, as its forks get them. A disk outside a storage pool
+/// or on another kind of pool can't be copied: the forks would write to the
+/// same file. Those are refused.
 async fn forkable_disks(tx: &mut Transaction<'_, Postgres>, vm: &Vm) -> Result<Vec<ForkDisk>> {
     let mut forkable = Vec::new();
     for disk in vm_disks::list_by_vm(tx.as_mut(), vm.id).await? {
-        if disk.upper_storage_object_id.is_some() {
-            return Err(Error::UnprocessableEntity(
-                "a VM with a persistent disk layer can't be forked: its forks would \
-                 write to the same layer"
-                    .into(),
-            ));
-        }
         let object = match disk.storage_object_id {
             Some(id) => storage_objects::get(tx.as_mut(), id).await?,
             None => {
@@ -436,12 +420,7 @@ async fn forkable_disks(tx: &mut Transaction<'_, Postgres>, vm: &Vm) -> Result<V
                 )));
             }
         };
-        let fork_disk = if object.object_type == StorageObjectType::OciImage {
-            ForkDisk::Image {
-                id: disk.id,
-                image_id: object.id,
-            }
-        } else if disk.read_only {
+        let fork_disk = if disk.read_only {
             ForkDisk::Shared {
                 id: disk.id,
                 object_id: object.id,

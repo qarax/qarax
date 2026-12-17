@@ -133,19 +133,16 @@ qarax host gpus node-01
 
 Storage pools group directories where images live on hypervisor hosts.
 
-Pool types: `local`, `nfs`, `overlaybd`
+Pool types: `local`, `nfs`, `block`
 
 ```bash
 # Local pool (host-specific, must specify --host)
 qarax storage-pool create local --name local-images \
   --path /var/lib/qarax/local-images --host node-01
 
-# Shared pools (nfs, overlaybd) auto-attach all UP hosts
+# Shared pools (nfs, block) auto-attach all UP hosts
 qarax storage-pool create nfs --name shared-pool \
   --url nfs://10.0.0.5/export/vms
-
-qarax storage-pool create overlaybd --name obd-pool \
-  --url http://registry:5000
 ```
 
 ### Networks
@@ -365,7 +362,7 @@ qarax vm migrate my-vm --host node-02 --connections 4 --max-downtime-ms 500 --ti
 qarax vm migrate my-vm --host node-02 --memory-mode postcopy
 ```
 
-Requires shared storage (NFS or OverlayBD) between both hosts. The migration uses TLS when both hosts' nodes run with `--migration-tls-dir`. A migration between a node with it and one without is refused.
+Requires shared storage (NFS) between both hosts. The migration uses TLS when both hosts' nodes run with `--migration-tls-dir`. A migration between a node with it and one without is refused.
 
 By default a migration copies memory while the guest runs, then pauses it for up to `--max-downtime-ms` to switch over, and cancels at `--timeout-secs` (`--on-timeout finish` switches over anyway). `--memory-mode postcopy` switches over first and moves memory afterwards. That always finishes, even for a guest that writes memory faster than it can be copied, but the VM is lost if the source host or the network fails before all of its memory has moved.
 

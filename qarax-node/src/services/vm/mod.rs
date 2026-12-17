@@ -24,13 +24,13 @@ use crate::rpc::node::{
     ConsoleOutput, DeleteSnapshotRequest, DetachNetworkRequest, DetachNetworkResponse,
     DetachStoragePoolRequest, DeviceCounters, ForkVmRequest, GpuInfo, GuestAgentInfo,
     GuestCallInput, GuestCallOutput, HypervisorType, ImportErofsImageRequest,
-    ImportErofsImageResponse, ImportOverlayBdRequest, ImportOverlayBdResponse, NodeInfo, NumaNode,
-    PreflightCheck, PreflightImageRequest, PreflightImageResponse, ProbeImageFormatRequest,
-    ProbeImageFormatResponse, ReceiveMigrationRequest, ReceiveMigrationResponse,
-    RemoveDeviceRequest, ResizeDiskRequest, ResizeVmRequest, RestoreVmRequest,
-    SendMigrationRequest, SnapshotVmRequest, StoragePoolKind, SyncNetworkIsolationRequest,
-    SyncVmFirewallRequest, SyncVpcOverlaysRequest, VmConfig, VmCounters, VmFirewallInterface, VmId,
-    VmMemory, VmState, WaitForGuestAgentRequest, guest_call_input, vm_service_server::VmService,
+    ImportErofsImageResponse, NodeInfo, NumaNode, PreflightCheck, PreflightImageRequest,
+    PreflightImageResponse, ProbeImageFormatRequest, ProbeImageFormatResponse,
+    ReceiveMigrationRequest, ReceiveMigrationResponse, RemoveDeviceRequest, ResizeDiskRequest,
+    ResizeVmRequest, RestoreVmRequest, SendMigrationRequest, SnapshotVmRequest, StoragePoolKind,
+    SyncNetworkIsolationRequest, SyncVmFirewallRequest, SyncVpcOverlaysRequest, VmConfig,
+    VmCounters, VmFirewallInterface, VmId, VmMemory, VmState, WaitForGuestAgentRequest,
+    guest_call_input, vm_service_server::VmService,
 };
 use crate::vmm::{VmmError, VmmManager, guest_agent};
 use common::cpu_list::expand_cpu_list;
@@ -170,7 +170,7 @@ fn firewall_status(result: anyhow::Result<()>, nics_added: bool) -> Result<(), S
 #[derive(Clone)]
 pub struct VmServiceImpl {
     /// Direct reference to the Cloud Hypervisor manager for infrastructure
-    /// operations (storage, OverlayBD, networking, node info, console PTY).
+    /// operations (storage, networking, node info, console PTY).
     ch_manager: Arc<VmManager>,
     /// Firecracker manager (None if the binary is not configured / not found).
     fc_manager: Option<Arc<FirecrackerManager>>,
@@ -892,66 +892,29 @@ impl VmService for VmServiceImpl {
         };
 
         info!(
-            "Preflighting OCI image {} with architecture={} boot_mode={} erofs={}",
-            req.image_ref, architecture, boot_mode, req.erofs
+            "Preflighting OCI image {} with architecture={} boot_mode={}",
+            req.image_ref, architecture, boot_mode
         );
 
-        if req.erofs {
-            let image_boot = self.ch_manager.image_boot().ok_or_else(|| {
-                Status::unimplemented("EROFS image boot is not configured on this node")
-            })?;
-            let cache = req
-                .cache_registry
-                .as_deref()
-                .filter(|s| !s.is_empty())
-                .map(CacheRegistry::parse)
-                .transpose()
-                .map_err(|e| Status::invalid_argument(format!("invalid cache registry: {e}")))?;
+        let image_boot = self.ch_manager.image_boot().ok_or_else(|| {
+            Status::unimplemented("EROFS image boot is not configured on this node")
+        })?;
+        let cache = req
+            .cache_registry
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .map(CacheRegistry::parse)
+            .transpose()
+            .map_err(|e| Status::invalid_argument(format!("invalid cache registry: {e}")))?;
 
-            let response = match image_boot
-                .images()
-                .preflight_boot(
-                    &req.image_ref,
-                    cache.as_ref(),
-                    &architecture,
-                    boot_mode,
-                    Some(image_boot.qarax_init()),
-                )
-                .await
-            {
-                Ok((resolved_image_ref, checks)) => {
-                    preflight_response(resolved_image_ref, architecture, checks)
-                }
-                Err(e) => preflight_response(
-                    req.image_ref,
-                    architecture,
-                    vec![crate::image_preflight::PreflightCheckResult::fail(
-                        "erofs_import",
-                        e.to_string(),
-                    )],
-                ),
-            };
-            return Ok(Response::new(response));
-        }
-
-        if req.registry_url.trim().is_empty() {
-            return Err(Status::invalid_argument(
-                "registry_url is required for overlaybd preflight",
-            ));
-        }
-
-        let manager = self
-            .ch_manager
-            .overlaybd_manager()
-            .ok_or_else(|| Status::unimplemented("OverlayBD not configured on this node"))?;
-
-        let response = match manager
+        let response = match image_boot
+            .images()
             .preflight_boot(
                 &req.image_ref,
-                &req.registry_url,
+                cache.as_ref(),
                 &architecture,
                 boot_mode,
-                self.ch_manager.qarax_init_binary(),
+                Some(image_boot.qarax_init()),
             )
             .await
         {
@@ -962,51 +925,12 @@ impl VmService for VmServiceImpl {
                 req.image_ref,
                 architecture,
                 vec![crate::image_preflight::PreflightCheckResult::fail(
-                    "overlaybd_import",
+                    "erofs_import",
                     e.to_string(),
                 )],
             ),
         };
-
         Ok(Response::new(response))
-    }
-
-    async fn import_overlay_bd_image(
-        &self,
-        request: Request<ImportOverlayBdRequest>,
-    ) -> Result<Response<ImportOverlayBdResponse>, Status> {
-        let req = request.into_inner();
-        info!(
-            "Importing OverlayBD image: {} to registry {}",
-            req.image_ref, req.registry_url
-        );
-
-        let obd_manager = self
-            .ch_manager
-            .overlaybd_manager()
-            .ok_or_else(|| Status::unimplemented("OverlayBD not configured on this node"))?;
-
-        match obd_manager
-            .import_image(&req.image_ref, &req.registry_url)
-            .await
-        {
-            Ok(imported) => {
-                info!(
-                    "OverlayBD image imported: {} ({} bytes)",
-                    imported.image_ref, imported.size_bytes
-                );
-                Ok(Response::new(ImportOverlayBdResponse {
-                    image_ref: imported.image_ref,
-                    digest: imported.digest,
-                    available: true,
-                    size_bytes: imported.size_bytes,
-                }))
-            }
-            Err(e) => {
-                error!("Failed to import OverlayBD image {}: {}", req.image_ref, e);
-                Err(Status::internal(format!("OverlayBD import failed: {}", e)))
-            }
-        }
     }
 
     async fn import_erofs_image(
@@ -1899,7 +1823,6 @@ fn map_vmm_error(e: VmmError) -> Status {
         VmmError::SpawnError(e) => Status::internal(format!("Failed to spawn VMM: {}", e)),
         VmmError::ProcessError(msg) => Status::internal(msg),
         VmmError::TapError(msg) => Status::internal(format!("TAP device error: {}", msg)),
-        VmmError::OverlayBdError(msg) => Status::internal(format!("OverlayBD error: {}", msg)),
         VmmError::MigrationError(msg) => Status::internal(format!("Migration error: {}", msg)),
         VmmError::StorageError(msg) => Status::internal(format!("Storage error: {}", msg)),
         VmmError::GuestAgentUnavailable(msg) => Status::failed_precondition(msg),

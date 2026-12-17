@@ -43,10 +43,9 @@ use futures::future::join_all;
 
 use super::*;
 use crate::cloud_init;
-use crate::overlaybd::FrozenUpper;
 use crate::vmm::fork::{
-    DataDisk, ForkDisks, SourceDisk, blocking, check_forkable, data_disks, fork_config,
-    give_fork_its_initramfs, give_fork_its_seed, readdress_request, source_disk, tell_fork,
+    DataDisk, ForkDisks, blocking, check_fork_disks, check_forkable, data_disks, fork_config,
+    give_fork_its_initramfs, give_fork_its_seed, readdress_request, tell_fork,
     with_ephemeral_upper_copies,
 };
 use crate::vmm::seed::{SeedDir, SeedSnapshot};
@@ -151,20 +150,13 @@ impl FirecrackerManager {
             .map(|fork| fork_config(&source_config, fork))
             .collect::<Result<Vec<_>, _>>()?;
         let data = data_disks(&source_config, &forks)?;
-        let disk = self.oci_disk(source_id, &source_config, &data).await?;
+        check_fork_disks(&source_config, &data)?;
 
         let snapshot_dir = self
             .runtime_dir
             .join(format!("{source_id}.fork-{}", uuid::Uuid::new_v4()));
         let forked = self
-            .fork_from_snapshot(
-                source_id,
-                disk.as_ref(),
-                &data,
-                configs,
-                &snapshot_dir,
-                &mut memory,
-            )
+            .fork_from_snapshot(source_id, &data, configs, &snapshot_dir, &mut memory)
             .await;
         // The forks keep the snapshot's files mapped, so they can go now.
         if let Err(e) = tokio::fs::remove_dir_all(&snapshot_dir).await
@@ -204,14 +196,12 @@ impl FirecrackerManager {
             .iter()
             .map(|fork| fork_config(&seed.config, fork))
             .collect::<Result<Vec<_>, _>>()?;
-        let devices = seed.give_disks(&forks, &configs).await?;
+        seed.give_disks(&forks, &configs).await?;
         let snapshot = seed.vm();
         let forked = self
             .load_forks(
                 seed_id,
                 configs,
-                seed.oci_disk(),
-                &devices,
                 seed.data(),
                 &snapshot,
                 &snapshot.join("mem.snap"),
@@ -233,22 +223,21 @@ impl FirecrackerManager {
         check_forkable(&config)?;
         let forks = with_ephemeral_upper_copies(&config, forks, |id| self.ephemeral_upper_path(id));
         let data = data_disks(&config, &forks)?;
-        let disk = self.oci_disk(seed_id, &config, &data).await?;
+        check_fork_disks(&config, &data)?;
         let dir = SeedDir::new(&self.runtime_dir, seed_id).await?;
-        let (disks, kept) = dir.disks(disk.as_ref(), &data);
-        disks.write_back(seed_id).await?;
+        let (disks, kept) = dir.disks(&data);
+        disks.write_back().await?;
         let snapshot = dir.vm();
-        let frozen = self
-            .pause_for_snapshot(
-                seed_id,
-                &disks,
-                &snapshot,
-                &snapshot.join("mem.snap"),
-                SnapshotType::Full,
-            )
-            .await?;
+        self.pause_for_snapshot(
+            seed_id,
+            &disks,
+            &snapshot,
+            &snapshot.join("mem.snap"),
+            SnapshotType::Full,
+        )
+        .await?;
         info!("FC: Took the snapshot of VM {seed_id} its forks as a seed load");
-        dir.keep(config, disk, frozen, kept).await
+        Ok(dir.keep(config, kept))
     }
 
     /// Start a fork round of `source_id` into `forks`: reserve their IDs, and
@@ -272,23 +261,6 @@ impl FirecrackerManager {
             return Err(VmmError::ProcessError("VM is not running".into()));
         };
         Ok((adding, instance.proto_config.clone(), forking.clone()))
-    }
-
-    /// `source_id`'s OCI image disk, which its forks get a disk of their own
-    /// on ([`source_disk`]).
-    async fn oci_disk(
-        &self,
-        source_id: &str,
-        config: &ProtoVmConfig,
-        data: &[DataDisk],
-    ) -> Result<Option<SourceDisk>, VmmError> {
-        let oci = match &self.overlaybd {
-            Some(backend) if backend.has_mapping(source_id).await => {
-                Some(backend.manager().clone())
-            }
-            _ => None,
-        };
-        source_disk(source_id, config, data, oci)
     }
 
     /// Make `forks`, loaded from `source_id`, the manager's VMs.
@@ -398,23 +370,19 @@ impl FirecrackerManager {
         });
     }
 
-    /// Snapshot `source_id` (and `disk` and `data`) into `dir` and load
-    /// every fork, `configs`, from it, paused. Either all of them load, or
-    /// none is left.
+    /// Snapshot `source_id` (and `data`) into `dir` and load every fork,
+    /// `configs`, from it, paused. Either all of them load, or none is left.
     async fn fork_from_snapshot(
         &self,
         source_id: &str,
-        disk: Option<&SourceDisk>,
         data: &[DataDisk],
         configs: Vec<ProtoVmConfig>,
         dir: &Path,
         memory: &mut ForkMemory,
     ) -> Result<Vec<(String, FcVmInstance)>, VmmError> {
-        let fork_ids: Vec<String> = configs.iter().map(|config| config.vm_id.clone()).collect();
-        let disks = ForkDisks::new(disk, data, &configs);
-        disks.write_back(source_id).await?;
-        let (frozen, snapshot) = match self.snapshot_for_fork(source_id, &disks, dir, memory).await
-        {
+        let disks = ForkDisks::new(data, &configs);
+        disks.write_back().await?;
+        let snapshot = match self.snapshot_for_fork(source_id, &disks, dir, memory).await {
             Ok(taken) => taken,
             Err(e) => {
                 // The snapshot may have reset the dirty-page log.
@@ -423,30 +391,27 @@ impl FirecrackerManager {
             }
         };
         let image = self.memory_image(source_id, snapshot, memory).await?;
-        let devices = disks.finish(frozen, &fork_ids).await?;
-        self.load_forks(source_id, configs, disk, &devices, data, dir, &image)
-            .await
+        disks.finish().await?;
+        self.load_forks(source_id, configs, data, dir, &image).await
     }
 
     /// Load every fork, `configs`, of `source_id` paused from the snapshot in
-    /// `dir` with the memory image `image`, each with `disk`'s drive on its own
-    /// `devices` entry. Either all of them load, or none is left.
-    #[allow(clippy::too_many_arguments)]
+    /// `dir` with the memory image `image`. Either all of them load, or none
+    /// is left.
     async fn load_forks(
         &self,
         source_id: &str,
         configs: Vec<ProtoVmConfig>,
-        disk: Option<&SourceDisk>,
-        devices: &[Option<String>],
         data: &[DataDisk],
         dir: &Path,
         image: &Path,
     ) -> Result<Vec<(String, FcVmInstance)>, VmmError> {
         let fork_ids: Vec<String> = configs.iter().map(|config| config.vm_id.clone()).collect();
-        let loaded = join_all(configs.into_iter().zip(devices).map(|(config, device)| {
-            let disk = disk.zip(device.as_deref());
-            self.load_fork(config, disk, data, dir, image)
-        }))
+        let loaded = join_all(
+            configs
+                .into_iter()
+                .map(|config| self.load_fork(config, data, dir, image)),
+        )
         .await;
         let mut forks = Vec::with_capacity(loaded.len());
         let mut first_error = None;
@@ -475,10 +440,10 @@ impl FirecrackerManager {
     async fn snapshot_for_fork(
         &self,
         source_id: &str,
-        disks: &ForkDisks<'_>,
+        disks: &ForkDisks,
         dir: &Path,
         memory: &ForkMemory,
-    ) -> Result<(Option<FrozenUpper>, MemorySnapshot), VmmError> {
+    ) -> Result<MemorySnapshot, VmmError> {
         let image = dir.join("mem.snap");
         let (mem_file, snapshot_type, taken) = match memory {
             ForkMemory::Tracked {
@@ -500,10 +465,9 @@ impl FirecrackerManager {
                 MemorySnapshot::Full(image),
             ),
         };
-        let frozen = self
-            .pause_for_snapshot(source_id, disks, dir, &mem_file, snapshot_type)
+        self.pause_for_snapshot(source_id, disks, dir, &mem_file, snapshot_type)
             .await?;
-        Ok((frozen, taken))
+        Ok(taken)
     }
 
     /// Pause `source_id` if it runs, write a snapshot of it to `dir`, its
@@ -512,11 +476,11 @@ impl FirecrackerManager {
     async fn pause_for_snapshot(
         &self,
         source_id: &str,
-        disks: &ForkDisks<'_>,
+        disks: &ForkDisks,
         dir: &Path,
         mem_file: &Path,
         snapshot_type: SnapshotType,
-    ) -> Result<Option<FrozenUpper>, VmmError> {
+    ) -> Result<(), VmmError> {
         tokio::fs::create_dir_all(dir).await.map_err(|e| {
             VmmError::ProcessError(format!(
                 "Failed to create snapshot directory {}: {}",
@@ -534,7 +498,7 @@ impl FirecrackerManager {
         };
         let mut instance = self.lock_vm(source_id).await?;
         instance
-            .snapshot_paused(&params, async || disks.freeze(source_id).await)
+            .snapshot_paused(&params, async || disks.freeze().await)
             .await
     }
 
@@ -612,7 +576,6 @@ impl FirecrackerManager {
     async fn load_fork(
         &self,
         mut config: ProtoVmConfig,
-        disk: Option<(&SourceDisk, &str)>,
         data: &[DataDisk],
         dir: &Path,
         image: &Path,
@@ -626,12 +589,6 @@ impl FirecrackerManager {
         // The drives to point at the fork's own files once it has loaded: the
         // snapshot names its source's.
         let mut drives = Vec::new();
-        if let Some((disk, device)) = disk {
-            for drive in config.disks.iter_mut().filter(|d| d.id == disk.drive_id) {
-                drive.path = Some(device.to_string());
-            }
-            drives.push((disk.drive_id.clone(), device.to_string()));
-        }
         for drive in config
             .disks
             .iter()
@@ -723,8 +680,8 @@ impl FirecrackerManager {
             }
         }
     }
-    /// Stop a fork that won't be kept and remove its sockets, TAPs, disk and
-    /// seed. Its log stays, as a deleted VM's does.
+    /// Stop a fork that won't be kept and remove its sockets, TAPs and seed.
+    /// Its log stays, as a deleted VM's does.
     async fn discard_fork(&self, fork_id: &str, process: Option<Child>, taps: &[String]) {
         if let Some(mut process) = process
             && let Err(e) = process.kill().await
@@ -734,7 +691,6 @@ impl FirecrackerManager {
         for tap in taps {
             Self::delete_tap_device(tap).await;
         }
-        self.unmap_oci_disk(fork_id).await;
         for path in [
             self.socket_path(fork_id),
             self.vsock_socket_path(fork_id),

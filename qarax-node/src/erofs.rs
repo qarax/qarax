@@ -55,7 +55,7 @@ use crate::image_preflight::{
     PreflightCheckResult, architecture_check, boot_mode_check, configured_or_default_path,
 };
 use crate::oci_config::{OciImageConfig, OciImageConfigDetails};
-use crate::overlaybd::manager::{RegistryClients, pull_blob, rate_limited};
+use crate::registry::{RegistryClients, pull_blob, rate_limited};
 
 /// What an image's size is a multiple of: virtio-pmem maps a device in 2 MiB
 /// sections.
@@ -292,7 +292,7 @@ impl ErofsImages {
     }
 
     /// Preflight an OCI image for EROFS boot completely in userspace (no host
-    /// kernel filesystem mount or TCMU loopback device).
+    /// kernel filesystem mount).
     pub async fn preflight_boot(
         &self,
         image_ref: &str,

@@ -93,14 +93,6 @@ impl From<sqlx::Error> for Error {
             }
             sqlx::Error::Database(ref db_err)
                 if is_foreign_key_violation(db_err.as_ref())
-                    && db_err.constraint() == Some("vm_disks_upper_storage_object_id_fkey") =>
-            {
-                Error::Conflict(
-                    "Storage object is still used as a persistent VM write layer".into(),
-                )
-            }
-            sqlx::Error::Database(ref db_err)
-                if is_foreign_key_violation(db_err.as_ref())
                     && db_err.constraint() == Some("storage_objects_storage_pool_id_fkey") =>
             {
                 Error::Conflict("Storage pool still has storage objects; delete them first".into())

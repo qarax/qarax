@@ -1,4 +1,3 @@
-use serde::Deserialize;
 use sqlx::{PgConnection, PgPool, Postgres, Transaction, types::Json};
 use uuid::Uuid;
 
@@ -174,34 +173,7 @@ async fn resolve_new_object(
     // pool layout rather than requiring the caller to know the node's
     // filesystem structure. The object UUID is used as the filename so the
     // path is always safe — no user-supplied name reaches the filesystem.
-    let config = if new_object.object_type == StorageObjectType::OverlaybdUpper
-        && new_object.config.get("upper_data").is_none()
-    {
-        // Derive upper.data / upper.index paths from pool layout.
-        if let Ok(storage_pool) = storage_pools::get(&mut *conn, pool_id).await {
-            let base_path = match storage_pool.pool_type {
-                storage_pools::StoragePoolType::Local => storage_pool
-                    .config
-                    .get("path")
-                    .and_then(|v| v.as_str())
-                    .map(|base| format!("{}/{}", base, id)),
-                storage_pools::StoragePoolType::Nfs => {
-                    Some(format!("/var/lib/qarax/pools/{}/{}", pool_id, id))
-                }
-                _ => None,
-            };
-            if let Some(base) = base_path {
-                serde_json::json!({
-                    "upper_data":  format!("{}.upper.data",  base),
-                    "upper_index": format!("{}.upper.index", base),
-                })
-            } else {
-                new_object.config.clone()
-            }
-        } else {
-            new_object.config.clone()
-        }
-    } else if (new_object.object_type == StorageObjectType::Disk
+    let config = if (new_object.object_type == StorageObjectType::Disk
         || new_object.object_type == StorageObjectType::Snapshot
         || new_object.object_type == StorageObjectType::DatabaseBackup)
         && new_object.config.get("path").is_none()
@@ -418,38 +390,6 @@ VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
     })
 }
 
-/// Give `fork_vm_id` its own copy of OCI image object `image_id`, which its
-/// source booted: the same image, owned by the fork. A copy of the row only:
-/// an image object has no files of its own.
-pub async fn copy_oci_image_for_fork_tx(
-    tx: &mut PgTransaction<'_>,
-    image_id: Uuid,
-    fork_vm_id: Uuid,
-) -> Result<Uuid, sqlx::Error> {
-    let id = Uuid::new_v4();
-    let inserted = sqlx::query!(
-        r#"
-INSERT INTO storage_objects (
-    id, name, storage_pool_id, object_type, size_bytes, config, parent_id, owner_vm_id
-)
-SELECT $1, 'overlaybd-' || $2::uuid::text, storage_pool_id, object_type, size_bytes, config,
-       parent_id, $2
-FROM storage_objects
-WHERE id = $3 AND object_type = 'OCI_IMAGE' AND managed_host_ids IS NULL
-        "#,
-        id,
-        fork_vm_id,
-        image_id
-    )
-    .execute(tx.as_mut())
-    .await?
-    .rows_affected();
-    if inserted == 0 {
-        return Err(sqlx::Error::RowNotFound);
-    }
-    Ok(id)
-}
-
 pub async fn delete(pool: &PgPool, object_id: Uuid) -> Result<(), sqlx::Error> {
     sqlx::query!(
         r#"
@@ -502,30 +442,4 @@ pub fn get_path_from_config(config: &serde_json::Value) -> Option<String> {
         .get("path")?
         .as_str()
         .map(|s| s.to_string())
-}
-
-/// Typed config for OciImage storage objects.
-#[derive(Debug, Clone, Deserialize)]
-pub struct OciImageConfig {
-    pub image_ref: String,
-    pub registry_url: String,
-}
-
-impl OciImageConfig {
-    pub fn from_value(config: &serde_json::Value) -> Option<Self> {
-        serde_json::from_value(config.clone()).ok()
-    }
-}
-
-/// Typed config for OverlaybdUpper storage objects.
-#[derive(Debug, Clone, Deserialize)]
-pub struct OverlaybdUpperConfig {
-    pub upper_data: String,
-    pub upper_index: String,
-}
-
-impl OverlaybdUpperConfig {
-    pub fn from_value(config: &serde_json::Value) -> Option<Self> {
-        serde_json::from_value(config.clone()).ok()
-    }
 }

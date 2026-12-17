@@ -175,7 +175,6 @@ pub(crate) mod tests {
                 object_id: Uuid::new_v4().to_string(),
                 pool_kind: StoragePoolKind::Local as i32,
                 config_json: serde_json::json!({ "path": root.path() }).to_string(),
-                upper_layer: false,
             })
             .await
             .map(|_| ())

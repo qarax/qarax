@@ -192,11 +192,7 @@ class _TelemetryHandler(BaseHTTPRequestHandler):
 
 @pytest.fixture(scope="session")
 def bootable_oci_image_ref():
-    """Push alpine to the local test registry; return its internal ref.
-
-    Unlike busybox (see test_preflight_oci_image), its /bin/sh is a symlink,
-    which the OverlayBD conversion keeps, so a VM can boot it.
-    """
+    """Push alpine to the local test registry; return its internal ref."""
     tag = f"{REGISTRY_PUSH_URL}/test/alpine:latest"
     docker("pull", "alpine:latest")
     docker("tag", "alpine:latest", tag)

@@ -1746,7 +1746,7 @@ paths:
         '404':
           description: Storage pool or host not found
         '422':
-          description: The node can't attach the pool (e.g. OverlayBD without overlaybd-tcmu)
+          description: The node can't attach the pool (e.g. an NFS export it can't mount)
         '500':
           description: Internal server error
   /v1/storage-pools/{pool_id}/hosts/{host_id}:
@@ -1776,39 +1776,6 @@ paths:
           description: Host not found
         '422':
           description: The node, which is up, failed to detach the pool
-        '500':
-          description: Internal server error
-  /v1/storage-pools/{pool_id}/import:
-    post:
-      tags:
-      - storage-pools
-      summary: Import an OCI image into the pool, converting it to OverlayBD format.
-      operationId: import_to_pool
-      parameters:
-      - name: pool_id
-        in: path
-        description: Storage pool ID
-        required: true
-        schema:
-          type: string
-          format: uuid
-      requestBody:
-        content:
-          application/json:
-            schema:
-              $ref: '#/components/schemas/ImportToPoolRequest'
-        required: true
-      responses:
-        '202':
-          description: Import job accepted
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/ImportToPoolResponse'
-        '404':
-          description: Pool not found
-        '422':
-          description: No UP host attached to pool
         '500':
           description: Internal server error
   /v1/storage-pools/{pool_id}/luns:
@@ -3653,7 +3620,7 @@ components:
         storage_object_id:
           type: string
           format: uuid
-          description: 'Storage object ID (any type: disk, oci_image, iso, etc.).'
+          description: 'Storage object ID (any type: disk, iso, etc.).'
     AttachHostRequest:
       type: object
       required:
@@ -4077,7 +4044,7 @@ components:
           format: uuid
           description: |-
             Storage pool to place the snapshot in. Defaults to the pool of the
-            VM's primary disk, or any active non-OverlayBD pool.
+            VM's primary disk, or any active pool.
     CreateVmResponse:
       type: object
       required:
@@ -4389,9 +4356,9 @@ components:
         erofs_image_boot:
           type: boolean
           description: |-
-            Whether the host's node boots OCI images from EROFS (`image_boot:
-            erofs`): it has mkfs.erofs from erofs-utils 1.9.4 or later, and
-            qarax-init. Only such hosts get EROFS VMs.
+            Whether the host's node boots OCI images (from EROFS): it has
+            mkfs.erofs from erofs-utils 1.9.4 or later, and qarax-init. Only such
+            hosts get VMs made from an OCI image.
         firecracker_version:
           type:
           - string
@@ -4638,36 +4605,6 @@ components:
       enum:
       - cloud_hv
       - firecracker
-    ImageBoot:
-      type: string
-      description: How a VM made from an OCI image boots it.
-      enum:
-      - overlaybd
-      - erofs
-    ImportToPoolRequest:
-      type: object
-      required:
-      - name
-      - image_ref
-      properties:
-        image_ref:
-          type: string
-          description: OCI image reference (e.g. `public.ecr.aws/docker/library/alpine:latest`).
-        name:
-          type: string
-          description: Human-readable name for the resulting storage object.
-    ImportToPoolResponse:
-      type: object
-      required:
-      - job_id
-      - storage_object_id
-      properties:
-        job_id:
-          type: string
-          format: uuid
-        storage_object_id:
-          type: string
-          format: uuid
     InstanceType:
       type: object
       required:
@@ -5470,30 +5407,24 @@ components:
           oneOf:
           - $ref: '#/components/schemas/Hypervisor'
           - type: 'null'
-        image_boot:
-          oneOf:
-          - $ref: '#/components/schemas/ImageBoot'
-            description: |-
-              How to boot `image_ref` (the request's or its template's):
-              `overlaybd` (the default) or `erofs`, which needs neither an
-              OverlayBD pool nor a registry of qarax's. Needs `image_ref`, and boot
-              mode `kernel`.
-          - type: 'null'
         image_ref:
           type:
           - string
           - 'null'
           description: |-
-            OCI image reference to use as root filesystem (e.g. "docker.io/library/ubuntu:22.04").
-            When set, the handler will check whether the selected host has an OverlayBD storage pool
-            and the image is served via lazy block loading (virtio-blk).
+            OCI image to boot (e.g. "docker.io/library/ubuntu:22.04"), the
+            request's or its template's: flattened into a read-only EROFS image on
+            the VM's host and mounted under an overlay. Ephemeral writes live in
+            guest memory (tmpfs) unless `image_upper_size_bytes` is set; persistent
+            writes go to an ext4 disk in `persistent_upper_pool_id`. Needs boot
+            mode `kernel`.
         image_transport:
           oneOf:
           - $ref: '#/components/schemas/ErofsTransport'
             description: |-
               How to attach the read-only EROFS image to the VM: `auto` (default:
               `virtio-pmem` with DAX where supported, `virtio-blk` fallback
-              otherwise), `pmem`, or `virtio_blk`. `erofs` only.
+              otherwise), `pmem`, or `virtio_blk`. Needs `image_ref`.
           - type: 'null'
         image_upper_size_bytes:
           type:
@@ -5501,11 +5432,11 @@ components:
           - 'null'
           format: int64
           description: |-
-            Logical size in bytes of the writable ext4 upper disk for an `erofs`
-            VM. When `persistent_upper_pool_id` is set, sizes that persistent disk
-            (default 64 GiB sparse). When `persistent_upper_pool_id` is unset,
-            creates a host-local ephemeral sparse ext4 upper disk of this size
-            instead of keeping writes in guest RAM (`tmpfs`). `erofs` only.
+            Logical size in bytes of the writable ext4 upper disk of a VM booting
+            `image_ref`. When `persistent_upper_pool_id` is set, sizes that
+            persistent disk (default 64 GiB sparse). When `persistent_upper_pool_id`
+            is unset, creates a host-local ephemeral sparse ext4 upper disk of this
+            size instead of keeping writes in guest RAM (`tmpfs`).
         instance_type_id:
           type:
           - string
@@ -5590,9 +5521,8 @@ components:
           description: |-
             When set alongside `image_ref`, the VM's writable upper layer is stored
             persistently on this pool (Local or NFS, attached to the host running
-            the VM) instead of being ephemeral. Works with both `overlaybd`
-            (`OverlaybdUpper`) and `erofs` (sparse ext4 `Disk` mounted as overlayfs
-            `upperdir`).
+            the VM) instead of being ephemeral: a sparse ext4 `Disk` mounted as
+            the overlay's `upperdir`.
         placement_policy:
           oneOf:
           - $ref: '#/components/schemas/PlacementPolicy'
@@ -5777,13 +5707,6 @@ components:
         hypervisor:
           oneOf:
           - $ref: '#/components/schemas/Hypervisor'
-          - type: 'null'
-        image_boot:
-          oneOf:
-          - $ref: '#/components/schemas/ImageBoot'
-            description: |-
-              How its VMs boot `image_ref`, unless the request to create one says:
-              through OverlayBD when neither does. Needs `image_ref`.
           - type: 'null'
         image_ref:
           type:
@@ -6330,8 +6253,6 @@ components:
       - iso
       - snapshot
       - database_backup
-      - oci_image
-      - overlaybd_upper
     StoragePool:
       type: object
       required:
@@ -6388,7 +6309,6 @@ components:
       enum:
       - local
       - nfs
-      - overlay_bd
       - block
     TemplatePool:
       type: object
@@ -6746,23 +6666,20 @@ components:
           description: |-
             Seconds without a call to its guest after which the running VM is
             deleted. Without one it is kept.
-        image_boot:
-          oneOf:
-          - $ref: '#/components/schemas/ImageBoot'
-            description: How the VM boots `image_ref`; set exactly when it is.
-          - type: 'null'
         image_ref:
           type:
           - string
           - 'null'
+          description: |-
+            The OCI image the VM boots: flattened into a read-only EROFS image on
+            its host and mounted under an overlay.
         image_resolved_ref:
           type:
           - string
           - 'null'
           description: |-
-            The image an EROFS-booted VM boots: `image_ref` pinned to its
-            manifest digest by the import on the VM's host, once that has
-            finished.
+            The image the VM boots: `image_ref` pinned to its manifest digest by
+            the import on the VM's host, once that has finished.
         kvm_hyperv:
           type: boolean
         last_activity_at:
@@ -6865,15 +6782,6 @@ components:
           - string
           - 'null'
           format: uuid
-        upper_storage_object_id:
-          type:
-          - string
-          - 'null'
-          format: uuid
-          description: |-
-            For OverlayBD disks: ID of the OverlaybdUpper StorageObject holding the
-            persistent upper layer (upper.data + upper.index) on a Local or NFS pool.
-            None = ephemeral (deleted on VM stop); Some = persistent across VM delete.
         vhost_socket:
           type:
           - string
@@ -6914,14 +6822,6 @@ components:
           - string
           - 'null'
           format: uuid
-        image_boot:
-          oneOf:
-          - $ref: '#/components/schemas/ImageBoot'
-            description: |-
-              Which image boot path to preflight (`overlaybd` or `erofs`). When
-              omitted, prefers `overlaybd` if the host has an OverlayBD pool and
-              falls back to `erofs` if the host supports EROFS image boot.
-          - type: 'null'
         image_ref:
           type: string
     VmImagePreflightResponse:
@@ -7104,13 +7004,6 @@ components:
         id:
           type: string
           format: uuid
-        image_boot:
-          oneOf:
-          - $ref: '#/components/schemas/ImageBoot'
-            description: |-
-              How its VMs boot `image_ref`, unless the request to create one says:
-              through OverlayBD when neither does. Needs `image_ref`.
-          - type: 'null'
         image_ref:
           type:
           - string

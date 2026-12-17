@@ -17,7 +17,6 @@ async fn create_test_pool(pool: &PgPool, pool_type: StoragePoolType) -> Uuid {
             "server": "127.0.0.1",
             "export_path": format!("/exports/{}", Uuid::new_v4()),
         }),
-        StoragePoolType::OverlayBd => json!({ "url": "http://registry:5000" }),
         StoragePoolType::Block => json!({
             "portal": "127.0.0.1:3260",
             "iqn": "iqn.2024-01.qarax:test",
@@ -336,29 +335,6 @@ async fn create_disk_requires_an_up_host_attached_to_the_pool() {
         .json(&json!({
             "name": "blank-disk",
             "size_bytes": 1024,
-        }))
-        .send()
-        .await
-        .unwrap();
-
-    assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
-    let body: serde_json::Value = response.json().await.unwrap();
-    assert_eq!(body["message"], "No UP host attached to this storage pool");
-}
-
-#[tokio::test]
-async fn import_to_pool_requires_an_up_host_attached_to_the_pool() {
-    let app = spawn_app().await;
-    let client = reqwest::Client::new();
-    let pool_id = create_test_pool(&app.pool, StoragePoolType::OverlayBd).await;
-    let down_host_id = create_test_host(&app.pool, HostStatus::Down).await;
-    attach_host_to_pool(&app.pool, pool_id, down_host_id).await;
-
-    let response = client
-        .post(format!("{}/storage-pools/{pool_id}/import", app.address))
-        .json(&json!({
-            "name": "imported-image",
-            "image_ref": "registry:5000/test/image:latest",
         }))
         .send()
         .await

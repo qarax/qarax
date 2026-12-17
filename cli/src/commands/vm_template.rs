@@ -5,7 +5,7 @@ use qarax_api::{
     storage_objects::StorageObject,
     template_pools::{ConfigureTemplatePoolRequest, TemplatePool},
     vm_templates::{CreateVmTemplateFromVmRequest, NewVmTemplate, VmTemplate},
-    vms::{BootMode, Hypervisor, ImageBoot, Vm},
+    vms::{BootMode, Hypervisor, Vm},
 };
 
 use super::parse_size;
@@ -114,17 +114,10 @@ struct TemplateSpec {
     /// Boot mode
     #[arg(long, value_enum)]
     boot_mode: Option<BootMode>,
-    /// OCI image reference
+    /// OCI image reference, which its VMs boot from EROFS: the host flattens
+    /// it into a read-only EROFS image mapped into the guest
     #[arg(long)]
     image_ref: Option<String>,
-    /// How its VMs boot --image-ref, unless the request to create one
-    /// says: overlaybd (when neither says; needs an OverlayBD pool on
-    /// the host) or erofs (the host flattens the image into a read-only
-    /// EROFS image mapped into the guest; the root's writes live in guest
-    /// memory). `qarax vm run` and the template's pool boot its image this
-    /// way.
-    #[arg(long, value_enum, requires = "image_ref")]
-    image_boot: Option<ImageBoot>,
     /// Network name or ID to attach the VM to
     #[arg(long)]
     network: Option<String>,
@@ -197,7 +190,6 @@ pub async fn run(
                 .await?,
                 boot_mode: spec.boot_mode,
                 image_ref: spec.image_ref,
-                image_boot: spec.image_boot,
                 network_id: resolve_opt::<Network>(client, spec.network.as_deref()).await?,
                 ..NewVmTemplate::default()
             };

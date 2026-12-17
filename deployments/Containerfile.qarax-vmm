@@ -47,8 +47,6 @@ RUN dnf install -y \
     lvm2 \
     e2fsprogs \
     iscsi-initiator-utils \
-    # OverlayBD / TCMU RPM extraction
-    cpio \
     # Monitoring and debugging
     strace \
     tcpdump \
@@ -74,40 +72,11 @@ RUN curl -fsSL \
     rm -rf /tmp/firecracker.tgz /tmp/release-${FIRECRACKER_VERSION}-x86_64 && \
     firecracker --version
 
-# OverlayBD and ACI pins come from versions/node-artifacts.env, read through a
-# bind mount. NODE_ARTIFACTS_SHA (its checksum, passed by `make appliance-build`)
-# busts the layer cache on a pin change under podman/buildah, whose cache key
-# doesn't cover mounted files the way BuildKit's does.
+# Pins come from versions/node-artifacts.env, read through a bind mount.
+# NODE_ARTIFACTS_SHA (its checksum, passed by `make appliance-build`) busts the
+# layer cache on a pin change under podman/buildah, whose cache key doesn't
+# cover mounted files the way BuildKit's does.
 ARG NODE_ARTIFACTS_SHA
-
-# Install overlaybd-tcmu (provides the TCMU block-device backend for OverlayBD images).
-# Files are extracted manually via rpm2cpio to avoid running RPM scriptlets.
-RUN --mount=type=bind,source=versions/node-artifacts.env,target=/tmp/node-artifacts.env \
-    . /tmp/node-artifacts.env && \
-    curl -fsSL \
-    "https://github.com/containerd/overlaybd/releases/download/v${OVERLAYBD_VERSION}/overlaybd-${OVERLAYBD_VERSION}-${OVERLAYBD_RPM_SUFFIX}.${OVERLAYBD_RPM_DIST}.x86_64.rpm" \
-    -o /tmp/overlaybd.rpm && \
-    cd / && rpm2cpio /tmp/overlaybd.rpm | cpio -idm --no-absolute-filenames 2>/dev/null && \
-    rm /tmp/overlaybd.rpm
-
-# Patch overlaybd config to use writable paths under /var (bootc makes /opt read-only).
-RUN sed -i \
-    -e 's|/opt/overlaybd/registry_cache|/var/lib/overlaybd/registry_cache|g' \
-    -e 's|/opt/overlaybd/gzip_cache|/var/lib/overlaybd/gzip_cache|g' \
-    -e 's|/opt/overlaybd/cred.json|/etc/overlaybd/cred.json|g' \
-    /etc/overlaybd/overlaybd.json && \
-    cp /opt/overlaybd/cred.json /etc/overlaybd/cred.json 2>/dev/null || \
-    echo '{"auths":{}}' > /etc/overlaybd/cred.json
-
-# Install the overlaybd-snapshotter convertor (statically-linked Go binary).
-# Used to convert OCI images to OverlayBD format.
-RUN --mount=type=bind,source=versions/node-artifacts.env,target=/tmp/node-artifacts.env \
-    . /tmp/node-artifacts.env && \
-    curl -fsSL \
-    "https://github.com/containerd/accelerated-container-image/releases/download/v${ACI_VERSION}/overlaybd-snapshotter-${ACI_VERSION}-${ACI_RPM_SUFFIX}.x86_64.rpm" \
-    -o /tmp/aci.rpm && \
-    cd / && rpm2cpio /tmp/aci.rpm | cpio -idm --no-absolute-filenames 2>/dev/null && \
-    rm /tmp/aci.rpm
 
 # The guest kernel OCI-image and kernel-boot VMs start (the control plane's
 # vm_defaults.kernel), and the UEFI firmware disk-image VMs boot with. Kept in
@@ -141,8 +110,7 @@ RUN echo "root:qarax" | chpasswd
 
 # Setup qarax-node systemd service
 COPY deployments/qarax-node.service /etc/systemd/system/qarax-node.service
-COPY deployments/overlaybd-tcmu.service /etc/systemd/system/overlaybd-tcmu.service
-RUN systemctl enable overlaybd-tcmu qarax-node
+RUN systemctl enable qarax-node
 
 # Configure system for VM workloads
 COPY deployments/vm-network.conf /etc/sysctl.d/99-vm-network.conf
@@ -161,10 +129,6 @@ RUN printf '%s\n' \
     'L /var/lib/qarax/images/vmlinux - - - - /usr/lib/qarax/images/vmlinux' \
     'L /var/lib/qarax/images/vmlinux-production - - - - /usr/lib/qarax/images/vmlinux' \
     'd /var/lib/qarax/disks 0755 root root -' \
-    'd /var/lib/qarax/overlaybd 0755 root root -' \
-    'd /var/lib/overlaybd 0755 root root -' \
-    'd /var/lib/overlaybd/registry_cache 0755 root root -' \
-    'd /var/lib/overlaybd/gzip_cache 0755 root root -' \
     > /etc/tmpfiles.d/qarax.conf && \
     mkdir -p /etc/qarax-node
 

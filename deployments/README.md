@@ -23,7 +23,7 @@ qarax uses **bootc** (bootable containers) to deploy VMM hosts. This provides:
 - `ublk-disks.rules`: udev rule that keeps blkid from probing ublk disks. The image doesn't load
   ublk_drv, which CentOS Stream 10 marks a technology preview (it taints the kernel); load it,
   with a file in `/etc/modules-load.d`, for qarax-node to serve lazy EROFS images
-  ([docs/OCI_IMAGES.md](../docs/OCI_IMAGES.md#booting-from-erofs))
+  ([docs/OCI_IMAGES.md](../docs/OCI_IMAGES.md#lazy-loading))
 - `README.md`: This file
 
 ## Building the Image
