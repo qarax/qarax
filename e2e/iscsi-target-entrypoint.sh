@@ -49,6 +49,12 @@ fi
 remove_target
 trap shutdown TERM INT
 
+# targetcli asks tcmu-runner for its user backstore handlers over the D-Bus
+# system bus, and crashes if there is no bus at all, TCMU backstores or not. A
+# bare bus lets that lookup fail cleanly.
+mkdir -p /run/dbus
+dbus-daemon --system --fork
+
 echo "==> Configuring LIO via targetcli"
 targetcli <<EOF
 /backstores/fileio create ${BACKSTORE} ${LUN_PATH} ${LUN_SIZE}
