@@ -1,8 +1,37 @@
 use super::*;
 
 impl VmManager {
-    /// Send a raw HTTP/1.1 request over a Unix socket to the Cloud Hypervisor API.
+    /// Send a request that Cloud Hypervisor answers at once, and give it up
+    /// if no answer comes within [`VMM_ANSWER_TIMEOUT`]. A VMM that takes
+    /// that long has stopped answering (a device thread stuck on its storage,
+    /// say), and waiting on would hold up the caller, often with its VM's
+    /// lock, for good. Cloud Hypervisor carries on with a request given up
+    /// on, so it may still take effect. Each request goes on a connection of
+    /// its own, so one given up on leaves nothing broken for the next.
     pub(super) async fn send_api_request(
+        socket_path: &PathBuf,
+        method: &str,
+        path: &str,
+        body: Option<&str>,
+    ) -> Result<String, VmManagerError> {
+        let request = Self::send_api_request_without_deadline(socket_path, method, path, body);
+        let Ok(answer) = tokio::time::timeout(VMM_ANSWER_TIMEOUT, request).await else {
+            warn!(
+                "Cloud Hypervisor at {} did not answer {method} {path} within {}s",
+                socket_path.display(),
+                VMM_ANSWER_TIMEOUT.as_secs()
+            );
+            return Err(VmManagerError::NoAnswer(format!("{method} {path}")));
+        };
+        answer
+    }
+
+    /// Send a request whose work grows with the guest, and wait for its
+    /// answer however long that takes: a boot or a memory resize allocates
+    /// guest memory (and touches all of it with `prefault`), a snapshot
+    /// writes it out and a restore reads it back, and an incoming migration
+    /// lasts as long as the transfer.
+    pub(super) async fn send_api_request_without_deadline(
         socket_path: &PathBuf,
         method: &str,
         path: &str,

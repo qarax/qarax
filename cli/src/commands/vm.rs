@@ -16,8 +16,8 @@ use qarax_api::{
     vm_templates::VmTemplate,
     vms::{
         AttachDiskRequest, AttachSecurityGroupRequest, BootMode, CommitVmRequest, CommitVmResponse,
-        CreateSnapshotRequest, CreateVmResponse, DiskResizeRequest, ForkVmRequest, Hypervisor,
-        ImageBoot, MigrationMemoryMode, MigrationOptions, MigrationTimeoutAction, NewVm,
+        CreateSnapshotRequest, CreateVmResponse, DiskResizeRequest, ErofsTransport, ForkVmRequest,
+        Hypervisor, MigrationMemoryMode, MigrationOptions, MigrationTimeoutAction, NewVm,
         NewVmNetwork, RestoreRequest, RunVmRequest, Vm, VmImagePreflightRequest,
         VmImagePreflightResponse, VmMigrateRequest, VmMigrateResponse, VmResizeRequest,
         VmStartResponse, VmStatus,
@@ -80,6 +80,7 @@ enum VmCommand {
         network: Option<String>,
     },
     /// Count now as a VM's last activity, which restarts its idle timeout
+    /// and wakes it if it is suspended
     Keepalive {
         /// VM name or ID
         vm: String,
@@ -116,8 +117,12 @@ enum VmCommand {
     ForceStop(Power),
     /// Pause a VM
     Pause(Power),
-    /// Resume a paused VM
+    /// Resume a paused VM, or wake a suspended one
     Resume(Power),
+    /// Suspend a running VM to its host's disk: it holds none of the host's
+    /// memory or vCPUs until a call to its guest, a keepalive or a resume
+    /// wakes it where it left off
+    Suspend(Power),
     /// Fork a running VM: new VMs on its host that continue from its current
     /// state (memory, processes, files)
     Fork {
@@ -141,7 +146,7 @@ enum VmCommand {
     Process(ProcessCommand),
     #[command(flatten)]
     Files(FileCommand),
-    /// Attach a storage object as a disk on a VM (local, NFS, or OverlayBD)
+    /// Attach a storage object as a disk on a VM (local, NFS, or iSCSI)
     AttachDisk {
         /// VM name or ID
         vm: String,
@@ -341,16 +346,21 @@ struct CreateArgs {
     /// Description
     #[arg(long)]
     description: Option<String>,
-    /// OCI image reference (triggers async creation)
+    /// OCI image reference (triggers async creation). The host flattens the
+    /// image into a read-only EROFS image mapped into the guest; its writes
+    /// live in guest tmpfs by default, or on a disk with --image-upper-size or
+    /// --persistent-upper-pool
     #[arg(long)]
     image_ref: Option<String>,
-    /// How to boot the image (the --image-ref or the template's):
-    /// overlaybd (default; needs an OverlayBD pool on the host) or erofs (the
-    /// host flattens the image into a read-only EROFS image mapped into the
-    /// guest; the root's writes live in guest memory and are lost when the VM
-    /// stops)
+    /// Size of the ext4 overlayfs upper disk for EROFS VMs (e.g. 10GiB; min 16MiB).
+    /// With --persistent-upper-pool, sizes the persistent upper disk (default 64GiB);
+    /// without it, creates a node-local ephemeral sparse ext4 upper disk instead of tmpfs.
+    #[arg(long, value_parser = parse_size)]
+    image_upper_size: Option<i64>,
+    /// Guest block/memory transport for EROFS root images: auto (default),
+    /// pmem (virtio-pmem DAX), or virtio-blk (read-only block device)
     #[arg(long, value_enum)]
-    image_boot: Option<ImageBoot>,
+    image_transport: Option<ErofsTransport>,
     /// Boot mode: kernel (direct Linux boot via kernel+initramfs, default) or
     /// firmware (UEFI/EDK2: for cloud images, Windows, or any disk with its
     /// own EFI bootloader; use with --root-disk pointing to a UEFI image)
@@ -403,9 +413,8 @@ struct CreateArgs {
     /// (GPU-local NUMA is used automatically in that case).
     #[arg(long)]
     numa_node: Option<i32>,
-    /// Storage pool name or ID for persistent OverlayBD upper layer (requires --image-ref).
-    /// When set, writes to the OCI-booted root disk survive VM deletion.
-    /// Pool must be Local or NFS and attached to the host running the VM.
+    /// Storage pool name or ID for a persistent OCI upper layer (requires --image-ref).
+    /// The pool must be Local or NFS and attached to the host running the VM.
     #[arg(long, requires = "image_ref")]
     persistent_upper_pool: Option<String>,
     #[command(flatten)]
@@ -483,10 +492,7 @@ row!(Vm, |vm| {
     "Host": or_dash(vm.host_id),
     "vCPUs": format!("{}/{}", vm.boot_vcpus, vm.max_vcpus),
     "Memory": bytes(vm.memory_size),
-    "Image": or_dash(vm.image_ref.as_ref().map(|image| match vm.image_boot {
-        Some(boot) => format!("{image} ({boot})"),
-        None => image.clone(),
-    })),
+    "Image": or_dash(vm.image_ref.as_ref()),
     "Tags": vm.tags.join(","),
 });
 
@@ -594,6 +600,11 @@ pub async fn run(args: VmArgs, client: &Client, output: OutputFormat) -> anyhow:
         VmCommand::Resume(power) => {
             power
                 .run(client, "resume", VmStatus::Running, "Resumed")
+                .await
+        }
+        VmCommand::Suspend(power) => {
+            power
+                .run(client, "suspend", VmStatus::Suspended, "Suspended")
                 .await
         }
         VmCommand::Fork { vm, count } => {
@@ -878,7 +889,8 @@ async fn create(client: &Client, args: CreateArgs, output: OutputFormat) -> anyh
         boot_mode: args.boot_mode,
         description: args.description,
         image_ref: args.image_ref,
-        image_boot: args.image_boot,
+        image_upper_size_bytes: args.image_upper_size,
+        image_transport: args.image_transport,
         network_id,
         networks,
         security_group_ids: Some(security_group_ids),

@@ -18,18 +18,19 @@ qarax vm fork my-vm --count 3
 
 - Firecracker and Cloud Hypervisor VMs with the guest agent (those run from
   a template have it: `qarax vm run --template`), no network interface but ones
-  on a managed bridge or isolated network, and no writable disk but the OCI
-  image they booted, their cloud-init seed and disks on local or NFS pools.
+  on a managed bridge or isolated network, and no writable disk but their
+  cloud-init seed, disks on local or NFS pools and an OCI image's upper disk.
   Any other NIC would leave the forks with the source's addresses; any other
-  writable disk (a persistent OverlayBD layer, an iSCSI LUN) would have them
-  write to the same place. The image disk, the data disks, the NICs and the
-  seed fork with the VM, and read-only disks are shared, see below.
+  writable disk (an iSCSI LUN) would have them write to the same place. The
+  data disks, the NICs and the seed fork with the VM, and read-only disks and
+  an OCI image are shared, see below.
 - Up to 16 forks per request. The source's host must have room for them: the
   scheduler counts each fork at the source's vCPUs, and at the memory it holds
   of its own plus headroom rather than the source's memory size (see "What a
   fork counts against its host").
 - A fork gets the source's VM configuration and idle timeout, after which it
-  is deleted when nothing calls its guest, and the name
+  is suspended when nothing calls its guest (see "Suspended VMs"), and the
+  name
   `<source>-fork-<8 hex digits>`.
 
 ## How it works
@@ -93,24 +94,6 @@ round's first fork has answered the fork notice, the node notes the pages of
 its memory it has touched, and the next round reads those into the new base's
 page cache as soon as the base is made, while its forks load.
 
-A source booted from an OCI image forks its disk too. The image is OverlayBD
-read-only layers with a writable layer of the VM's own on top:
-
-1. While the source runs, the node writes back the writable layer's dirty
-   pages: overlaybd-tcmu leaves its writes in the page cache.
-2. During the pause, after the memory snapshot: the node flushes the source's
-   disk device, writes back what is left, and copies the writable layer, a
-   reflink where the filesystem has them (XFS, btrfs), so the copy takes
-   milliseconds whatever its size.
-3. Once the source runs again, the copy is sealed into a read-only layer
-   (`overlaybd-commit --seal`), and each fork gets a disk of its own: the
-   image's layers, the sealed one, and an empty writable layer. Each fork's
-   OverlayBD directory holds a hard link to the sealed layer, so it lasts as
-   long as one of those forks does.
-4. Each fork loads the snapshot paused, its drive is pointed at its own disk,
-   and then it resumes. A write that was still in the source's page cache at
-   the fork is in each fork's memory and reaches the fork's own disk.
-
 A source's network interfaces fork too, each onto the same network with the
 fork's own addresses:
 
@@ -148,20 +131,18 @@ a reflink where the filesystem has them (XFS, btrfs), and takes milliseconds;
 elsewhere it copies the disk's data, its holes left out, and the pause lasts as
 long as copying one disk's data does. Read-only disks, an ISO say, are shared.
 
-A source that booted its image from EROFS (`image_boot: erofs` on its template,
-see [OCI_IMAGES.md](OCI_IMAGES.md#booting-from-erofs)) has no image disk to fork.
+A source booted from an OCI image (see [OCI_IMAGES.md](OCI_IMAGES.md)) has no
+image disk to fork.
 The image is a read-only file on its host that the guest maps through
 virtio-pmem, and each fork maps the same file, as every VM of the image on the
 host does, sharing its pages in the host's page cache. What the source wrote to
 its root is in its memory, on the overlay's tmpfs, so each fork has it with the
-rest of the source's memory: no flush, write-back or copy in the pause, and no
-OverlayBD device per fork. Each fork gets a copy of its source's initramfs
+rest of the source's memory: no flush, write-back or copy in the pause. Each
+fork gets a copy of its source's initramfs
 (qarax-init and the image's config, about 1 MiB), so a Cloud Hypervisor fork
 whose guest reboots boots again after its source is gone.
 
-Either every fork of a request starts or none does. Each fork of an OverlayBD
-source has its own copy of the source's image storage object, which goes with
-it when it's deleted.
+Either every fork of a request starts or none does.
 
 ## What it costs
 
@@ -175,47 +156,81 @@ Measured with Firecracker on a laptop with a 256 MiB guest, the node in a contai
 | Source paused for the snapshot (the first fork) | 116 ms | 130 ms |
 | One fork, until its guest agent answers | 13–18 ms | 66–72 ms |
 | A fork's own memory after it starts | ~7 MiB | ~7 MiB |
-| Extra pause for an OCI disk (flush, write-back, reflink) | | 8–31 ms |
 | Extra pause for a data disk without reflinks | | the time to copy its data |
-
-The disk figure is from the prototype, on XFS; on a filesystem without
-reflinks the copy takes as long as copying the source's writable layer. Each
-fork's disk device costs overlaybd-tcmu about 7 MiB of memory.
 
 A fork's memory grows by what it writes. Data it reads from a disk or
 re-reads after its page cache drops also becomes its own; the page cache it
-inherits stays shared.
+inherits stays shared. It shrinks again by what its guest frees: every VM has
+a balloon device that never inflates, through which the guest kernel reports
+the pages it frees (free page reporting, `CONFIG_PAGE_REPORTING`), and the
+hypervisor drops them. On a fork it drops only the fork's own copy of a page:
+the memory image the fork shares with its siblings is never written.
 
 ## What a fork counts against its host
 
 The scheduler charges each VM its memory size against its host's memory
-(times `scheduling.memory_oversubscription_ratio`). A fork whose memory is its
-source's, copy-on-write, is charged instead the memory it holds of its own, as
-its node last measured it, plus `scheduling.fork_memory_headroom_ratio` (0.25
-by default) of its memory size for what it writes before the next
-measurement, and never more than its memory size. With the default, a host
-with room for 10 more 1 GiB VMs takes 40 forks of one before any is measured,
-and more once the measurements show how little each holds.
-`GET /v1/hosts/{id}/resources` (`qarax host resources`) shows the total.
+(times `scheduling.memory_oversubscription_ratio`), and its vCPUs against the
+host's CPUs (times `scheduling.cpu_oversubscription_ratio`). VMs that come and
+go are charged by use instead: a fork whose memory is its source's,
+copy-on-write, and any VM with an idle timeout. Such a VM is charged the
+memory its node last measured it to hold, never more than its memory size, and
+`scheduling.unmeasured_memory_ratio` (0.25 by default) of its size before its
+node has measured it. Its vCPUs don't count: it is placed on a host while the
+host's load average is under its CPU count (times `scheduling.cpu_load_ratio`,
+1 by default). With the defaults, a host with room for 10 more 1 GiB VMs takes
+40 forks of one before any is measured, and more once the measurements show
+how little each holds. `GET /v1/hosts/{id}/resources` (`qarax host resources`)
+shows the totals.
 
 The node measures a VM's hypervisor process, found through its API socket:
 its anonymous, shared memory and huge pages (`RssAnon`, `RssShmem` and
 `HugetlbPages` in `/proc/<pid>/status`). The pages a fork hasn't written
 are file pages of its source's memory image, which the kernel can drop and
-read back from the node's runtime directory, and aren't counted. The control
+read back from the node's runtime directory, and aren't counted, and the pages
+a guest frees its hypervisor drops (see the balloon above). The control
 plane's resource monitor records the measurements every 30 seconds.
 
-This is overcommit: a fork that writes all of its memory holds all of it, and
-nothing stops it from growing between measurements. What guards the host is
-`scheduling.memory_health_floor_bytes`: no VM, fork or not, is placed on a
-host whose available memory is below it. A `fork_memory_headroom_ratio` of 1
-charges forks in full, as other VMs.
+This is overcommit: a VM charged by use that writes all of its memory holds
+all of it, and nothing stops it from growing between measurements. What
+guards the host is `scheduling.memory_health_floor_ratio` (0.1 by default):
+no VM is placed on a host whose available memory is at or below that fraction
+of its memory, and no VM's memory is grown there.
 
 A fork stops sharing its source's memory when it moves on to a hypervisor
 process of its own, started again after a stop, restored, migrated or failed
-over, and is charged its memory size from then on. A fork of a Cloud
-Hypervisor VM with shared memory or huge pages has a copy of its source's
-memory, and is charged in full from the start.
+over. From then on it is charged its memory size, unless it has an idle
+timeout, and a VM charged by use counts as unmeasured until its node has
+measured the new process. A fork of a Cloud Hypervisor VM with shared memory
+or huge pages has a copy of its source's memory, and is charged by use only
+if it has an idle timeout.
+
+## Suspended VMs
+
+A VM with the guest agent can be suspended (`POST /v1/vms/{id}/suspend`,
+`qarax vm suspend`), and one with an idle timeout is once nothing has called
+its guest for that long. Its node pauses it, writes a snapshot of it, memory
+included, to its runtime directory (`<vm>.suspended` for Cloud Hypervisor,
+`<vm>.fc.suspended` for Firecracker), syncs that to disk and stops the VM's
+hypervisor process. The VM is `suspended`: it holds none of its host's memory
+or vCPUs. Its snapshot takes about as much of the host's disk as its guest
+uses of its memory: the node leaves out the pages that hold only zeros, among
+them those the guest freed and gave back to the host.
+
+A call to its guest (`exec`, the process and file routes), a keepalive or a
+resume (`qarax vm resume`) wakes it on its host, if the host is up and has
+room for it (a 503 otherwise): its node restores the snapshot as it restores a
+fork's, paused, filters its NICs and resumes it, and the guest agent sets its
+clock and reseeds its random generator. It maps the snapshot's memory
+copy-on-write, so it wakes as fast as a fork starts, and reads the pages back
+as its guest touches them; so the snapshot keeps its room on the host's disk
+until the VM is suspended again or deleted. A call that comes while the VM is being suspended
+or woken waits for that to finish. If the node fails to suspend a VM, the VM
+runs on, its idle timeout counting anew; if it fails to wake one, the VM stays
+suspended.
+
+A suspended VM stays so until it is woken or deleted. It can't be started,
+stopped or migrated, and a host with one can't be evacuated. The NICs, disks
+and VMs that can't be forked can't be suspended either, for the same reasons.
 
 ## Pools that fork
 
@@ -280,17 +295,15 @@ qarax vm-template pool set agent-base --min-ready 8 --fork
   members pulls the image for each, as a run without a pool does; a pool that
   forks pulls it once, for each seed, and each member gets the image with its
   seed's changes to it as they were at the seed's snapshot. The
-  VMs the pool boots go on hosts that boot the image the way the template
-  says, as any VM booting an image does: with an OverlayBD storage pool, or
-  from EROFS on hosts whose node can.
+  VMs the pool boots go on hosts whose node boots images, as any VM booting
+  an image does.
 
 ### A seed's snapshot
 
 The pool's first fork of a seed, a refill or a VM on its request,
 pauses the seed and takes a snapshot of it, as a fork does, and the seed's
-node keeps it: the seed's memory and device state, its config, its OCI image
-disk's writable layer, sealed, and a copy of each of its data disks, as they
-were then. Every fork of the seed after that, member or not, loads that
+node keeps it: the seed's memory and device state, its config, and a copy of
+each of its data disks, as they were then. Every fork of the seed after that, member or not, loads that
 snapshot and leaves the seed alone: no pause, no snapshot, no new memory
 image. So every member continues from the seed's state at its snapshot: a
 file the seed writes, or a process it starts, after it reaches no member.
@@ -305,10 +318,9 @@ pool take a new snapshot of its running seed.
 
 A kept snapshot takes, on the seed's node, a file the size of the seed's
 memory in the runtime directory's `seeds/`, whose pages the page cache keeps
-while the members use them; a copy of the seed's OCI writable layer in
-OverlayBD's cache directory; and a copy of each of its data disks in the
+while the members use them, and a copy of each of its data disks in the
 runtime directory, a reflink when that is on the disk's filesystem (a copy
 of the disk's data otherwise, and each member copies it out again). The
 files go when the snapshot does: the forks have their own (a Firecracker
 fork maps the memory image, which outlives its name; a Cloud Hypervisor
-fork, an OCI disk and a data disk copy have files of their own).
+fork and a data disk copy have files of their own).

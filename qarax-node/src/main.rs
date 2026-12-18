@@ -1,4 +1,5 @@
 use clap::Parser;
+use nix::sys::resource::{Resource, getrlimit, setrlimit};
 use std::path::PathBuf;
 use std::sync::Arc;
 use tonic::transport::Server;
@@ -14,7 +15,6 @@ use qarax_node::cloud_hypervisor::{MigrationTlsDir, VmManager};
 use qarax_node::erofs::{ErofsImages, LazyImages, check_mkfs_erofs};
 use qarax_node::firecracker::FirecrackerManager;
 use qarax_node::image_boot::ImageBoot;
-use qarax_node::overlaybd::OverlayBdManager;
 use qarax_node::rpc::node::StoragePoolKind;
 use qarax_node::rpc::node::file_transfer_service_server::FileTransferServiceServer;
 use qarax_node::rpc::node::snapshot_copy_service_server::SnapshotCopyServiceServer;
@@ -26,7 +26,6 @@ use qarax_node::storage::StorageBackendRegistry;
 use qarax_node::storage::block::BlockBackend;
 use qarax_node::storage::local::LocalBackend;
 use qarax_node::storage::nfs::NfsBackend;
-use qarax_node::storage::overlaybd::OverlayBdBackend;
 use qarax_node::vmm::VmmManager;
 
 #[derive(Parser, Debug)]
@@ -53,10 +52,6 @@ pub struct Args {
     #[clap(long, default_value = "/usr/local/bin/qarax-init")]
     qarax_init_binary: PathBuf,
 
-    /// Path to convertor binary (OverlayBD image converter from accelerated-container-image)
-    #[clap(long, default_value = "/opt/overlaybd/snapshotter/convertor")]
-    convertor_binary: PathBuf,
-
     /// A registry (host or host:port) to pull images from over plain HTTP,
     /// such as a local test registry; repeat it for more. Registries on
     /// localhost or 127.0.0.1 always are.
@@ -67,10 +62,6 @@ pub struct Args {
     )]
     insecure_registries: Vec<String>,
 
-    /// Directory for OverlayBD cache and per-VM config files
-    #[clap(long, default_value = "/var/lib/qarax/overlaybd")]
-    overlaybd_cache_dir: PathBuf,
-
     /// Path to mkfs.erofs (erofs-utils), which flattens OCI images for VMs
     /// that boot them from EROFS (enables that when present, with qarax-init)
     #[clap(long, default_value = "/usr/bin/mkfs.erofs")]
@@ -79,6 +70,12 @@ pub struct Args {
     /// Directory for the EROFS images of OCI images
     #[clap(long, default_value = "/var/lib/qarax/erofs")]
     erofs_image_dir: PathBuf,
+
+    /// Optional maximum disk budget in bytes for cached EROFS images; when set,
+    /// oldest unreferenced `.erofs` images are evicted periodically to stay
+    /// within budget.
+    #[clap(long, env = "EROFS_CACHE_MAX_BYTES")]
+    erofs_cache_max_bytes: Option<u64>,
 
     /// Path to firecracker binary (enables Firecracker backend when present)
     #[clap(long, default_value = "/usr/local/bin/firecracker")]
@@ -121,6 +118,16 @@ pub struct Args {
         env = "OTEL_EXPORTER_OTLP_ENDPOINT"
     )]
     otel_endpoint: String,
+}
+
+/// Raise this process's soft limit on open files to its hard limit, and return
+/// it. The node holds a few files for each VM, and the soft limit Docker and
+/// systemd give it, 1024, stopped a node at ~500 VMs. A process may always
+/// raise its soft limit up to its hard one; the VMMs it starts inherit it.
+fn raise_open_files_limit() -> nix::Result<u64> {
+    let (_, hard) = getrlimit(Resource::RLIMIT_NOFILE)?;
+    setrlimit(Resource::RLIMIT_NOFILE, hard, hard)?;
+    Ok(hard)
 }
 
 #[tokio::main]
@@ -167,6 +174,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Before anything else, so a node without its certificates fails at once.
     let tls = qarax_node::tls::server_tls_config(&args.tls_dir)?;
 
+    let open_files = raise_open_files_limit()?;
+    info!("Open files limit: {}", open_files);
+
     let addr = format!("0.0.0.0:{}", args.port).parse()?;
 
     info!("qarax-node starting on {}", addr);
@@ -176,34 +186,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         args.cloud_hypervisor_binary.display()
     );
     info!("qarax-init binary: {}", args.qarax_init_binary.display());
-    info!("convertor binary: {}", args.convertor_binary.display());
-    info!(
-        "OverlayBD cache dir: {}",
-        args.overlaybd_cache_dir.display()
-    );
 
     // Ensure directories exist
     tokio::fs::create_dir_all(&args.runtime_dir).await?;
-    tokio::fs::create_dir_all(&args.overlaybd_cache_dir).await?;
     qarax_node::vmm::seed::remove_stale_snapshots(&args.runtime_dir).await;
-
-    // Build OverlayBdManager if convertor binary is present
-    let overlaybd_manager = if args.convertor_binary.exists() {
-        info!("convertor found — OverlayBD lazy image boot enabled");
-        let mgr = Arc::new(OverlayBdManager::new(
-            &args.convertor_binary,
-            &args.overlaybd_cache_dir,
-            args.insecure_registries.clone(),
-        ));
-        mgr.recover().await;
-        Some(mgr)
-    } else {
-        info!(
-            "convertor not found at {} — OverlayBD disabled",
-            args.convertor_binary.display()
-        );
-        None
-    };
 
     // Build storage backend registry
     let qarax_init_binary = if args.qarax_init_binary.exists() {
@@ -241,12 +227,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     None
                 }
             };
-            let images = Arc::new(ErofsImages::new(
-                args.erofs_image_dir.clone(),
-                args.mkfs_erofs_binary.clone(),
-                args.insecure_registries.clone(),
-                lazy,
-            ));
+            let images = Arc::new(
+                ErofsImages::new(
+                    args.erofs_image_dir.clone(),
+                    args.mkfs_erofs_binary.clone(),
+                    args.insecure_registries.clone(),
+                    lazy,
+                )
+                .with_max_cache_bytes(args.erofs_cache_max_bytes),
+            );
             images.resume_lazy().await;
             tokio::spawn(images.clone().collect_devices());
             Some(Arc::new(ImageBoot::new(images, qarax_init.clone())))
@@ -265,28 +254,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     storage_backends.register(StoragePoolKind::Local, Arc::new(LocalBackend));
     storage_backends.register(StoragePoolKind::Nfs, Arc::new(NfsBackend));
     storage_backends.register(StoragePoolKind::Block, Arc::new(BlockBackend));
-    // One OverlayBD backend, for both hypervisors' OCI disks.
-    let overlaybd_backend = overlaybd_manager.as_ref().map(|obd| {
-        Arc::new(OverlayBdBackend::new(
-            Arc::clone(obd),
-            qarax_init_binary.clone(),
-        ))
-    });
-    if let Some(backend) = &overlaybd_backend {
-        storage_backends.register(StoragePoolKind::Overlaybd, backend.clone());
-    }
 
     let migration_tls = args
         .migration_tls_dir
         .map(MigrationTlsDir::new)
         .transpose()?;
-    let overlaybd_manager_for_transfer = overlaybd_manager.clone();
+    let image_boot_for_transfer = image_boot.clone();
+    let image_boot_for_gc = image_boot.clone();
     let vm_manager = Arc::new(
         VmManager::with_storage(
             &args.runtime_dir,
             &args.cloud_hypervisor_binary,
             storage_backends,
-            overlaybd_manager,
             qarax_init_binary,
             std::time::Duration::from_secs(args.graceful_stop_timeout_secs),
             migration_tls,
@@ -305,7 +284,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             &args.runtime_dir,
             &args.firecracker_binary,
             std::time::Duration::from_secs(args.graceful_stop_timeout_secs),
-            overlaybd_backend,
             image_boot,
         ));
         mgr.recover_vms().await;
@@ -318,6 +296,26 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         None
     };
 
+    if args.erofs_cache_max_bytes.is_some()
+        && let Some(ib) = image_boot_for_gc
+    {
+        let ch_gc = vm_manager.clone();
+        let fc_gc = fc_manager.clone();
+        tokio::spawn(async move {
+            const GC_INTERVAL: std::time::Duration = std::time::Duration::from_secs(60);
+            loop {
+                tokio::time::sleep(GC_INTERVAL).await;
+                let mut protected = ch_gc.active_erofs_digests().await;
+                if let Some(fc) = &fc_gc {
+                    protected.extend(fc.active_erofs_digests().await);
+                }
+                if let Err(e) = ib.images().gc(&protected).await {
+                    tracing::warn!("EROFS cache GC failed: {e}");
+                }
+            }
+        });
+    }
+
     // Create the VM service with all available backends
     let vm_service = VmServiceImpl::new(vm_manager, fc_manager);
     // Without it, recovered VMs run unfiltered until their next change; new
@@ -328,8 +326,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     info!("Starting gRPC server with available hypervisor backends");
 
-    let file_transfer_service =
-        FileTransferServiceImpl::with_overlaybd(overlaybd_manager_for_transfer);
+    let file_transfer_service = FileTransferServiceImpl::with_image_boot(image_boot_for_transfer);
     let snapshot_copy_service =
         SnapshotCopyServiceImpl::serve(&args.tls_dir, args.nbd_port).await?;
 

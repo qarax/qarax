@@ -5,8 +5,7 @@
 //! client over the Firecracker Unix API socket.
 //!
 //! Lifecycle mapping:
-//!   create_vm   — map an OCI image disk through OverlayBD, then spawn the
-//!                 process + configure via SDK (Machine)
+//!   create_vm   — spawn the process + configure via SDK (Machine)
 //!   start_vm    — Machine::start_instance() → MicroVm; a stopped VM gets
 //!                 a fresh process first, since a microVM can't boot twice
 //!   stop_vm     — shut down through the guest agent, else kill the process
@@ -14,7 +13,7 @@
 //!   pause_vm    — MicroVm::patch_vm(Paused)
 //!   resume_vm   — MicroVm::patch_vm(Resumed)
 //!   delete_vm   — kill + cleanup
-//!   snapshot_vm — MicroVm::create_snapshot()
+//!   snapshot_vm — MicroVm::create_snapshot(), paused meanwhile
 //!   restore_vm  — spawn + Machine::load_and_resume()
 //!   fork_vm     — snapshot, then load it into new processes (see `fork`)
 
@@ -25,8 +24,8 @@ use std::time::Duration;
 
 use firecracker_rust_sdk::machine::{Machine, MicroVm};
 use firecracker_rust_sdk::models::{
-    BootSource, Drive, MachineConfiguration, MemoryBackend, NetworkInterface, Pmem, RateLimiter,
-    SnapshotCreateParams, SnapshotLoadParams, TokenBucket, Vm, Vsock,
+    Balloon, BootSource, Drive, MachineConfiguration, MemoryBackend, NetworkInterface, Pmem,
+    RateLimiter, SnapshotCreateParams, SnapshotLoadParams, TokenBucket, Vm, Vsock,
     instance_info::State as FcInstanceState, memory_backend::BackendType, vm::State as FcVmState,
 };
 use prost::Message;
@@ -39,8 +38,6 @@ use crate::rpc::node::{
     Fork, NetConfig as ProtoNetConfig, RateLimiterConfig as ProtoRateLimiterConfig,
     TokenBucket as ProtoTokenBucket, VmConfig as ProtoVmConfig, VmState, VmStatus,
 };
-use crate::storage::StorageBackend;
-use crate::storage::overlaybd::{OverlayBdBackend, map_oci_disks};
 use crate::vmm::vms::Vms;
 use crate::vmm::{VmmError, VmmManager, guest_agent};
 
@@ -48,6 +45,7 @@ mod api;
 mod fork;
 use fork::{ForkMemory, ForkMemoryLock, tracks_dirty_pages};
 mod helpers;
+mod suspend;
 #[cfg(test)]
 mod tests;
 
@@ -115,6 +113,9 @@ struct FcVmInstance {
     phase: FcPhase,
     /// `phase`'s status as the VM's lock was last released (see [`VmGuard`]).
     published: watch::Sender<VmStatus>,
+    /// Woken from its suspended snapshot ([`FirecrackerManager::wake`]) and
+    /// not resumed since, so that snapshot still holds all of it.
+    woken: bool,
 }
 
 impl FcVmInstance {
@@ -132,6 +133,7 @@ impl FcVmInstance {
             socket_path,
             tap_devices,
             phase,
+            woken: false,
         }
     }
 
@@ -161,6 +163,47 @@ impl FcVmInstance {
             }
         }
     }
+
+    /// Have the VM's Firecracker write a snapshot as `params` say, then run
+    /// `then`, both with its guest paused. A running VM is paused for as
+    /// long as they take and resumed even when they fail; a paused one stays
+    /// paused. No status query reports this pause: the VM's lock, which the
+    /// caller holds, keeps them from asking Firecracker, and the status the
+    /// VM last published stays until the lock is released.
+    async fn snapshot_paused<T>(
+        &mut self,
+        params: &SnapshotCreateParams,
+        then: impl AsyncFnOnce() -> Result<T, VmmError>,
+    ) -> Result<T, VmmError> {
+        let (micro_vm, state) = self.live("VM is not running")?;
+        let was_running = match *state {
+            LiveState::Running => true,
+            LiveState::Paused => false,
+            LiveState::NotStarted | LiveState::Unknown => {
+                return Err(VmmError::ProcessError("VM is not running".into()));
+            }
+        };
+        if was_running {
+            micro_vm
+                .patch_vm(&Vm::new(FcVmState::Paused))
+                .await
+                .map_err(sdk_err)?;
+            *state = LiveState::Paused;
+        }
+        let done = async {
+            micro_vm.create_snapshot(params).await.map_err(sdk_err)?;
+            then().await
+        }
+        .await;
+        if was_running {
+            micro_vm
+                .patch_vm(&Vm::new(FcVmState::Resumed))
+                .await
+                .map_err(sdk_err)?;
+            *state = LiveState::Running;
+        }
+        done
+    }
 }
 
 /// A VM the manager knows. Operations on it hold its lock to use or change its
@@ -169,7 +212,8 @@ impl FcVmInstance {
 /// [`VMM_ANSWER_TIMEOUT`](crate::vmm::VMM_ANSWER_TIMEOUT); a fork's snapshot
 /// of its source), so a Firecracker that is slow or hung holds up its own VM's
 /// operations only. Reads of all the node's VMs take each one's config and
-/// last published status from here, without the lock.
+/// last published status from here, without the lock, and so does a
+/// `get_vm_info` that has waited that long for the lock.
 struct ManagedVm {
     /// A copy of the instance's: nothing changes a Firecracker VM's config.
     config: ProtoVmConfig,
@@ -230,9 +274,6 @@ pub struct FirecrackerManager {
     /// How long `stop_vm` waits for a guest to shut down before killing its
     /// VMM.
     graceful_stop_timeout: Duration,
-    /// Presents OCI image disks as block devices; `None` on a node without
-    /// OverlayBD.
-    overlaybd: Option<Arc<OverlayBdBackend>>,
     /// Boots OCI images from EROFS; `None` on a node without mkfs.erofs or
     /// qarax-init.
     image_boot: Option<Arc<ImageBoot>>,
@@ -243,7 +284,6 @@ impl FirecrackerManager {
         runtime_dir: impl Into<PathBuf>,
         fc_binary: impl Into<PathBuf>,
         graceful_stop_timeout: Duration,
-        overlaybd: Option<Arc<OverlayBdBackend>>,
         image_boot: Option<Arc<ImageBoot>>,
     ) -> Self {
         let runtime_dir = runtime_dir.into();
@@ -258,26 +298,23 @@ impl FirecrackerManager {
             fc_binary,
             vms: Vms::default(),
             graceful_stop_timeout,
-            overlaybd,
             image_boot,
-        }
-    }
-
-    /// Release `vm_id`'s OverlayBD device, if it has one.
-    async fn unmap_oci_disk(&self, vm_id: &str) {
-        if let Some(backend) = &self.overlaybd
-            && backend.has_mapping(vm_id).await
-            && let Err(e) = backend.unmap(vm_id).await
-        {
-            warn!(
-                "FC: Failed to unmap the OverlayBD disk of VM {}: {}",
-                vm_id, e
-            );
         }
     }
 
     pub fn fc_binary(&self) -> &Path {
         &self.fc_binary
+    }
+
+    /// Manifest digests (`sha256:<hex>`) of EROFS images currently referenced by
+    /// Firecracker VMs on this node (protected from cache GC eviction).
+    pub async fn active_erofs_digests(&self) -> std::collections::HashSet<String> {
+        self.list_vms()
+            .await
+            .into_iter()
+            .filter_map(|state| state.config)
+            .filter_map(|config| crate::image_boot::active_erofs_digest(&config))
+            .collect()
     }
 
     /// Wait for `vm_id`'s lock (see [`ManagedVm`]).
@@ -398,7 +435,11 @@ impl FirecrackerManager {
         for disk in &config.disks {
             if let Some(path) = &disk.path {
                 let readonly = disk.readonly.unwrap_or(false);
-                let is_root = !readonly && !has_root;
+                // Never mark a drive as Firecracker's root_device on EROFS VMs:
+                // Firecracker rewrites/appends `root=/dev/vda` when is_root is
+                // true, which would collide with our explicit `root=/dev/pmem0`
+                // or `root=/dev/vda rootfstype=erofs qarax.upper=...` cmdline.
+                let is_root = config.image.is_none() && !readonly && !has_root;
                 if is_root {
                     has_root = true;
                 }
@@ -458,6 +499,12 @@ impl FirecrackerManager {
             Self::put_vsock_device(api_socket_path, &fc_vsock).await?;
             debug!("FC vsock configured (cid={guest_cid})");
         }
+
+        // As on Cloud Hypervisor: a balloon that never inflates, through which
+        // the guest reports the pages it frees for Firecracker to drop.
+        let mut balloon = Balloon::new(0, false);
+        balloon.free_page_reporting = Some(true);
+        Self::api_request(api_socket_path, "PUT", "/balloon", &balloon).await?;
 
         Ok(())
     }
@@ -609,6 +656,26 @@ impl VmmManager for FirecrackerManager {
             self.resolve_vsock_config(&vm_id, vsock);
         }
 
+        let ephemeral_upper_path = self.ephemeral_upper_path(&vm_id);
+        let _image_pin = match crate::image_boot::prepare(
+            self.image_boot.as_deref(),
+            crate::image_boot::HypervisorCaps::FIRECRACKER,
+            &mut config,
+            &self.initramfs_path(&vm_id),
+            Some(&ephemeral_upper_path),
+        )
+        .await
+        {
+            Ok(pin) => pin,
+            Err(e) => {
+                for tap in &tap_devices {
+                    Self::delete_tap_device(tap).await;
+                }
+                let _ = tokio::fs::remove_file(&ephemeral_upper_path).await;
+                return Err(VmmError::StorageError(e.to_string()));
+            }
+        };
+
         if let Some(ci) = crate::cloud_init::seed_config(&config) {
             let seed_path = self.cloud_init_seed_path(&vm_id);
             crate::cloud_init::write_seed_image(&seed_path, ci).await?;
@@ -621,50 +688,13 @@ impl VmmManager for FirecrackerManager {
             info!("FC: cloud-init seed disk attached for VM {}", vm_id);
         }
 
-        if let Err(e) = crate::image_boot::prepare(
-            self.image_boot.as_deref(),
-            crate::image_boot::PmemBacking::File,
-            &mut config,
-            &self.initramfs_path(&vm_id),
-        )
-        .await
-        {
-            for tap in &tap_devices {
-                Self::delete_tap_device(tap).await;
-            }
-            return Err(VmmError::StorageError(e.to_string()));
-        }
-
         let config_path = self.config_path(&vm_id);
-
-        // Present an OCI image disk as an OverlayBD block device. Last before
-        // the spawn, so that only a failed spawn leaves a mapping to undo.
-        let oci_mapped = match map_oci_disks(
-            self.overlaybd
-                .as_deref()
-                .map(|backend| backend as &dyn StorageBackend),
-            &vm_id,
-            &mut config.disks,
-        )
-        .await
-        {
-            Ok(mapped) => mapped,
-            Err(e) => {
-                for tap in &tap_devices {
-                    Self::delete_tap_device(tap).await;
-                }
-                return Err(VmmError::StorageError(e.to_string()));
-            }
-        };
 
         let (process, machine) = match self.spawn_configured(&vm_id, &config).await {
             Ok(spawned) => spawned,
             Err(e) => {
                 for tap in &tap_devices {
                     Self::delete_tap_device(tap).await;
-                }
-                if oci_mapped {
-                    self.unmap_oci_disk(&vm_id).await;
                 }
                 return Err(e);
             }
@@ -828,19 +858,11 @@ impl VmmManager for FirecrackerManager {
     async fn delete_vm(&self, vm_id: &str) -> Result<(), VmmError> {
         info!("FC: Deleting VM {}", vm_id);
 
-        let mut instance = self
-            .remove_vm(vm_id)
-            .await
-            .ok_or_else(|| VmmError::VmNotFound(vm_id.to_string()))?;
-
-        if let Some(mut process) = instance.process.take()
-            && let Err(e) = process.kill().await
-        {
-            warn!("FC: Failed to kill process for VM {}: {}", vm_id, e);
-        }
-
-        if instance.socket_path.exists() {
-            let _ = tokio::fs::remove_file(&instance.socket_path).await;
+        match self.remove_vm(vm_id).await {
+            Some(instance) => self.release(instance).await,
+            // A suspended VM is its files.
+            None if self.is_suspended(vm_id) => {}
+            None => return Err(VmmError::VmNotFound(vm_id.to_string())),
         }
 
         let config_path = self.config_path(vm_id);
@@ -853,27 +875,44 @@ impl VmmManager for FirecrackerManager {
             let _ = tokio::fs::remove_file(&seed_path).await;
         }
         let _ = tokio::fs::remove_file(self.initramfs_path(vm_id)).await;
+        let _ = tokio::fs::remove_file(self.ephemeral_upper_path(vm_id)).await;
 
-        if let Some(vsock_socket_path) =
-            Self::vsock_socket_path_from_config(&instance.proto_config.vsock)
-            && vsock_socket_path.exists()
-        {
-            let _ = tokio::fs::remove_file(vsock_socket_path).await;
+        if let Err(e) = crate::vmm::suspend::remove(&self.suspended_dir(vm_id)).await {
+            warn!("FC: {e}");
         }
-
-        for tap in &instance.tap_devices {
-            Self::delete_tap_device(tap).await;
-        }
-
-        self.unmap_oci_disk(vm_id).await;
 
         info!("FC: VM {} deleted", vm_id);
         Ok(())
     }
 
     async fn get_vm_info(&self, vm_id: &str) -> Result<VmState, VmmError> {
-        let mut guard = self.lock_vm(vm_id).await?;
+        // An operation that holds the VM for longer, such as a snapshot
+        // copying its disks, isn't waited for: the VM is as it last was.
+        let Ok(guard) =
+            tokio::time::timeout(crate::vmm::VMM_ANSWER_TIMEOUT, self.lock_vm(vm_id)).await
+        else {
+            return self
+                .vms
+                .get(vm_id, ManagedVm::to_vm_state)
+                .ok_or_else(|| VmmError::VmNotFound(vm_id.to_string()));
+        };
+        let mut guard = guard?;
         let instance = &mut *guard;
+
+        // A Firecracker that exited on its own, as one does when KVM fails to
+        // enter its guest, leaves its VM stopped, as a force stop does: a
+        // start launches a new one. Waiting for it reaps it.
+        if !matches!(instance.phase, FcPhase::Stopped)
+            && let Some(process) = &mut instance.process
+            && let Ok(Some(status)) = process.try_wait()
+        {
+            warn!(
+                "FC: VM {}'s Firecracker exited ({}), so the VM is stopped",
+                vm_id, status
+            );
+            instance.process = None;
+            instance.phase = FcPhase::Stopped;
+        }
 
         // Only a live VM is asked: a stopped one recovered after a node
         // restart may still answer on its socket. One that can't say keeps
@@ -891,7 +930,12 @@ impl VmmManager for FirecrackerManager {
         self.vms.list(ManagedVm::to_vm_state)
     }
 
-    async fn snapshot_vm(&self, vm_id: &str, destination_url: &str) -> Result<(), VmmError> {
+    async fn snapshot_vm(
+        &self,
+        vm_id: &str,
+        destination_url: &str,
+        disks: Vec<String>,
+    ) -> Result<(), VmmError> {
         info!("FC: Snapshotting VM {} to {}", vm_id, destination_url);
 
         // A snapshot resets the dirty-page log a fork diffs against: wait for
@@ -902,18 +946,6 @@ impl VmmManager for FirecrackerManager {
         };
         if let Some(forking) = forking {
             forking.lock().await.forget_base();
-        }
-
-        let mut instance = self.lock_vm(vm_id).await?;
-
-        let (micro_vm, state) = instance.live("VM is not running")?;
-        // Only pause if not already paused — FC returns 400 on a redundant pause.
-        if *state != LiveState::Paused {
-            micro_vm
-                .patch_vm(&Vm::new(FcVmState::Paused))
-                .await
-                .map_err(sdk_err)?;
-            *state = LiveState::Paused;
         }
 
         let dest = destination_url
@@ -930,12 +962,16 @@ impl VmmManager for FirecrackerManager {
         let mem_path = format!("{}/mem.snap", dest);
         let state_path = format!("{}/vm.snap", dest);
 
-        let (micro_vm, _) = instance.live("VM is not running")?;
-
-        micro_vm
-            .create_snapshot(&SnapshotCreateParams::new(mem_path, state_path))
-            .await
-            .map_err(sdk_err)?;
+        let mut instance = self.lock_vm(vm_id).await?;
+        let params = SnapshotCreateParams::new(mem_path, state_path);
+        instance
+            .snapshot_paused(&params, async || {
+                // With the VM still paused: the copies hold what its guest
+                // wrote up to the snapshot of its memory.
+                crate::snapshot::capture_disks(destination_url, disks).await?;
+                Ok(())
+            })
+            .await?;
 
         info!("FC: VM {} snapshotted to {}", vm_id, destination_url);
         Ok(())
@@ -1053,6 +1089,22 @@ impl VmmManager for FirecrackerManager {
 
     async fn resume_forks(&self, source_id: &str, fork_ids: &[String]) -> Result<(), VmmError> {
         FirecrackerManager::resume_forks(self, source_id, fork_ids).await
+    }
+
+    async fn suspend_vm(&self, vm_id: &str) -> Result<(), VmmError> {
+        self.suspend(vm_id).await
+    }
+
+    async fn wake_vm(&self, vm_id: &str) -> Result<(), VmmError> {
+        self.wake(vm_id).await
+    }
+
+    async fn resume_woken(&self, vm_id: &str) -> Result<(), VmmError> {
+        FirecrackerManager::resume_woken(self, vm_id).await
+    }
+
+    fn is_suspended(&self, vm_id: &str) -> bool {
+        FirecrackerManager::is_suspended(self, vm_id)
     }
 
     async fn recover_vms(&self) {

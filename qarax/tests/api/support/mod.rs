@@ -48,6 +48,7 @@ static NODE_TLS_DIR: LazyLock<tempfile::TempDir> = LazyLock::new(|| {
         ))
         .arg(dir.path())
         .arg("127.0.0.1")
+        .arg("127.0.0.2")
         .status()
         .expect("failed to run gen-node-tls.sh");
     assert!(status.success(), "gen-node-tls.sh failed");
@@ -67,18 +68,23 @@ static UI_DIR: LazyLock<tempfile::TempDir> = LazyLock::new(|| {
     dir
 });
 
-/// The TLS a fake node registered as 127.0.0.1 serves with, as qarax-node
+/// The TLS a fake node registered as `address` serves with, as qarax-node
 /// does: it accepts only the control plane's client certificate.
-pub fn node_server_tls() -> tonic::transport::ServerTlsConfig {
+pub fn node_server_tls_for(address: &str) -> tonic::transport::ServerTlsConfig {
     use tonic::transport::{Certificate, Identity, ServerTlsConfig};
-    let read =
-        |name: &str| std::fs::read(NODE_TLS_DIR.path().join("nodes/127.0.0.1").join(name)).unwrap();
+    let read = |name: &str| {
+        std::fs::read(NODE_TLS_DIR.path().join("nodes").join(address).join(name)).unwrap()
+    };
     ServerTlsConfig::new()
         .identity(Identity::from_pem(
             read("server-cert.pem"),
             read("server-key.pem"),
         ))
         .client_ca_root(Certificate::from_pem(read("ca-cert.pem")))
+}
+
+pub fn node_server_tls() -> tonic::transport::ServerTlsConfig {
+    node_server_tls_for("127.0.0.1")
 }
 
 pub struct TestApp {

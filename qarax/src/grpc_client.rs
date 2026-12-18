@@ -271,13 +271,12 @@ use node::{
     CopyFileRequest, CpusConfig, CreateDiskRequest, DeleteSnapshotRequest, DetachNetworkRequest,
     DetachStoragePoolRequest, DiskConfig, DownloadFileRequest, Fork, ForkVmRequest, GuestCallInput,
     GuestCallOpen, GuestCallOutput, HypervisorType, ImageBoot, ImportErofsImageRequest,
-    ImportErofsImageResponse, ImportOverlayBdRequest, ImportOverlayBdResponse, MemoryConfig,
-    NetConfig, NodeInfo, NumaPlacement, OverlayBdDiskSource, PayloadConfig, PreflightImageRequest,
-    PreflightImageResponse, ReceiveMigrationRequest, RemoveDeviceRequest, ResizeDiskRequest,
-    ResizeVmRequest, RestoreVmRequest, SendMigrationRequest, SnapshotVmRequest, StoragePoolKind,
-    SyncNetworkIsolationRequest, SyncVmFirewallRequest, SyncVpcOverlaysRequest, TransferResponse,
-    UrlDiskSource, VfioDeviceConfig, VmConfig, VmCounters, VmFirewallInterface, VmId, VmState,
-    VpcOverlayConfig, VsockConfig, WaitForGuestAgentRequest,
+    ImportErofsImageResponse, MemoryConfig, NetConfig, NodeInfo, NumaPlacement, PayloadConfig,
+    PreflightImageRequest, PreflightImageResponse, ReceiveMigrationRequest, RemoveDeviceRequest,
+    ResizeDiskRequest, ResizeVmRequest, RestoreVmRequest, SendMigrationRequest, SnapshotVmRequest,
+    StoragePoolKind, SyncNetworkIsolationRequest, SyncVmFirewallRequest, SyncVpcOverlaysRequest,
+    TransferResponse, UrlDiskSource, VfioDeviceConfig, VmConfig, VmCounters, VmFirewallInterface,
+    VmId, VmState, VpcOverlayConfig, VsockConfig, WaitForGuestAgentRequest, WakeVmRequest,
     file_transfer_service_client::FileTransferServiceClient, guest_call_input,
     vm_service_client::VmServiceClient,
 };
@@ -803,6 +802,48 @@ impl NodeClient {
         Ok(())
     }
 
+    /// Suspend a running VM on the node: its snapshot goes to the node's
+    /// disk, and its hypervisor process stops. A refusal is a 422
+    /// ([`refusal_error`]).
+    #[instrument(skip(self))]
+    pub async fn suspend_vm(&self, vm_id: Uuid) -> Result<()> {
+        let mut client = self.connect_vm_service().await?;
+        client
+            .suspend_vm(VmId {
+                id: vm_id.to_string(),
+            })
+            .await
+            .map_err(|status| refusal_error(status, "Failed to suspend VM on qarax-node"))?;
+        Ok(())
+    }
+
+    /// Wake a VM the node suspended: restored from its snapshot, its NICs
+    /// filtered by `firewall` before it runs, and running. A refusal is a
+    /// 422 ([`refusal_error`]).
+    #[instrument(skip(self, firewall))]
+    pub async fn wake_vm(
+        &self,
+        vm_id: Uuid,
+        hypervisor: &crate::model::vms::Hypervisor,
+        firewall: Vec<VmFirewallInterface>,
+    ) -> Result<()> {
+        let mut client = self.connect_vm_service().await?;
+        client
+            .wake_vm(WakeVmRequest {
+                vm_id: vm_id.to_string(),
+                hypervisor: match hypervisor {
+                    crate::model::vms::Hypervisor::Firecracker => {
+                        HypervisorType::Firecracker as i32
+                    }
+                    crate::model::vms::Hypervisor::CloudHv => HypervisorType::CloudHv as i32,
+                },
+                firewall,
+            })
+            .await
+            .map_err(|status| refusal_error(status, "Failed to wake VM on qarax-node"))?;
+        Ok(())
+    }
+
     /// Snapshot a VM on the qarax-node: its memory, devices and writable
     /// disks, which it must have paused.
     #[instrument(skip(self))]
@@ -1091,6 +1132,7 @@ impl NodeClient {
             })),
             None => Some(node::create_disk_request::Source::Blank(BlankDiskSource {
                 preallocate,
+                format_ext4: false,
             })),
         };
 
@@ -1108,16 +1150,45 @@ impl NodeClient {
         consume_create_disk_stream(&mut stream, "create_disk", |_| async {}).await
     }
 
-    /// Create a disk from an OverlayBD TCMU block device.
-    /// Mounts the OverlayBD device on the node, copies its contents to a raw file, unmounts.
-    /// Calls `on_progress(bytes_written)` for each intermediate progress update from the node.
-    /// The returned future from `on_progress` is awaited inline, so DB updates are serialized.
-    #[instrument(skip(self, on_progress))]
-    pub async fn create_disk_from_overlaybd<F, Fut>(
+    /// Create a blank raw disk file and format it as ext4 in userspace on the node
+    /// (used for persistent EROFS overlayfs upper disks).
+    #[instrument(skip(self))]
+    pub async fn create_disk_ext4(
         &self,
         path: &str,
         size_bytes: i64,
-        source: OverlayBdDiskSource,
+        preallocate: bool,
+    ) -> Result<i64> {
+        debug!(
+            "Creating ext4 disk on node {}: path={path} size={size_bytes}",
+            self.address
+        );
+
+        let mut stream = self
+            .send_create_disk_request(
+                CreateDiskRequest {
+                    path: path.to_string(),
+                    size_bytes,
+                    source: Some(node::create_disk_request::Source::Blank(BlankDiskSource {
+                        preallocate,
+                        format_ext4: true,
+                    })),
+                },
+                "create_disk (ext4)",
+            )
+            .await?;
+
+        consume_create_disk_stream(&mut stream, "create_disk (ext4)", |_| async {}).await
+    }
+
+    /// Materialize an EROFS OCI image (and optional persistent ext4 upper disk)
+    /// into a standalone raw ext4 disk completely in userspace on the node.
+    #[instrument(skip(self, on_progress))]
+    pub async fn create_disk_from_erofs<F, Fut>(
+        &self,
+        path: &str,
+        size_bytes: i64,
+        source: node::ErofsDiskSource,
         mut on_progress: F,
     ) -> Result<i64>
     where
@@ -1125,7 +1196,7 @@ impl NodeClient {
         Fut: std::future::Future<Output = ()>,
     {
         debug!(
-            "Creating disk from OverlayBD on node {}: path={path} image_ref={}",
+            "Creating disk from EROFS on node {}: path={path} image_ref={}",
             self.address, source.image_ref
         );
 
@@ -1134,13 +1205,13 @@ impl NodeClient {
                 CreateDiskRequest {
                     path: path.to_string(),
                     size_bytes,
-                    source: Some(node::create_disk_request::Source::Overlaybd(source)),
+                    source: Some(node::create_disk_request::Source::Erofs(source)),
                 },
-                "create_disk (overlaybd)",
+                "create_disk (erofs)",
             )
             .await?;
 
-        consume_create_disk_stream(&mut stream, "create_disk (overlaybd)", &mut on_progress).await
+        consume_create_disk_stream(&mut stream, "create_disk (erofs)", &mut on_progress).await
     }
 
     async fn send_create_disk_request(
@@ -1160,37 +1231,6 @@ impl NodeClient {
                 )
             })?
             .into_inner())
-    }
-
-    /// Import (convert + push) an OCI image for OverlayBD lazy loading
-    #[instrument(skip(self))]
-    pub async fn import_overlaybd_image(
-        &self,
-        image_ref: &str,
-        registry_url: &str,
-    ) -> Result<ImportOverlayBdResponse> {
-        debug!(
-            "Importing OverlayBD image {} to {} on node {}",
-            image_ref, registry_url, self.address
-        );
-
-        let mut client = self.connect_vm_service().await?;
-
-        let response = client
-            .import_overlay_bd_image(ImportOverlayBdRequest {
-                image_ref: image_ref.to_string(),
-                registry_url: registry_url.to_string(),
-            })
-            .await
-            .map_err(|s| {
-                anyhow::anyhow!(
-                    "gRPC import_overlaybd_image failed: code={:?} message={}",
-                    s.code(),
-                    s.message()
-                )
-            })?;
-
-        Ok(response.into_inner())
     }
 
     /// Make the EROFS image of an OCI image on the node, which a VM boots
@@ -1231,9 +1271,9 @@ impl NodeClient {
     pub async fn preflight_image(
         &self,
         image_ref: &str,
-        registry_url: Option<&str>,
         architecture: &str,
         boot_mode: &str,
+        cache_registry: Option<&str>,
     ) -> Result<PreflightImageResponse> {
         debug!("Preflighting image {} on node {}", image_ref, self.address);
 
@@ -1242,9 +1282,9 @@ impl NodeClient {
         let response = client
             .preflight_image(PreflightImageRequest {
                 image_ref: image_ref.to_string(),
-                registry_url: registry_url.unwrap_or_default().to_string(),
                 architecture: architecture.to_string(),
                 boot_mode: boot_mode.to_string(),
+                cache_registry: cache_registry.map(str::to_string),
             })
             .await
             .map_err(|s| {
@@ -1277,7 +1317,6 @@ impl NodeClient {
         &self,
         pool: &crate::model::storage_pools::StoragePool,
         object_id: Uuid,
-        upper_layer: bool,
     ) -> Result<()> {
         use crate::model::storage_pools::StoragePoolType;
         let pool_kind = match pool.pool_type {
@@ -1292,13 +1331,12 @@ impl NodeClient {
                 pool_kind: pool_kind as i32,
                 config_json: pool.config.to_string(),
                 object_id: object_id.to_string(),
-                upper_layer,
             })
             .await?;
         Ok(())
     }
 
-    /// Attach a storage pool on the node (mount NFS, verify OverlayBD registry, create local dir).
+    /// Attach a storage pool on the node (mount NFS, log in to an iSCSI target, create a local dir).
     /// Returns an error if the pool kind is unrecognised or the underlying operation fails.
     #[instrument(skip(self))]
     pub async fn attach_storage_pool(
@@ -1315,7 +1353,6 @@ impl NodeClient {
         let pool_kind = match pool.pool_type {
             StoragePoolType::Local => StoragePoolKind::Local,
             StoragePoolType::Nfs => StoragePoolKind::Nfs,
-            StoragePoolType::OverlayBd => StoragePoolKind::Overlaybd,
             StoragePoolType::Block => StoragePoolKind::Block,
         };
 
@@ -1363,7 +1400,6 @@ impl NodeClient {
         let pool_kind = match pool.pool_type {
             StoragePoolType::Local => StoragePoolKind::Local,
             StoragePoolType::Nfs => StoragePoolKind::Nfs,
-            StoragePoolType::OverlayBd => StoragePoolKind::Overlaybd,
             StoragePoolType::Block => StoragePoolKind::Block,
         };
 

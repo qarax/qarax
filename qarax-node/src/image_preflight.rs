@@ -153,7 +153,7 @@ fn resolve_program_path(program: &str, env: Option<&[String]>, rootfs: &Path) ->
     None
 }
 
-fn configured_or_default_path(env: Option<&[String]>) -> Vec<String> {
+pub(crate) fn configured_or_default_path(env: Option<&[String]>) -> Vec<String> {
     env.and_then(|vars| {
         vars.iter()
             .find_map(|var| var.strip_prefix("PATH=").map(str::to_string))

@@ -200,7 +200,13 @@ impl VmManager {
         })
         .map_err(|e| VmManagerError::InvalidConfig(e.to_string()))?;
 
-        Self::send_api_request(&socket_path, "PUT", "/api/v1/vm.resize", Some(&body)).await?;
+        Self::send_api_request_without_deadline(
+            &socket_path,
+            "PUT",
+            "/api/v1/vm.resize",
+            Some(&body),
+        )
+        .await?;
 
         Ok(())
     }

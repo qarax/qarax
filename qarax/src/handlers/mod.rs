@@ -132,6 +132,7 @@ pub struct BackupListQuery {
         vm::handler::pause,
         vm::fork::fork,
         vm::handler::resume,
+        vm::suspend::suspend,
         vm::handler::list_snapshots,
         vm::handler::create_snapshot,
         vm::handler::delete_snapshot,
@@ -172,7 +173,6 @@ pub struct BackupListQuery {
         storage_pool::handler::list_hosts,
         storage_pool::handler::attach_host,
         storage_pool::handler::detach_host,
-        storage_pool::handler::import_to_pool,
         storage_pool::handler::create_disk,
         storage_pool::handler::register_lun,
         boot_source::handler::list,
@@ -244,7 +244,7 @@ pub struct BackupListQuery {
             crate::model::files::FileKind,
             crate::model::vms::VmStatus,
             crate::model::vms::Hypervisor,
-            crate::model::vms::ImageBoot,
+            crate::model::vms::ErofsTransport,
             crate::model::vm_templates::CreateVmTemplateFromVmRequest,
             crate::model::storage_objects::StorageObject,
             crate::model::storage_objects::NewStorageObject,
@@ -295,8 +295,6 @@ pub struct BackupListQuery {
             crate::handlers::vm::handler::DiskResizeRequest,
             crate::handlers::vm::handler::CommitVmRequest,
             crate::handlers::vm::handler::CommitVmResponse,
-            crate::handlers::storage_pool::handler::ImportToPoolRequest,
-            crate::handlers::storage_pool::handler::ImportToPoolResponse,
             crate::handlers::storage_pool::handler::CreateDiskRequest,
             crate::handlers::storage_pool::handler::CreateDiskResponse,
             crate::handlers::storage_pool::handler::RegisterLunRequest,
@@ -541,6 +539,7 @@ fn vms() -> Router {
         .route("/vms/{vm_id}/pause", post(vm::handler::pause))
         .route("/vms/{vm_id}/fork", post(vm::fork::fork))
         .route("/vms/{vm_id}/resume", post(vm::handler::resume))
+        .route("/vms/{vm_id}/suspend", post(vm::suspend::suspend))
         .route("/vms/{vm_id}/metrics", get(vm::handler::metrics))
         .route("/vms/{vm_id}/console", get(vm::handler::console_log))
         .route(
@@ -665,10 +664,6 @@ fn storage_pools() -> Router {
         .route(
             "/storage-pools/{pool_id}/hosts/{host_id}",
             axum::routing::delete(storage_pool::handler::detach_host),
-        )
-        .route(
-            "/storage-pools/{pool_id}/import",
-            post(storage_pool::handler::import_to_pool),
         )
         .route(
             "/storage-pools/{pool_id}/disks",

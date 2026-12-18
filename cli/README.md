@@ -55,12 +55,14 @@ Run `qarax <command> --help` for full usage of any command.
 
 ### Running a VM of a template
 
-`qarax vm run` makes a VM of a template with the guest agent, starts it, and returns once it takes commands. With `--idle-timeout`, qarax deletes it once nothing has called its guest (`exec`, `cp`, `keepalive`...) for that many seconds:
+`qarax vm run` makes a VM of a template with the guest agent, starts it, and returns once it takes commands. With `--idle-timeout`, qarax suspends it once nothing has called its guest (`exec`, `cp`, `keepalive`...) for that many seconds: saved to its host's disk, it holds none of the host's memory or CPUs, and the next call wakes it where it left off. `qarax vm suspend` suspends one at once, and `qarax vm resume` wakes it (see [docs/VM_FORKING.md](../docs/VM_FORKING.md#suspended-vms)):
 
 ```bash
 qarax vm run --template ubuntu-base --name scratch --idle-timeout 600
 qarax vm exec scratch -- uname -a
 qarax vm keepalive scratch
+qarax vm suspend scratch
+qarax vm exec scratch -- uptime
 qarax vm delete scratch
 ```
 
@@ -133,19 +135,16 @@ qarax host gpus node-01
 
 Storage pools group directories where images live on hypervisor hosts.
 
-Pool types: `local`, `nfs`, `overlaybd`
+Pool types: `local`, `nfs`, `block`
 
 ```bash
 # Local pool (host-specific, must specify --host)
 qarax storage-pool create local --name local-images \
   --path /var/lib/qarax/local-images --host node-01
 
-# Shared pools (nfs, overlaybd) auto-attach all UP hosts
+# Shared pools (nfs, block) auto-attach all UP hosts
 qarax storage-pool create nfs --name shared-pool \
   --url nfs://10.0.0.5/export/vms
-
-qarax storage-pool create overlaybd --name obd-pool \
-  --url http://registry:5000
 ```
 
 ### Networks
@@ -365,7 +364,7 @@ qarax vm migrate my-vm --host node-02 --connections 4 --max-downtime-ms 500 --ti
 qarax vm migrate my-vm --host node-02 --memory-mode postcopy
 ```
 
-Requires shared storage (NFS or OverlayBD) between both hosts. The migration uses TLS when both hosts' nodes run with `--migration-tls-dir`. A migration between a node with it and one without is refused.
+Requires shared storage (NFS) between both hosts. The migration uses TLS when both hosts' nodes run with `--migration-tls-dir`. A migration between a node with it and one without is refused.
 
 By default a migration copies memory while the guest runs, then pauses it for up to `--max-downtime-ms` to switch over, and cancels at `--timeout-secs` (`--on-timeout finish` switches over anyway). `--memory-mode postcopy` switches over first and moves memory afterwards. That always finishes, even for a guest that writes memory faster than it can be copied, but the VM is lost if the source host or the network fails before all of its memory has moved.
 

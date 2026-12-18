@@ -2,7 +2,10 @@ use super::*;
 use std::assert_matches;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-use crate::vmm::testing::{PAST_VMM_ANSWER_TIMEOUT, serve_vmm};
+use crate::vmm::testing::{
+    Asked, PAST_VMM_ANSWER_TIMEOUT, PausableVm, serve_pausable_vmm, serve_vmm,
+};
+use std::sync::atomic::Ordering;
 
 use crate::rpc::node::{CpuPinning as ProtoCpuPinning, NumaPlacement as ProtoNumaPlacement};
 use tempfile::TempDir;
@@ -12,7 +15,6 @@ fn test_manager(runtime_dir: &TempDir) -> VmManager {
         runtime_dir.path(),
         "/bin/true",
         StorageBackendRegistry::new(),
-        None,
         None,
         // Short, so stop_vm tests reach the forced stop quickly.
         Duration::from_secs(1),
@@ -176,113 +178,13 @@ fn resolve_vsock_config_sets_defaults() {
     );
 }
 
-#[tokio::test]
-async fn recovered_vm_deletion_cleans_overlaybd_state_and_preserves_external_upper() {
-    use crate::storage::overlaybd::OverlayBdBackend;
-    use tokio::net::UnixListener;
-
-    // Cover both historical device-path results and daemon status messages,
-    // plus a plain disk VM that has no OverlayBD state.
-    for result in [Some("/dev/sdz"), Some("success"), None] {
-        let directory = TempDir::new().unwrap();
-        let runtime = directory.path().join("vms");
-        tokio::fs::create_dir(&runtime).await.unwrap();
-        let cache = directory.path().join("overlaybd");
-        let vm_id = Uuid::new_v4().to_string();
-        let mapping_dir = cache.join(&vm_id);
-        let upper = directory.path().join("persistent.upper.data");
-        tokio::fs::write(&upper, b"guest data").await.unwrap();
-        if let Some(result) = result {
-            tokio::fs::create_dir_all(&mapping_dir).await.unwrap();
-            tokio::fs::write(
-                mapping_dir.join("config.json"),
-                serde_json::json!({
-                    "upper": {"data": upper}, "lowers": [],
-                })
-                .to_string(),
-            )
-            .await
-            .unwrap();
-            tokio::fs::write(mapping_dir.join("result"), result)
-                .await
-                .unwrap();
-        }
-        let overlaybd = Arc::new(OverlayBdManager::new(
-            "unused-convertor",
-            &cache,
-            Vec::new(),
-        ));
-        overlaybd.recover().await;
-        assert_eq!(overlaybd.has_mapping(&vm_id).await, result.is_some());
-        let mut backends = StorageBackendRegistry::new();
-        backends.register(
-            StoragePoolKind::Overlaybd,
-            Arc::new(OverlayBdBackend::new(overlaybd.clone(), None)),
-        );
-        let manager = VmManager::with_storage(
-            &runtime,
-            "unused-cloud-hypervisor",
-            backends,
-            Some(overlaybd.clone()),
-            None,
-            Duration::from_secs(1),
-            None,
-        );
-        let config = ProtoVmConfig {
-            vm_id: vm_id.clone(),
-            disks: vec![ProtoDiskConfig {
-                id: "rootfs".into(),
-                path: Some("/dev/sdz".into()),
-                ..Default::default()
-            }],
-            ..Default::default()
-        };
-        tokio::fs::write(manager.config_path(&vm_id), config.encode_to_vec())
-            .await
-            .unwrap();
-        let socket = manager.socket_path(&vm_id);
-        let requests = Arc::new(std::sync::Mutex::new(Vec::new()));
-        let served = requests.clone();
-        serve_fake_cloud_hypervisor(
-            UnixListener::bind(&socket).unwrap(),
-            move |method, endpoint, _| {
-                served.lock().unwrap().push(format!("{method} {endpoint}"));
-                match endpoint {
-                    "vm.info" => vm_info(models::VmState::Running),
-                    _ => String::new(),
-                }
-            },
-        );
-        manager.recover_vms().await;
-        {
-            let instance = manager.lock_vm(&vm_id).await.unwrap();
-            assert_eq!(instance.status(), VmStatus::Running);
-            assert_eq!(
-                instance.storage_backend_kind,
-                result.map(|_| StoragePoolKind::Overlaybd)
-            );
-        }
-        manager.delete_vm(&vm_id).await.unwrap();
-        // Its process isn't the node's to kill: Cloud Hypervisor is asked to
-        // stop the VM.
-        assert_eq!(
-            *requests.lock().unwrap(),
-            ["GET vm.info", "PUT vm.shutdown"]
-        );
-        assert!(!mapping_dir.exists());
-        assert!(!overlaybd.has_mapping(&vm_id).await);
-        assert!(!socket.exists());
-        assert!(!manager.config_path(&vm_id).exists());
-        assert_eq!(tokio::fs::read(&upper).await.unwrap(), b"guest data");
-    }
-}
-
 /// Answers Cloud Hypervisor API requests on `listener` with the body
-/// `respond(method, endpoint, request body)` returns. Aborting the returned
-/// task closes the listener, as the VMM exiting would.
-fn serve_fake_cloud_hypervisor(
+/// `respond(method, endpoint, request body)` returns, and leaves one it
+/// returns `None` for unanswered, as a VMM that has stopped answering does.
+/// Aborting the returned task closes the listener, as the VMM exiting would.
+fn serve_fake_cloud_hypervisor<Answer: Into<Option<String>>>(
     listener: tokio::net::UnixListener,
-    respond: impl Fn(&str, &str, &str) -> String + Send + Sync + 'static,
+    respond: impl Fn(&str, &str, &str) -> Answer + Send + Sync + 'static,
 ) -> tokio::task::JoinHandle<()> {
     let respond = Arc::new(respond);
     tokio::spawn(async move {
@@ -298,7 +200,9 @@ fn serve_fake_cloud_hypervisor(
                     let method = parts.next().unwrap();
                     let endpoint = parts.next().unwrap().rsplit('/').next().unwrap();
                     let request_body = request.split_once("\r\n\r\n").map_or("", |(_, b)| b);
-                    let body = respond(method, endpoint, request_body);
+                    let Some(body) = respond(method, endpoint, request_body).into() else {
+                        return std::future::pending().await;
+                    };
                     let response = format!(
                         "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{}",
                         body.len(),
@@ -330,7 +234,7 @@ async fn add_running_vm(manager: &VmManager, vm_id: &str) {
             },
             status: VmStatus::Running,
         }),
-        process: None,
+        vmm: Vmm::Found,
         vm,
         socket_path: socket,
         tap_devices: Vec::new(),
@@ -338,8 +242,8 @@ async fn add_running_vm(manager: &VmManager, vm_id: &str) {
         serial_pty_path: None,
         console_pty_path: None,
         vsock_socket_path: None,
-        storage_backend_kind: None,
         seed_snapshot: None,
+        woken: false,
     };
     manager
         .vms
@@ -438,6 +342,28 @@ async fn status_of_a_vm_whose_vmm_does_not_answer_is_its_last_known_one() {
     assert_eq!(info.status(), VmStatus::Paused);
 }
 
+/// A VM whose Cloud Hypervisor exited on its own, as one does when KVM can't
+/// enter its guest, is reported stopped. Its socket here still says the VM
+/// runs: the process the node started is what tells.
+#[tokio::test]
+async fn a_vm_whose_vmm_exits_is_reported_stopped() {
+    let directory = TempDir::new().unwrap();
+    let manager = test_manager(&directory);
+    let vm_id = Uuid::new_v4().to_string();
+    serve_vmm(
+        tokio::net::UnixListener::bind(manager.socket_path(&vm_id)).unwrap(),
+        watch::channel(Some(vm_info(models::VmState::Running))).1,
+    );
+    add_running_vm(&manager, &vm_id).await;
+    // The VMM this node started, which has exited.
+    let mut vmm = tokio::process::Command::new("true").spawn().unwrap();
+    vmm.wait().await.unwrap();
+    manager.lock_vm(&vm_id).await.unwrap().vmm = Vmm::Started(vmm);
+
+    let info = manager.get_vm_info(&vm_id).await.unwrap();
+    assert_eq!(info.status(), VmStatus::Shutdown);
+}
+
 /// Make `vm_id` one of `manager`'s VMs, running, on a VMM that has stopped
 /// answering, and have the VM monitor's status query of it in flight.
 async fn add_vm_whose_vmm_does_not_answer(
@@ -449,6 +375,16 @@ async fn add_vm_whose_vmm_does_not_answer(
         watch::channel(None).1,
     );
     add_running_vm(manager, vm_id).await;
+    // The VMM process this node started, which the test stands in for: the
+    // test serves its socket. One found at startup is the process that serves
+    // the socket, which here is the test's.
+    manager.lock_vm(vm_id).await.unwrap().vmm = Vmm::Started(
+        tokio::process::Command::new("sleep")
+            .arg("60")
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap(),
+    );
     let monitor = tokio::spawn({
         let (manager, vm_id) = (manager.clone(), vm_id.to_string());
         async move { manager.get_vm_info(&vm_id).await }
@@ -524,6 +460,34 @@ async fn a_vm_whose_vmm_does_not_answer_is_recovered_with_an_unknown_status() {
     let recovered = manager.list_vms().await;
     assert_eq!(recovered.len(), 1);
     assert_eq!(recovered[0].status(), VmStatus::Unknown);
+}
+
+/// Stopping a VM whose VMM doesn't answer fails, and the VM isn't reported
+/// stopped: the VMM may still run its guest. A force stop ends it.
+#[tokio::test]
+async fn stopping_a_vm_whose_vmm_does_not_answer_fails() {
+    let directory = TempDir::new().unwrap();
+    let manager = test_manager(&directory);
+    let vm_id = Uuid::new_v4().to_string();
+    serve_vmm(
+        tokio::net::UnixListener::bind(manager.socket_path(&vm_id)).unwrap(),
+        watch::channel(None).1,
+    );
+    add_running_vm(&manager, &vm_id).await;
+
+    // A status query, then vm.shutdown, each given up on.
+    let error = tokio::time::timeout(
+        PAST_VMM_ANSWER_TIMEOUT + VMM_ANSWER_TIMEOUT,
+        manager.stop_vm(&vm_id),
+    )
+    .await
+    .expect("stopping the VM waited for its VMM")
+    .expect_err("a VM whose VMM does not answer was reported stopped");
+    assert_matches!(error, VmManagerError::NoAnswer(_));
+    assert_eq!(
+        manager.lock_vm(&vm_id).await.unwrap().status(),
+        VmStatus::Running
+    );
 }
 
 #[tokio::test]
@@ -833,6 +797,56 @@ async fn send_migration_waits_for_the_migration_to_end() {
     }
 }
 
+/// A VMM slow to answer a ping while it migrates its VM out is still up, and
+/// so is the migration: `send_migration` goes on waiting for its outcome
+/// rather than taking the VMM to have exited.
+#[tokio::test]
+async fn send_migration_waits_for_a_vmm_slow_to_answer() {
+    let directory = TempDir::new().unwrap();
+    let manager = test_manager(&directory);
+    let vm_id = Uuid::new_v4().to_string();
+    let events_path = manager.events_path(&vm_id);
+    std::fs::write(&events_path, "").unwrap();
+
+    let (pinged, mut pings) = tokio::sync::mpsc::unbounded_channel();
+    serve_fake_cloud_hypervisor(
+        tokio::net::UnixListener::bind(manager.socket_path(&vm_id)).unwrap(),
+        move |method, endpoint, _| match (method, endpoint) {
+            ("PUT", "vm.send-migration") => Some(String::new()),
+            ("GET", "vmm.ping") => {
+                pinged.send(()).unwrap();
+                None
+            }
+            _ => panic!("unexpected request: {method} {endpoint}"),
+        },
+    );
+    add_running_vm(&manager, &vm_id).await;
+
+    // Finished once the first ping has gone unanswered and the second is
+    // asked, after send_migration has seen no outcome yet.
+    tokio::spawn(async move {
+        for _ in 0..2 {
+            pings.recv().await.unwrap();
+        }
+        let finished = serde_json::json!({"source": "vm", "event": "migration-starting"})
+            .to_string()
+            + &serde_json::json!({"source": "vm", "event": "migration-finished"}).to_string();
+        std::fs::write(&events_path, finished).unwrap();
+    });
+    let request = ProtoSendMigrationRequest {
+        vm_id: vm_id.clone(),
+        destination_url: "tcp:destination:49152".to_string(),
+        ..Default::default()
+    };
+    tokio::time::timeout(
+        PAST_VMM_ANSWER_TIMEOUT + VMM_ANSWER_TIMEOUT,
+        manager.send_migration(&request),
+    )
+    .await
+    .expect("send_migration went on waiting after the migration finished")
+    .expect("send_migration took a VMM slow to answer for one that had exited");
+}
+
 /// The migration's settings and this node's TLS certificates reach Cloud
 /// Hypervisor's `vm.send-migration`.
 #[tokio::test]
@@ -853,7 +867,6 @@ async fn send_migration_passes_tls_and_settings_to_cloud_hypervisor() {
         directory.path(),
         "/bin/true",
         StorageBackendRegistry::new(),
-        None,
         None,
         Duration::from_secs(1),
         Some(MigrationTlsDir::new(tls_dir.clone()).unwrap()),
@@ -1088,4 +1101,94 @@ fn serial_port_config_keeps_mode_and_target() {
     let json = serde_json::to_value(VmManager::proto_serial_to_sdk(&serial)).unwrap();
     assert_eq!(json["mode"], "File");
     assert_eq!(json["file"], "/var/log/vm-serial.log");
+}
+
+/// Serve `vm_id`'s API socket as a Cloud Hypervisor that pauses and resumes
+/// its VM when asked.
+fn serve_pausable_cloud_hypervisor(manager: &VmManager, vm_id: &str) -> Arc<PausableVm> {
+    let vm = Arc::new(PausableVm::default());
+    serve_pausable_vmm(
+        tokio::net::UnixListener::bind(manager.socket_path(vm_id)).unwrap(),
+        vm.clone(),
+        |method, path, _| match (method, path.rsplit('/').next().unwrap()) {
+            ("PUT", "vm.pause") => Asked::Pause,
+            ("PUT", "vm.resume") => Asked::Resume,
+            ("PUT", "vm.snapshot") => Asked::Snapshot,
+            ("GET", "vm.info") => Asked::Status,
+            _ => panic!("unexpected request: {method} {path}"),
+        },
+        |paused| {
+            vm_info(if paused {
+                models::VmState::Paused
+            } else {
+                models::VmState::Running
+            })
+        },
+    );
+    vm
+}
+
+/// A snapshot pauses a running VM for as long as it takes. A status query
+/// made meanwhile doesn't report that pause, which the VM monitor would
+/// record as the VM's status, and doesn't wait for a long snapshot either: it
+/// reports the VM as it last was, running.
+#[tokio::test]
+async fn a_status_query_during_a_snapshot_finds_the_vm_running() {
+    let directory = TempDir::new().unwrap();
+    let manager = Arc::new(test_manager(&directory));
+    let vm_id = Uuid::new_v4().to_string();
+    let vmm = serve_pausable_cloud_hypervisor(&manager, &vm_id);
+    add_running_vm(&manager, &vm_id).await;
+    let snapshot_url = format!("file://{}", directory.path().join("snapshot").display());
+
+    let snapshot = tokio::spawn({
+        let (manager, vm_id) = (manager.clone(), vm_id.clone());
+        async move { manager.snapshot_vm(&vm_id, &snapshot_url, Vec::new()).await }
+    });
+    vmm.snapshot_asked.notified().await;
+    assert!(vmm.paused.load(Ordering::SeqCst));
+
+    let info = tokio::time::timeout(PAST_VMM_ANSWER_TIMEOUT, manager.get_vm_info(&vm_id))
+        .await
+        .expect("asking for the VM's status waited for its snapshot")
+        .unwrap();
+    assert_eq!(info.status(), VmStatus::Running);
+
+    vmm.finish_snapshot.notify_one();
+    snapshot.await.unwrap().unwrap();
+    assert!(!vmm.paused.load(Ordering::SeqCst));
+    let info = manager.get_vm_info(&vm_id).await.unwrap();
+    assert_eq!(info.status(), VmStatus::Running);
+}
+
+/// A snapshot leaves a paused VM paused: it doesn't pause it again, which
+/// Cloud Hypervisor refuses, and doesn't resume it.
+#[tokio::test]
+async fn a_snapshot_leaves_a_paused_vm_paused() {
+    let directory = TempDir::new().unwrap();
+    let manager = test_manager(&directory);
+    let vm_id = Uuid::new_v4().to_string();
+    let vmm = serve_pausable_cloud_hypervisor(&manager, &vm_id);
+    add_running_vm(&manager, &vm_id).await;
+    manager.pause_vm(&vm_id).await.unwrap();
+    let snapshot_url = format!("file://{}", directory.path().join("snapshot").display());
+
+    vmm.finish_snapshot.notify_one();
+    manager
+        .snapshot_vm(&vm_id, &snapshot_url, Vec::new())
+        .await
+        .unwrap();
+
+    let info = manager.get_vm_info(&vm_id).await.unwrap();
+    assert_eq!(info.status(), VmStatus::Paused);
+}
+
+/// A TCP socket is found by its port while it listens, and not after.
+#[tokio::test]
+async fn a_listening_socket_is_found_by_its_port() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    assert!(helpers::listening_on(port).await);
+    drop(listener);
+    assert!(!helpers::listening_on(port).await);
 }

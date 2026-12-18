@@ -16,10 +16,11 @@ use std::fs::File;
 use std::io::Read;
 use std::num::NonZeroU64;
 use std::ops::RangeInclusive;
+use std::os::fd::{AsRawFd, OwnedFd};
 use std::os::unix::fs::FileExt;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
 use futures::TryStreamExt;
@@ -65,6 +66,91 @@ pub(super) struct Source {
     pub(super) client: Client,
     pub(super) reference: Reference,
     pub(super) layer: OciDescriptor,
+    pub(super) chunk_digests: Option<OciDescriptor>,
+}
+
+/// Per-chunk SHA-256 digests of an EROFS image, encoded as an 8-byte little-
+/// endian `chunk_size` followed by one 32-byte digest per chunk.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct ChunkDigests {
+    pub(super) chunk_size: u64,
+    pub(super) digests: Vec<[u8; 32]>,
+}
+
+impl ChunkDigests {
+    /// Compute SHA-256 digests of every `chunk_size` slice of the file at `path`.
+    pub(super) async fn compute(path: PathBuf, chunk_size: u64) -> Result<Self, String> {
+        tokio::task::spawn_blocking(move || {
+            let mut file =
+                File::open(&path).map_err(|e| format!("open {}: {e}", path.display()))?;
+            let chunk_len = usize::try_from(chunk_size)
+                .map_err(|_| format!("chunk size {chunk_size} too large"))?;
+            let mut buf = vec![0u8; chunk_len];
+            let mut digests = Vec::new();
+            loop {
+                let mut filled = 0;
+                while filled < buf.len() {
+                    let n = file
+                        .read(&mut buf[filled..])
+                        .map_err(|e| format!("read {}: {e}", path.display()))?;
+                    if n == 0 {
+                        break;
+                    }
+                    filled += n;
+                }
+                if filled == 0 {
+                    break;
+                }
+                let hash: [u8; 32] = Sha256::digest(&buf[..filled]).into();
+                digests.push(hash);
+            }
+            Ok(Self {
+                chunk_size,
+                digests,
+            })
+        })
+        .await
+        .map_err(|e| e.to_string())?
+    }
+
+    pub(super) fn encode(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(8 + self.digests.len() * 32);
+        out.extend_from_slice(&self.chunk_size.to_le_bytes());
+        for digest in &self.digests {
+            out.extend_from_slice(digest);
+        }
+        out
+    }
+
+    pub(super) fn decode(bytes: &[u8]) -> Result<Self, String> {
+        if bytes.len() < 8 {
+            return Err("chunk digests blob is truncated".into());
+        }
+        let chunk_size = u64::from_le_bytes(bytes[..8].try_into().unwrap());
+        if chunk_size == 0 {
+            return Err("chunk digests blob has zero chunk_size".into());
+        }
+        let body = &bytes[8..];
+        let (chunks, remainder) = body.as_chunks::<32>();
+        if !remainder.is_empty() {
+            return Err(format!(
+                "chunk digests body length {} is not a multiple of 32",
+                body.len()
+            ));
+        }
+        let digests = chunks.to_vec();
+        Ok(Self {
+            chunk_size,
+            digests,
+        })
+    }
+
+    /// Expected digest for `chunk`, if this table covers `CHUNK`-sized chunks.
+    pub(super) fn expected(&self, chunk: usize) -> Option<&[u8; 32]> {
+        (self.chunk_size == CHUNK)
+            .then(|| self.digests.get(chunk))
+            .flatten()
+    }
 }
 
 /// The chunks a VM's boot read from a lazy image, in the order it first read
@@ -137,14 +223,26 @@ pub(super) struct LazyImage {
     next: AtomicUsize,
     fill: watch::Sender<Fill>,
     noting: Mutex<Noting>,
+    /// Optional per-chunk SHA-256 table verified before any chunk becomes PRESENT.
+    chunk_digests: Option<ChunkDigests>,
+    /// Eventfds woken whenever a chunk becomes PRESENT or the fill ends, so
+    /// ublk queues don't poll.
+    waiters: Mutex<Vec<Weak<OwnedFd>>>,
 }
 
 impl LazyImage {
     /// An image of `size` bytes none of whose chunks `file` has yet, to be
     /// fetched in the order of its boot trace `trace` if it has one. One
     /// without notes its own.
-    pub(super) fn empty(file: File, size: u64, trace: Option<&BootTrace>) -> Self {
+    pub(super) fn empty(
+        file: File,
+        size: u64,
+        trace: Option<&BootTrace>,
+        chunk_digests: Option<ChunkDigests>,
+    ) -> Self {
         let chunks = size.div_ceil(CHUNK) as usize;
+        let chunk_digests =
+            chunk_digests.filter(|d| d.chunk_size == CHUNK && d.digests.len() == chunks);
         let mut ordered = vec![false; chunks];
         let order = trace
             .into_iter()
@@ -164,6 +262,8 @@ impl LazyImage {
                 Some(_) => Noting::Off,
                 None => Noting::Waiting,
             }),
+            chunk_digests,
+            waiters: Mutex::default(),
         }
     }
 
@@ -179,7 +279,33 @@ impl LazyImage {
             next: AtomicUsize::new(0),
             fill: watch::Sender::new(Fill::Complete),
             noting: Mutex::new(Noting::Off),
+            chunk_digests: None,
+            waiters: Mutex::default(),
         }
+    }
+
+    /// Register an eventfd that is signalled whenever a chunk becomes PRESENT
+    /// or the fill finishes/fails.
+    pub(super) fn register_notifier(&self, fd: Weak<OwnedFd>) {
+        let mut waiters = self.waiters.lock().unwrap();
+        waiters.retain(|existing| existing.strong_count() > 0);
+        waiters.push(fd);
+    }
+
+    /// Signal every live queue eventfd.
+    fn notify_waiters(&self) {
+        let mut waiters = self.waiters.lock().unwrap();
+        let val = 1u64.to_ne_bytes();
+        waiters.retain(|weak| {
+            let Some(fd) = weak.upgrade() else {
+                return false;
+            };
+            // SAFETY: `fd` is a live eventfd owned by the upgraded Arc, and
+            // `val` is an 8-byte buffer. EAGAIN just means the counter is
+            // already saturated (still readable).
+            let _ = unsafe { libc::write(fd.as_raw_fd(), val.as_ptr().cast(), val.len()) };
+            true
+        });
     }
 
     /// The chunks `len` bytes at `offset` are in.
@@ -217,6 +343,7 @@ impl LazyImage {
 
     pub(super) fn finish(&self, fill: Fill) {
         self.fill.send_replace(fill);
+        self.notify_waiters();
     }
 
     /// A VM starts to boot from the device: note the chunks reads want for
@@ -368,10 +495,20 @@ impl LazyImage {
         if data.len() as u64 != len {
             return Err(format!("got {} bytes of {len}", data.len()));
         }
+        if let Some(expected) = self.chunk_digests.as_ref().and_then(|d| d.expected(chunk)) {
+            let actual: [u8; 32] = Sha256::digest(&data).into();
+            if &actual != expected {
+                return Err(format!(
+                    "chunk {chunk} digest mismatch: refusing unverified data from {}",
+                    source.reference
+                ));
+            }
+        }
         let image = self.clone();
         tokio::task::spawn_blocking(move || {
             image.file.write_all_at(&data, offset)?;
             image.chunks[chunk].store(PRESENT, Ordering::Release);
+            image.notify_waiters();
             std::io::Result::Ok(())
         })
         .await
@@ -494,6 +631,7 @@ mod tests {
                 size: size as i64,
                 ..Default::default()
             },
+            chunk_digests: None,
         }
     }
 
@@ -515,7 +653,10 @@ mod tests {
             .open(&path)
             .unwrap();
         file.set_len(size as u64).unwrap();
-        (path, Arc::new(LazyImage::empty(file, size as u64, None)))
+        (
+            path,
+            Arc::new(LazyImage::empty(file, size as u64, None, None)),
+        )
     }
 
     #[tokio::test]
@@ -591,7 +732,7 @@ mod tests {
             chunk_size: NonZeroU64::new(2 * CHUNK).unwrap(),
             chunks: vec![2, 0, 9, u64::MAX],
         };
-        let image = LazyImage::empty(file, 10 * CHUNK, Some(&trace));
+        let image = LazyImage::empty(file, 10 * CHUNK, Some(&trace), None);
         image.want(7..=7);
         image.want(4..=4);
 
@@ -633,10 +774,80 @@ mod tests {
             chunk_size: CHUNK_SIZE,
             chunks: vec![1],
         };
-        let image = LazyImage::empty(file, 2 * CHUNK, Some(&trace));
+        let image = LazyImage::empty(file, 2 * CHUNK, Some(&trace), None);
         image.note_boot();
         image.note_read(0..=1);
 
         assert_eq!(image.boot_trace().await, None);
+    }
+
+    #[tokio::test]
+    async fn chunk_digests_reject_corrupted_chunk_before_serving() {
+        let data = Arc::new(image_data());
+        let dir = tempfile::tempdir().unwrap();
+        let src_path = dir.path().join("source.erofs");
+        std::fs::write(&src_path, &*data).unwrap();
+        let mut digests = ChunkDigests::compute(src_path, CHUNK).await.unwrap();
+        assert_eq!(ChunkDigests::decode(&digests.encode()).unwrap(), digests);
+
+        // Corrupt the expected digest of chunk 0 so the registry response mismatches.
+        digests.digests[0][0] ^= 0xff;
+
+        let registry = registry(data.clone(), true).await;
+        let source = source(&registry, data.len(), digest(&data));
+        let path = dir.path().join("image.partial");
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&path)
+            .unwrap();
+        file.set_len(data.len() as u64).unwrap();
+        let image = Arc::new(LazyImage::empty(
+            file,
+            data.len() as u64,
+            None,
+            Some(digests),
+        ));
+
+        let err = image.fetch_first(&source).await.unwrap_err();
+        assert!(err.contains("digest mismatch"), "{err}");
+        assert!(!image.has(0..=0));
+    }
+
+    #[test]
+    fn chunk_digests_decode_rejects_malformed_inputs() {
+        assert!(ChunkDigests::decode(&[]).is_err());
+        assert!(ChunkDigests::decode(&0u64.to_le_bytes()).is_err());
+        let mut bad_len = CHUNK.to_le_bytes().to_vec();
+        bad_len.extend_from_slice(&[1u8; 31]);
+        assert!(ChunkDigests::decode(&bad_len).is_err());
+    }
+
+    #[tokio::test]
+    async fn lazy_image_signals_registered_eventfd_when_chunks_arrive() {
+        use std::os::fd::FromRawFd;
+
+        let data = Arc::new(image_data());
+        let registry = registry(data.clone(), true).await;
+        let source = source(&registry, data.len(), digest(&data));
+        let dir = tempfile::tempdir().unwrap();
+        let (_, image) = empty_image(&dir, data.len());
+
+        // SAFETY: eventfd with valid flags returns a new fd or -1.
+        let raw = unsafe { libc::eventfd(0, libc::EFD_NONBLOCK | libc::EFD_CLOEXEC) };
+        assert!(raw >= 0);
+        // SAFETY: `raw` is a fresh owned fd.
+        let efd = Arc::new(unsafe { OwnedFd::from_raw_fd(raw) });
+        image.register_notifier(Arc::downgrade(&efd));
+
+        image.fetch_first(&source).await.unwrap();
+
+        let mut counter = 0u64;
+        // SAFETY: reading 8 bytes from a live eventfd into a u64.
+        let n = unsafe { libc::read(efd.as_raw_fd(), (&raw mut counter).cast(), 8) };
+        assert_eq!(n, 8);
+        assert!(counter >= 1);
     }
 }

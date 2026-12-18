@@ -332,8 +332,8 @@ async fn test_delete_host_drops_it_from_pending_storage_cleanups() {
     let pool_id: Uuid = res.text().await.unwrap().parse().unwrap();
     let object_id = Uuid::new_v4();
     sqlx::query(
-        "INSERT INTO storage_cleanup (object_id, pool_id, upper_layer, size_bytes, host_ids)
-         VALUES ($1, $2, false, 0, $3)",
+        "INSERT INTO storage_cleanup (object_id, pool_id, size_bytes, host_ids)
+         VALUES ($1, $2, 0, $3)",
     )
     .bind(object_id)
     .bind(pool_id)

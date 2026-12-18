@@ -52,16 +52,31 @@ impl crate::vmm::VmmManager for VmManager {
         &self,
         vm_id: &str,
         destination_url: &str,
+        disks: Vec<String>,
     ) -> Result<(), crate::vmm::VmmError> {
-        VmManager::snapshot_vm(self, vm_id, destination_url)
-            .await
-            .map_err(Into::into)
+        VmManager::snapshot_vm(self, vm_id, destination_url, disks).await
     }
 
     async fn restore_vm(&self, vm_id: &str, source_url: &str) -> Result<(), crate::vmm::VmmError> {
         VmManager::restore_vm(self, vm_id, source_url)
             .await
             .map_err(Into::into)
+    }
+
+    async fn suspend_vm(&self, vm_id: &str) -> Result<(), crate::vmm::VmmError> {
+        self.suspend(vm_id).await
+    }
+
+    async fn wake_vm(&self, vm_id: &str) -> Result<(), crate::vmm::VmmError> {
+        self.wake(vm_id).await
+    }
+
+    async fn resume_woken(&self, vm_id: &str) -> Result<(), crate::vmm::VmmError> {
+        VmManager::resume_woken(self, vm_id).await
+    }
+
+    fn is_suspended(&self, vm_id: &str) -> bool {
+        VmManager::is_suspended(self, vm_id)
     }
 
     async fn recover_vms(&self) {

@@ -57,14 +57,15 @@ def vmm_memory(vm_id):
     mapped in (rss), that with shared pages split between their users (pss),
     and what that is made of: memory of its own (anon) and files it has
     mapped (file), which for a fork is the snapshot it restored."""
-    # Both VMMs are started with a socket path that has the VM's id.
+    # Both VMMs are started with a socket path that has the VM's id. An `if`,
+    # so another VM's VMM listed last doesn't end the loop with grep's 1.
     script = f"""
 for dir in /proc/[0-9]*; do
     case "$(cat $dir/comm 2>/dev/null)" in
         firecracker|cloud-hyperviso*) ;;
         *) continue ;;
     esac
-    tr '\\0' ' ' < $dir/cmdline | grep -q {vm_id} && cat $dir/smaps_rollup
+    if tr '\\0' ' ' < $dir/cmdline | grep -q {vm_id}; then cat $dir/smaps_rollup; fi
 done
 """
     for container in containers(NODE_CONTAINER_PREFIX):

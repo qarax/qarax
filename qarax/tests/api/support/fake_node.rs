@@ -1,6 +1,7 @@
 //! A qarax-node that forks VMs and does little else, for what the control
 //! plane does around a fork: it answers ForkVM and ForkSeed, keeping each
-//! request, pauses and resumes VMs, refuses to snapshot them for
+//! request, pauses and resumes VMs, suspends and wakes them, keeping each
+//! request, refuses to snapshot them for
 //! [`SNAPSHOT_REFUSAL`], and refuses every other call. It also answers
 //! ImportErofsImage with [`EROFS_PINNED_REF`], and keeps each CreateVM
 //! request it refuses, for what the control plane asks a node to boot, and
@@ -19,7 +20,9 @@ use std::task::{Context, Poll};
 use futures::{Stream, StreamExt};
 use guest_protocol::{FrameDecoder, FrameKind, encode_frame};
 use qarax::grpc_client::node::{
-    self, guest_call_input,
+    self,
+    file_transfer_service_server::{FileTransferService, FileTransferServiceServer},
+    guest_call_input,
     vm_service_server::{VmService, VmServiceServer},
 };
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
@@ -30,7 +33,7 @@ use tonic::transport::server::{Connected, TcpConnectInfo};
 use tonic::{Request, Response, Status};
 use uuid::Uuid;
 
-use super::{TestApp, node_server_tls};
+use super::{TestApp, node_server_tls_for};
 
 /// Why the node refuses every snapshot, as a node refuses a VM with a disk it
 /// can't capture.
@@ -42,11 +45,20 @@ pub const EROFS_PINNED_REF: &str =
 
 #[derive(Clone)]
 pub struct ForkingNode {
+    address: String,
     port: u16,
     created: Arc<Mutex<Vec<node::VmConfig>>>,
     deleted: Arc<Mutex<Vec<String>>>,
     forks: Arc<Mutex<Vec<node::ForkVmRequest>>>,
     seed_forks: Arc<Mutex<Vec<node::ForkVmRequest>>>,
+    erofs_imports: Arc<Mutex<Vec<node::ImportErofsImageRequest>>>,
+    erofs_image_sha256: Arc<Mutex<String>>,
+    preflights: Arc<Mutex<Vec<node::PreflightImageRequest>>>,
+    create_disks: Arc<Mutex<Vec<node::CreateDiskRequest>>>,
+    received_migrations: Arc<Mutex<Vec<node::ReceiveMigrationRequest>>>,
+    sent_migrations: Arc<Mutex<Vec<node::SendMigrationRequest>>>,
+    suspended: Arc<Mutex<Vec<String>>>,
+    woken: Arc<Mutex<Vec<node::WakeVmRequest>>>,
     connections: Arc<AtomicUsize>,
     frozen: Arc<AtomicBool>,
     server: Arc<Mutex<Option<Running>>>,
@@ -109,6 +121,41 @@ impl ForkingNode {
         self.seed_forks.lock().unwrap().clone()
     }
 
+    /// The ImportErofsImage requests it has answered, oldest first.
+    pub fn erofs_imports(&self) -> Vec<node::ImportErofsImageRequest> {
+        self.erofs_imports.lock().unwrap().clone()
+    }
+
+    /// The PreflightImage requests it has answered, oldest first.
+    pub fn preflights(&self) -> Vec<node::PreflightImageRequest> {
+        self.preflights.lock().unwrap().clone()
+    }
+
+    /// The CreateDisk requests it has answered, oldest first.
+    pub fn create_disks(&self) -> Vec<node::CreateDiskRequest> {
+        self.create_disks.lock().unwrap().clone()
+    }
+
+    /// The ReceiveMigration requests it has answered, oldest first.
+    pub fn received_migrations(&self) -> Vec<node::ReceiveMigrationRequest> {
+        self.received_migrations.lock().unwrap().clone()
+    }
+
+    /// The SendMigration requests it has answered, oldest first.
+    pub fn sent_migrations(&self) -> Vec<node::SendMigrationRequest> {
+        self.sent_migrations.lock().unwrap().clone()
+    }
+
+    /// The IDs of the VMs it was told to suspend, oldest first.
+    pub fn suspended(&self) -> Vec<String> {
+        self.suspended.lock().unwrap().clone()
+    }
+
+    /// The WakeVM requests it has answered, oldest first.
+    pub fn woken(&self) -> Vec<node::WakeVmRequest> {
+        self.woken.lock().unwrap().clone()
+    }
+
     /// Answer the next guest call with `bytes`, as the agent would send them.
     /// A call with no answer given fails as one to an agent that doesn't
     /// answer.
@@ -133,7 +180,16 @@ impl ForkingNode {
         stop.send(()).unwrap();
         server.await.unwrap();
         tokio::time::sleep(std::time::Duration::from_millis(200)).await;
-        self.serve(TcpListener::bind(("127.0.0.1", self.port)).await.unwrap());
+        self.serve(
+            TcpListener::bind((self.address.as_str(), self.port))
+                .await
+                .unwrap(),
+        );
+    }
+
+    /// Override the EROFS image byte SHA-256 returned by ImportErofsImage.
+    pub fn set_erofs_image_sha256(&self, sha256: &str) {
+        *self.erofs_image_sha256.lock().unwrap() = sha256.to_string();
     }
 
     /// Stop reading and writing on its connections without closing them, as
@@ -157,11 +213,14 @@ impl ForkingNode {
         };
         let (stop, stopped) = oneshot::channel::<()>();
         let service = VmServiceServer::new(self.clone());
+        let transfer_service = FileTransferServiceServer::new(self.clone());
+        let tls = node_server_tls_for(&self.address);
         let server = tokio::spawn(async move {
             tonic::transport::Server::builder()
-                .tls_config(node_server_tls())
+                .tls_config(tls)
                 .unwrap()
                 .add_service(service)
+                .add_service(transfer_service)
                 .serve_with_incoming_shutdown(incoming, async {
                     let _ = stopped.await;
                 })
@@ -232,14 +291,29 @@ impl AsyncWrite for Freezable {
 /// Serves a [`ForkingNode`] on 127.0.0.1, the address its certificate names,
 /// and registers it as an UP host named `name`.
 pub async fn add_forking_node(app: &TestApp, name: &str) -> (Uuid, ForkingNode) {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    add_forking_node_at(app, name, "127.0.0.1").await
+}
+
+/// Serves a [`ForkingNode`] on `address` (must be in `NODE_TLS_DIR`, e.g.
+/// `127.0.0.1` or `127.0.0.2`) and registers it as an UP host named `name`.
+pub async fn add_forking_node_at(app: &TestApp, name: &str, address: &str) -> (Uuid, ForkingNode) {
+    let listener = TcpListener::bind((address, 0)).await.unwrap();
     let port = listener.local_addr().unwrap().port();
     let node = ForkingNode {
+        address: address.to_string(),
         port,
         created: Default::default(),
         deleted: Default::default(),
         forks: Default::default(),
         seed_forks: Default::default(),
+        erofs_imports: Default::default(),
+        erofs_image_sha256: Arc::new(Mutex::new(format!("sha256:{}", "aa".repeat(32)))),
+        preflights: Default::default(),
+        create_disks: Default::default(),
+        received_migrations: Default::default(),
+        sent_migrations: Default::default(),
+        suspended: Default::default(),
+        woken: Default::default(),
         connections: Default::default(),
         frozen: Default::default(),
         server: Default::default(),
@@ -249,10 +323,11 @@ pub async fn add_forking_node(app: &TestApp, name: &str) -> (Uuid, ForkingNode) 
     let host_id = Uuid::new_v4();
     sqlx::query(
         "INSERT INTO hosts (id, name, address, port, host_user, status) \
-         VALUES ($1, $2, '127.0.0.1', $3, 'root', 'UP')",
+         VALUES ($1, $2, $3, $4, 'root', 'UP')",
     )
     .bind(host_id)
     .bind(name)
+    .bind(address)
     .bind(i32::from(port))
     .execute(&app.pool)
     .await
@@ -369,15 +444,96 @@ vm_service! {
             Ok(Response::new(()))
         }
 
+        async fn suspend_vm(&self, request: Request<node::VmId>) -> Result<Response<()>, Status> {
+            self.suspended.lock().unwrap().push(request.into_inner().id);
+            Ok(Response::new(()))
+        }
+
+        async fn wake_vm(
+            &self,
+            request: Request<node::WakeVmRequest>,
+        ) -> Result<Response<()>, Status> {
+            self.woken.lock().unwrap().push(request.into_inner());
+            Ok(Response::new(()))
+        }
+
         async fn import_erofs_image(
             &self,
-            _: Request<node::ImportErofsImageRequest>,
+            request: Request<node::ImportErofsImageRequest>,
         ) -> Result<Response<node::ImportErofsImageResponse>, Status> {
+            self.erofs_imports.lock().unwrap().push(request.into_inner());
+            let image_sha256 = self.erofs_image_sha256.lock().unwrap().clone();
             Ok(Response::new(node::ImportErofsImageResponse {
                 image_ref: EROFS_PINNED_REF.to_string(),
                 digest: EROFS_PINNED_REF.split_once('@').unwrap().1.to_string(),
                 size_bytes: 1 << 20,
+                image_sha256,
             }))
+        }
+
+        async fn preflight_image(
+            &self,
+            request: Request<node::PreflightImageRequest>,
+        ) -> Result<Response<node::PreflightImageResponse>, Status> {
+            let req = request.into_inner();
+            let architecture = req.architecture.clone();
+            self.preflights.lock().unwrap().push(req);
+            Ok(Response::new(node::PreflightImageResponse {
+                bootable: true,
+                resolved_image_ref: EROFS_PINNED_REF.to_string(),
+                architecture,
+                checks: vec![node::PreflightCheck {
+                    name: "erofs_import".to_string(),
+                    ok: true,
+                    detail: "ok".to_string(),
+                }],
+            }))
+        }
+
+        async fn get_node_info(
+            &self,
+            _: Request<()>,
+        ) -> Result<Response<node::NodeInfo>, Status> {
+            Ok(Response::new(node::NodeInfo {
+                hostname: "forking-node".to_string(),
+                cloud_hypervisor_version: "v55.0".to_string(),
+                kernel_version: "6.16".to_string(),
+                architecture: "x86_64".to_string(),
+                erofs_image_boot: true,
+                migration_tls: false,
+                ..Default::default()
+            }))
+        }
+
+        async fn receive_migration(
+            &self,
+            request: Request<node::ReceiveMigrationRequest>,
+        ) -> Result<Response<node::ReceiveMigrationResponse>, Status> {
+            self.received_migrations
+                .lock()
+                .unwrap()
+                .push(request.into_inner());
+            Ok(Response::new(node::ReceiveMigrationResponse {
+                receiver_url: "tcp:0.0.0.0:49152".to_string(),
+            }))
+        }
+
+        async fn send_migration(
+            &self,
+            request: Request<node::SendMigrationRequest>,
+        ) -> Result<Response<()>, Status> {
+            self.sent_migrations
+                .lock()
+                .unwrap()
+                .push(request.into_inner());
+            Ok(Response::new(()))
+        }
+
+        async fn sync_vm_firewall(
+            &self,
+            _: Request<node::SyncVmFirewallRequest>,
+        ) -> Result<Response<()>, Status> {
+            Ok(Response::new(()))
         }
 
         async fn pause_vm(&self, _: Request<node::VmId>) -> Result<Response<()>, Status> {
@@ -395,14 +551,11 @@ vm_service! {
             Err(Status::invalid_argument(SNAPSHOT_REFUSAL))
         }
     }
-    get_node_info(()) -> node::NodeInfo;
     start_vm(node::VmId) -> ();
     stop_vm(node::VmId) -> ();
     force_stop_vm(node::VmId) -> ();
     restore_vm(node::RestoreVmRequest) -> ();
     delete_snapshot(node::DeleteSnapshotRequest) -> ();
-    receive_migration(node::ReceiveMigrationRequest) -> node::ReceiveMigrationResponse;
-    send_migration(node::SendMigrationRequest) -> ();
     get_vm_info(node::VmId) -> node::VmState;
     get_vm_counters(node::VmId) -> node::VmCounters;
     read_console_log(node::VmId) -> node::ConsoleLogResponse;
@@ -415,13 +568,54 @@ vm_service! {
     resize_vm(node::ResizeVmRequest) -> ();
     resize_disk(node::ResizeDiskRequest) -> ();
     probe_image_format(node::ProbeImageFormatRequest) -> node::ProbeImageFormatResponse;
-    preflight_image(node::PreflightImageRequest) -> node::PreflightImageResponse;
-    import_overlay_bd_image(node::ImportOverlayBdRequest) -> node::ImportOverlayBdResponse;
     attach_storage_pool(node::AttachStoragePoolRequest) -> node::AttachStoragePoolResponse;
     detach_storage_pool(node::DetachStoragePoolRequest) -> ();
     attach_network(node::AttachNetworkRequest) -> node::AttachNetworkResponse;
     detach_network(node::DetachNetworkRequest) -> node::DetachNetworkResponse;
     sync_network_isolation(node::SyncNetworkIsolationRequest) -> ();
     sync_vpc_overlays(node::SyncVpcOverlaysRequest) -> ();
-    sync_vm_firewall(node::SyncVmFirewallRequest) -> ();
+}
+
+#[tonic::async_trait]
+impl FileTransferService for ForkingNode {
+    type CreateDiskStream =
+        Pin<Box<dyn Stream<Item = Result<node::TransferResponse, Status>> + Send>>;
+
+    async fn download_file(
+        &self,
+        _: Request<node::DownloadFileRequest>,
+    ) -> Result<Response<node::TransferResponse>, Status> {
+        Err(Status::unimplemented("download_file"))
+    }
+
+    async fn copy_file(
+        &self,
+        _: Request<node::CopyFileRequest>,
+    ) -> Result<Response<node::TransferResponse>, Status> {
+        Err(Status::unimplemented("copy_file"))
+    }
+
+    async fn create_disk(
+        &self,
+        request: Request<node::CreateDiskRequest>,
+    ) -> Result<Response<Self::CreateDiskStream>, Status> {
+        let req = request.into_inner();
+        let bytes_written = req.size_bytes;
+        self.create_disks.lock().unwrap().push(req);
+        let msg = node::TransferResponse {
+            transfer_id: String::new(),
+            success: true,
+            bytes_written,
+            error: String::new(),
+            is_final: true,
+        };
+        Ok(Response::new(Box::pin(futures::stream::iter([Ok(msg)]))))
+    }
+
+    async fn delete_storage_files(
+        &self,
+        _: Request<node::DeleteStorageFilesRequest>,
+    ) -> Result<Response<node::DeleteStorageFilesResponse>, Status> {
+        Ok(Response::new(node::DeleteStorageFilesResponse {}))
+    }
 }

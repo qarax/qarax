@@ -35,11 +35,6 @@ pub enum StorageObjectType {
     Iso,
     Snapshot,
     DatabaseBackup,
-    OciImage,
-    /// Persistent writable upper layer (upper.data + upper.index) for a
-    /// linked-persistent OverlayBD VM. Stored on a Local or NFS pool.
-    /// Config JSON: {"upper_data": "/path/to/uuid.upper.data", "upper_index": "/path/to/uuid.upper.index"}
-    OverlaybdUpper,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, ToSchema)]

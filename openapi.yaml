@@ -1746,7 +1746,7 @@ paths:
         '404':
           description: Storage pool or host not found
         '422':
-          description: The node can't attach the pool (e.g. OverlayBD without overlaybd-tcmu)
+          description: The node can't attach the pool (e.g. an NFS export it can't mount)
         '500':
           description: Internal server error
   /v1/storage-pools/{pool_id}/hosts/{host_id}:
@@ -1776,39 +1776,6 @@ paths:
           description: Host not found
         '422':
           description: The node, which is up, failed to detach the pool
-        '500':
-          description: Internal server error
-  /v1/storage-pools/{pool_id}/import:
-    post:
-      tags:
-      - storage-pools
-      summary: Import an OCI image into the pool, converting it to OverlayBD format.
-      operationId: import_to_pool
-      parameters:
-      - name: pool_id
-        in: path
-        description: Storage pool ID
-        required: true
-        schema:
-          type: string
-          format: uuid
-      requestBody:
-        content:
-          application/json:
-            schema:
-              $ref: '#/components/schemas/ImportToPoolRequest'
-        required: true
-      responses:
-        '202':
-          description: Import job accepted
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/ImportToPoolResponse'
-        '404':
-          description: Pool not found
-        '422':
-          description: No UP host attached to pool
         '500':
           description: Internal server error
   /v1/storage-pools/{pool_id}/luns:
@@ -2817,8 +2784,9 @@ paths:
       - vms
       summary: Count now as the VM's last activity
       description: |-
-        Restarts the VM's idle timeout, as a call to its guest does: for a VM
-        that is used in a way qarax doesn't see, over its network, say.
+        Restarts the VM's idle timeout, as a call to its guest does, and wakes it
+        if it is suspended: for a VM that is used in a way qarax doesn't see, over
+        its network, say.
       operationId: keepalive
       parameters:
       - name: vm_id
@@ -2830,11 +2798,15 @@ paths:
           format: uuid
       responses:
         '204':
-          description: The VM's idle timeout counts from now
+          description: The VM runs, and its idle timeout counts from now
         '404':
           description: VM not found
+        '409':
+          description: The VM isn't running, nor suspended
         '500':
           description: Internal server error
+        '503':
+          description: The suspended VM's host is down or has no room to wake it
   /v1/vms/{vm_id}/metrics:
     get:
       tags:
@@ -3316,6 +3288,8 @@ paths:
     post:
       tags:
       - vms
+      summary: Resume a paused or suspended VM
+      description: A suspended VM is woken on its host, where it left off.
       operationId: resume
       parameters:
       - name: vm_id
@@ -3334,6 +3308,8 @@ paths:
           description: VM is held by a running start, migrate or commit job
         '500':
           description: Internal server error
+        '503':
+          description: The suspended VM's host is down or has no room to wake it
   /v1/vms/{vm_id}/security-groups:
     get:
       tags:
@@ -3450,9 +3426,10 @@ paths:
       tags:
       - vms
       summary: |-
-        Snapshot a running VM: its memory, its devices and its writable disks, so
-        that a restore brings back the disks as they were too. The VM is paused
-        while its disks are copied (a reflink where their filesystem has them).
+        Snapshot a running or paused VM: its memory, its devices and its writable
+        disks, so that a restore brings back the disks as they were too. A running
+        VM is paused while its disks are copied (a reflink where their filesystem
+        has them); a paused one stays paused.
         Refused for a VM with a writable disk that can't be copied whole while it
         runs: a qcow2 disk, an OCI image's, or one on an iSCSI pool.
       operationId: create_snapshot
@@ -3480,7 +3457,7 @@ paths:
         '404':
           description: VM not found
         '422':
-          description: The VM has a writable disk a snapshot can't capture
+          description: The VM is neither running nor paused, or has a writable disk a snapshot can't capture
         '500':
           description: Internal server error
   /v1/vms/{vm_id}/snapshots/{snapshot_id}:
@@ -3569,6 +3546,39 @@ paths:
           description: VM is held by a running start, migrate or commit job
         '500':
           description: Internal server error
+  /v1/vms/{vm_id}/suspend:
+    post:
+      tags:
+      - vms
+      summary: Suspend a VM
+      description: |-
+        Saves the running VM to its host's disk, its memory included, and stops it
+        there: it holds none of the host's memory or vCPUs until it is woken. A
+        call to its guest (its processes and files), a keepalive or a resume wakes
+        it on that host where it left off, with its clock set and its random
+        generator reseeded. A VM with an idle timeout is suspended once it has been
+        idle that long. Only VMs with the guest agent are suspended, and their
+        node refuses those it can't fork.
+      operationId: suspend
+      parameters:
+      - name: vm_id
+        in: path
+        description: VM unique identifier
+        required: true
+        schema:
+          type: string
+          format: uuid
+      responses:
+        '204':
+          description: The VM is suspended
+        '404':
+          description: VM not found
+        '422':
+          description: The VM isn't running, or can't be suspended
+        '500':
+          description: Internal server error
+        '502':
+          description: Its node failed to suspend it, and it runs on
   /v1/vms/{vm_id}/template:
     post:
       tags:
@@ -3652,7 +3662,7 @@ components:
         storage_object_id:
           type: string
           format: uuid
-          description: 'Storage object ID (any type: disk, oci_image, iso, etc.).'
+          description: 'Storage object ID (any type: disk, iso, etc.).'
     AttachHostRequest:
       type: object
       required:
@@ -3695,6 +3705,7 @@ components:
       - force_stop
       - pause
       - resume
+      - suspend
       - deploy
       - init
       - migrate
@@ -4076,7 +4087,7 @@ components:
           format: uuid
           description: |-
             Storage pool to place the snapshot in. Defaults to the pool of the
-            VM's primary disk, or any active non-OverlayBD pool.
+            VM's primary disk, or any active pool.
     CreateVmResponse:
       type: object
       required:
@@ -4150,6 +4161,13 @@ components:
           type: integer
           format: int64
           description: New disk size in bytes. Must be larger than the current size and a multiple of 1 MiB.
+    ErofsTransport:
+      type: string
+      description: How an EROFS image is attached to a VM.
+      enum:
+      - auto
+      - pmem
+      - virtio_blk
     ExecRequest:
       type: object
       description: A command to run in the guest. Give `command` or `argv`.
@@ -4381,9 +4399,9 @@ components:
         erofs_image_boot:
           type: boolean
           description: |-
-            Whether the host's node boots OCI images from EROFS (`image_boot:
-            erofs`): it has mkfs.erofs from erofs-utils 1.9.4 or later, and
-            qarax-init. Only such hosts get EROFS VMs.
+            Whether the host's node boots OCI images (from EROFS): it has
+            mkfs.erofs from erofs-utils 1.9.4 or later, and qarax-init. Only such
+            hosts get VMs made from an OCI image.
         firecracker_version:
           type:
           - string
@@ -4578,11 +4596,16 @@ components:
           format: int64
           description: |-
             The memory of the host's VMs that aren't shut down: each one's memory
-            size, a fork's the memory it holds of its own plus headroom (see
-            `scheduling.fork_memory_headroom_ratio`).
+            size, or for a VM charged by use the memory its node last measured it
+            to hold (`scheduling.unmeasured_memory_ratio` of its size before it
+            has).
         allocated_vcpus:
           type: integer
           format: int64
+          description: |-
+            The vCPUs of the host's VMs that aren't shut down, but for those
+            charged by use (forks that share their source's memory and VMs with an
+            idle timeout), which count none.
         architecture:
           type:
           - string
@@ -4630,36 +4653,6 @@ components:
       enum:
       - cloud_hv
       - firecracker
-    ImageBoot:
-      type: string
-      description: How a VM made from an OCI image boots it.
-      enum:
-      - overlaybd
-      - erofs
-    ImportToPoolRequest:
-      type: object
-      required:
-      - name
-      - image_ref
-      properties:
-        image_ref:
-          type: string
-          description: OCI image reference (e.g. `public.ecr.aws/docker/library/alpine:latest`).
-        name:
-          type: string
-          description: Human-readable name for the resulting storage object.
-    ImportToPoolResponse:
-      type: object
-      required:
-      - job_id
-      - storage_object_id
-      properties:
-        job_id:
-          type: string
-          format: uuid
-        storage_object_id:
-          type: string
-          format: uuid
     InstanceType:
       type: object
       required:
@@ -5462,23 +5455,36 @@ components:
           oneOf:
           - $ref: '#/components/schemas/Hypervisor'
           - type: 'null'
-        image_boot:
-          oneOf:
-          - $ref: '#/components/schemas/ImageBoot'
-            description: |-
-              How to boot `image_ref` (the request's or its template's):
-              `overlaybd` (the default) or `erofs`, which needs neither an
-              OverlayBD pool nor a registry of qarax's, but keeps the root's writes
-              in guest memory only. Needs `image_ref`, and boot mode `kernel`.
-          - type: 'null'
         image_ref:
           type:
           - string
           - 'null'
           description: |-
-            OCI image reference to use as root filesystem (e.g. "docker.io/library/ubuntu:22.04").
-            When set, the handler will check whether the selected host has an OverlayBD storage pool
-            and the image is served via lazy block loading (virtio-blk).
+            OCI image to boot (e.g. "docker.io/library/ubuntu:22.04"), the
+            request's or its template's: flattened into a read-only EROFS image on
+            the VM's host and mounted under an overlay. Ephemeral writes live in
+            guest memory (tmpfs) unless `image_upper_size_bytes` is set; persistent
+            writes go to an ext4 disk in `persistent_upper_pool_id`. Needs boot
+            mode `kernel`.
+        image_transport:
+          oneOf:
+          - $ref: '#/components/schemas/ErofsTransport'
+            description: |-
+              How to attach the read-only EROFS image to the VM: `auto` (default:
+              `virtio-pmem` with DAX where supported, `virtio-blk` fallback
+              otherwise), `pmem`, or `virtio_blk`. Needs `image_ref`.
+          - type: 'null'
+        image_upper_size_bytes:
+          type:
+          - integer
+          - 'null'
+          format: int64
+          description: |-
+            Logical size in bytes of the writable ext4 upper disk of a VM booting
+            `image_ref`. When `persistent_upper_pool_id` is set, sizes that
+            persistent disk (default 64 GiB sparse). When `persistent_upper_pool_id`
+            is unset, creates a host-local ephemeral sparse ext4 upper disk of this
+            size instead of keeping writes in guest RAM (`tmpfs`).
         instance_type_id:
           type:
           - string
@@ -5561,10 +5567,10 @@ components:
           - 'null'
           format: uuid
           description: |-
-            When set alongside `image_ref`, the OverlayBD upper layer (upper.data +
-            upper.index) is stored as a persistent `OverlaybdUpper` StorageObject on
-            this pool instead of being ephemeral. The pool must be Local or NFS and
-            must be attached to the host running the VM. OverlayBD only.
+            When set alongside `image_ref`, the VM's writable upper layer is stored
+            persistently on this pool (Local or NFS, attached to the host running
+            the VM) instead of being ephemeral: a sparse ext4 `Disk` mounted as
+            the overlay's `upperdir`.
         placement_policy:
           oneOf:
           - $ref: '#/components/schemas/PlacementPolicy'
@@ -5749,13 +5755,6 @@ components:
         hypervisor:
           oneOf:
           - $ref: '#/components/schemas/Hypervisor'
-          - type: 'null'
-        image_boot:
-          oneOf:
-          - $ref: '#/components/schemas/ImageBoot'
-            description: |-
-              How its VMs boot `image_ref`, unless the request to create one says:
-              through OverlayBD when neither does. Needs `image_ref`.
           - type: 'null'
         image_ref:
           type:
@@ -6101,26 +6100,36 @@ components:
     SchedulingSettings:
       type: object
       properties:
+        cpu_load_ratio:
+          type: number
+          format: double
+          description: |-
+            A VM charged by use counts none of its host's vCPUs: it is placed on a
+            host while the host's load average is under its CPU count times this.
         cpu_oversubscription_ratio:
           type: number
           format: double
         disk_headroom_bytes:
           type: integer
           format: int64
-        fork_memory_headroom_ratio:
+        memory_health_floor_ratio:
           type: number
           format: double
           description: |-
-            A fork's memory is its source's, copy-on-write: it is charged the
-            memory it was last measured to hold of its own plus this fraction of
-            its memory size, room for what it writes before the next measurement,
-            and never more than its size. 1 charges forks in full, as other VMs.
-        memory_health_floor_bytes:
-          type: integer
-          format: int64
+            No VM is placed on a host whose available memory is at or below this
+            fraction of its memory: the reserve that covers what the VMs charged
+            by use grow by between measurements.
         memory_oversubscription_ratio:
           type: number
           format: double
+        unmeasured_memory_ratio:
+          type: number
+          format: double
+          description: |-
+            A VM charged by use (a fork that shares its source's memory, or a VM
+            with an idle timeout) is charged the memory its node measures it to
+            hold, every 30 seconds. Until its node has, it is charged this fraction
+            of its memory size.
     SecurityGroup:
       type: object
       required:
@@ -6302,8 +6311,6 @@ components:
       - iso
       - snapshot
       - database_backup
-      - oci_image
-      - overlaybd_upper
     StoragePool:
       type: object
       required:
@@ -6360,7 +6367,6 @@ components:
       enum:
       - local
       - nfs
-      - overlay_bd
       - block
     TemplatePool:
       type: object
@@ -6718,23 +6724,20 @@ components:
           description: |-
             Seconds without a call to its guest after which the running VM is
             deleted. Without one it is kept.
-        image_boot:
-          oneOf:
-          - $ref: '#/components/schemas/ImageBoot'
-            description: How the VM boots `image_ref`; set exactly when it is.
-          - type: 'null'
         image_ref:
           type:
           - string
           - 'null'
+          description: |-
+            The OCI image the VM boots: flattened into a read-only EROFS image on
+            its host and mounted under an overlay.
         image_resolved_ref:
           type:
           - string
           - 'null'
           description: |-
-            The image an EROFS-booted VM boots: `image_ref` pinned to its
-            manifest digest by the import on the VM's host, once that has
-            finished.
+            The image the VM boots: `image_ref` pinned to its manifest digest by
+            the import on the VM's host, once that has finished.
         kvm_hyperv:
           type: boolean
         last_activity_at:
@@ -6837,15 +6840,6 @@ components:
           - string
           - 'null'
           format: uuid
-        upper_storage_object_id:
-          type:
-          - string
-          - 'null'
-          format: uuid
-          description: |-
-            For OverlayBD disks: ID of the OverlaybdUpper StorageObject holding the
-            persistent upper layer (upper.data + upper.index) on a Local or NFS pool.
-            None = ephemeral (deleted on VM stop); Some = persistent across VM delete.
         vhost_socket:
           type:
           - string
@@ -7016,6 +7010,7 @@ components:
       - created
       - running
       - paused
+      - suspended
       - shutdown
       - migrating
       - committing
@@ -7068,13 +7063,6 @@ components:
         id:
           type: string
           format: uuid
-        image_boot:
-          oneOf:
-          - $ref: '#/components/schemas/ImageBoot'
-            description: |-
-              How its VMs boot `image_ref`, unless the request to create one says:
-              through OverlayBD when neither does. Needs `image_ref`.
-          - type: 'null'
         image_ref:
           type:
           - string

@@ -1,4 +1,4 @@
-use super::{MappedDisk, StorageBackend};
+use super::StorageBackend;
 
 pub struct NfsBackend;
 
@@ -69,20 +69,5 @@ impl StorageBackend for NfsBackend {
             let stderr = String::from_utf8_lossy(&output.stderr);
             Err(anyhow::anyhow!("umount failed: {}", stderr.trim()))
         }
-    }
-
-    async fn map(&self, _vm_id: &str, config: &serde_json::Value) -> anyhow::Result<MappedDisk> {
-        let path = config
-            .get("path")
-            .and_then(|v| v.as_str())
-            .ok_or_else(|| anyhow::anyhow!("NFS disk config missing 'path'"))?;
-
-        Ok(MappedDisk {
-            device_path: path.to_string(),
-        })
-    }
-
-    async fn unmap(&self, _vm_id: &str) -> anyhow::Result<()> {
-        Ok(())
     }
 }

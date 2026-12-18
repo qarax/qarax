@@ -28,7 +28,7 @@ pub fn connect_lazy(settings: &DatabaseSettings) -> PgPool {
 }
 
 #[cfg(test)]
-mod tests {
+mod db_tests {
     use super::connect_lazy;
     use crate::test_support::TestDatabase;
 

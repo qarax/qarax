@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE vm_disks SET storage_object_id = $1, logical_name = 'rootfs', boot_order = 0 WHERE id = $2",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "408337596137994a920d0423e18f775f889a69d2c0e4159be081fbd33c371b9a"
+}

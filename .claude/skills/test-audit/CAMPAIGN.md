@@ -1,6 +1,6 @@
 # Test-pruning campaign
 
-Campaign mode prunes one subsystem's whole test surface in one PR: for example the storage stack (storage pools, objects, transfers, OverlayBD), or the sandbox stack. The bars, evidence and validation in [SKILL.md](SKILL.md) and [references/audit.md](references/audit.md) apply to every lane. This file adds the order of work. Each step ends on its completion criterion; do not start the next step early.
+Campaign mode prunes one subsystem's whole test surface in one PR: for example the storage stack (storage pools, objects, transfers), or the sandbox stack. The bars, evidence and validation in [SKILL.md](SKILL.md) and [references/audit.md](references/audit.md) apply to every lane. This file adds the order of work. Each step ends on its completion criterion; do not start the next step early.
 
 ## 1. Baseline
 

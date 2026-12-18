@@ -174,7 +174,7 @@ pub async fn start_resource_monitor(env: App) {
 }
 
 #[cfg(test)]
-mod tests {
+mod db_tests {
     use anyhow::anyhow;
 
     use super::handle_probe_result;

@@ -190,27 +190,6 @@ async def wait_for_host_status(client, host_id, status, timeout=120):
     return host
 
 
-async def attach_overlaybd_pool(client, pool_id):
-    """Attach an OverlayBD pool to every UP host whose node accepts it.
-
-    A node refuses OverlayBD without an overlaybd-tcmu daemon, which the
-    compose stack runs on qarax-node only (two daemons can't share a kernel's
-    TCMU handler). The scheduler then places image VMs on a host that has it.
-    """
-    accepted = []
-    for host in await up_hosts(client):
-        response = await client.http.post(
-            f"/storage-pools/{pool_id}/hosts", json={"host_id": host["id"]}
-        )
-        if response.status_code == 204:
-            accepted.append(host["name"])
-        else:
-            assert response.status_code == 422 and "overlaybd-tcmu" in response.text, (
-                f"attaching OverlayBD pool to {host['name']}: {response.status_code} {response.text}"
-            )
-    assert accepted, "no host accepted the OverlayBD pool"
-
-
 @contextlib.asynccontextmanager
 async def isolated_network(client, test_id, hosts, octet):
     """An isolated 10.<octet>.0.0/24 network, gateway .1, on every one of
@@ -414,38 +393,6 @@ def vm_diagnostics(vm_id, max_bytes=6000):
                     + "\n".join(mentions[-40:])
                 )
     return f"(no console log for VM {vm_id} on any node)"
-
-
-def node_storage_diagnostics(max_lines=80):
-    """The state of OverlayBD on every node, for a failure message: whether
-    overlaybd-tcmu runs, the end of its log, the kernel's, and the SCSI disks."""
-    script = (
-        "pgrep -a overlaybd-tcmu || echo 'overlaybd-tcmu is not running'; "
-        f"echo '--- overlaybd.log'; tail -n {max_lines} /var/log/overlaybd.log 2>&1; "
-        f"echo '--- dmesg'; dmesg 2>&1 | tail -n {max_lines}; "
-        "echo '--- disks'; for d in /sys/block/sd*; do [ -e \"$d\" ] || continue; "
-        'echo "$d wwid=$(cat $d/device/wwid 2>/dev/null) holders=$(ls $d/holders)"; done'
-    )
-    return "\n".join(
-        f"=== {container} ===\n"
-        + docker("exec", container, "sh", "-c", script, check=False).stdout
-        for container in containers(NODE_CONTAINER_PREFIX)
-    )
-
-
-def overlaybd_disk_wwids():
-    """The SCSI identity (wwid) of each OverlayBD (TCMU, vendor LIO-ORG) disk,
-    by disk. The node containers share the host's kernel, so each sees them all."""
-    script = (
-        'for d in /sys/block/sd*; do grep -qs LIO-ORG "$d/device/vendor" '
-        '&& echo "$d $(cat "$d/device/wwid")"; done; true'
-    )
-    wwids = {}
-    for container in containers(NODE_CONTAINER_PREFIX):
-        for line in docker("exec", container, "sh", "-c", script).stdout.splitlines():
-            disk, _, wwid = line.partition(" ")
-            wwids[disk] = wwid
-    return wwids
 
 
 def path_exists_in_any(prefix, path):

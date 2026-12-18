@@ -18,7 +18,12 @@ The first release.
   CPU topology, Hyper-V enlightenments, KSM, huge page size, memory prefault
   and transparent huge pages (`cpu_topology`, `kvm_hyperv`,
   `memory_mergeable`, `memory_hugepage_size`, `memory_prefault`,
-  `memory_thp`), from the request, its instance type or its template.
+  `memory_thp`), from the request, its instance type or its template. A VM
+  whose hypervisor process exits, as one does when KVM can't enter its guest,
+  is reported `shutdown` within the monitor's next check, and starts again
+  on a new one. A node raises its soft limit on open files to its hard limit
+  as it starts: it holds a few for each VM, and the 1024 Docker and systemd
+  give it stopped it at ~500 VMs.
 - Processes in a guest, through its guest agent (`POST /v1/vms/{id}/exec`,
   `GET /v1/vms/{id}/processes`; `qarax vm exec`, `ps`, `logs`, `kill`). A
   call to a VM's guest counts as the VM's activity, for its idle timeout. An
@@ -38,27 +43,24 @@ The first release.
   standard input or output). A write replaces the file only once all of it
   has arrived, keeping the replaced file's mode and owner unless given a
   `mode`; a symlink at the path is followed.
-- Images: OCI images booted lazily through OverlayBD (on Cloud Hypervisor and
-  Firecracker), cloud and disk images, kernel boot sources, instance types and
-  VM templates. A VM can instead boot its OCI image from a read-only EROFS
-  image its host makes from it, with no OverlayBD pool or local registry
-  (`image_boot: erofs`, `qarax vm create --image-boot erofs`): the guest maps
-  it through virtio-pmem with DAX under an overlay whose writes stay in guest
-  memory. It needs erofs-utils 1.9.4 or later on the node and a guest kernel
-  with EROFS, virtio-pmem and DAX, which the node images ship, and only
-  hosts whose node has them get such VMs; they can't have a persistent upper
-  layer, be committed or be live-migrated yet
-  ([docs/OCI_IMAGES.md](docs/OCI_IMAGES.md#booting-from-erofs)). A template
-  says it for its VMs and its pool (`qarax vm-template create
-  --image-boot erofs`), and a VM booted that way forks with nothing of
-  its image copied: each fork maps the image its source maps. Whatever an
-  image's `/etc/resolv.conf` and `/etc/hosts` hold, its guest resolves names
-  through its network's DNS server, and localhost
+- Images: OCI images (on Cloud Hypervisor and Firecracker), cloud and disk
+  images, kernel boot sources, instance types and VM templates. A VM boots
+  its OCI image from a read-only EROFS image its host makes from it: the
+  guest maps it through virtio-pmem with DAX (or virtio-blk) under an overlay
+  whose writes stay in guest memory, or go to an ephemeral or persistent
+  upper disk. It needs erofs-utils 1.9.4 or later on the node and a guest
+  kernel with EROFS, virtio-pmem and DAX, which the node images ship, and
+  only hosts whose node has them get such VMs
+  ([docs/OCI_IMAGES.md](docs/OCI_IMAGES.md)). A template's image goes for its
+  VMs and its pool, and a VM booted from an image forks with nothing of its
+  image copied: each fork maps the image its source maps. Whatever an image's
+  `/etc/resolv.conf` and `/etc/hosts` hold, its guest resolves names through
+  its network's DNS server, and localhost
   ([docs/OCI_IMAGES.md](docs/OCI_IMAGES.md#name-resolution-in-the-guest)).
-- Storage pools: local, NFS, OverlayBD and iSCSI block, with capacity
-  accounting and durable cleanup of the files qarax provisions. A storage
-  object a VM makes for itself, such as the image object of a VM booted from
-  an OCI image, is deleted with the VM unless something still uses it.
+- Storage pools: local, NFS and iSCSI block, with capacity accounting and
+  durable cleanup of the files qarax provisions. A storage object a VM makes
+  for itself, such as the persistent upper disk of a VM booted from an OCI
+  image, is deleted with the VM unless something still uses it.
 - Networking: bridged and isolated networks with IPAM, DHCP and DNS,
   VPC-style isolation with VXLAN overlays across hosts, per-NIC security
   groups, and disk and NIC rate limits. A guest booted from a kernel with a
@@ -78,8 +80,13 @@ The first release.
   a template (`POST /v1/vm-templates/{id}/run`, `qarax vm run --template`)
   makes one with the guest agent and starts it, and its job completes once it
   takes commands. With an idle timeout (`idle_timeout_secs`), a running VM is
-  deleted once nothing has called its guest for that long (`POST
-  /v1/vms/{id}/keepalive`, `qarax vm keepalive`, counts as a call). A
+  suspended once nothing has called its guest for that long (`POST
+  /v1/vms/{id}/keepalive`, `qarax vm keepalive`, counts as a call): saved to
+  its host's disk (the memory its guest uses, not all of its memory), it holds
+  none of the host's memory or vCPUs, and the next
+  call wakes it where it left off (`POST /v1/vms/{id}/suspend` and `.../resume`,
+  `qarax vm suspend|resume`, do it by hand; see "Suspended VMs" in
+  [docs/VM_FORKING.md](docs/VM_FORKING.md)). A
   template's pool (`qarax vm-template pool set`) keeps VMs of it booted for
   a run to hand out at once, of templates booting a kernel or an OCI image,
   and can make them by forking booted VMs of the template, on one host or
@@ -115,6 +122,12 @@ The first release.
 
 These need action if you ran a build from before them:
 
+- A VM idle past its timeout is suspended, no longer deleted, and its status
+  is then `suspended` (a new `vm_status`, added by a migration). Nodes
+  suspend and wake VMs with new calls (`SuspendVM`, `WakeVM`): upgrade the
+  nodes with the control plane. A keepalive wakes a suspended VM, and answers
+  409 for a VM that is neither running nor suspended (it was 204 whatever the
+  VM's status).
 - The REST API is under `/v1` (`/v1/vms`, ...). Only `/`, `/swagger-ui` and
   `/api-docs/openapi.json` stay at the root.
 - Lists that grow with use return `{"items": [...], "next_cursor": ...}` and
@@ -144,18 +157,6 @@ These need action if you ran a build from before them:
   Run `scripts/gen-node-tls.sh` again on your certificate directory with the
   same nodes: it adds their client certificates and leaves the rest alone.
   Then copy each node's two new files to its TLS directory.
-- An OverlayBD import names the converted image by the manifest digest the
-  image's tag resolves to (`sha256-<hex>_overlaybd`, beside its mirror
-  `sha256-<hex>`) and skips the copy and conversion when the local registry
-  has that conversion already: creating a VM from an image imported before
-  costs a manifest lookup, not a pull and a conversion (about 5 s for
-  `python:3.13-slim`). The image object's `image_ref` pins the conversion by
-  the digest of its manifest (`...@sha256:<hex>`), which its `digest` holds
-  (it was empty), so a VM's disk keeps the layers it was created with.
-  Earlier builds converted the mirror in place, so
-  importing it again gave an empty disk. An image you pushed to the local
-  registry that an earlier build imported holds OverlayBD layers under its
-  own tag now: push it again before importing it.
 - The control plane's database pool follows `database.max_connections` (50
   in `production.yaml`) and `database_name`. It was 10 connections whatever
   the setting said, on the database named after the user. Postgres's own

@@ -23,9 +23,9 @@ pub struct Host {
     pub kernel_version: Option<String>,
     /// Version of the qarax-node agent running on this host.
     pub node_version: Option<String>,
-    /// Whether the host's node boots OCI images from EROFS (`image_boot:
-    /// erofs`): it has mkfs.erofs from erofs-utils 1.9.4 or later, and
-    /// qarax-init. Only such hosts get EROFS VMs.
+    /// Whether the host's node boots OCI images (from EROFS): it has
+    /// mkfs.erofs from erofs-utils 1.9.4 or later, and qarax-init. Only such
+    /// hosts get VMs made from an OCI image.
     pub erofs_image_boot: bool,
     /// Last bootc image deployed to this host via the `/deploy` endpoint.
     pub last_deployed_image: Option<String>,
@@ -206,11 +206,15 @@ pub struct HostResourceCapacity {
     pub host_id: Uuid,
     pub architecture: Option<String>,
     pub total_cpus: Option<i32>,
+    /// The vCPUs of the host's VMs that aren't shut down, but for those
+    /// charged by use (forks that share their source's memory and VMs with an
+    /// idle timeout), which count none.
     pub allocated_vcpus: i64,
     pub total_memory_bytes: Option<i64>,
     /// The memory of the host's VMs that aren't shut down: each one's memory
-    /// size, a fork's the memory it holds of its own plus headroom (see
-    /// `scheduling.fork_memory_headroom_ratio`).
+    /// size, or for a VM charged by use the memory its node last measured it
+    /// to hold (`scheduling.unmeasured_memory_ratio` of its size before it
+    /// has).
     pub allocated_memory_bytes: i64,
     pub available_memory_bytes: Option<i64>,
     pub disk_total_bytes: Option<i64>,

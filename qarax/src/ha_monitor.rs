@@ -414,15 +414,13 @@ async fn reallocate_vm_gpus(
     Ok(())
 }
 
-/// Pool IDs backing the VM's disks (including persistent OverlayBD upper
-/// layers). Errors if any of them is not on shared storage — such disks
-/// cannot be reattached on another host.
+/// Pool IDs backing the VM's disks. Errors if any of them is not on shared
+/// storage — such disks cannot be reattached on another host.
 async fn shared_disk_pool_ids(env: &App, vm: &Vm) -> Result<Vec<Uuid>, Error> {
     let db_disks = vm_disks::list_by_vm(env.pool(), vm.id).await?;
     let so_ids: Vec<Uuid> = db_disks
         .iter()
         .filter_map(|d| d.storage_object_id)
-        .chain(db_disks.iter().filter_map(|d| d.upper_storage_object_id))
         .collect::<HashSet<_>>()
         .into_iter()
         .collect();
@@ -498,7 +496,7 @@ async fn pick_failover_host(
 }
 
 #[cfg(test)]
-mod tests {
+mod db_tests {
     use uuid::Uuid;
 
     use super::{collect_failover_candidates, gpu_request_for_vm, reallocate_vm_gpus};

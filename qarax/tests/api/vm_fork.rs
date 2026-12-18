@@ -264,7 +264,7 @@ async fn a_vm_that_cant_fork_is_refused_before_the_node() {
     )
     .await;
 
-    let pool = storage_pool(&app, "OVERLAYBD").await;
+    let pool = storage_pool(&app, "BLOCK").await;
     let with_data_disk =
         forkable_vm(&app, &client, "fork-data-disk", "firecracker", json!({})).await;
     add_disk(
@@ -272,26 +272,12 @@ async fn a_vm_that_cant_fork_is_refused_before_the_node() {
         with_data_disk,
         "vdb",
         storage_object(&app, pool, "DISK").await,
-        None,
     )
     .await;
     assert_refused(&app, &client, with_data_disk, "on a local or NFS pool").await;
 
-    let with_persistent_layer =
-        forkable_vm(&app, &client, "fork-persistent", "firecracker", json!({})).await;
-    let image = storage_object(&app, pool, "OCI_IMAGE").await;
-    let upper = storage_object(&app, pool, "OVERLAYBD_UPPER").await;
-    add_disk(&app, with_persistent_layer, "rootfs", image, Some(upper)).await;
-    assert_refused(
-        &app,
-        &client,
-        with_persistent_layer,
-        "persistent disk layer",
-    )
-    .await;
-
     // Nothing refused made a row.
-    assert_eq!(count(&app, "vms").await, 6);
+    assert_eq!(count(&app, "vms").await, 5);
 }
 
 /// An isolated network attached to `host_id`, and a NIC of `vm_id` on it with
@@ -376,15 +362,14 @@ async fn storage_object(app: &TestApp, pool: Uuid, object_type: &str) -> Uuid {
     id
 }
 
-async fn add_disk(app: &TestApp, vm_id: Uuid, name: &str, object: Uuid, upper: Option<Uuid>) {
+async fn add_disk(app: &TestApp, vm_id: Uuid, name: &str, object: Uuid) {
     sqlx::query(
-        "INSERT INTO vm_disks (vm_id, storage_object_id, logical_name, device_path, \
-         upper_storage_object_id) VALUES ($1, $2, $3, '/dev/' || $3, $4)",
+        "INSERT INTO vm_disks (vm_id, storage_object_id, logical_name, device_path) \
+         VALUES ($1, $2, $3, '/dev/' || $3)",
     )
     .bind(vm_id)
     .bind(object)
     .bind(name)
-    .bind(upper)
     .execute(&app.pool)
     .await
     .unwrap();
@@ -396,30 +381,20 @@ async fn a_fork_needs_room_on_its_source_host_and_a_failed_one_leaves_no_rows() 
     let client = reqwest::Client::new();
     let host_id = add_up_host(&client, &app.address, "fork-host").await;
     // Room for the source and one fork, which shares the source's memory and
-    // is charged a quarter of it until its node measures what it holds of its
-    // own (scheduling.fork_memory_headroom_ratio).
+    // is charged a quarter of it until its node measures what it holds
+    // (scheduling.unmeasured_memory_ratio).
     set_total_memory(&app, host_id, (256 + 100) * MIB).await;
-    // Booted from an OCI image, with a data disk, a NIC on a network and a
-    // security group: they all fork with it.
+    // With a data disk, a NIC on a network and a security group: they all
+    // fork with it.
     let vm_id = forkable_vm(&app, &client, "fork-room", "firecracker", json!({})).await;
     add_nic(&app, host_id, vm_id).await;
     add_security_group(&app, vm_id).await;
-    let pool = storage_pool(&app, "OVERLAYBD").await;
-    add_disk(
-        &app,
-        vm_id,
-        "rootfs",
-        storage_object(&app, pool, "OCI_IMAGE").await,
-        None,
-    )
-    .await;
     let local = storage_pool(&app, "LOCAL").await;
     add_disk(
         &app,
         vm_id,
         "vdb",
         storage_object(&app, local, "DISK").await,
-        None,
     )
     .await;
 
@@ -431,10 +406,10 @@ async fn a_fork_needs_room_on_its_source_host_and_a_failed_one_leaves_no_rows() 
     let (status, body) = fork(&app, &client, vm_id, json!({ "count": 1 })).await;
     assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
     assert_eq!(count(&app, "vms").await, 1);
-    assert_eq!(count(&app, "vm_disks").await, 2);
-    // The fork's own image object and disk copy went with its row, the copy's
-    // file to the cleanup queue.
-    assert_eq!(count(&app, "storage_objects").await, 2);
+    assert_eq!(count(&app, "vm_disks").await, 1);
+    // The fork's disk copy went with its row, the copy's file to the cleanup
+    // queue.
+    assert_eq!(count(&app, "storage_objects").await, 1);
     assert_eq!(count(&app, "storage_cleanup").await, 1);
     assert_eq!(count(&app, "network_interfaces").await, 1);
     assert_eq!(count(&app, "ip_allocations").await, 1);
@@ -463,7 +438,6 @@ async fn a_fork_with_no_address_left_on_its_network_is_refused_and_leaves_no_row
         vm_id,
         "vdb",
         storage_object(&app, local, "DISK").await,
-        None,
     )
     .await;
 

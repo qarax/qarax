@@ -7,7 +7,7 @@ stack the e2e tests use (`e2e/docker-compose.yml`, project `e2e`).
 ## Quick Start
 
 ```bash
-make run-local        # build, start, register host local-node, create overlaybd-pool
+make run-local        # build, start, register host local-node
 make run-local VM=1   # same, but the node is a bootc microVM (see below)
 make stop-local       # remove the stack and its volumes
 ```
@@ -68,8 +68,7 @@ Then recreate the node: `make stop-local && make run-local`.
 
 ### Kernel modules fail to load
 
-qarax-node loads host modules such as `target_core_user` and `tcm_loop` on
-demand. If `uname -r` has no matching `/lib/modules/` directory (the kernel was
+qarax-node loads host modules such as `ublk_drv` and `iscsi_tcp` at start. If `uname -r` has no matching `/lib/modules/` directory (the kernel was
 upgraded without a reboot), anything not already loaded fails. Reboot.
 
 ### VM won't start

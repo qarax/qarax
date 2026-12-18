@@ -1,27 +1,9 @@
-use crate::support::{add_host, add_up_host, create_vm, set_vm_status, spawn_app};
-use qarax::model::storage_pools::{self, NewStoragePool, StoragePoolType};
+use crate::support::{
+    add_host, add_up_host, create_vm, set_erofs_image_boot, set_vm_status, spawn_app,
+};
 use reqwest::StatusCode;
 use serde_json::{Value, json};
-use sqlx::PgPool;
 use uuid::Uuid;
-
-async fn add_overlaybd_pool(pool: &PgPool, host_id: Uuid) {
-    let pool_id = storage_pools::create(
-        pool,
-        NewStoragePool {
-            name: format!("overlaybd-{host_id}"),
-            pool_type: StoragePoolType::OverlayBd,
-            config: json!({ "url": "http://registry:5000" }),
-            capacity_bytes: None,
-        },
-    )
-    .await
-    .unwrap();
-
-    storage_pools::attach_host(pool, pool_id, host_id)
-        .await
-        .unwrap();
-}
 
 #[tokio::test]
 async fn test_host_create_is_recorded_in_audit_log() {
@@ -187,8 +169,8 @@ async fn test_rejected_vm_start_is_not_audited() {
 async fn test_oci_vm_create_is_recorded_in_audit_log() {
     let app = spawn_app().await;
     let client = reqwest::Client::new();
-    let host_id = add_up_host(&client, &app.address, "overlaybd-host").await;
-    add_overlaybd_pool(&app.pool, host_id).await;
+    let host_id = add_up_host(&client, &app.address, "oci-host").await;
+    set_erofs_image_boot(&app, host_id).await;
 
     let res = client
         .post(format!("{}/vms", app.address))

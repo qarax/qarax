@@ -217,7 +217,7 @@ async def test_browser_vm_snapshot_restore(page: Page, client):
     snapshot = f"before-{suffix}"
     up = await up_hosts(client)
     assert up, "Expected at least one UP host"
-    # Snapshots go to an active pool that isn't OverlayBD.
+    # Snapshots go to an active pool.
     pool_id = await local_pool(
         client,
         f"test-webui-snapshots-{suffix}",

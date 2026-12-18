@@ -61,14 +61,14 @@ The container's entrypoint also copies the node's gRPC certificates (made by
 the compose service `certs` for the name `bootc-vm`) into the guest's
 `/etc/qarax-node/tls` once its SSH is up, and restarts `qarax-node`.
 
-Because the guest resolves `registry` to its gateway, the stack's OverlayBD
-pool (`http://registry:5000`) works on the VM node unchanged, and
+Because the guest resolves `registry` to its gateway, the stack's image
+references (`registry:5000/...`) work on the VM node unchanged, and
 `bootc switch` pulls from `10.0.2.2:5000/...` (the upgrade tests' images).
 
 ### What VM mode runs
 
 The same VMs as the container node: the default kernel boot with the test
-initramfs, OCI images (OverlayBD) and disk images (UEFI firmware). The
+initramfs, OCI images (EROFS) and disk images (UEFI firmware). The
 appliance ships the guest kernel and `CLOUDHV.fd`; the test layer adds the
 initramfs.
 

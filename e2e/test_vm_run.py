@@ -1,5 +1,5 @@
 """E2E tests for VMs run from a template: guest commands and files, forks,
-pools and the idle timeout."""
+pools, the idle timeout and suspend."""
 
 import asyncio
 import contextlib
@@ -14,9 +14,7 @@ import pytest_asyncio
 from helpers import (
     MIB,
     NODE_CONTAINER_PREFIX,
-    REGISTRY_INTERNAL_URL,
     Api,
-    attach_overlaybd_pool,
     containers,
     create_disk,
     create_sparse_file_on_nodes,
@@ -24,8 +22,6 @@ from helpers import (
     exec_when_ready,
     isolated_network,
     local_pool,
-    node_storage_diagnostics,
-    overlaybd_disk_wwids,
     program,
     qarax_cli,
     remove_file_from_nodes,
@@ -34,10 +30,11 @@ from helpers import (
     up_hosts,
     vm_diagnostics,
     wait_for_job,
+    wait_for_status,
 )
 
 RUN_READY_TIMEOUT = int(os.getenv("RUN_READY_TIMEOUT", "120"))
-# Idle timeout + reaper interval (10s) + slack for the VM teardown.
+# Idle timeout + reaper interval (10s) + slack for the VM's suspend.
 REAPER_GRACE_SECS = 60
 TRANSFER_TIMEOUT = 30
 
@@ -192,32 +189,6 @@ async def vm_template(client, prefix, hypervisor, **fields):
         yield template_id
     finally:
         await client.delete(f"/vm-templates/{template_id}")
-
-
-@contextlib.asynccontextmanager
-async def oci_template(client, hypervisor, image_ref):
-    """A template of VMs that boot `image_ref` on `hypervisor`, with an
-    OverlayBD storage pool on each UP host that takes one. Yields the
-    template's id; deletes it and the pool after the test's own cleanup."""
-    pool_id = await client.post(
-        "/storage-pools",
-        json={
-            "name": f"e2e-run-obd-{uuid.uuid4().hex[:8]}",
-            "pool_type": "overlay_bd",
-            "config": {"url": f"http://{REGISTRY_INTERNAL_URL}"},
-        },
-        expect=201,
-    )
-    try:
-        await attach_overlaybd_pool(client, pool_id)
-        async with vm_template(
-            client, "e2e-run-oci", hypervisor, image_ref=image_ref
-        ) as template_id:
-            yield template_id
-    finally:
-        # Unchecked, as before: an image object whose node cleanup is still
-        # pending keeps the pool (409).
-        await client.http.delete(f"/storage-pools/{pool_id}")
 
 
 @contextlib.asynccontextmanager
@@ -480,11 +451,12 @@ async def test_vm_fork_continues_from_its_source(client, hypervisor):
 
 
 @pytest.mark.parametrize("hypervisor", ["firecracker", "cloud_hv"])
-async def test_vm_fork_is_charged_the_memory_it_holds_of_its_own(client, hypervisor):
-    """A fork shares its source's memory: its host is charged what it holds of
-    its own, as its node measures it, plus headroom, not its memory size."""
-    # scheduling.fork_memory_headroom_ratio of the template's 256 MiB.
-    headroom = 64 * MIB
+async def test_vm_fork_is_charged_the_memory_it_holds(client, hypervisor):
+    """A fork shares its source's memory: its host is charged what it holds,
+    as its node measures it, not its memory size. What its guest frees it
+    gives back."""
+    # scheduling.unmeasured_memory_ratio of the template's 256 MiB.
+    unmeasured = 64 * MIB
 
     async def allocated(host_id):
         resources = await client.get(f"/hosts/{host_id}/resources")
@@ -494,25 +466,32 @@ async def test_vm_fork_is_charged_the_memory_it_holds_of_its_own(client, hypervi
         bootable_template(client, hypervisor) as template_id,
         vm_cleanup(client) as made,
     ):
+        # Without an idle timeout, the source is charged its memory size: the
+        # host's charge moves with the forks' alone.
         source = await ready_vm(
             client,
             made,
             f"e2e-run-fork-mem-{uuid.uuid4().hex[:8]}",
             template_id,
+            idle_timeout_secs=None,
         )
         host_id = (await client.get(f"/vms/{source['vm_id']}"))["host_id"]
 
         before = await allocated(host_id)
         forks = await fork_vm(client, made, source, 2)
-        # The forks' headroom, and what their node may have measured of
-        # them since: a few MiB each, not 256.
-        forked = await allocated(host_id)
-        assert 2 * headroom <= forked - before < 2 * (headroom + 32 * MIB), (
-            forked - before
-        )
+        # A quarter of their memory each until their node has measured them
+        # (the resource monitor polls every 30 s), then what they hold: a few
+        # MiB each, not 256.
+        deadline = time.time() + 75
+        while (forked := await allocated(host_id)) - before >= 2 * unmeasured:
+            assert time.time() < deadline, (
+                f"the forks are still charged {(forked - before) // MIB} MiB"
+            )
+            await asyncio.sleep(2)
+        assert forked - before < 2 * 32 * MIB, forked - before
 
         # What a fork writes is its own, and charged once its node has
-        # measured it (the resource monitor polls every 30 s).
+        # measured it.
         await run(
             client,
             f"/vms/{forks[0]['id']}/exec",
@@ -533,75 +512,21 @@ async def test_vm_fork_is_charged_the_memory_it_holds_of_its_own(client, hypervi
             )
             await asyncio.sleep(2)
 
-
-async def test_vm_fork_of_an_oci_vm_forks_its_disk(client, bootable_oci_image_ref):
-    """A fork of a VM booted from an OCI image gets the image with the
-    VM's changes as they were at the fork: synced files, a write still in
-    the page cache, a running process. Afterwards each one's disk is its own."""
-    test_id = uuid.uuid4().hex[:8]
-    counter = (
-        "setsid sh -c 'i=0; while :; do i=$((i+1)); echo $i > /root/counter; sleep 0.1; done' "
-        "</dev/null >/dev/null 2>&1 &"
-    )
-
-    async with (
-        oci_template(client, "firecracker", bootable_oci_image_ref) as template_id,
-        vm_cleanup(client) as made,
-    ):
-        source = await ready_vm(client, made, f"e2e-fork-oci-{test_id}", template_id)
-        # READY means its guest agent answers, however long the image's
-        # guest takes to start it: exec works at once.
-        await sh(
+        # Its guest reports the pages it frees through its balloon, and its
+        # hypervisor drops them: half or more of what it wrote comes off its
+        # charge.
+        await run(
             client,
-            source["vm_id"],
-            f"echo source > /root/state && sync && echo unsynced > /root/unsynced && {counter}",
+            f"/vms/{forks[0]['id']}/exec",
+            program("/bin/busybox", "rm", "/root/fill"),
         )
-
-        forks = await fork_vm(client, made, source, 2)
-        # Each disk has a SCSI identity of its own, or the host's
-        # multipathd takes them for paths to one LUN and holds them.
-        wwids = overlaybd_disk_wwids()
-        assert len(wwids) >= 3 and len(set(wwids.values())) == len(wwids), (
-            f"{wwids}\n{node_storage_diagnostics()}"
-        )
-        # After the fork point: no fork may see it.
-        await sh(client, source["vm_id"], "echo after > /root/after && sync")
-
-        for fork in forks:
-            # Read from the disk, not the page cache the fork inherited.
-            await sh(client, fork["id"], "echo 3 > /proc/sys/vm/drop_caches")
-            assert await sh(client, fork["id"], "cat /root/state") == "source"
-            assert await sh(client, fork["id"], "cat /root/unsynced") == "unsynced"
-            assert (
-                await sh(
-                    client, fork["id"], "[ -e /root/after ] && echo yes || echo no"
-                )
-                == "no"
+        deadline = time.time() + 75
+        while grown - (kept := await allocated(host_id) - forked) < 48 * MIB:
+            assert time.time() < deadline, (
+                f"the fork's charge is still up {kept // MIB} MiB "
+                f"of {grown // MIB} MiB after it deleted what it wrote"
             )
-            before = int(await sh(client, fork["id"], "cat /root/counter"))
-            await asyncio.sleep(1)
-            assert int(await sh(client, fork["id"], "cat /root/counter")) > before, (
-                "the source's counting process didn't continue in the fork"
-            )
-            await sh(client, fork["id"], f"echo {fork['id']} > /root/state && sync")
-
-        assert await sh(client, source["vm_id"], "cat /root/state") == "source"
-        for fork in forks:
-            await sh(client, fork["id"], "echo 3 > /proc/sys/vm/drop_caches")
-            assert await sh(client, fork["id"], "cat /root/state") == fork["id"]
-
-        # Each VM has an image object of its own, which goes with it.
-        vm_ids = [source["vm_id"]] + [fork["id"] for fork in forks]
-        for vm_id in vm_ids:
-            objects = await client.get(f"/storage-objects?name=overlaybd-{vm_id}")
-            owners = [obj["owner_vm_id"] for obj in objects["items"]]
-            assert owners == [vm_id], objects
-        for path in reversed(made):
-            await client.delete(path)
-        made.clear()
-        for vm_id in vm_ids:
-            objects = await client.get(f"/storage-objects?name=overlaybd-{vm_id}")
-            assert not objects["items"], f"VM {vm_id}'s image object outlived it"
+            await asyncio.sleep(2)
 
 
 @pytest.mark.parametrize("hypervisor", ["firecracker", "cloud_hv"])
@@ -627,13 +552,11 @@ async def test_a_vm_booted_from_erofs_forks_with_its_files_and_processes(
             "e2e-run-erofs",
             hypervisor,
             image_ref=bootable_oci_image_ref,
-            image_boot="erofs",
         ) as template_id,
         vm_cleanup(client) as made,
     ):
         source = await ready_vm(client, made, f"e2e-fork-erofs-{test_id}", template_id)
         source_vm = await client.get(f"/vms/{source['vm_id']}")
-        assert source_vm["image_boot"] == "erofs", source_vm["image_boot"]
         assert await root_fstype(client, source["vm_id"]) == "overlay"
         await sh(client, source["vm_id"], f"echo source > /root/state && {counter}")
 
@@ -643,7 +566,6 @@ async def test_a_vm_booted_from_erofs_forks_with_its_files_and_processes(
 
         for fork in forks:
             vm = await client.get(f"/vms/{fork['id']}")
-            assert vm["image_boot"] == "erofs", vm["image_boot"]
             assert vm["image_resolved_ref"] == source_vm["image_resolved_ref"]
             assert await root_fstype(client, fork["id"]) == "overlay"
             assert await sh(client, fork["id"], "cat /root/state") == "source"
@@ -1013,7 +935,9 @@ async def test_an_oci_pool_hands_out_members_that_booted_its_image(
     """A pool of a template that boots an OCI image keeps members that pulled
     and booted it: a claim gets one that runs the image at once."""
     async with (
-        oci_template(client, "firecracker", bootable_oci_image_ref) as template_id,
+        vm_template(
+            client, "e2e-run-oci", "firecracker", image_ref=bootable_oci_image_ref
+        ) as template_id,
         template_pool(client, template_id, min_ready=1),
         vm_cleanup(client) as made,
     ):
@@ -1040,17 +964,14 @@ async def test_a_forking_pool_fills_with_forks_of_its_seed(
     """A pool that forks keeps one booted VM of its template, its seed, and
     makes its members by forking it from the snapshot of it its node took at
     the seed's first fork: every member continues from the seed's state then,
-    files on its image's disk included, not as it was when the member was
-    made, and the seed is never handed out."""
+    its files included, not as it was when the member was made, and the seed
+    is never handed out."""
     template = (
-        oci_template(client, hypervisor, bootable_oci_image_ref)
+        vm_template(client, "e2e-run-oci", hypervisor, image_ref=bootable_oci_image_ref)
         if image
         else bootable_template(client, hypervisor)
     )
-    # From the member's disk, not the page cache it inherited.
-    read_marker = (
-        "echo 3 > /proc/sys/vm/drop_caches; cat /root/marker 2>/dev/null || echo none"
-    )
+    read_marker = "cat /root/marker 2>/dev/null || echo none"
     async with (
         template as template_id,
         template_pool(client, template_id, min_ready=1, fork=True) as configured,
@@ -1063,12 +984,10 @@ async def test_a_forking_pool_fills_with_forks_of_its_seed(
         seed_vm_id = seed["vm_id"]
 
         # The pool has made a member, so the seed's snapshot is from
-        # before this: neither that member nor the next has it. Synced,
-        # so that a member would read it from its image's disk rather
-        # than from the page cache it inherits (a kernel template's root
-        # is in memory, and its initramfs has no sync).
-        write = "echo seeded > /root/marker" + (" && sync" if image else "")
-        await run(client, f"/vms/{seed_vm_id}/exec", shell(write))
+        # before this: neither that member nor the next has it.
+        await run(
+            client, f"/vms/{seed_vm_id}/exec", shell("echo seeded > /root/marker")
+        )
 
         first = await claim(
             client, made, f"e2e-fork-pool-{uuid.uuid4().hex[:8]}", template_id
@@ -1145,7 +1064,6 @@ async def test_a_forking_pool_of_erofs_vms_hands_out_forks_of_its_seed(
             "e2e-run-erofs",
             "firecracker",
             image_ref=bootable_oci_image_ref,
-            image_boot="erofs",
         ) as template_id,
         template_pool(client, template_id, min_ready=0, fork=True),
         vm_cleanup(client) as made,
@@ -1162,8 +1080,6 @@ async def test_a_forking_pool_of_erofs_vms_hands_out_forks_of_its_seed(
         )
         made.append(f"/vms/{created['vm_id']}")
         assert created["vm_id"] != seed_vm_id
-        vm = await client.get(f"/vms/{created['vm_id']}")
-        assert vm["image_boot"] == "erofs", vm["image_boot"]
         assert await root_fstype(client, created["vm_id"]) == "overlay"
         marker = await run(
             client, f"/vms/{created['vm_id']}/exec", program("cat", "/root/marker")
@@ -1239,9 +1155,9 @@ async def test_a_forking_pool_keeps_a_seed_on_each_of_its_seed_hosts(client):
             assert seed["status"] == "running", seed["status"]
 
 
-async def test_an_idle_vm_is_deleted(client, run_template):
-    """A VM run with an idle timeout of 1 second is deleted once it has been
-    ready, and unused, for that long."""
+async def test_an_idle_vm_is_suspended(client, run_template):
+    """A VM run with an idle timeout of 1 second is suspended once it has been
+    ready, and unused, for that long; a keepalive wakes it."""
     created = await run_vm(
         client,
         f"e2e-run-reap-{uuid.uuid4().hex[:8]}",
@@ -1252,19 +1168,50 @@ async def test_an_idle_vm_is_deleted(client, run_template):
     try:
         # Its timeout counts from when it is ready, so it gets there first.
         await wait_until_ready(client, created)
-    except BaseException:
+        await wait_for_status(client, created["vm_id"], "suspended", REAPER_GRACE_SECS)
+        await client.post(f"{path}/keepalive", expect=204)
+        assert (await client.get(path))["status"] == "running"
+    finally:
         await delete_tolerating_404(client, path)
-        raise
 
-    deadline = time.monotonic() + REAPER_GRACE_SECS
-    while (response := await client.http.get(path)).status_code != 404:
-        assert response.status_code == 200, (
-            f"GET {path}: HTTP {response.status_code} {response.text}"
+
+@pytest.mark.parametrize("hypervisor", ["firecracker", "cloud_hv"])
+async def test_a_suspended_vm_wakes_where_it_left_off(client, hypervisor):
+    """A suspended VM is saved to its host's disk and stopped there. A call to
+    its guest wakes it where it left off, its files and running processes as
+    they were and its clock set to now; deleted while suspended, it goes."""
+    counter = (
+        "/bin/busybox setsid /bin/sh -c "
+        "'i=0; while :; do i=$((i+1)); echo $i > /root/counter; sleep 0.1; done' "
+        "</dev/null >/dev/null 2>&1 &"
+    )
+
+    async with (
+        bootable_template(client, hypervisor) as template_id,
+        vm_cleanup(client) as made,
+    ):
+        created = await ready_vm(
+            client, made, f"e2e-run-suspend-{uuid.uuid4().hex[:8]}", template_id
         )
-        if time.monotonic() >= deadline:
-            await delete_tolerating_404(client, path)
-            raise AssertionError(
-                f"VM {created['vm_id']} was not deleted within {REAPER_GRACE_SECS}s "
-                f"of being ready: {response.json()}"
-            )
+        vm_id = created["vm_id"]
+        path = f"/vms/{vm_id}"
+        await sh(client, vm_id, f"echo kept > /root/state && {counter}")
+
+        await client.post(f"{path}/suspend", expect=204)
+        assert (await client.get(path))["status"] == "suspended"
+        # Long enough for a clock that stood still while it slept to show it.
+        await asyncio.sleep(5)
+
+        assert await sh(client, vm_id, "cat /root/state") == "kept"
+        assert (await client.get(path))["status"] == "running"
+        guest_now = int(await sh(client, vm_id, "/bin/busybox date +%s"))
+        assert abs(guest_now - time.time()) < 3, "the woken VM's clock wasn't set"
+        before = int(await sh(client, vm_id, "cat /root/counter"))
         await asyncio.sleep(1)
+        after = int(await sh(client, vm_id, "cat /root/counter"))
+        assert after > before, "the VM's counting process didn't continue"
+
+        await client.post(f"{path}/suspend", expect=204)
+        await client.delete(path)
+        made.remove(path)
+        await client.get(path, expect=404)

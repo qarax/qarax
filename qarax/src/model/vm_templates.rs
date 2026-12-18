@@ -4,7 +4,7 @@ use uuid::Uuid;
 use crate::{
     model::{
         network_interfaces, vm_disks,
-        vms::{self, BootMode, CpuTopology, Hypervisor, ImageBoot, NewVmNetwork},
+        vms::{self, BootMode, CpuTopology, Hypervisor, NewVmNetwork},
     },
     pagination::PageRequest,
 };
@@ -31,9 +31,6 @@ struct VmTemplateRow {
     pub root_disk_object_id: Option<Uuid>,
     pub boot_mode: Option<BootMode>,
     pub image_ref: Option<String>,
-    /// How its VMs boot `image_ref`, unless the request to create one says:
-    /// through OverlayBD when neither does. Needs `image_ref`.
-    pub image_boot: Option<ImageBoot>,
     pub cloud_init_user_data: Option<String>,
     pub cloud_init_meta_data: Option<String>,
     pub cloud_init_network_config: Option<String>,
@@ -65,7 +62,6 @@ impl From<VmTemplateRow> for VmTemplate {
             root_disk_object_id: row.root_disk_object_id,
             boot_mode: row.boot_mode,
             image_ref: row.image_ref,
-            image_boot: row.image_boot,
             cloud_init_user_data: row.cloud_init_user_data,
             cloud_init_meta_data: row.cloud_init_meta_data,
             cloud_init_network_config: row.cloud_init_network_config,
@@ -105,7 +101,6 @@ SELECT id,
        root_disk_object_id,
        boot_mode AS "boot_mode: _",
        image_ref,
-       image_boot AS "image_boot: _",
        cloud_init_user_data,
        cloud_init_meta_data,
        cloud_init_network_config,
@@ -153,7 +148,6 @@ SELECT id,
        root_disk_object_id,
        boot_mode AS "boot_mode: _",
        image_ref,
-       image_boot AS "image_boot: _",
        cloud_init_user_data,
        cloud_init_meta_data,
        cloud_init_network_config,
@@ -203,14 +197,13 @@ INSERT INTO vm_templates (
     cloud_init_network_config,
     network_id,
     networks,
-    config,
-    image_boot
+    config
 )
 VALUES (
     $1, $2, $3, $4, $5, $6, $7, $8,
     $9, $10, $11, $12, $13, $14, $15, $16,
     $17, $18, $19, $20, $21, $22, $23, $24, $25,
-    $26, $27
+    $26
 )
         "#,
         id,
@@ -238,8 +231,7 @@ VALUES (
         new_vm_template.cloud_init_network_config,
         new_vm_template.network_id,
         networks as _,
-        new_vm_template.config,
-        new_vm_template.image_boot as Option<ImageBoot>
+        new_vm_template.config
     )
     .execute(pool)
     .await?;
@@ -285,7 +277,6 @@ pub async fn create_from_vm(
         root_disk_object_id,
         boot_mode: Some(vm.boot_mode),
         image_ref: vm.image_ref.clone(),
-        image_boot: vm.image_boot,
         cloud_init_user_data: vm.cloud_init_user_data.clone(),
         cloud_init_meta_data: vm.cloud_init_meta_data.clone(),
         cloud_init_network_config: vm.cloud_init_network_config.clone(),

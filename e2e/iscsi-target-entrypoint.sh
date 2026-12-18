@@ -21,7 +21,7 @@ LUN_SIZE="${LUN_SIZE:-1073741824}"
 BACKSTORE="qarax_e2e_lun0"
 
 # Only ever delete this target's objects. Never use `clearconfig`: the host's LIO
-# instance is shared with qarax-node (OverlayBD TCMU devices).
+# instance is shared with whatever else on the host uses it.
 remove_target() {
 	targetcli /iscsi delete "${TARGET_IQN}" >/dev/null 2>&1 || true
 	targetcli /backstores/fileio delete "${BACKSTORE}" >/dev/null 2>&1 || true
@@ -49,9 +49,9 @@ fi
 remove_target
 trap shutdown TERM INT
 
-# targetcli queries tcmu-runner over the D-Bus system bus whenever the host
-# kernel has TCMU user backstores (qarax-node's OverlayBD creates them), and
-# crashes if there is no bus at all. A bare bus lets that lookup fail cleanly.
+# targetcli asks tcmu-runner for its user backstore handlers over the D-Bus
+# system bus, and crashes if there is no bus at all, TCMU backstores or not. A
+# bare bus lets that lookup fail cleanly.
 mkdir -p /run/dbus
 dbus-daemon --system --fork
 

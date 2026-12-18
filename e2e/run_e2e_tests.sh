@@ -21,6 +21,8 @@ cd "$(dirname "$0")"
 #   E2E_SHARD=...   - Run one CI shard (conftest.py): `bootc` for the tests on the
 #                     bootc node VM (and build it), `k/n` for the k-th of n
 #                     groups of the other test modules
+#   E2E_LOG_DIR=... - Directory to save Compose ps and service logs on failure
+#                     before teardown (used by `cargo xtask verify --tier kvm`)
 #
 # A stack that was already up when this started (e.g. from `make run-local`,
 # which shares the compose project) is left running afterwards, as with KEEP=1.
@@ -246,10 +248,18 @@ fi
 echo -e "${YELLOW}Building the stack's images...${NC}"
 join_background stack-images
 
+save_failure_logs() {
+	[ -n "${E2E_LOG_DIR:-}" ] || return 0
+	mkdir -p "${E2E_LOG_DIR}"
+	docker compose ps -a >"${E2E_LOG_DIR}/compose-ps.txt" 2>&1 || true
+	docker compose logs --no-color >"${E2E_LOG_DIR}/compose-logs.txt" 2>&1 || true
+}
+
 echo -e "${YELLOW}Starting services...${NC}"
 # --wait returns once every service's healthcheck passes.
 if ! docker compose up -d --no-build --wait --wait-timeout 600 "${SERVICES[@]}"; then
 	echo -e "${RED}Services did not become healthy${NC}"
+	save_failure_logs
 	docker compose ps
 	docker compose logs
 	exit 1
@@ -290,6 +300,7 @@ else
 	echo ""
 	echo -e "${RED}Tests failed!${NC}"
 	echo ""
+	save_failure_logs
 	echo -e "${YELLOW}Service logs:${NC}"
 	docker compose logs --tail=50
 	echo ""

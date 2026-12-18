@@ -197,9 +197,10 @@ async fn sync_seeds(env: &App, pool: &TemplatePool) {
         let gone = match seed.member.status {
             TemplatePoolMemberStatus::Provisioning => None,
             TemplatePoolMemberStatus::Ready => match seed.vm_status {
-                VmStatus::Shutdown | VmStatus::Unknown | VmStatus::Created => {
-                    Some("its VM stopped running")
-                }
+                VmStatus::Shutdown
+                | VmStatus::Unknown
+                | VmStatus::Created
+                | VmStatus::Suspended => Some("its VM stopped running"),
                 VmStatus::Running
                 | VmStatus::Pending
                 | VmStatus::Paused

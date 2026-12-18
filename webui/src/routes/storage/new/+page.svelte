@@ -9,7 +9,7 @@
 	import Icon from '#lib/components/Icon.svelte';
 	import Notice from '#lib/components/Notice.svelte';
 
-	const TYPES: StoragePoolType[] = ['local', 'nfs', 'overlay_bd', 'block'];
+	const TYPES: StoragePoolType[] = ['local', 'nfs', 'block'];
 
 	/** Each type keeps its own location fields, so switching type loses nothing typed. */
 	let form = $state({
@@ -17,14 +17,13 @@
 		type: 'local' as StoragePoolType,
 		path: '',
 		nfsUrl: '',
-		registryUrl: '',
 		portal: '',
 		iqn: '',
 		/** GiB; empty for none. */
 		capacity: null as number | null
 	});
 
-	type Field = 'name' | 'path' | 'nfsUrl' | 'registryUrl' | 'portal' | 'iqn' | 'capacity';
+	type Field = 'name' | 'path' | 'nfsUrl' | 'portal' | 'iqn' | 'capacity';
 	type Checked =
 		| { kind: 'valid'; request: NewStoragePool }
 		| { kind: 'invalid'; errors: Partial<Record<Field, string>> };
@@ -44,12 +43,6 @@
 				const url = form.nfsUrl.trim();
 				if (!/^[^:/]+:\/./.test(url))
 					errors.nfsUrl = 'Enter the export as server:/path, such as nfs-server:/exports/qarax.';
-				return { url };
-			}
-			case 'overlay_bd': {
-				const url = form.registryUrl.trim();
-				if (!/^https?:\/\/./.test(url))
-					errors.registryUrl = 'Enter the registry URL, such as http://registry:5000.';
 				return { url };
 			}
 			case 'block': {
@@ -87,7 +80,6 @@
 		name: 'pool-name',
 		path: 'pool-path',
 		nfsUrl: 'pool-nfs-url',
-		registryUrl: 'pool-registry-url',
 		portal: 'pool-portal',
 		iqn: 'pool-iqn',
 		capacity: 'pool-capacity'
@@ -139,8 +131,8 @@
 	<div class="pf-v6-c-page__main-body">
 		<h1 class="pf-v6-c-content--h1 pf-m-page-title">Create a storage pool</h1>
 		<p class="pf-v6-c-content--p qx-subtle">
-			An NFS, OverlayBD or iSCSI pool is attached to every host that is up as it is created. A local
-			pool is attached to none: attach it on its page to the host whose directory it is.
+			An NFS or iSCSI pool is attached to every host that is up as it is created. A local pool is
+			attached to none: attach it on its page to the host whose directory it is.
 		</p>
 	</div>
 </section>
@@ -217,27 +209,6 @@
 							aria-describedby={describedBy('pool-nfs-url', errors.nfsUrl)}
 						/>
 					</FormControl>
-				</FormGroup>
-			{:else if form.type === 'overlay_bd'}
-				<FormGroup id="pool-registry-url" label="Registry" required error={errors.registryUrl}>
-					<FormControl invalid={!!errors.registryUrl}>
-						<input
-							type="text"
-							id="pool-registry-url"
-							class="qx-mono"
-							required
-							autocomplete="off"
-							spellcheck="false"
-							placeholder="http://registry:5000"
-							bind:value={form.registryUrl}
-							aria-invalid={errors.registryUrl ? 'true' : undefined}
-							aria-describedby="pool-registry-url-helper"
-						/>
-					</FormControl>
-					{#snippet helper()}
-						Where qarax keeps the images it converts for lazy loading. Each host needs
-						overlaybd-tcmu, which the qarax-node appliance has.
-					{/snippet}
 				</FormGroup>
 			{:else}
 				<FormGroup id="pool-portal" label="Target portal" required error={errors.portal}>

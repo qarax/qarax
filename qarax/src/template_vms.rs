@@ -60,7 +60,8 @@ pub(crate) async fn resolve_template_vm(
         accelerator_config: None,
         numa_config: None,
         persistent_upper_pool_id: None,
-        image_boot: None,
+        image_upper_size_bytes: None,
+        image_transport: None,
         placement_policy: None,
         guest_agent: Some(true),
         ha_enabled: None,
@@ -217,7 +218,11 @@ async fn handle_vm_status(
             },
             ReadyWait::Starting { .. } => None,
         },
-        VmStatus::Pending | VmStatus::Paused | VmStatus::Migrating | VmStatus::Committing => None,
+        VmStatus::Pending
+        | VmStatus::Paused
+        | VmStatus::Suspended
+        | VmStatus::Migrating
+        | VmStatus::Committing => None,
     }
 }
 

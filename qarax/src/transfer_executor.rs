@@ -50,8 +50,7 @@ pub trait TransferExecutor: Send + Sync {
 /// to download or copy files on any host attached to the pool.
 pub struct FilesystemTransferExecutor;
 
-/// Placeholder executor for OverlayBD pools: file-based transfers are not applicable.
-/// VM creation with OverlayBD pools uses the dedicated OCI import path instead.
+/// Executor for BLOCK pools, whose objects are iSCSI LUNs rather than files.
 pub struct UnsupportedTransferExecutor;
 
 #[async_trait]
@@ -63,7 +62,7 @@ impl TransferExecutor for UnsupportedTransferExecutor {
         _db_pool: &PgPool,
     ) -> Result<TransferResult, TransferError> {
         Err(TransferError::TransferFailed(
-            "OverlayBD pools do not support file transfers; use the OCI import path".to_string(),
+            "BLOCK pools do not support file transfers: register the LUN instead".to_string(),
         ))
     }
 }
@@ -122,8 +121,6 @@ impl TransferExecutor for FilesystemTransferExecutor {
 pub fn executor_for_pool(pool: &StoragePool) -> Box<dyn TransferExecutor> {
     match pool.pool_type {
         StoragePoolType::Local | StoragePoolType::Nfs => Box::new(FilesystemTransferExecutor),
-        StoragePoolType::OverlayBd | StoragePoolType::Block => {
-            Box::new(UnsupportedTransferExecutor)
-        }
+        StoragePoolType::Block => Box::new(UnsupportedTransferExecutor),
     }
 }
