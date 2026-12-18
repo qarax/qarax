@@ -450,12 +450,12 @@ async def test_vm_fork_continues_from_its_source(client, hypervisor):
 
 
 @pytest.mark.parametrize("hypervisor", ["firecracker", "cloud_hv"])
-async def test_vm_fork_is_charged_the_memory_it_holds_of_its_own(client, hypervisor):
-    """A fork shares its source's memory: its host is charged what it holds of
-    its own, as its node measures it, plus headroom, not its memory size. What
-    its guest frees it gives back."""
-    # scheduling.fork_memory_headroom_ratio of the template's 256 MiB.
-    headroom = 64 * MIB
+async def test_vm_fork_is_charged_the_memory_it_holds(client, hypervisor):
+    """A fork shares its source's memory: its host is charged what it holds,
+    as its node measures it, not its memory size. What its guest frees it
+    gives back."""
+    # scheduling.unmeasured_memory_ratio of the template's 256 MiB.
+    unmeasured = 64 * MIB
 
     async def allocated(host_id):
         resources = await client.get(f"/hosts/{host_id}/resources")
@@ -465,25 +465,32 @@ async def test_vm_fork_is_charged_the_memory_it_holds_of_its_own(client, hypervi
         bootable_template(client, hypervisor) as template_id,
         vm_cleanup(client) as made,
     ):
+        # Without an idle timeout, the source is charged its memory size: the
+        # host's charge moves with the forks' alone.
         source = await ready_vm(
             client,
             made,
             f"e2e-run-fork-mem-{uuid.uuid4().hex[:8]}",
             template_id,
+            idle_timeout_secs=None,
         )
         host_id = (await client.get(f"/vms/{source['vm_id']}"))["host_id"]
 
         before = await allocated(host_id)
         forks = await fork_vm(client, made, source, 2)
-        # The forks' headroom, and what their node may have measured of
-        # them since: a few MiB each, not 256.
-        forked = await allocated(host_id)
-        assert 2 * headroom <= forked - before < 2 * (headroom + 32 * MIB), (
-            forked - before
-        )
+        # A quarter of their memory each until their node has measured them
+        # (the resource monitor polls every 30 s), then what they hold: a few
+        # MiB each, not 256.
+        deadline = time.time() + 75
+        while (forked := await allocated(host_id)) - before >= 2 * unmeasured:
+            assert time.time() < deadline, (
+                f"the forks are still charged {(forked - before) // MIB} MiB"
+            )
+            await asyncio.sleep(2)
+        assert forked - before < 2 * 32 * MIB, forked - before
 
         # What a fork writes is its own, and charged once its node has
-        # measured it (the resource monitor polls every 30 s).
+        # measured it.
         await run(
             client,
             f"/vms/{forks[0]['id']}/exec",
