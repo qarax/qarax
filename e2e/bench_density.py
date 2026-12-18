@@ -14,7 +14,8 @@ initramfs, on Cloud Hypervisor unless --hypervisor says otherwise:
 
 - booted: VMs run from a template without a pool, each booted;
 - forked: VMs run from a template whose pool forks a seed, as agents get
-  them, until qarax refuses one, a run fails, or the node runs low;
+  them, until qarax refuses one even once its node has measured the forks so
+  far, a run fails, or the node runs low;
 - touched: some of the forked VMs write a file in guest memory and delete
   it, which is what a build or a package install leaves behind.
 """
@@ -47,6 +48,10 @@ SETTLE_SECS = 10
 # meanwhile has every fork finish that report as it resumes, ~25 ms each when
 # nested, for as long as the pool keeps that snapshot.
 SEED_SETTLE_SECS = 5
+# How often the control plane measures the VMs on a node. Until it has, a fork
+# is charged a quarter of its memory (scheduling.unmeasured_memory_ratio), so
+# a burst of forks is refused before its node is full.
+MEASURE_SECS = 30
 
 NODE_MEMORY_SCRIPT = r"""
 grep -E '^(MemTotal|MemAvailable|AnonPages|Shmem|Cached):' /proc/meminfo
@@ -149,6 +154,17 @@ async def wait_for_seed(client, template_id):
         await asyncio.sleep(0.5)
 
 
+async def next_measurement(client):
+    """Wait until the control plane has next measured the node VM."""
+    before = (await up_hosts(client))[0]["resources_updated_at"]
+    deadline = time.monotonic() + MEASURE_SECS + 15
+    while (await up_hosts(client))[0]["resources_updated_at"] == before:
+        assert time.monotonic() < deadline, "the node VM was not measured"
+        await asyncio.sleep(1)
+    # It records the VMs' memory just after the node's.
+    await asyncio.sleep(1)
+
+
 def per_vm(before, after, count, key):
     return (after[key] - before[key]) / count if count else float("nan")
 
@@ -219,13 +235,23 @@ async def forked_phase(client, args):
                 ),
             )
 
-            # Then idle forks until the node runs low or qarax refuses one.
+            # Then idle forks until the node runs low or qarax refuses one
+            # even once the forks so far are measured.
             samples, stop = [], f"made all {max_forks}"
+            first_refusal, lifted, refused = None, 0, False
             while len(forks) < max_forks:
                 vm_id, why = await fork()
                 if vm_id is None:
-                    stop = why
-                    break
+                    if refused:
+                        stop = why
+                        break
+                    if first_refusal is None:
+                        first_refusal = len(forks)
+                    refused = True
+                    await next_measurement(client)
+                    continue
+                lifted += refused
+                refused = False
                 if len(forks) % 5 == 0:
                     sample = node_memory()
                     samples.append({"forks": len(forks)} | sample)
@@ -236,6 +262,8 @@ async def forked_phase(client, args):
     return {
         "count": len(forks),
         "stop": stop,
+        "first_refusal": first_refusal,
+        "lifted_refusals": lifted,
         "ms": times,
         "before_seed": before_seed,
         "with_seed": with_seed,
@@ -286,6 +314,8 @@ def report(args, booted, forked):
         ),
         ("Forks made", f"{n}"),
         ("Why it stopped", forked["stop"]),
+        ("Forks before the first refusal", f"{forked['first_refusal']}"),
+        ("Refusals a measurement lifted", f"{forked['lifted_refusals']}"),
         (f"Fork: run to ready, ms (median of {n})", f"{median(forked['ms']):.0f}"),
         (
             "Idle fork: node MemAvailable it takes, MiB",
