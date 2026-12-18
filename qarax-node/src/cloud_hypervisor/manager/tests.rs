@@ -234,7 +234,7 @@ async fn add_running_vm(manager: &VmManager, vm_id: &str) {
             },
             status: VmStatus::Running,
         }),
-        process: None,
+        vmm: Vmm::Found,
         vm,
         socket_path: socket,
         tap_devices: Vec::new(),
@@ -358,7 +358,7 @@ async fn a_vm_whose_vmm_exits_is_reported_stopped() {
     // The VMM this node started, which has exited.
     let mut vmm = tokio::process::Command::new("true").spawn().unwrap();
     vmm.wait().await.unwrap();
-    manager.lock_vm(&vm_id).await.unwrap().process = Some(vmm);
+    manager.lock_vm(&vm_id).await.unwrap().vmm = Vmm::Started(vmm);
 
     let info = manager.get_vm_info(&vm_id).await.unwrap();
     assert_eq!(info.status(), VmStatus::Shutdown);
@@ -378,7 +378,7 @@ async fn add_vm_whose_vmm_does_not_answer(
     // The VMM process this node started, which the test stands in for: the
     // test serves its socket. One found at startup is the process that serves
     // the socket, which here is the test's.
-    manager.lock_vm(vm_id).await.unwrap().process = Some(
+    manager.lock_vm(vm_id).await.unwrap().vmm = Vmm::Started(
         tokio::process::Command::new("sleep")
             .arg("60")
             .kill_on_drop(true)

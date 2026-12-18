@@ -18,7 +18,10 @@ The first release.
   CPU topology, Hyper-V enlightenments, KSM, huge page size, memory prefault
   and transparent huge pages (`cpu_topology`, `kvm_hyperv`,
   `memory_mergeable`, `memory_hugepage_size`, `memory_prefault`,
-  `memory_thp`), from the request, its instance type or its template.
+  `memory_thp`), from the request, its instance type or its template. A VM
+  whose hypervisor process exits, as one does when KVM can't enter its guest,
+  is reported `shutdown` within the monitor's next check, and starts again
+  on a new one.
 - Processes in a guest, through its guest agent (`POST /v1/vms/{id}/exec`,
   `GET /v1/vms/{id}/processes`; `qarax vm exec`, `ps`, `logs`, `kill`). A
   call to a VM's guest counts as the VM's activity, for its idle timeout. An

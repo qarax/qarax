@@ -138,14 +138,53 @@ impl VmSummary {
     }
 }
 
+/// The Cloud Hypervisor process that serves a VM.
+enum Vmm {
+    /// One this node started: its child, which it can wait for.
+    Started(Child),
+    /// One that served the VM's socket when the node started. It isn't this
+    /// node's child: it is known, and stopped, through that socket.
+    Found,
+    /// None: it was killed (a force stop), or it exited on its own. Starting
+    /// the VM gives it a new one.
+    Gone,
+}
+
+impl Vmm {
+    /// Take it, leaving `Gone`.
+    fn take(&mut self) -> Self {
+        std::mem::replace(self, Self::Gone)
+    }
+
+    /// Stop it, and wait until it is gone (see [`crate::vmm::kill_vmm`]).
+    async fn kill(self, api_socket: &Path) {
+        match self {
+            Self::Started(process) => crate::vmm::kill_vmm(Some(process), api_socket).await,
+            Self::Found => crate::vmm::kill_vmm(None, api_socket).await,
+            Self::Gone => {}
+        }
+    }
+
+    /// How it exited, if it is a process this node started and it has,
+    /// which leaves it `Gone`. Waiting for it reaps it.
+    fn exited(&mut self) -> Option<std::process::ExitStatus> {
+        let Self::Started(process) = self else {
+            return None;
+        };
+        let status = process.try_wait().ok().flatten()?;
+        *self = Self::Gone;
+        Some(status)
+    }
+}
+
 /// Represents a running VM instance
 struct VmInstance {
     /// The VM's config and current status, published for the reads that
     /// don't wait for the VM's lock (see [`ManagedVm`]). Only the instance
     /// sends on it, so only a task holding the lock changes them.
     summary: watch::Sender<VmSummary>,
-    /// Cloud Hypervisor process (None for recovered VMs)
-    process: Option<Child>,
+    /// Its Cloud Hypervisor.
+    vmm: Vmm,
     /// SDK VM handle
     vm: VM<'static>,
     /// Path to the API socket
@@ -187,10 +226,12 @@ impl VmInstance {
 
     /// Mark it stopped. A seed's snapshot goes with its run, as a Firecracker
     /// seed's does: the next fork as a seed of the VM started again takes a
-    /// new one.
+    /// new one. So does the suspended snapshot a woken VM ran from: one
+    /// started again is suspended to a new one.
     fn stopped(&mut self) {
         self.set_status(VmStatus::Shutdown);
         self.seed_snapshot = None;
+        self.woken = false;
     }
 }
 

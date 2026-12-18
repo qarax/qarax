@@ -1,5 +1,6 @@
 """VM lifecycle on Cloud Hypervisor (create, start, pause, resume, stop,
-delete), exec in the guest, and the status changes GET /events streams."""
+delete), exec in the guest, and the status changes GET /events streams; and,
+on both hypervisors, a VM whose hypervisor process dies."""
 
 import asyncio
 import contextlib
@@ -7,10 +8,15 @@ import json
 import time
 import uuid
 
+import pytest
 from helpers import (
+    MIB,
     VM_OPERATION_TIMEOUT,
+    compose_container,
     create_vm,
+    docker,
     exec_when_ready,
+    get_host,
     start_vm,
     up_hosts,
     vm_status,
@@ -202,12 +208,63 @@ async def test_guest_power_off_leaves_vm_restartable(client):
 
 
 async def test_vm_force_stop(client):
-    """Test force stopping (hard power-off) a running VM."""
-    vm_id = await create_vm(client, "test-vm-e2e-force-stop")
+    """A force stop (hard power-off) kills a running VM's Cloud Hypervisor,
+    and the VM starts again on a new one (it used to fail, the node asking
+    the dead one to boot it)."""
+    vm_id = await create_vm(client, "test-vm-e2e-force-stop", guest_agent=True)
     try:
         await start_vm(client, vm_id)
         await client.post(f"/vms/{vm_id}/force-stop")
         assert await vm_status(client, vm_id) == "shutdown"
+        await start_vm(client, vm_id)
+        await exec_when_ready(client, vm_id, "true")
+    finally:
+        await client.delete(f"/vms/{vm_id}")
+
+
+def _kill_vmm(container, vm_id):
+    """SIGKILL vm_id's hypervisor process in container, as a crash would, and
+    return how many were killed."""
+    script = r"""
+for p in /proc/[0-9]*; do
+    case "$(cat "$p/comm" 2>/dev/null)" in
+        cloud-hyperviso | firecracker) ;;
+        *) continue ;;
+    esac
+    case "$(tr '\0' ' ' < "$p/cmdline" 2>/dev/null)" in
+        *"$1"*) kill -9 "${p#/proc/}" && echo killed ;;
+    esac
+done
+"""
+    out = docker("exec", container, "sh", "-c", script, "sh", vm_id).stdout
+    return out.split().count("killed")
+
+
+@pytest.mark.parametrize("hypervisor", ["cloud_hv", "firecracker"])
+async def test_vm_whose_vmm_dies_is_shutdown_and_starts_again(client, hypervisor):
+    """A VM whose hypervisor process dies, as one does when KVM can't enter its
+    guest, is shutdown once the monitor next asks its node (it stayed running,
+    charged to its host), and it starts again on a new one."""
+    vm_id = await create_vm(
+        client,
+        f"e2e-vmm-dies-{uuid.uuid4().hex[:6]}",
+        hypervisor=hypervisor,
+        memory_size=128 * MIB,
+        guest_agent=True,
+    )
+    try:
+        vm = await start_vm(client, vm_id)
+        await exec_when_ready(client, vm_id, "true")
+        container = compose_container(
+            (await get_host(client, vm["host_id"]))["address"]
+        )
+        assert _kill_vmm(container, vm_id) == 1
+
+        await wait_for_status(
+            client, vm_id, "shutdown", timeout=2 * VM_MONITOR_TICK_SECS
+        )
+        await start_vm(client, vm_id)
+        await exec_when_ready(client, vm_id, "true")
     finally:
         await client.delete(f"/vms/{vm_id}")
 

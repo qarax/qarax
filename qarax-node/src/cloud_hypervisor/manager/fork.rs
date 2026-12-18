@@ -357,7 +357,7 @@ impl VmManager {
         }
         if let Some(e) = first_error {
             for (fork_id, mut instance) in forks {
-                self.discard_fork(&fork_id, instance.process.take(), &instance.tap_devices)
+                self.discard_fork(&fork_id, instance.vmm.take(), &instance.tap_devices)
                     .await;
             }
             return Err(e);
@@ -402,7 +402,7 @@ impl VmManager {
         }
         let tap_devices = self.create_fork_taps(&vm_id, &mut config.networks).await?;
 
-        let mut process = None;
+        let mut vmm = Vmm::Gone;
         let restored = async {
             let fork_dir = self.fork_dir(&vm_id);
             self.link_snapshot(dir, &fork_dir, source_id, &config, &vsock_path)
@@ -418,7 +418,7 @@ impl VmManager {
                 .map_err(VmmError::SpawnError)?
                 .into_std()
                 .await;
-            process = Some(
+            vmm = Vmm::Started(
                 self.spawn_cloud_hypervisor(&vm_id, log_file)
                     .map_err(VmmError::SpawnError)?,
             );
@@ -458,7 +458,7 @@ impl VmManager {
                     config,
                     status: VmStatus::Paused,
                 }),
-                process,
+                vmm,
                 vm,
                 socket_path,
                 tap_devices,
@@ -470,7 +470,7 @@ impl VmManager {
                 woken: false,
             }),
             Err(e) => {
-                self.discard_restored(&vm_id, process, &tap_devices).await;
+                self.discard_restored(&vm_id, vmm, &tap_devices).await;
                 Err(e)
             }
         }
@@ -565,19 +565,15 @@ impl VmManager {
     /// Stop a fork that won't be kept, and remove its TAPs, sockets, snapshot
     /// directory, seed, initramfs and image upper disk. Its log stays, as a
     /// deleted VM's does.
-    async fn discard_fork(&self, fork_id: &str, process: Option<Child>, taps: &[String]) {
-        self.discard_restored(fork_id, process, taps).await;
+    async fn discard_fork(&self, fork_id: &str, vmm: Vmm, taps: &[String]) {
+        self.discard_restored(fork_id, vmm, taps).await;
         self.remove_fork_files(fork_id).await;
     }
 
     /// Stop a VM [`Self::restore_paused`] restored, and remove its TAPs,
     /// sockets and snapshot directory.
-    async fn discard_restored(&self, vm_id: &str, process: Option<Child>, taps: &[String]) {
-        if let Some(mut process) = process
-            && let Err(e) = process.kill().await
-        {
-            warn!("Failed to kill VM {}: {}", vm_id, e);
-        }
+    async fn discard_restored(&self, vm_id: &str, vmm: Vmm, taps: &[String]) {
+        vmm.kill(&self.socket_path(vm_id)).await;
         for tap in taps {
             Self::delete_tap_device(tap).await;
         }
