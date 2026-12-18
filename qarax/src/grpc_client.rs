@@ -1,6 +1,7 @@
 // gRPC client for communicating with qarax-node
 
 use futures::StreamExt;
+use futures::future::{BoxFuture, FutureExt, Shared, TryFutureExt};
 use std::collections::HashMap;
 use std::io;
 use std::path::Path;
@@ -42,14 +43,20 @@ const NODE_KEEPALIVE_TIMEOUT: Duration = Duration::from_secs(3);
 /// The connection to each node, by address, which every [`NodeClient`]
 /// shares: a connection of its own would cost each call a TCP and TLS
 /// handshake. Made by the first call to the node, and again by the first after
-/// it closes (the node restarted, or keepalive found it gone).
-static NODE_CHANNELS: LazyLock<Mutex<HashMap<String, NodeChannel>>> =
+/// it closes (the node restarted, or keepalive found it gone) or fails to be
+/// made. Calls that come while it is being made wait for it, and have its
+/// outcome all at once.
+static NODE_CHANNELS: LazyLock<Mutex<HashMap<String, NodeConnection>>> =
     LazyLock::new(Default::default);
+
+/// A connection to a node, made or being made.
+type NodeConnection = Shared<BoxFuture<'static, Result<NodeChannel, Arc<anyhow::Error>>>>;
 
 /// A channel to a node, and whether its connection has closed. A closed one
 /// is replaced rather than left to reconnect: tonic reconnects for one call at
 /// a time, so calls to a node that is gone would each wait out the connect
 /// timeouts of the calls before them.
+#[derive(Clone)]
 struct NodeChannel {
     channel: Channel,
     closed: Arc<AtomicBool>,
@@ -559,48 +566,62 @@ impl NodeClient {
             .keep_alive_while_idle(true))
     }
 
-    /// The connection to the node, made if there is none open. Calls that find
-    /// none at once each connect, and the last one's is kept.
+    /// The connection to the node: the one open or being made, or else a new
+    /// one.
     async fn channel(&self) -> Result<Channel> {
-        let open = NODE_CHANNELS
-            .lock()
-            .expect("the node connections' lock is never poisoned")
-            .get(&self.address)
-            .filter(|node| !node.closed.load(Ordering::Relaxed))
-            .map(|node| node.channel.clone());
-        if let Some(channel) = open {
-            return Ok(channel);
-        }
-
-        let closed = Arc::new(AtomicBool::new(false));
-        let connector = {
-            let closed = closed.clone();
-            tower::service_fn(move |uri: Uri| {
-                let closed = closed.clone();
-                async move {
-                    let address = uri.authority().expect("a node address has a host and port");
-                    let stream = TcpStream::connect(address.as_str()).await?;
-                    stream.set_nodelay(true)?;
-                    Ok::<_, io::Error>(TokioIo::new(NodeStream { stream, closed }))
+        let connection = {
+            let mut nodes = NODE_CHANNELS
+                .lock()
+                .expect("the node connections' lock is never poisoned");
+            match nodes.get(&self.address) {
+                Some(connection)
+                    if connection.peek().is_none_or(|made| {
+                        made.as_ref()
+                            .is_ok_and(|node| !node.closed.load(Ordering::Relaxed))
+                    }) =>
+                {
+                    connection.clone()
                 }
-            })
+                _ => {
+                    let connection = self.connect();
+                    nodes.insert(self.address.clone(), connection.clone());
+                    connection
+                }
+            }
         };
-        let channel = self
-            .endpoint()?
-            .connect_with_connector(connector)
-            .await
-            .context("Failed to connect to qarax-node")?;
-        NODE_CHANNELS
-            .lock()
-            .expect("the node connections' lock is never poisoned")
-            .insert(
-                self.address.clone(),
-                NodeChannel {
-                    channel: channel.clone(),
-                    closed,
-                },
-            );
-        Ok(channel)
+        match connection.await {
+            Ok(node) => Ok(node.channel),
+            // Every call that waited has the one error, which anyhow can't clone.
+            Err(error) => Err(anyhow::anyhow!("{error:#}")),
+        }
+    }
+
+    /// Connects to the node, for [`Self::channel`] to share.
+    fn connect(&self) -> NodeConnection {
+        let endpoint = self.endpoint();
+        async move {
+            let closed = Arc::new(AtomicBool::new(false));
+            let connector = {
+                let closed = closed.clone();
+                tower::service_fn(move |uri: Uri| {
+                    let closed = closed.clone();
+                    async move {
+                        let address = uri.authority().expect("a node address has a host and port");
+                        let stream = TcpStream::connect(address.as_str()).await?;
+                        stream.set_nodelay(true)?;
+                        Ok::<_, io::Error>(TokioIo::new(NodeStream { stream, closed }))
+                    }
+                })
+            };
+            let channel = endpoint?
+                .connect_with_connector(connector)
+                .await
+                .context("Failed to connect to qarax-node")?;
+            Ok::<_, anyhow::Error>(NodeChannel { channel, closed })
+        }
+        .map_err(Arc::new)
+        .boxed()
+        .shared()
     }
 
     async fn connect_vm_service(&self) -> Result<VmClient> {
