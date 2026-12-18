@@ -63,7 +63,7 @@ services:
       retries: 5
 
   postgres:
-    image: postgres:16-alpine
+    image: postgres:19-alpine
     environment:
       POSTGRES_USER: qarax
       POSTGRES_PASSWORD: qarax
