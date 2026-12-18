@@ -52,6 +52,13 @@
       "groupName": "web UI packages"
     },
     {
+      "description": "TypeScript 7 waits for the web UI's tools: openapi-typescript 7.13 calls the compiler API (ts.factory) that 7.0 doesn't have, and svelte-check takes 7.1 or later",
+      "matchPackageNames": [
+        "typescript"
+      ],
+      "allowedVersions": "<7"
+    },
+    {
       "description": "tonic and prost: tonic's codegen and runtime need the matching prost",
       "matchDatasources": [
         "crate"
