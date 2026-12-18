@@ -6,22 +6,46 @@
       {
         "ordinal": 0,
         "name": "id",
-        "type_info": "Uuid"
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "vm_snapshots",
+            "name": "id"
+          }
+        }
       },
       {
         "ordinal": 1,
         "name": "vm_id",
-        "type_info": "Uuid"
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "vm_snapshots",
+            "name": "vm_id"
+          }
+        }
       },
       {
         "ordinal": 2,
         "name": "storage_object_id",
-        "type_info": "Uuid"
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "vm_snapshots",
+            "name": "storage_object_id"
+          }
+        }
       },
       {
         "ordinal": 3,
         "name": "name",
-        "type_info": "Text"
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "vm_snapshots",
+            "name": "name"
+          }
+        }
       },
       {
         "ordinal": 4,
@@ -37,12 +61,24 @@
               ]
             }
           }
+        },
+        "origin": {
+          "Table": {
+            "table": "vm_snapshots",
+            "name": "status"
+          }
         }
       },
       {
         "ordinal": 5,
         "name": "created_at",
-        "type_info": "Timestamptz"
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "vm_snapshots",
+            "name": "created_at"
+          }
+        }
       }
     ],
     "parameters": {

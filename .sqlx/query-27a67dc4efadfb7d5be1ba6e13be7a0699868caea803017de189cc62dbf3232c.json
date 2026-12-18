@@ -6,27 +6,57 @@
       {
         "ordinal": 0,
         "name": "id",
-        "type_info": "Uuid"
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "hook_executions",
+            "name": "id"
+          }
+        }
       },
       {
         "ordinal": 1,
         "name": "hook_id",
-        "type_info": "Uuid"
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "hook_executions",
+            "name": "hook_id"
+          }
+        }
       },
       {
         "ordinal": 2,
         "name": "vm_id",
-        "type_info": "Uuid"
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "hook_executions",
+            "name": "vm_id"
+          }
+        }
       },
       {
         "ordinal": 3,
         "name": "previous_status",
-        "type_info": "Text"
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "hook_executions",
+            "name": "previous_status"
+          }
+        }
       },
       {
         "ordinal": 4,
         "name": "new_status",
-        "type_info": "Text"
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "hook_executions",
+            "name": "new_status"
+          }
+        }
       },
       {
         "ordinal": 5,
@@ -43,52 +73,112 @@
               ]
             }
           }
+        },
+        "origin": {
+          "Table": {
+            "table": "hook_executions",
+            "name": "status"
+          }
         }
       },
       {
         "ordinal": 6,
         "name": "attempt_count",
-        "type_info": "Int4"
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "hook_executions",
+            "name": "attempt_count"
+          }
+        }
       },
       {
         "ordinal": 7,
         "name": "max_attempts",
-        "type_info": "Int4"
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "hook_executions",
+            "name": "max_attempts"
+          }
+        }
       },
       {
         "ordinal": 8,
         "name": "next_retry_at",
-        "type_info": "Timestamptz"
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "hook_executions",
+            "name": "next_retry_at"
+          }
+        }
       },
       {
         "ordinal": 9,
         "name": "payload",
-        "type_info": "Jsonb"
+        "type_info": "Jsonb",
+        "origin": {
+          "Table": {
+            "table": "hook_executions",
+            "name": "payload"
+          }
+        }
       },
       {
         "ordinal": 10,
         "name": "response_status",
-        "type_info": "Int4"
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "hook_executions",
+            "name": "response_status"
+          }
+        }
       },
       {
         "ordinal": 11,
         "name": "response_body",
-        "type_info": "Text"
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "hook_executions",
+            "name": "response_body"
+          }
+        }
       },
       {
         "ordinal": 12,
         "name": "last_error",
-        "type_info": "Text"
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "hook_executions",
+            "name": "last_error"
+          }
+        }
       },
       {
         "ordinal": 13,
         "name": "created_at",
-        "type_info": "Timestamptz"
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "hook_executions",
+            "name": "created_at"
+          }
+        }
       },
       {
         "ordinal": 14,
         "name": "delivered_at",
-        "type_info": "Timestamptz"
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "hook_executions",
+            "name": "delivered_at"
+          }
+        }
       }
     ],
     "parameters": {
