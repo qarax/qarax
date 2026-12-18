@@ -20,13 +20,14 @@ jobs:
         # Each shard runs on a stack of its own (E2E_SHARD in e2e/conftest.py):
         # bootc runs the tests on the bootc node VM, the only shard that builds
         # it, and k/n the k-th of n groups of the other tests, balanced by how
-        # long they take.
-        shard: [bootc, 1/5, 2/5, 3/5, 4/5, 5/5]
+        # long they take. bench runs no test: it measures both hypervisors
+        # (e2e/bench_hypervisors.py) and puts the numbers in its summary.
+        shard: [bootc, bench, 1/5, 2/5, 3/5, 4/5, 5/5]
     steps:
       - uses: actions/checkout@v7
 
       - name: Download binaries
-        uses: actions/download-artifact@v7
+        uses: actions/download-artifact@v8
         with:
           name: binaries
           path: target/x86_64-unknown-linux-musl/release/
@@ -58,7 +59,7 @@ jobs:
         uses: crazy-max/ghaction-github-runtime@v4
 
       - name: Install uv
-        uses: astral-sh/setup-uv@v10.4.0
+        uses: astral-sh/setup-uv@v10.4.2
         with:
           version: "latest"
           enable-cache: true
@@ -72,14 +73,32 @@ jobs:
         if: matrix.shard == 'bootc'
         run: sudo apt-get update && sudo apt-get install -y qemu-utils
 
+      - name: Compute shard artifact name
+        id: shard-meta
+        run: echo "slug=$(printf '%s' "${{ matrix.shard }}" | tr '/' '-')" >> "$GITHUB_OUTPUT"
+
       - name: Run E2E tests
-        run: SKIP_BUILD=1 ENABLE_OTEL=1 CLOUD_HYPERVISOR_VERSION=$(cat versions/cloud-hypervisor-version | tr -d '\n') bash e2e/run_e2e_tests.sh
+        run: >-
+          ./target/x86_64-unknown-linux-musl/release/xtask verify
+          --tier kvm
+          --skip-build
+          --enable-otel
+          --shard "${{ matrix.shard }}"
+          --log-dir e2e-logs
         env:
-          E2E_SHARD: ${{ matrix.shard }}
           COMPOSE_FILE: docker-compose.yml:docker-compose.ci.yml
           DOCKER_BUILDX: 1
           DOCKER_BUILD_CACHE_FROM: type=gha
           DOCKER_BUILD_CACHE_TO: type=gha,mode=max
+
+      - name: Upload failure logs
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: e2e-logs-${{ steps.shard-meta.outputs.slug }}
+          path: e2e-logs
+          if-no-files-found: ignore
+          retention-days: 7
 
       - name: Cleanup
         if: always()

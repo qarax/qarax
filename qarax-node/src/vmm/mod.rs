@@ -12,14 +12,14 @@ use async_trait::async_trait;
 
 use crate::rpc::node::{
     DiskConfig as ProtoDiskConfig, Fork, ImageFormat, NetConfig as ProtoNetConfig,
-    SendMigrationRequest, VfioDeviceConfig as ProtoVfioDeviceConfig, VmConfig as ProtoVmConfig,
-    VmState,
+    SendMigrationRequest, VmConfig as ProtoVmConfig, VmState,
 };
 
 pub mod fork;
 pub mod guest_agent;
 pub mod memory;
 pub mod seed;
+pub mod suspend;
 pub(crate) mod vms;
 
 /// How long a VMM gets to answer a request it serves at once (its VM's
@@ -27,9 +27,47 @@ pub(crate) mod vms;
 /// longer than one takes on a loaded host. One busy with a long request (a
 /// snapshot, an incoming migration) can take longer still, and the callers
 /// carry on without the answer: a status query keeps the VM's last known
-/// status. The control plane's VM monitor asks for a host's VMs in turn, so
-/// each VMM there that has stopped answering adds this much to its tick.
+/// status. A status query also waits this long, and no longer, for an
+/// operation that holds its VM. The control plane's VM monitor asks for a
+/// host's VMs in turn, so each of these adds this much to its tick.
 pub const VMM_ANSWER_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Stop a VMM: `process`, if this node started it, or else the process that
+/// serves its API on `api_socket` (one the node found running at startup), and
+/// wait until it is gone, so that nothing it had open, such as its VM's disks,
+/// is still written to.
+pub(crate) async fn kill_vmm(process: Option<tokio::process::Child>, api_socket: &Path) {
+    const GONE_TIMEOUT: Duration = Duration::from_secs(5);
+    const POLL_INTERVAL: Duration = Duration::from_millis(10);
+
+    if let Some(mut process) = process {
+        if let Err(e) = process.kill().await {
+            tracing::warn!("Failed to kill the VMM on {}: {e}", api_socket.display());
+        }
+        return;
+    }
+    let pid = match memory::listening_pid(api_socket).await {
+        Ok(pid) => pid,
+        // Nothing serves the socket: the VMM is gone already.
+        Err(e) => {
+            tracing::debug!("No VMM answers on {}: {e}", api_socket.display());
+            return;
+        }
+    };
+    // SAFETY: kill only sends a signal.
+    if unsafe { nix::libc::kill(pid, nix::libc::SIGKILL) } < 0 {
+        tracing::warn!(
+            "Failed to kill VMM {pid}: {}",
+            std::io::Error::last_os_error()
+        );
+        return;
+    }
+    let proc_dir = PathBuf::from(format!("/proc/{pid}"));
+    let deadline = tokio::time::Instant::now() + GONE_TIMEOUT;
+    while proc_dir.exists() && tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(POLL_INTERVAL).await;
+    }
+}
 
 #[derive(Debug, thiserror::Error)]
 pub enum VmmError {
@@ -50,9 +88,6 @@ pub enum VmmError {
 
     #[error("TAP device error: {0}")]
     TapError(String),
-
-    #[error("OverlayBD error: {0}")]
-    OverlayBdError(String),
 
     #[error("Migration error: {0}")]
     MigrationError(String),
@@ -102,8 +137,8 @@ impl From<crate::cloud_hypervisor::VmManagerError> for VmmError {
             E::SpawnError(e) => VmmError::SpawnError(e),
             E::InvalidConfig(msg) => VmmError::InvalidConfig(msg),
             E::ProcessError(msg) => VmmError::ProcessError(msg),
+            e @ E::NoAnswer(_) => VmmError::ProcessError(e.to_string()),
             E::TapError(msg) => VmmError::TapError(msg),
-            E::OverlayBdError(e) => VmmError::OverlayBdError(e.to_string()),
             E::MigrationError(msg) => VmmError::MigrationError(msg),
             E::StorageError(msg) => VmmError::StorageError(msg),
             E::GuestAgentUnavailable(msg) => VmmError::GuestAgentUnavailable(msg),
@@ -114,7 +149,7 @@ impl From<crate::cloud_hypervisor::VmManagerError> for VmmError {
 
 /// Core VM lifecycle operations that all hypervisor backends must implement.
 ///
-/// Infrastructure concerns (storage backends, OverlayBD, networking, node info)
+/// Infrastructure concerns (storage backends, networking, node info)
 /// stay in `VmServiceImpl` since they are either VMM-agnostic or CH-specific.
 #[async_trait]
 pub trait VmmManager: Send + Sync + 'static {
@@ -133,8 +168,40 @@ pub trait VmmManager: Send + Sync + 'static {
 
     // ── Snapshots ───────────────────────────────────────────────────────────
 
-    async fn snapshot_vm(&self, vm_id: &str, destination_url: &str) -> Result<(), VmmError>;
+    /// Write the VM's memory and device state to the directory
+    /// `destination_url` names, and copies of `disks`, the image files of its
+    /// writable disks, with them. A running VM is paused for as long as that
+    /// takes, and [`Self::get_vm_info`] doesn't report that pause; a paused
+    /// one stays paused.
+    async fn snapshot_vm(
+        &self,
+        vm_id: &str,
+        destination_url: &str,
+        disks: Vec<String>,
+    ) -> Result<(), VmmError>;
     async fn restore_vm(&self, vm_id: &str, source_url: &str) -> Result<(), VmmError>;
+
+    // ── Suspend ─────────────────────────────────────────────────────────────
+
+    /// Suspend a running VM with the guest agent ([`suspend`]): write its
+    /// memory and device state to the node's disk, stop its VMM, and let go
+    /// of what its run held but its files. It is then none of the manager's
+    /// VMs. One that fails to suspend runs on. A VM [`Self::wake_vm`] woke
+    /// and that hasn't run since is suspended again from the snapshot it
+    /// woke from.
+    async fn suspend_vm(&self, vm_id: &str) -> Result<(), VmmError>;
+
+    /// Restore a suspended VM, paused, for its firewall to come first, from
+    /// its snapshot, which stays until [`Self::resume_woken`]. It stays
+    /// suspended when this fails.
+    async fn wake_vm(&self, vm_id: &str) -> Result<(), VmmError>;
+
+    /// Resume a VM [`Self::wake_vm`] woke, its snapshot gone, and give its
+    /// guest the notice a fork's gets, which sets its clock.
+    async fn resume_woken(&self, vm_id: &str) -> Result<(), VmmError>;
+
+    /// Whether `vm_id` is suspended on this node, or woken and not resumed.
+    fn is_suspended(&self, vm_id: &str) -> bool;
 
     // ── Recovery ────────────────────────────────────────────────────────────
 
@@ -173,18 +240,6 @@ pub trait VmmManager: Send + Sync + 'static {
 
     async fn remove_disk_device(&self, _vm_id: &str, _device_id: &str) -> Result<(), VmmError> {
         Err(VmmError::Unsupported("remove_disk_device"))
-    }
-
-    async fn add_device(
-        &self,
-        _vm_id: &str,
-        _config: &ProtoVfioDeviceConfig,
-    ) -> Result<(), VmmError> {
-        Err(VmmError::Unsupported("add_device"))
-    }
-
-    async fn remove_device(&self, _vm_id: &str, _device_id: &str) -> Result<(), VmmError> {
-        Err(VmmError::Unsupported("remove_device"))
     }
 
     async fn resize_vm(
@@ -254,8 +309,8 @@ pub trait VmmManager: Send + Sync + 'static {
         Err(VmmError::Unsupported("get_vm_counters"))
     }
 
-    async fn get_serial_pty_path(&self, _vm_id: &str) -> Result<Option<String>, VmmError> {
-        Err(VmmError::Unsupported("get_serial_pty_path"))
+    async fn get_console_pty_path(&self, _vm_id: &str) -> Result<Option<String>, VmmError> {
+        Err(VmmError::Unsupported("get_console_pty_path"))
     }
 
     async fn is_vm_process_alive(&self, _vm_id: &str) -> bool {
@@ -268,8 +323,10 @@ pub(crate) mod testing {
     use std::sync::Arc;
     use std::time::Duration;
 
+    use std::sync::atomic::{AtomicBool, Ordering};
+
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    use tokio::net::UnixListener;
+    use tokio::net::{UnixListener, UnixStream};
     use tokio::sync::{Notify, watch};
 
     /// Longer than a request to a VMM that doesn't answer takes to be given
@@ -311,5 +368,106 @@ pub(crate) mod testing {
             }
         });
         asked
+    }
+
+    /// The VM of a VMM that [`serve_pausable_vmm`] serves.
+    #[derive(Default)]
+    pub(crate) struct PausableVm {
+        pub(crate) paused: AtomicBool,
+        /// Notified when the VMM is asked for a snapshot, which it answers
+        /// once `finish_snapshot` is notified.
+        pub(crate) snapshot_asked: Notify,
+        pub(crate) finish_snapshot: Notify,
+    }
+
+    /// What a request asks a VMM that [`serve_pausable_vmm`] serves.
+    pub(crate) enum Asked {
+        Pause,
+        Resume,
+        Snapshot,
+        Status,
+    }
+
+    /// Serves `listener` as a VMM that pauses and resumes `vm` when asked,
+    /// refusing to pause a paused VM or resume a running one as the real ones
+    /// do, and answers a status query with `status(paused)`. `asked` reads
+    /// a request's method, path and body.
+    pub(crate) fn serve_pausable_vmm(
+        listener: UnixListener,
+        vm: Arc<PausableVm>,
+        asked: fn(&str, &str, &str) -> Asked,
+        status: fn(bool) -> String,
+    ) {
+        tokio::spawn(async move {
+            loop {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let vm = vm.clone();
+                tokio::spawn(async move {
+                    let mut received = Vec::new();
+                    // One connection can carry several requests (an SDK handle's does).
+                    while let Some((method, path, body)) =
+                        read_request(&mut stream, &mut received).await
+                    {
+                        let answer = match asked(&method, &path, &body) {
+                            Asked::Pause => vm
+                                .paused
+                                .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+                                .map(|_| String::new()),
+                            Asked::Resume => vm
+                                .paused
+                                .compare_exchange(true, false, Ordering::SeqCst, Ordering::SeqCst)
+                                .map(|_| String::new()),
+                            Asked::Snapshot => {
+                                vm.snapshot_asked.notify_one();
+                                vm.finish_snapshot.notified().await;
+                                Ok(String::new())
+                            }
+                            Asked::Status => Ok(status(vm.paused.load(Ordering::SeqCst))),
+                        };
+                        let (code, body) = match answer {
+                            Ok(body) => ("200 OK", body),
+                            Err(_) => ("400 Bad Request", String::new()),
+                        };
+                        let response = format!(
+                            "HTTP/1.1 {code}\r\nContent-Length: {}\r\n\r\n{body}",
+                            body.len()
+                        );
+                        stream.write_all(response.as_bytes()).await.unwrap();
+                    }
+                });
+            }
+        });
+    }
+
+    /// The method, path and body of the next HTTP request on `stream`, of
+    /// which `received` holds what was read past the last one.
+    async fn read_request(
+        stream: &mut UnixStream,
+        received: &mut Vec<u8>,
+    ) -> Option<(String, String, String)> {
+        loop {
+            if let Some(head_end) = received.windows(4).position(|w| w == b"\r\n\r\n") {
+                let head = String::from_utf8_lossy(&received[..head_end]).into_owned();
+                let length = head
+                    .lines()
+                    .filter_map(|line| line.split_once(':'))
+                    .find(|(name, _)| name.eq_ignore_ascii_case("content-length"))
+                    .map_or(0, |(_, value)| value.trim().parse::<usize>().unwrap());
+                let end = head_end + 4 + length;
+                if received.len() >= end {
+                    let body = String::from_utf8_lossy(&received[head_end + 4..end]).into_owned();
+                    received.drain(..end);
+                    let mut request_line = head.split_whitespace();
+                    let method = request_line.next().unwrap().to_string();
+                    let path = request_line.next().unwrap().to_string();
+                    return Some((method, path, body));
+                }
+            }
+            let mut chunk = [0; 4096];
+            match stream.read(&mut chunk).await {
+                Ok(size @ 1..) => received.extend_from_slice(&chunk[..size]),
+                _ => return None,
+            }
+        }
     }
 }

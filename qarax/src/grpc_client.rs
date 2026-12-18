@@ -21,7 +21,9 @@ use tracing::{debug, instrument, warn};
 use uuid::Uuid;
 
 use crate::model::network_interfaces::{NetworkInterface, RateLimiterConfig, TokenBucket};
-use crate::model::vms::{MigrationMemoryMode, MigrationOptions, MigrationTimeoutAction};
+use crate::model::vms::{
+    CpuTopology, MigrationMemoryMode, MigrationOptions, MigrationTimeoutAction,
+};
 
 /// How long to wait for a connection to a qarax-node, its TCP and TLS
 /// handshakes. Without a limit, a host whose address drops packets holds the
@@ -269,13 +271,12 @@ use node::{
     CopyFileRequest, CpusConfig, CreateDiskRequest, DeleteSnapshotRequest, DetachNetworkRequest,
     DetachStoragePoolRequest, DiskConfig, DownloadFileRequest, Fork, ForkVmRequest, GuestCallInput,
     GuestCallOpen, GuestCallOutput, HypervisorType, ImageBoot, ImportErofsImageRequest,
-    ImportErofsImageResponse, ImportOverlayBdRequest, ImportOverlayBdResponse, MemoryConfig,
-    NetConfig, NodeInfo, NumaPlacement, OverlayBdDiskSource, PayloadConfig, PreflightImageRequest,
-    PreflightImageResponse, ReceiveMigrationRequest, RemoveDeviceRequest, ResizeDiskRequest,
-    ResizeVmRequest, RestoreVmRequest, SendMigrationRequest, SnapshotVmRequest, StoragePoolKind,
-    SyncNetworkIsolationRequest, SyncVmFirewallRequest, SyncVpcOverlaysRequest, TransferResponse,
-    UrlDiskSource, VfioDeviceConfig, VmConfig, VmCounters, VmFirewallInterface, VmId, VmState,
-    VpcOverlayConfig, VsockConfig, WaitForGuestAgentRequest,
+    ImportErofsImageResponse, MemoryConfig, NetConfig, NodeInfo, NumaPlacement, PayloadConfig,
+    PreflightImageRequest, PreflightImageResponse, ReceiveMigrationRequest, RemoveDeviceRequest,
+    ResizeDiskRequest, ResizeVmRequest, RestoreVmRequest, SendMigrationRequest, SnapshotVmRequest,
+    StoragePoolKind, SyncNetworkIsolationRequest, SyncVmFirewallRequest, SyncVpcOverlaysRequest,
+    TransferResponse, UrlDiskSource, VfioDeviceConfig, VmConfig, VmCounters, VmFirewallInterface,
+    VmId, VmState, VpcOverlayConfig, VsockConfig, WaitForGuestAgentRequest, WakeVmRequest,
     file_transfer_service_client::FileTransferServiceClient, guest_call_input,
     vm_service_client::VmServiceClient,
 };
@@ -292,7 +293,15 @@ pub struct CreateVmRequest {
     pub vm_id: Uuid,
     pub boot_vcpus: i32,
     pub max_vcpus: i32,
+    pub cpu_topology: Option<CpuTopology>,
+    pub kvm_hyperv: bool,
     pub memory_size: i64,
+    /// Let the host merge the VM's identical memory pages (KSM)
+    pub memory_mergeable: bool,
+    /// Huge page size in bytes; the host's default when None
+    pub memory_hugepage_size: Option<i64>,
+    pub memory_prefault: bool,
+    pub memory_thp: bool,
     pub networks: Vec<NetConfig>,
     pub kernel: Option<String>,
     pub firmware: Option<String>,
@@ -318,12 +327,6 @@ pub struct CreateVmRequest {
     pub vsock: Option<VsockConfig>,
     /// NUMA placement (optional; computed at start time for GPU-local or explicit pinning)
     pub numa_placement: Option<NumaPlacement>,
-    /// Optional RNG device config from vm_rng table
-    pub rng: Option<node::RngConfig>,
-    /// Serial console override (None = PTY default)
-    pub serial: Option<node::ConsoleConfig>,
-    /// Console device override (None = disabled)
-    pub console: Option<node::ConsoleConfig>,
     /// Hypervisor backend to use
     pub hypervisor: crate::model::vms::Hypervisor,
     /// Limits shared by several disks, which name one as their
@@ -332,6 +335,143 @@ pub struct CreateVmRequest {
     /// The OCI image the node boots from its EROFS image, if the VM boots one
     /// that way
     pub image: Option<ImageBoot>,
+}
+
+/// What a node is asked to run. Starting a VM and receiving a migrating one
+/// both go through here.
+impl From<CreateVmRequest> for VmConfig {
+    fn from(req: CreateVmRequest) -> Self {
+        let CreateVmRequest {
+            vm_id,
+            boot_vcpus,
+            max_vcpus,
+            cpu_topology,
+            kvm_hyperv,
+            memory_size,
+            memory_mergeable,
+            memory_hugepage_size,
+            memory_prefault,
+            memory_thp,
+            networks,
+            kernel,
+            firmware,
+            initramfs,
+            cmdline,
+            memory_shared,
+            memory_hotplug_size,
+            memory_hugepages,
+            disks,
+            cloud_init_user_data,
+            cloud_init_meta_data,
+            cloud_init_network_config,
+            devices,
+            vsock,
+            numa_placement,
+            hypervisor,
+            rate_limit_groups,
+            image,
+        } = req;
+        let (serial, console) = guest_consoles(cmdline.as_deref());
+
+        VmConfig {
+            vm_id: vm_id.to_string(),
+            hypervisor: match hypervisor {
+                crate::model::vms::Hypervisor::Firecracker => HypervisorType::Firecracker as i32,
+                crate::model::vms::Hypervisor::CloudHv => HypervisorType::CloudHv as i32,
+            },
+            cpus: Some(CpusConfig {
+                boot_vcpus,
+                max_vcpus,
+                topology: cpu_topology.map(|topology| node::CpuTopology {
+                    threads_per_core: Some(topology.threads_per_core.into()),
+                    cores_per_die: Some(topology.cores_per_die.into()),
+                    dies_per_package: Some(topology.dies_per_package.into()),
+                    packages: Some(topology.packages.into()),
+                }),
+                kvm_hyperv: Some(kvm_hyperv),
+                max_phys_bits: None,
+            }),
+            memory: Some(MemoryConfig {
+                size: memory_size,
+                hotplug_size: memory_hotplug_size,
+                mergeable: Some(memory_mergeable),
+                shared: if memory_shared { Some(true) } else { None },
+                hugepages: if memory_hugepages { Some(true) } else { None },
+                hugepage_size: memory_hugepage_size,
+                prefault: Some(memory_prefault),
+                thp: Some(memory_thp),
+            }),
+            payload: Some(PayloadConfig {
+                kernel: kernel.filter(|s| !s.is_empty()),
+                cmdline: cmdline.filter(|s| !s.is_empty()),
+                initramfs: initramfs.filter(|s| !s.trim().is_empty()),
+                firmware: firmware.filter(|s| !s.is_empty()),
+            }),
+            disks,
+            networks,
+            rng: None,
+            serial,
+            console,
+            rate_limit_groups,
+            cloud_init: cloud_init_user_data.map(|user_data| CloudInitConfig {
+                user_data,
+                meta_data: cloud_init_meta_data.unwrap_or_default(),
+                network_config: cloud_init_network_config.unwrap_or_default(),
+            }),
+            devices,
+            vsock,
+            numa_placement,
+            // The node adds the device of `image`.
+            pmem: vec![],
+            image,
+        }
+    }
+}
+
+/// The guest's console, a PTY, which `AttachConsole` reads: the virtio
+/// console when the kernel puts its console there alone (`console=hvc0`),
+/// otherwise the serial port. With the serial port off the kernel's log costs
+/// nothing to write, where the emulated UART takes one exit per byte.
+/// Firecracker has no virtio console: its node puts the serial port on the
+/// VMM's log whatever this says.
+fn guest_consoles(cmdline: Option<&str>) -> (Option<ConsoleConfig>, Option<ConsoleConfig>) {
+    let consoles: Vec<&str> = cmdline
+        .unwrap_or_default()
+        .split_whitespace()
+        .filter_map(|param| param.strip_prefix("console="))
+        .collect();
+    let virtio_only = !consoles.is_empty() && consoles.iter().all(|c| c.starts_with("hvc"));
+    if virtio_only {
+        (
+            Some(console_mode(node::ConsoleMode::Off)),
+            Some(pty_console()),
+        )
+    } else {
+        (Some(pty_console()), None)
+    }
+}
+
+fn pty_console() -> ConsoleConfig {
+    console_mode(node::ConsoleMode::Pty)
+}
+
+fn console_mode(mode: node::ConsoleMode) -> ConsoleConfig {
+    ConsoleConfig {
+        mode: mode as i32,
+        file: None,
+        socket: None,
+        iommu: None,
+    }
+}
+
+/// A node's refusal to stop a VM. Only a VM the node doesn't have is
+/// `Error::NotFound`: a node that fails says nothing about whether the VM
+/// still runs.
+fn stop_error(status: tonic::Status, context: &'static str) -> anyhow::Error {
+    match status.code() {
+        tonic::Code::NotFound => crate::errors::Error::NotFound.into(),
+        _ => anyhow::Error::new(NodeError(status)).context(context),
+    }
 }
 
 impl From<&RateLimiterConfig> for node::RateLimiterConfig {
@@ -550,128 +690,13 @@ impl NodeClient {
     /// Create a VM on the qarax-node
     #[instrument(skip(self))]
     pub async fn create_vm(&self, req: CreateVmRequest) -> Result<()> {
-        let CreateVmRequest {
-            vm_id,
-            boot_vcpus,
-            max_vcpus,
-            memory_size,
-            networks,
-            kernel,
-            firmware,
-            initramfs,
-            cmdline,
-            memory_shared,
-            memory_hotplug_size,
-            memory_hugepages,
-            disks: extra_disks,
-            cloud_init_user_data,
-            cloud_init_meta_data,
-            cloud_init_network_config,
-            devices,
-            vsock,
-            numa_placement,
-            rng,
-            serial,
-            console,
-            hypervisor,
-            rate_limit_groups,
-            image,
-        } = req;
+        let vm_id = req.vm_id;
         debug!("Creating VM {} on node {}", vm_id, self.address);
 
         let mut client = self.connect_vm_service().await?;
 
-        // Check if a production rootfs is configured via environment variable
-        let mut disks = vec![];
-        if let Ok(rootfs_path) = std::env::var("VM_ROOTFS")
-            && !rootfs_path.is_empty()
-        {
-            debug!("Adding rootfs disk: {}", rootfs_path);
-            disks.push(DiskConfig {
-                id: "rootfs".to_string(),
-                path: Some(rootfs_path),
-                readonly: Some(false),
-                direct: None,
-                vhost_user: None,
-                vhost_socket: None,
-                num_queues: None,
-                queue_size: None,
-                rate_limiter: None,
-                rate_limit_group: None,
-                pci_segment: None,
-                serial: None,
-                oci_image_ref: None,
-                registry_url: None,
-                upper_data_path: None,
-                upper_index_path: None,
-                // The production rootfs (`make run-local` with images) is raw.
-                image_format: node::ImageFormat::Raw as i32,
-            });
-        }
-
-        // Append disks resolved from vm_disks + storage objects
-        disks.extend(extra_disks);
-
-        // Default to PTY serial console if not overridden from vm_consoles.
-        let serial_cfg = serial.unwrap_or(ConsoleConfig {
-            mode: node::ConsoleMode::Pty as i32,
-            file: None,
-            socket: None,
-            iommu: None,
-        });
-
-        let proto_hypervisor = match hypervisor {
-            crate::model::vms::Hypervisor::Firecracker => HypervisorType::Firecracker as i32,
-            _ => HypervisorType::CloudHv as i32,
-        };
-
-        let config = VmConfig {
-            vm_id: vm_id.to_string(),
-            hypervisor: proto_hypervisor,
-            cpus: Some(CpusConfig {
-                boot_vcpus,
-                max_vcpus,
-                topology: None,
-                kvm_hyperv: None,
-                max_phys_bits: None,
-            }),
-            memory: Some(MemoryConfig {
-                size: memory_size,
-                hotplug_size: memory_hotplug_size,
-                mergeable: None,
-                shared: if memory_shared { Some(true) } else { None },
-                hugepages: if memory_hugepages { Some(true) } else { None },
-                hugepage_size: None,
-                prefault: None,
-                thp: None,
-            }),
-            payload: Some(PayloadConfig {
-                kernel: kernel.filter(|s| !s.is_empty()),
-                cmdline: cmdline.filter(|s| !s.is_empty()),
-                initramfs: initramfs.filter(|s| !s.trim().is_empty()),
-                firmware: firmware.filter(|s| !s.is_empty()),
-            }),
-            disks,
-            networks,
-            rng,
-            serial: Some(serial_cfg),
-            console,
-            rate_limit_groups,
-            cloud_init: cloud_init_user_data.map(|user_data| CloudInitConfig {
-                user_data,
-                meta_data: cloud_init_meta_data.unwrap_or_default(),
-                network_config: cloud_init_network_config.unwrap_or_default(),
-            }),
-            devices,
-            vsock,
-            numa_placement,
-            // The node adds the device of `image`.
-            pmem: vec![],
-            image,
-        };
-
         client
-            .create_vm(config)
+            .create_vm(VmConfig::from(req))
             .await
             .map_err(NodeError)
             .context("Failed to create VM on qarax-node")?;
@@ -701,63 +726,39 @@ impl NodeClient {
         Ok(())
     }
 
-    /// Stop a VM on the qarax-node
+    /// Stop a VM on the qarax-node. `Error::NotFound` when the node doesn't
+    /// have the VM, which callers take as already stopped.
     #[instrument(skip(self))]
     pub async fn stop_vm(&self, vm_id: Uuid) -> Result<()> {
         debug!("Stopping VM {} on node {}", vm_id, self.address);
 
-        let mut client = match self.connect_vm_service().await {
-            Ok(c) => c,
-            Err(_) => {
-                // Node is unreachable — treat as already stopped
-                return Err(crate::errors::Error::NotFound.into());
-            }
-        };
+        let mut client = self.connect_vm_service().await?;
 
         client
             .stop_vm(VmId {
                 id: vm_id.to_string(),
             })
             .await
-            .map_err(|s| match s.code() {
-                // VM or CH process gone — treat as already stopped
-                tonic::Code::NotFound
-                | tonic::Code::Unknown
-                | tonic::Code::Unavailable
-                | tonic::Code::Internal => crate::errors::Error::NotFound.into(),
-                _ => anyhow::Error::new(NodeError(s)).context("Failed to stop VM on qarax-node"),
-            })?;
+            .map_err(|s| stop_error(s, "Failed to stop VM on qarax-node"))?;
 
         debug!("VM {} stopped successfully", vm_id);
         Ok(())
     }
 
-    /// Force stop (hard power-off) a VM on the qarax-node
+    /// Force stop (hard power-off) a VM on the qarax-node. `Error::NotFound`
+    /// as for [`Self::stop_vm`].
     #[instrument(skip(self))]
     pub async fn force_stop_vm(&self, vm_id: Uuid) -> Result<()> {
         debug!("Force stopping VM {} on node {}", vm_id, self.address);
 
-        let mut client = match self.connect_vm_service().await {
-            Ok(c) => c,
-            Err(_) => {
-                // Node is unreachable — treat as already stopped
-                return Err(crate::errors::Error::NotFound.into());
-            }
-        };
+        let mut client = self.connect_vm_service().await?;
 
         client
             .force_stop_vm(VmId {
                 id: vm_id.to_string(),
             })
             .await
-            .map_err(|s| match s.code() {
-                tonic::Code::NotFound
-                | tonic::Code::Unknown
-                | tonic::Code::Unavailable
-                | tonic::Code::Internal => crate::errors::Error::NotFound.into(),
-                _ => anyhow::Error::new(NodeError(s))
-                    .context("Failed to force stop VM on qarax-node"),
-            })?;
+            .map_err(|s| stop_error(s, "Failed to force stop VM on qarax-node"))?;
 
         debug!("VM {} force stopped successfully", vm_id);
         Ok(())
@@ -798,6 +799,48 @@ impl NodeClient {
             .context("Failed to resume VM on qarax-node")?;
 
         debug!("VM {} resumed successfully", vm_id);
+        Ok(())
+    }
+
+    /// Suspend a running VM on the node: its snapshot goes to the node's
+    /// disk, and its hypervisor process stops. A refusal is a 422
+    /// ([`refusal_error`]).
+    #[instrument(skip(self))]
+    pub async fn suspend_vm(&self, vm_id: Uuid) -> Result<()> {
+        let mut client = self.connect_vm_service().await?;
+        client
+            .suspend_vm(VmId {
+                id: vm_id.to_string(),
+            })
+            .await
+            .map_err(|status| refusal_error(status, "Failed to suspend VM on qarax-node"))?;
+        Ok(())
+    }
+
+    /// Wake a VM the node suspended: restored from its snapshot, its NICs
+    /// filtered by `firewall` before it runs, and running. A refusal is a
+    /// 422 ([`refusal_error`]).
+    #[instrument(skip(self, firewall))]
+    pub async fn wake_vm(
+        &self,
+        vm_id: Uuid,
+        hypervisor: &crate::model::vms::Hypervisor,
+        firewall: Vec<VmFirewallInterface>,
+    ) -> Result<()> {
+        let mut client = self.connect_vm_service().await?;
+        client
+            .wake_vm(WakeVmRequest {
+                vm_id: vm_id.to_string(),
+                hypervisor: match hypervisor {
+                    crate::model::vms::Hypervisor::Firecracker => {
+                        HypervisorType::Firecracker as i32
+                    }
+                    crate::model::vms::Hypervisor::CloudHv => HypervisorType::CloudHv as i32,
+                },
+                firewall,
+            })
+            .await
+            .map_err(|status| refusal_error(status, "Failed to wake VM on qarax-node"))?;
         Ok(())
     }
 
@@ -1089,6 +1132,7 @@ impl NodeClient {
             })),
             None => Some(node::create_disk_request::Source::Blank(BlankDiskSource {
                 preallocate,
+                format_ext4: false,
             })),
         };
 
@@ -1106,16 +1150,45 @@ impl NodeClient {
         consume_create_disk_stream(&mut stream, "create_disk", |_| async {}).await
     }
 
-    /// Create a disk from an OverlayBD TCMU block device.
-    /// Mounts the OverlayBD device on the node, copies its contents to a raw file, unmounts.
-    /// Calls `on_progress(bytes_written)` for each intermediate progress update from the node.
-    /// The returned future from `on_progress` is awaited inline, so DB updates are serialized.
-    #[instrument(skip(self, on_progress))]
-    pub async fn create_disk_from_overlaybd<F, Fut>(
+    /// Create a blank raw disk file and format it as ext4 in userspace on the node
+    /// (used for persistent EROFS overlayfs upper disks).
+    #[instrument(skip(self))]
+    pub async fn create_disk_ext4(
         &self,
         path: &str,
         size_bytes: i64,
-        source: OverlayBdDiskSource,
+        preallocate: bool,
+    ) -> Result<i64> {
+        debug!(
+            "Creating ext4 disk on node {}: path={path} size={size_bytes}",
+            self.address
+        );
+
+        let mut stream = self
+            .send_create_disk_request(
+                CreateDiskRequest {
+                    path: path.to_string(),
+                    size_bytes,
+                    source: Some(node::create_disk_request::Source::Blank(BlankDiskSource {
+                        preallocate,
+                        format_ext4: true,
+                    })),
+                },
+                "create_disk (ext4)",
+            )
+            .await?;
+
+        consume_create_disk_stream(&mut stream, "create_disk (ext4)", |_| async {}).await
+    }
+
+    /// Materialize an EROFS OCI image (and optional persistent ext4 upper disk)
+    /// into a standalone raw ext4 disk completely in userspace on the node.
+    #[instrument(skip(self, on_progress))]
+    pub async fn create_disk_from_erofs<F, Fut>(
+        &self,
+        path: &str,
+        size_bytes: i64,
+        source: node::ErofsDiskSource,
         mut on_progress: F,
     ) -> Result<i64>
     where
@@ -1123,7 +1196,7 @@ impl NodeClient {
         Fut: std::future::Future<Output = ()>,
     {
         debug!(
-            "Creating disk from OverlayBD on node {}: path={path} image_ref={}",
+            "Creating disk from EROFS on node {}: path={path} image_ref={}",
             self.address, source.image_ref
         );
 
@@ -1132,13 +1205,13 @@ impl NodeClient {
                 CreateDiskRequest {
                     path: path.to_string(),
                     size_bytes,
-                    source: Some(node::create_disk_request::Source::Overlaybd(source)),
+                    source: Some(node::create_disk_request::Source::Erofs(source)),
                 },
-                "create_disk (overlaybd)",
+                "create_disk (erofs)",
             )
             .await?;
 
-        consume_create_disk_stream(&mut stream, "create_disk (overlaybd)", &mut on_progress).await
+        consume_create_disk_stream(&mut stream, "create_disk (erofs)", &mut on_progress).await
     }
 
     async fn send_create_disk_request(
@@ -1158,37 +1231,6 @@ impl NodeClient {
                 )
             })?
             .into_inner())
-    }
-
-    /// Import (convert + push) an OCI image for OverlayBD lazy loading
-    #[instrument(skip(self))]
-    pub async fn import_overlaybd_image(
-        &self,
-        image_ref: &str,
-        registry_url: &str,
-    ) -> Result<ImportOverlayBdResponse> {
-        debug!(
-            "Importing OverlayBD image {} to {} on node {}",
-            image_ref, registry_url, self.address
-        );
-
-        let mut client = self.connect_vm_service().await?;
-
-        let response = client
-            .import_overlay_bd_image(ImportOverlayBdRequest {
-                image_ref: image_ref.to_string(),
-                registry_url: registry_url.to_string(),
-            })
-            .await
-            .map_err(|s| {
-                anyhow::anyhow!(
-                    "gRPC import_overlaybd_image failed: code={:?} message={}",
-                    s.code(),
-                    s.message()
-                )
-            })?;
-
-        Ok(response.into_inner())
     }
 
     /// Make the EROFS image of an OCI image on the node, which a VM boots
@@ -1229,9 +1271,9 @@ impl NodeClient {
     pub async fn preflight_image(
         &self,
         image_ref: &str,
-        registry_url: Option<&str>,
         architecture: &str,
         boot_mode: &str,
+        cache_registry: Option<&str>,
     ) -> Result<PreflightImageResponse> {
         debug!("Preflighting image {} on node {}", image_ref, self.address);
 
@@ -1240,9 +1282,9 @@ impl NodeClient {
         let response = client
             .preflight_image(PreflightImageRequest {
                 image_ref: image_ref.to_string(),
-                registry_url: registry_url.unwrap_or_default().to_string(),
                 architecture: architecture.to_string(),
                 boot_mode: boot_mode.to_string(),
+                cache_registry: cache_registry.map(str::to_string),
             })
             .await
             .map_err(|s| {
@@ -1275,7 +1317,6 @@ impl NodeClient {
         &self,
         pool: &crate::model::storage_pools::StoragePool,
         object_id: Uuid,
-        upper_layer: bool,
     ) -> Result<()> {
         use crate::model::storage_pools::StoragePoolType;
         let pool_kind = match pool.pool_type {
@@ -1290,13 +1331,12 @@ impl NodeClient {
                 pool_kind: pool_kind as i32,
                 config_json: pool.config.to_string(),
                 object_id: object_id.to_string(),
-                upper_layer,
             })
             .await?;
         Ok(())
     }
 
-    /// Attach a storage pool on the node (mount NFS, verify OverlayBD registry, create local dir).
+    /// Attach a storage pool on the node (mount NFS, log in to an iSCSI target, create a local dir).
     /// Returns an error if the pool kind is unrecognised or the underlying operation fails.
     #[instrument(skip(self))]
     pub async fn attach_storage_pool(
@@ -1313,7 +1353,6 @@ impl NodeClient {
         let pool_kind = match pool.pool_type {
             StoragePoolType::Local => StoragePoolKind::Local,
             StoragePoolType::Nfs => StoragePoolKind::Nfs,
-            StoragePoolType::OverlayBd => StoragePoolKind::Overlaybd,
             StoragePoolType::Block => StoragePoolKind::Block,
         };
 
@@ -1361,7 +1400,6 @@ impl NodeClient {
         let pool_kind = match pool.pool_type {
             StoragePoolType::Local => StoragePoolKind::Local,
             StoragePoolType::Nfs => StoragePoolKind::Nfs,
-            StoragePoolType::OverlayBd => StoragePoolKind::Overlaybd,
             StoragePoolType::Block => StoragePoolKind::Block,
         };
 
@@ -1959,5 +1997,25 @@ mod tests {
 
         let silent = NodeError(tonic::Status::new(tonic::Code::Unavailable, ""));
         assert_eq!(silent.to_string(), "The service is currently unavailable");
+    }
+
+    #[test]
+    fn a_kernel_console_on_hvc0_alone_turns_the_serial_port_off() {
+        let modes = |cmdline: Option<&str>| {
+            let (serial, console) = guest_consoles(cmdline);
+            (serial.map(|c| c.mode), console.map(|c| c.mode))
+        };
+        let pty = node::ConsoleMode::Pty as i32;
+        let off = node::ConsoleMode::Off as i32;
+
+        assert_eq!(
+            modes(Some("console=hvc0 root=/dev/pmem0")),
+            (Some(off), Some(pty))
+        );
+        // The serial port stays while the kernel writes to it at all.
+        assert_eq!(modes(Some("console=ttyS0 quiet")), (Some(pty), None));
+        assert_eq!(modes(Some("console=hvc0 console=ttyS0")), (Some(pty), None));
+        assert_eq!(modes(Some("root=/dev/vda")), (Some(pty), None));
+        assert_eq!(modes(None), (Some(pty), None));
     }
 }

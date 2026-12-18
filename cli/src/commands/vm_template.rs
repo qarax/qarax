@@ -3,8 +3,9 @@ use qarax_api::{
     boot_sources::BootSource,
     networks::Network,
     storage_objects::StorageObject,
+    template_pools::{ConfigureTemplatePoolRequest, TemplatePool},
     vm_templates::{CreateVmTemplateFromVmRequest, NewVmTemplate, VmTemplate},
-    vms::{BootMode, Hypervisor, ImageBoot, Vm},
+    vms::{BootMode, Hypervisor, Vm},
 };
 
 use super::parse_size;
@@ -47,6 +48,45 @@ enum VmTemplateCommand {
         /// VM template name or ID
         vm_template: String,
     },
+    /// Manage the pools that keep VMs of a template ready for `qarax vm run`
+    Pool {
+        #[command(subcommand)]
+        command: PoolCommand,
+    },
+}
+
+#[derive(Subcommand)]
+enum PoolCommand {
+    /// List the templates' pools
+    List,
+    /// Get a VM template's pool
+    Get {
+        /// VM template name or ID
+        vm_template: String,
+    },
+    /// Give a VM template a pool, or change the one it has
+    Set {
+        /// VM template name or ID
+        vm_template: String,
+        /// Keep at least this many VMs ready to hand out; with --fork, 0
+        /// keeps only the seed
+        #[arg(long)]
+        min_ready: i32,
+        /// Make them by forking one booted VM of the template, the pool's
+        /// seed, rather than booting each one. A VM asked for when none is
+        /// ready is forked from the seed too
+        #[arg(long)]
+        fork: bool,
+        /// With --fork: keep a seed on this many hosts, one each, and spread
+        /// the forks across them
+        #[arg(long, default_value_t = 1, requires = "fork")]
+        seed_hosts: i32,
+    },
+    /// Delete a VM template's pool, and the VMs it keeps
+    Delete {
+        /// VM template name or ID
+        vm_template: String,
+    },
 }
 
 /// A template's settings, given one by one.
@@ -74,20 +114,24 @@ struct TemplateSpec {
     /// Boot mode
     #[arg(long, value_enum)]
     boot_mode: Option<BootMode>,
-    /// OCI image reference
+    /// OCI image reference, which its VMs boot from EROFS: the host flattens
+    /// it into a read-only EROFS image mapped into the guest
     #[arg(long)]
     image_ref: Option<String>,
-    /// How its VMs boot --image-ref, unless the request to create one
-    /// says: overlaybd (when neither says; needs an OverlayBD pool on
-    /// the host) or erofs (the host flattens the image into a read-only
-    /// EROFS image mapped into the guest; the root's writes live in guest
-    /// memory). Sandboxes boot their template's image this way.
-    #[arg(long, value_enum, requires = "image_ref")]
-    image_boot: Option<ImageBoot>,
     /// Network name or ID to attach the VM to
     #[arg(long)]
     network: Option<String>,
 }
+
+row!(TemplatePool, |pool| {
+    "Template": pool.vm_template_name,
+    "Min Ready": pool.min_ready,
+    "Fork": pool.fork,
+    "Seeds": pool.seeds.len(),
+    "Ready": pool.current_ready,
+    "Provisioning": pool.current_provisioning,
+    "Error": pool.current_error,
+});
 
 row!(VmTemplate, |template| {
     "ID": template.id,
@@ -146,7 +190,6 @@ pub async fn run(
                 .await?,
                 boot_mode: spec.boot_mode,
                 image_ref: spec.image_ref,
-                image_boot: spec.image_boot,
                 network_id: resolve_opt::<Network>(client, spec.network.as_deref()).await?,
                 ..NewVmTemplate::default()
             };
@@ -160,6 +203,46 @@ pub async fn run(
             let id = resolve::<VmTemplate>(client, &vm_template).await?;
             delete::<VmTemplate>(client, id).await?;
             println!("Deleted VM template: {id}");
+            Ok(())
+        }
+        VmTemplateCommand::Pool { command } => pool(client, command, output).await,
+    }
+}
+
+async fn pool(client: &Client, command: PoolCommand, output: OutputFormat) -> anyhow::Result<()> {
+    let path = async |vm_template: &str| {
+        let id = resolve::<VmTemplate>(client, vm_template).await?;
+        anyhow::Ok(format!("/vm-templates/{id}/pool"))
+    };
+    match command {
+        PoolCommand::List => {
+            let pools: Vec<TemplatePool> = client
+                .list("/template-pools", &NO_QUERY, usize::MAX)
+                .await?;
+            emit_list(&pools, output)
+        }
+        PoolCommand::Get { vm_template } => {
+            let path = path(&vm_template).await?;
+            emit(&client.get(&path).fetch::<TemplatePool>().await?, output)
+        }
+        PoolCommand::Set {
+            vm_template,
+            min_ready,
+            fork,
+            seed_hosts,
+        } => {
+            let request = ConfigureTemplatePoolRequest {
+                min_ready,
+                fork,
+                seed_hosts,
+            };
+            let path = path(&vm_template).await?;
+            let pool: TemplatePool = client.put(&path).json(&request).fetch().await?;
+            emit(&pool, output)
+        }
+        PoolCommand::Delete { vm_template } => {
+            client.delete(&path(&vm_template).await?).call().await?;
+            println!("Deleted the pool of VM template: {vm_template}");
             Ok(())
         }
     }

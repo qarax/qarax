@@ -1224,630 +1224,6 @@ paths:
                   $ref: '#/components/schemas/IpAllocation'
         '500':
           description: Internal server error
-  /v1/sandbox-pools:
-    get:
-      tags:
-      - sandbox-pools
-      operationId: list
-      parameters:
-      - name: limit
-        in: query
-        description: Maximum number of items to return, 1 to 1000 (default 100)
-        required: false
-        schema:
-          type: integer
-          format: int32
-          minimum: 0
-      - name: cursor
-        in: query
-        description: The `next_cursor` of the previous page; omit it for the first page
-        required: false
-        schema:
-          type: string
-      responses:
-        '200':
-          description: Configured sandbox pools, by template name
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/SandboxPoolPage'
-        '422':
-          description: Invalid limit or cursor
-        '500':
-          description: Internal server error
-  /v1/sandboxes:
-    get:
-      tags:
-      - sandboxes
-      operationId: list
-      parameters:
-      - name: limit
-        in: query
-        description: Maximum number of items to return, 1 to 1000 (default 100)
-        required: false
-        schema:
-          type: integer
-          format: int32
-          minimum: 0
-      - name: cursor
-        in: query
-        description: The `next_cursor` of the previous page; omit it for the first page
-        required: false
-        schema:
-          type: string
-      responses:
-        '200':
-          description: Sandboxes, newest first
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/SandboxPage'
-        '422':
-          description: Invalid limit or cursor
-        '500':
-          description: Internal server error
-    post:
-      tags:
-      - sandboxes
-      operationId: create
-      requestBody:
-        content:
-          application/json:
-            schema:
-              $ref: '#/components/schemas/NewSandbox'
-        required: true
-      responses:
-        '202':
-          description: Sandbox creation started
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/CreateSandboxResponse'
-        '422':
-          description: Invalid input or no available hosts
-        '500':
-          description: Internal server error
-  /v1/sandboxes/{sandbox_id}:
-    get:
-      tags:
-      - sandboxes
-      operationId: get
-      parameters:
-      - name: sandbox_id
-        in: path
-        description: Sandbox unique identifier
-        required: true
-        schema:
-          type: string
-          format: uuid
-      responses:
-        '200':
-          description: Sandbox details
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/Sandbox'
-        '404':
-          description: Sandbox not found
-        '500':
-          description: Internal server error
-    delete:
-      tags:
-      - sandboxes
-      operationId: delete
-      parameters:
-      - name: sandbox_id
-        in: path
-        description: Sandbox unique identifier
-        required: true
-        schema:
-          type: string
-          format: uuid
-      responses:
-        '204':
-          description: Sandbox deleted
-        '404':
-          description: Sandbox not found
-        '500':
-          description: Internal server error
-  /v1/sandboxes/{sandbox_id}/exec:
-    post:
-      tags:
-      - sandboxes
-      summary: Run a command
-      description: |-
-        Starts the command in the sandbox's guest and waits up to `wait_secs` for it to
-        finish. Its stdout and stderr are one output, kept in a log in the guest
-        (`output.log_path`); the reply quotes up to `max_output_bytes` of it, its start
-        and its end when there is more. A command that outlasts the wait goes on
-        in the background, and the reply has it running: follow it with
-        `GET .../processes/{process_id}`. What a command leaves running in the
-        background doesn't hold up its reply.
-      operationId: exec
-      parameters:
-      - name: sandbox_id
-        in: path
-        description: Sandbox unique identifier
-        required: true
-        schema:
-          type: string
-          format: uuid
-      requestBody:
-        content:
-          application/json:
-            schema:
-              $ref: '#/components/schemas/ExecRequest'
-        required: true
-      responses:
-        '200':
-          description: The process, exited or still running
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/Process'
-        '404':
-          description: Sandbox not found
-        '409':
-          description: The sandbox is not ready, or its guest agent is older than this qarax
-        '422':
-          description: Invalid command, or the sandbox has no guest agent
-        '429':
-          description: Too many processes run in the guest
-        '502':
-          description: The guest agent failed, or its node did
-        '503':
-          description: 'The guest agent doesn''t answer yet, as while its VM boots: try again'
-        '504':
-          description: The guest agent did not answer in time
-  /v1/sandboxes/{sandbox_id}/files:
-    get:
-      tags:
-      - sandboxes
-      summary: Read a file
-      description: |-
-        The regular file at `path` in the sandbox's guest, raw, to its end as it is
-        read. The headers say what it was when the read began: its size
-        (`x-qarax-file-size`), kind (`x-qarax-file-kind`), mode
-        (`x-qarax-file-mode`) and when it last changed (`last-modified`).
-      operationId: read_file
-      parameters:
-      - name: sandbox_id
-        in: path
-        description: Sandbox unique identifier
-        required: true
-        schema:
-          type: string
-          format: uuid
-      - name: path
-        in: query
-        description: The file's absolute path in the guest. A symlink is followed.
-        required: true
-        schema:
-          type: string
-      responses:
-        '200':
-          description: The file's bytes
-          content:
-            application/octet-stream:
-              schema:
-                type: string
-        '404':
-          description: Sandbox not found, or nothing is at the path
-        '409':
-          description: The sandbox is not ready, the guest can't do it (a directory, a read-only filesystem, a full disk), or its guest agent is older than this qarax
-        '422':
-          description: The path is not absolute
-        '502':
-          description: The guest agent failed, or its node did
-        '503':
-          description: 'The guest agent doesn''t answer yet, as while its VM boots: try again'
-        '504':
-          description: The guest agent did not answer in time
-    put:
-      tags:
-      - sandboxes
-      summary: Write a file
-      description: |-
-        Replaces the file at `path` in the sandbox's guest with the request's body,
-        or creates it and its missing parent directories. The new file takes the
-        path's place at once, and only once the whole body has arrived: a
-        request that fails midway leaves the path as it was.
-      operationId: write_file
-      parameters:
-      - name: sandbox_id
-        in: path
-        description: Sandbox unique identifier
-        required: true
-        schema:
-          type: string
-          format: uuid
-      - name: path
-        in: query
-        description: |-
-          The file's absolute path in the guest. A symlink is followed, and
-          missing parent directories are made.
-        required: true
-        schema:
-          type: string
-      - name: mode
-        in: query
-        description: |-
-          Its permission bits in octal, as chmod takes them, such as 755. By
-          default those of the file it replaces, and 644 for a new file.
-        required: false
-        schema:
-          type: string
-      requestBody:
-        description: The file's bytes
-        content:
-          application/octet-stream:
-            schema:
-              type: string
-              format: binary
-              description: A file's raw bytes, as a request body.
-        required: true
-      responses:
-        '200':
-          description: The file written
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/FileInfo'
-        '404':
-          description: Sandbox not found, or nothing is at the path
-        '409':
-          description: The sandbox is not ready, the guest can't do it (a directory, a read-only filesystem, a full disk), or its guest agent is older than this qarax
-        '422':
-          description: The path is not absolute
-        '502':
-          description: The guest agent failed, or its node did
-        '503':
-          description: 'The guest agent doesn''t answer yet, as while its VM boots: try again'
-        '504':
-          description: The guest agent did not answer in time
-    head:
-      tags:
-      - sandboxes
-      summary: Describe a file
-      description: |-
-        What is at `path` in the sandbox's guest, following symlinks, in the
-        headers a read of it would have, with its size as `content-length`.
-      operationId: stat_file
-      parameters:
-      - name: sandbox_id
-        in: path
-        description: Sandbox unique identifier
-        required: true
-        schema:
-          type: string
-          format: uuid
-      - name: path
-        in: query
-        description: The file's absolute path in the guest. A symlink is followed.
-        required: true
-        schema:
-          type: string
-      responses:
-        '200':
-          description: What is at the path, in the headers
-        '404':
-          description: Sandbox not found, or nothing is at the path
-        '409':
-          description: The sandbox is not ready, the guest can't do it (a directory, a read-only filesystem, a full disk), or its guest agent is older than this qarax
-        '422':
-          description: The path is not absolute
-        '502':
-          description: The guest agent failed, or its node did
-        '503':
-          description: 'The guest agent doesn''t answer yet, as while its VM boots: try again'
-        '504':
-          description: The guest agent did not answer in time
-  /v1/sandboxes/{sandbox_id}/fork:
-    post:
-      tags:
-      - sandboxes
-      summary: Fork a running sandbox
-      description: |-
-        Makes `count` new sandboxes that continue from this one's current state:
-        its memory, its running processes and its files. They run on the same host
-        and are ready when this returns; this one keeps running. Each fork's random
-        generator is reseeded and its clock set. A fork of a sandbox booted from an
-        OCI image gets the image and the sandbox's changes to it as they were, and a
-        copy of each of its writable disks on local and NFS pools, of its own;
-        read-only disks are shared. Each of a fork's network interfaces is on its
-        source's network with an address of its own, and the fork has its source's
-        security groups; a sandbox's cloud-init seed disk is each fork's own. Only
-        sandboxes with the guest agent, no network interface outside a managed
-        bridge or isolated network (nor one whose network config comes from
-        cloud-init) and no writable disk on another kind of pool fork.
-      operationId: fork
-      parameters:
-      - name: sandbox_id
-        in: path
-        description: Sandbox unique identifier
-        required: true
-        schema:
-          type: string
-          format: uuid
-      requestBody:
-        content:
-          application/json:
-            schema:
-              $ref: '#/components/schemas/ForkSandboxRequest'
-        required: true
-      responses:
-        '201':
-          description: The forks, ready
-          content:
-            application/json:
-              schema:
-                type: array
-                items:
-                  $ref: '#/components/schemas/Sandbox'
-        '404':
-          description: Sandbox not found
-        '422':
-          description: The sandbox can't be forked, or its host has no room for the forks
-        '500':
-          description: Internal server error
-  /v1/sandboxes/{sandbox_id}/keepalive:
-    post:
-      tags:
-      - sandboxes
-      operationId: keepalive
-      parameters:
-      - name: sandbox_id
-        in: path
-        description: Sandbox unique identifier
-        required: true
-        schema:
-          type: string
-          format: uuid
-      responses:
-        '204':
-          description: Sandbox idle clock reset
-        '404':
-          description: Sandbox not found
-        '500':
-          description: Internal server error
-  /v1/sandboxes/{sandbox_id}/processes:
-    get:
-      tags:
-      - sandboxes
-      summary: List processes
-      description: The processes the guest agent started, newest first.
-      operationId: list_processes
-      parameters:
-      - name: sandbox_id
-        in: path
-        description: Sandbox unique identifier
-        required: true
-        schema:
-          type: string
-          format: uuid
-      - name: running
-        in: query
-        description: Only processes still running.
-        required: false
-        schema:
-          type: boolean
-      - name: limit
-        in: query
-        description: Maximum number of processes to return, 1 to 1000 (default 100)
-        required: false
-        schema:
-          type: integer
-          format: int32
-          minimum: 0
-      - name: cursor
-        in: query
-        description: The `next_cursor` of the previous page; omit it for the first page
-        required: false
-        schema:
-          type: string
-      responses:
-        '200':
-          description: A page of processes
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/ProcessPage'
-        '404':
-          description: Sandbox not found
-        '409':
-          description: The sandbox is not ready, or its guest agent is older than this qarax
-        '502':
-          description: The guest agent failed, or its node did
-        '503':
-          description: 'The guest agent doesn''t answer yet, as while its VM boots: try again'
-        '504':
-          description: The guest agent did not answer in time
-  /v1/sandboxes/{sandbox_id}/processes/{process_id}:
-    get:
-      tags:
-      - sandboxes
-      summary: Get a process
-      description: |-
-        Waits up to `wait_secs` for the process to exit, then returns it with its
-        output from `since`.
-      operationId: get_process
-      parameters:
-      - name: sandbox_id
-        in: path
-        description: Sandbox unique identifier
-        required: true
-        schema:
-          type: string
-          format: uuid
-      - name: process_id
-        in: path
-        description: Process id
-        required: true
-        schema:
-          type: integer
-          format: int64
-          minimum: 0
-      - name: wait_secs
-        in: query
-        description: |-
-          Wait up to this many seconds, 0 to 300 (default 0), for the process
-          to exit.
-        required: false
-        schema:
-          type: integer
-          format: int32
-          minimum: 0
-      - name: since
-        in: query
-        description: |-
-          Quote the output from this offset: the `next_offset` of an earlier
-          reply, for only what came after it (default 0).
-        required: false
-        schema:
-          type: integer
-          format: int64
-          minimum: 0
-      - name: max_output_bytes
-        in: query
-        description: The most output the reply quotes, 1 KiB to 1 MiB (default 16 KiB).
-        required: false
-        schema:
-          type: integer
-          format: int32
-          minimum: 0
-      responses:
-        '200':
-          description: The process
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/Process'
-        '404':
-          description: Sandbox or process not found
-        '409':
-          description: The sandbox is not ready, or its guest agent is older than this qarax
-        '502':
-          description: The guest agent failed, or its node did
-        '503':
-          description: 'The guest agent doesn''t answer yet, as while its VM boots: try again'
-        '504':
-          description: The guest agent did not answer in time
-  /v1/sandboxes/{sandbox_id}/processes/{process_id}/output:
-    get:
-      tags:
-      - sandboxes
-      summary: Read a process's output
-      description: |-
-        The output, raw, from `offset`: all of it that the guest keeps, or, with
-        `follow`, also what the process writes from then on, until it exits. The
-        headers say where it starts (`x-qarax-output-from`), how long it was when
-        the read began (`x-qarax-output-size`) and whether the process was running
-        (`x-qarax-process-running`).
-      operationId: process_output
-      parameters:
-      - name: sandbox_id
-        in: path
-        description: Sandbox unique identifier
-        required: true
-        schema:
-          type: string
-          format: uuid
-      - name: process_id
-        in: path
-        description: Process id
-        required: true
-        schema:
-          type: integer
-          format: int64
-          minimum: 0
-      - name: offset
-        in: query
-        description: Where to start; negative counts back from the end (default 0).
-        required: false
-        schema:
-          type: integer
-          format: int64
-      - name: limit
-        in: query
-        description: The most bytes to send.
-        required: false
-        schema:
-          type: integer
-          format: int64
-          minimum: 0
-      - name: follow
-        in: query
-        description: Keep sending output as the process writes it, until it exits.
-        required: false
-        schema:
-          type: boolean
-      responses:
-        '200':
-          description: The output
-          content:
-            application/octet-stream:
-              schema:
-                type: string
-        '404':
-          description: Sandbox or process not found
-        '409':
-          description: The sandbox is not ready, or its guest agent is older than this qarax
-        '410':
-          description: The output was deleted to make room for newer output
-        '502':
-          description: The guest agent failed, or its node did
-        '503':
-          description: 'The guest agent doesn''t answer yet, as while its VM boots: try again'
-        '504':
-          description: The guest agent did not answer in time
-  /v1/sandboxes/{sandbox_id}/processes/{process_id}/signal:
-    post:
-      tags:
-      - sandboxes
-      summary: Signal a process
-      description: |-
-        Sends the signal to the process and to what it started, its process
-        group, including what it left running in the background after it exited.
-      operationId: signal_process
-      parameters:
-      - name: sandbox_id
-        in: path
-        description: Sandbox unique identifier
-        required: true
-        schema:
-          type: string
-          format: uuid
-      - name: process_id
-        in: path
-        description: Process id
-        required: true
-        schema:
-          type: integer
-          format: int64
-          minimum: 0
-      requestBody:
-        content:
-          application/json:
-            schema:
-              $ref: '#/components/schemas/SignalProcessRequest'
-        required: true
-      responses:
-        '200':
-          description: The process, as it was when signalled
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/Process'
-        '404':
-          description: Sandbox or process not found
-        '409':
-          description: The sandbox is not ready, or its guest agent is older than this qarax
-        '502':
-          description: The guest agent failed, or its node did
-        '503':
-          description: 'The guest agent doesn''t answer yet, as while its VM boots: try again'
-        '504':
-          description: The guest agent did not answer in time
   /v1/scheduling/config:
     get:
       tags:
@@ -2370,7 +1746,7 @@ paths:
         '404':
           description: Storage pool or host not found
         '422':
-          description: The node can't attach the pool (e.g. OverlayBD without overlaybd-tcmu)
+          description: The node can't attach the pool (e.g. an NFS export it can't mount)
         '500':
           description: Internal server error
   /v1/storage-pools/{pool_id}/hosts/{host_id}:
@@ -2400,39 +1776,6 @@ paths:
           description: Host not found
         '422':
           description: The node, which is up, failed to detach the pool
-        '500':
-          description: Internal server error
-  /v1/storage-pools/{pool_id}/import:
-    post:
-      tags:
-      - storage-pools
-      summary: Import an OCI image into the pool, converting it to OverlayBD format.
-      operationId: import_to_pool
-      parameters:
-      - name: pool_id
-        in: path
-        description: Storage pool ID
-        required: true
-        schema:
-          type: string
-          format: uuid
-      requestBody:
-        content:
-          application/json:
-            schema:
-              $ref: '#/components/schemas/ImportToPoolRequest'
-        required: true
-      responses:
-        '202':
-          description: Import job accepted
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/ImportToPoolResponse'
-        '404':
-          description: Pool not found
-        '422':
-          description: No UP host attached to pool
         '500':
           description: Internal server error
   /v1/storage-pools/{pool_id}/luns:
@@ -2580,6 +1923,37 @@ paths:
           description: Transfer not found
         '500':
           description: Internal server error
+  /v1/template-pools:
+    get:
+      tags:
+      - template-pools
+      operationId: list
+      parameters:
+      - name: limit
+        in: query
+        description: Maximum number of items to return, 1 to 1000 (default 100)
+        required: false
+        schema:
+          type: integer
+          format: int32
+          minimum: 0
+      - name: cursor
+        in: query
+        description: The `next_cursor` of the previous page; omit it for the first page
+        required: false
+        schema:
+          type: string
+      responses:
+        '200':
+          description: The templates' pools, by template name
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TemplatePoolPage'
+        '422':
+          description: Invalid limit or cursor
+        '500':
+          description: Internal server error
   /v1/vm-templates:
     get:
       tags:
@@ -2684,13 +2058,13 @@ paths:
         '404':
           description: VM template not found
         '409':
-          description: VM template still has a sandbox pool
+          description: VM template still has a pool
         '500':
           description: Internal server error
-  /v1/vm-templates/{vm_template_id}/sandbox-pool:
+  /v1/vm-templates/{vm_template_id}/pool:
     get:
       tags:
-      - sandbox-pools
+      - template-pools
       operationId: get
       parameters:
       - name: vm_template_id
@@ -2702,18 +2076,18 @@ paths:
           format: uuid
       responses:
         '200':
-          description: Sandbox pool configuration
+          description: The template's pool
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/SandboxPool'
+                $ref: '#/components/schemas/TemplatePool'
         '404':
-          description: Sandbox pool not found
+          description: The template has no pool
         '500':
           description: Internal server error
     put:
       tags:
-      - sandbox-pools
+      - template-pools
       operationId: put
       parameters:
       - name: vm_template_id
@@ -2727,22 +2101,22 @@ paths:
         content:
           application/json:
             schema:
-              $ref: '#/components/schemas/ConfigureSandboxPoolRequest'
+              $ref: '#/components/schemas/ConfigureTemplatePoolRequest'
         required: true
       responses:
         '200':
-          description: Sandbox pool configured
+          description: Pool configured
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/SandboxPool'
+                $ref: '#/components/schemas/TemplatePool'
         '422':
           description: Invalid pool configuration
         '500':
           description: Internal server error
     delete:
       tags:
-      - sandbox-pools
+      - template-pools
       operationId: delete
       parameters:
       - name: vm_template_id
@@ -2754,9 +2128,41 @@ paths:
           format: uuid
       responses:
         '204':
-          description: Sandbox pool deleted
+          description: Pool deleted
         '404':
-          description: Sandbox pool not found
+          description: The template has no pool
+        '500':
+          description: Internal server error
+  /v1/vm-templates/{vm_template_id}/run:
+    post:
+      tags:
+      - vms
+      operationId: run
+      parameters:
+      - name: vm_template_id
+        in: path
+        description: VM template unique identifier
+        required: true
+        schema:
+          type: string
+          format: uuid
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/RunVmRequest'
+        required: true
+      responses:
+        '202':
+          description: 'The VM, and the job that completes once it runs and its guest agent answers: already, when the VM came from the template''s pool'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CreateVmResponse'
+        '404':
+          description: VM template not found
+        '422':
+          description: Invalid input or no available hosts
         '500':
           description: Internal server error
   /v1/vms:
@@ -3324,6 +2730,83 @@ paths:
           description: VM not found
         '500':
           description: Internal server error
+  /v1/vms/{vm_id}/fork:
+    post:
+      tags:
+      - vms
+      summary: Fork a running VM
+      description: |-
+        Makes `count` new VMs that continue from this one's current state: its
+        memory, its running processes and its files. They run on the same host and
+        are running when this returns; this one keeps running. Each fork's random
+        generator is reseeded and its clock set. A fork of a VM booted from an OCI
+        image gets the image and the VM's changes to it as they were, and a copy of
+        each of its writable disks on local and NFS pools, of its own; read-only
+        disks are shared. Each of a fork's network interfaces is on its source's
+        network with an address of its own, and the fork has its source's security
+        groups and idle timeout; a VM's cloud-init seed disk is each fork's own.
+        Only VMs with the guest agent, no network interface outside a managed
+        bridge or isolated network (nor one whose network config comes from
+        cloud-init) and no writable disk on another kind of pool fork.
+      operationId: fork
+      parameters:
+      - name: vm_id
+        in: path
+        description: VM unique identifier
+        required: true
+        schema:
+          type: string
+          format: uuid
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ForkVmRequest'
+        required: true
+      responses:
+        '201':
+          description: The forks, running
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/Vm'
+        '404':
+          description: VM not found
+        '422':
+          description: The VM can't be forked, or its host has no room for the forks
+        '500':
+          description: Internal server error
+  /v1/vms/{vm_id}/keepalive:
+    post:
+      tags:
+      - vms
+      summary: Count now as the VM's last activity
+      description: |-
+        Restarts the VM's idle timeout, as a call to its guest does, and wakes it
+        if it is suspended: for a VM that is used in a way qarax doesn't see, over
+        its network, say.
+      operationId: keepalive
+      parameters:
+      - name: vm_id
+        in: path
+        description: VM unique identifier
+        required: true
+        schema:
+          type: string
+          format: uuid
+      responses:
+        '204':
+          description: The VM runs, and its idle timeout counts from now
+        '404':
+          description: VM not found
+        '409':
+          description: The VM isn't running, nor suspended
+        '500':
+          description: Internal server error
+        '503':
+          description: The suspended VM's host is down or has no room to wake it
   /v1/vms/{vm_id}/metrics:
     get:
       tags:
@@ -3805,6 +3288,8 @@ paths:
     post:
       tags:
       - vms
+      summary: Resume a paused or suspended VM
+      description: A suspended VM is woken on its host, where it left off.
       operationId: resume
       parameters:
       - name: vm_id
@@ -3823,6 +3308,8 @@ paths:
           description: VM is held by a running start, migrate or commit job
         '500':
           description: Internal server error
+        '503':
+          description: The suspended VM's host is down or has no room to wake it
   /v1/vms/{vm_id}/security-groups:
     get:
       tags:
@@ -3939,9 +3426,10 @@ paths:
       tags:
       - vms
       summary: |-
-        Snapshot a running VM: its memory, its devices and its writable disks, so
-        that a restore brings back the disks as they were too. The VM is paused
-        while its disks are copied (a reflink where their filesystem has them).
+        Snapshot a running or paused VM: its memory, its devices and its writable
+        disks, so that a restore brings back the disks as they were too. A running
+        VM is paused while its disks are copied (a reflink where their filesystem
+        has them); a paused one stays paused.
         Refused for a VM with a writable disk that can't be copied whole while it
         runs: a qcow2 disk, an OCI image's, or one on an iSCSI pool.
       operationId: create_snapshot
@@ -3969,7 +3457,7 @@ paths:
         '404':
           description: VM not found
         '422':
-          description: The VM has a writable disk a snapshot can't capture
+          description: The VM is neither running nor paused, or has a writable disk a snapshot can't capture
         '500':
           description: Internal server error
   /v1/vms/{vm_id}/snapshots/{snapshot_id}:
@@ -4058,6 +3546,39 @@ paths:
           description: VM is held by a running start, migrate or commit job
         '500':
           description: Internal server error
+  /v1/vms/{vm_id}/suspend:
+    post:
+      tags:
+      - vms
+      summary: Suspend a VM
+      description: |-
+        Saves the running VM to its host's disk, its memory included, and stops it
+        there: it holds none of the host's memory or vCPUs until it is woken. A
+        call to its guest (its processes and files), a keepalive or a resume wakes
+        it on that host where it left off, with its clock set and its random
+        generator reseeded. A VM with an idle timeout is suspended once it has been
+        idle that long. Only VMs with the guest agent are suspended, and their
+        node refuses those it can't fork.
+      operationId: suspend
+      parameters:
+      - name: vm_id
+        in: path
+        description: VM unique identifier
+        required: true
+        schema:
+          type: string
+          format: uuid
+      responses:
+        '204':
+          description: The VM is suspended
+        '404':
+          description: VM not found
+        '422':
+          description: The VM isn't running, or can't be suspended
+        '500':
+          description: Internal server error
+        '502':
+          description: Its node failed to suspend it, and it runs on
   /v1/vms/{vm_id}/template:
     post:
       tags:
@@ -4141,7 +3662,7 @@ components:
         storage_object_id:
           type: string
           format: uuid
-          description: 'Storage object ID (any type: disk, oci_image, iso, etc.).'
+          description: 'Storage object ID (any type: disk, iso, etc.).'
     AttachHostRequest:
       type: object
       required:
@@ -4184,6 +3705,7 @@ components:
       - force_stop
       - pause
       - resume
+      - suspend
       - deploy
       - init
       - migrate
@@ -4256,7 +3778,6 @@ components:
       - instance_type
       - lifecycle_hook
       - transfer
-      - sandbox
       - backup
     Backup:
       type: object
@@ -4403,7 +3924,7 @@ components:
         vm_id:
           type: string
           format: uuid
-    ConfigureSandboxPoolRequest:
+    ConfigureTemplatePoolRequest:
       type: object
       required:
       - min_ready
@@ -4413,19 +3934,19 @@ components:
           description: |-
             Make the pool's members by forking a VM of the template it keeps
             booted, a seed, rather than booting each one: a member is ready in
-            milliseconds and shares the seed's memory until it writes it. A
-            sandbox asked for when the pool has no member ready is forked from a
-            seed on the request, so with `min_ready` 0 the pool keeps only seeds.
+            milliseconds and shares the seed's memory until it writes it. A VM
+            asked for when the pool has no member ready is forked from a seed on
+            the request, so with `min_ready` 0 the pool keeps only seeds.
         min_ready:
           type: integer
           format: int32
-          description: How many sandboxes the pool keeps ready to hand out.
+          description: How many VMs of the template the pool keeps ready to hand out.
         seed_hosts:
           type: integer
           format: int32
           description: |-
             For a pool that forks: how many hosts to keep a seed on, one each. A
-            member or a sandbox is forked from the seed whose host holds the fewest
+            member, or a VM asked for, is forked from the seed whose host holds the fewest
             of the pool's members, or the next when that host has no room. 1 if
             unset.
           default: 1
@@ -4457,6 +3978,34 @@ components:
           description: |-
             The job that copies the backup. Once it completes, its result holds
             the copy's `backup_id`.
+    CpuTopology:
+      type: object
+      description: |-
+        How a VM's vCPUs appear to its guest: as `packages` sockets, each of
+        `dies_per_package` dies, each of `cores_per_die` cores, each of
+        `threads_per_core` threads. The four multiply to the VM's `max_vcpus`.
+      required:
+      - threads_per_core
+      - cores_per_die
+      - dies_per_package
+      - packages
+      properties:
+        cores_per_die:
+          type: integer
+          format: int32
+          minimum: 0
+        dies_per_package:
+          type: integer
+          format: int32
+          minimum: 0
+        packages:
+          type: integer
+          format: int32
+          minimum: 0
+        threads_per_core:
+          type: integer
+          format: int32
+          minimum: 0
     CreateBackupRequest:
       type: object
       required:
@@ -4523,22 +4072,6 @@ components:
         storage_object_id:
           type: string
           format: uuid
-    CreateSandboxResponse:
-      type: object
-      required:
-      - id
-      - vm_id
-      - job_id
-      properties:
-        id:
-          type: string
-          format: uuid
-        job_id:
-          type: string
-          format: uuid
-        vm_id:
-          type: string
-          format: uuid
     CreateSnapshotRequest:
       type: object
       properties:
@@ -4554,7 +4087,7 @@ components:
           format: uuid
           description: |-
             Storage pool to place the snapshot in. Defaults to the pool of the
-            VM's primary disk, or any active non-OverlayBD pool.
+            VM's primary disk, or any active pool.
     CreateVmResponse:
       type: object
       required:
@@ -4628,6 +4161,13 @@ components:
           type: integer
           format: int64
           description: New disk size in bytes. Must be larger than the current size and a multiple of 1 MiB.
+    ErofsTransport:
+      type: string
+      description: How an EROFS image is attached to a VM.
+      enum:
+      - auto
+      - pmem
+      - virtio_blk
     ExecRequest:
       type: object
       description: A command to run in the guest. Give `command` or `argv`.
@@ -4719,7 +4259,7 @@ components:
       - file
       - directory
       - other
-    ForkSandboxRequest:
+    ForkVmRequest:
       type: object
       properties:
         count:
@@ -4859,9 +4399,9 @@ components:
         erofs_image_boot:
           type: boolean
           description: |-
-            Whether the host's node boots OCI images from EROFS (`image_boot:
-            erofs`): it has mkfs.erofs from erofs-utils 1.9.4 or later, and
-            qarax-init. Only such hosts get EROFS VMs.
+            Whether the host's node boots OCI images (from EROFS): it has
+            mkfs.erofs from erofs-utils 1.9.4 or later, and qarax-init. Only such
+            hosts get VMs made from an OCI image.
         firecracker_version:
           type:
           - string
@@ -5056,11 +4596,16 @@ components:
           format: int64
           description: |-
             The memory of the host's VMs that aren't shut down: each one's memory
-            size, a fork's the memory it holds of its own plus headroom (see
-            `scheduling.fork_memory_headroom_ratio`).
+            size, or for a VM charged by use the memory its node last measured it
+            to hold (`scheduling.unmeasured_memory_ratio` of its size before it
+            has).
         allocated_vcpus:
           type: integer
           format: int64
+          description: |-
+            The vCPUs of the host's VMs that aren't shut down, but for those
+            charged by use (forks that share their source's memory and VMs with an
+            idle timeout), which count none.
         architecture:
           type:
           - string
@@ -5108,36 +4653,6 @@ components:
       enum:
       - cloud_hv
       - firecracker
-    ImageBoot:
-      type: string
-      description: How a VM made from an OCI image boots it.
-      enum:
-      - overlaybd
-      - erofs
-    ImportToPoolRequest:
-      type: object
-      required:
-      - name
-      - image_ref
-      properties:
-        image_ref:
-          type: string
-          description: OCI image reference (e.g. `public.ecr.aws/docker/library/alpine:latest`).
-        name:
-          type: string
-          description: Human-readable name for the resulting storage object.
-    ImportToPoolResponse:
-      type: object
-      required:
-      - job_id
-      - storage_object_id
-      properties:
-        job_id:
-          type: string
-          format: uuid
-        storage_object_id:
-          type: string
-          format: uuid
     InstanceType:
       type: object
       required:
@@ -5156,7 +4671,10 @@ components:
         boot_vcpus:
           type: integer
           format: int32
-        cpu_topology: {}
+        cpu_topology:
+          oneOf:
+          - $ref: '#/components/schemas/CpuTopology'
+          - type: 'null'
         description:
           type:
           - string
@@ -5319,7 +4837,7 @@ components:
       type: string
       enum:
       - image_pull
-      - sandbox_claim
+      - vm_run
       - vm_start
       - vm_migrate
       - vm_failover
@@ -5658,7 +5176,10 @@ components:
         boot_vcpus:
           type: integer
           format: int32
-        cpu_topology: {}
+        cpu_topology:
+          oneOf:
+          - $ref: '#/components/schemas/CpuTopology'
+          - type: 'null'
         description:
           type:
           - string
@@ -5756,32 +5277,6 @@ components:
           type:
           - string
           - 'null'
-    NewSandbox:
-      type: object
-      required:
-      - name
-      - vm_template_id
-      properties:
-        idle_timeout_secs:
-          type:
-          - integer
-          - 'null'
-          format: int32
-        instance_type_id:
-          type:
-          - string
-          - 'null'
-          format: uuid
-        name:
-          type: string
-        network_id:
-          type:
-          - string
-          - 'null'
-          format: uuid
-        vm_template_id:
-          type: string
-          format: uuid
     NewSecurityGroup:
       type: object
       required:
@@ -5924,7 +5419,13 @@ components:
             Cloud-init user-data (raw YAML). When provided a NoCloud seed image is
             generated and attached as a read-only disk to the VM.
         config: {}
-        cpu_topology: {}
+        cpu_topology:
+          oneOf:
+          - $ref: '#/components/schemas/CpuTopology'
+            description: |-
+              Cloud Hypervisor only, as are `kvm_hyperv`, `memory_mergeable`,
+              `memory_hugepage_size`, `memory_prefault` and `memory_thp`.
+          - type: 'null'
         description:
           type:
           - string
@@ -5954,23 +5455,36 @@ components:
           oneOf:
           - $ref: '#/components/schemas/Hypervisor'
           - type: 'null'
-        image_boot:
-          oneOf:
-          - $ref: '#/components/schemas/ImageBoot'
-            description: |-
-              How to boot `image_ref` (the request's or its template's):
-              `overlaybd` (the default) or `erofs`, which needs neither an
-              OverlayBD pool nor a registry of qarax's, but keeps the root's writes
-              in guest memory only. Needs `image_ref`, and boot mode `kernel`.
-          - type: 'null'
         image_ref:
           type:
           - string
           - 'null'
           description: |-
-            OCI image reference to use as root filesystem (e.g. "docker.io/library/ubuntu:22.04").
-            When set, the handler will check whether the selected host has an OverlayBD storage pool
-            and the image is served via lazy block loading (virtio-blk).
+            OCI image to boot (e.g. "docker.io/library/ubuntu:22.04"), the
+            request's or its template's: flattened into a read-only EROFS image on
+            the VM's host and mounted under an overlay. Ephemeral writes live in
+            guest memory (tmpfs) unless `image_upper_size_bytes` is set; persistent
+            writes go to an ext4 disk in `persistent_upper_pool_id`. Needs boot
+            mode `kernel`.
+        image_transport:
+          oneOf:
+          - $ref: '#/components/schemas/ErofsTransport'
+            description: |-
+              How to attach the read-only EROFS image to the VM: `auto` (default:
+              `virtio-pmem` with DAX where supported, `virtio-blk` fallback
+              otherwise), `pmem`, or `virtio_blk`. Needs `image_ref`.
+          - type: 'null'
+        image_upper_size_bytes:
+          type:
+          - integer
+          - 'null'
+          format: int64
+          description: |-
+            Logical size in bytes of the writable ext4 upper disk of a VM booting
+            `image_ref`. When `persistent_upper_pool_id` is set, sizes that
+            persistent disk (default 64 GiB sparse). When `persistent_upper_pool_id`
+            is unset, creates a host-local ephemeral sparse ext4 upper disk of this
+            size instead of keeping writes in guest RAM (`tmpfs`).
         instance_type_id:
           type:
           - string
@@ -5980,6 +5494,7 @@ components:
           type:
           - boolean
           - 'null'
+          description: Hyper-V enlightenments, for Windows guests.
         max_vcpus:
           type:
           - integer
@@ -5995,6 +5510,9 @@ components:
           - integer
           - 'null'
           format: int64
+          description: |-
+            The size of the huge pages, in bytes: a power of two, and only with
+            `memory_hugepages`. The host's default huge page size when unset.
         memory_hugepages:
           type:
           - boolean
@@ -6003,10 +5521,12 @@ components:
           type:
           - boolean
           - 'null'
+          description: Let the host merge the VM's identical memory pages with other VMs' (KSM).
         memory_prefault:
           type:
           - boolean
           - 'null'
+          description: Allocate all of the VM's memory before it boots.
         memory_shared:
           type:
           - boolean
@@ -6020,6 +5540,7 @@ components:
           type:
           - boolean
           - 'null'
+          description: Back the VM's memory with transparent huge pages. On by default.
         name:
           type: string
         network_id:
@@ -6046,10 +5567,10 @@ components:
           - 'null'
           format: uuid
           description: |-
-            When set alongside `image_ref`, the OverlayBD upper layer (upper.data +
-            upper.index) is stored as a persistent `OverlaybdUpper` StorageObject on
-            this pool instead of being ephemeral. The pool must be Local or NFS and
-            must be attached to the host running the VM. OverlayBD only.
+            When set alongside `image_ref`, the VM's writable upper layer is stored
+            persistently on this pool (Local or NFS, attached to the host running
+            the VM) instead of being ephemeral: a sparse ext4 `Disk` mounted as
+            the overlay's `upperdir`.
         placement_policy:
           oneOf:
           - $ref: '#/components/schemas/PlacementPolicy'
@@ -6223,7 +5744,10 @@ components:
           - string
           - 'null'
         config: {}
-        cpu_topology: {}
+        cpu_topology:
+          oneOf:
+          - $ref: '#/components/schemas/CpuTopology'
+          - type: 'null'
         description:
           type:
           - string
@@ -6231,13 +5755,6 @@ components:
         hypervisor:
           oneOf:
           - $ref: '#/components/schemas/Hypervisor'
-          - type: 'null'
-        image_boot:
-          oneOf:
-          - $ref: '#/components/schemas/ImageBoot'
-            description: |-
-              How its VMs boot `image_ref`, unless the request to create one says:
-              through OverlayBD when neither does. Needs `image_ref`.
           - type: 'null'
         image_ref:
           type:
@@ -6547,202 +6064,72 @@ components:
         snapshot_id:
           type: string
           format: uuid
-    Sandbox:
+    RunVmRequest:
       type: object
+      description: A VM of a template to run.
       required:
-      - id
-      - vm_id
       - name
-      - status
-      - idle_timeout_secs
-      - last_activity_at
-      - created_at
       properties:
-        created_at:
-          type: string
-          format: date-time
-        error_message:
-          type:
-          - string
-          - 'null'
-        id:
-          type: string
-          format: uuid
         idle_timeout_secs:
-          type: integer
+          type:
+          - integer
+          - 'null'
           format: int32
-        ip_address:
+          description: |-
+            Delete the VM once nothing has called its guest for this many
+            seconds, counted from when it is ready. Unset, it is kept.
+          minimum: 1
+        instance_type_id:
           type:
           - string
           - 'null'
-        last_activity_at:
-          type: string
-          format: date-time
+          format: uuid
+          description: |-
+            Size the VM by this instead of by its template. The template's pool
+            has no such VM to give, so the VM is booted.
         name:
           type: string
-        status:
-          $ref: '#/components/schemas/SandboxStatus'
-        vm_id:
-          type: string
-          format: uuid
-        vm_status:
-          oneOf:
-          - $ref: '#/components/schemas/VmStatus'
-          - type: 'null'
-        vm_template_id:
+        network_id:
           type:
           - string
           - 'null'
           format: uuid
-    SandboxPage:
-      type: object
-      description: |-
-        One page of a list. Pass `next_cursor` as `cursor` to get the next
-        page; it is null on the last one.
-      required:
-      - items
-      properties:
-        items:
-          type: array
-          items:
-            $ref: '#/components/schemas/Sandbox'
-        next_cursor:
-          type:
-          - string
-          - 'null'
-    SandboxPool:
-      type: object
-      required:
-      - id
-      - vm_template_id
-      - vm_template_name
-      - min_ready
-      - fork
-      - seed_hosts
-      - seeds
-      - current_ready
-      - current_provisioning
-      - current_error
-      - created_at
-      - updated_at
-      properties:
-        created_at:
-          type: string
-          format: date-time
-        current_error:
-          type: integer
-          format: int64
-        current_provisioning:
-          type: integer
-          format: int64
-        current_ready:
-          type: integer
-          format: int64
-          description: Counts of the pool's members, not counting its seeds.
-        fork:
-          type: boolean
           description: |-
-            The pool makes its members by forking its seeds, VMs of the template
-            it keeps booted, rather than booting each one, and forks a sandbox from
-            a seed when it has no member ready.
-        id:
-          type: string
-          format: uuid
-        min_ready:
-          type: integer
-          format: int32
-        seed_hosts:
-          type: integer
-          format: int32
-          description: How many hosts the pool keeps a seed on, when it forks.
-        seeds:
-          type: array
-          items:
-            $ref: '#/components/schemas/SandboxPoolSeed'
-          description: 'The pool''s seeds, oldest first: at most one on a host.'
-        updated_at:
-          type: string
-          format: date-time
-        vm_template_id:
-          type: string
-          format: uuid
-        vm_template_name:
-          type: string
-    SandboxPoolMemberStatus:
-      type: string
-      enum:
-      - provisioning
-      - ready
-      - error
-      - destroying
-    SandboxPoolPage:
-      type: object
-      description: |-
-        One page of a list. Pass `next_cursor` as `cursor` to get the next
-        page; it is null on the last one.
-      required:
-      - items
-      properties:
-        items:
-          type: array
-          items:
-            $ref: '#/components/schemas/SandboxPool'
-        next_cursor:
-          type:
-          - string
-          - 'null'
-    SandboxPoolSeed:
-      type: object
-      description: A VM of the template a forking pool keeps booted and forks from.
-      required:
-      - vm_id
-      - status
-      properties:
-        host_id:
-          type:
-          - string
-          - 'null'
-          format: uuid
-          description: The host it runs on.
-        status:
-          $ref: '#/components/schemas/SandboxPoolMemberStatus'
-        vm_id:
-          type: string
-          format: uuid
-    SandboxStatus:
-      type: string
-      description: |-
-        `provisioning` until its VM runs and its guest agent answers, then
-        `ready`, when `exec` works; `error` (see `error_message`) if it
-        doesn't get there, and `destroying` while it is deleted.
-      enum:
-      - provisioning
-      - ready
-      - error
-      - destroying
+            Attach the VM to this network instead of its template's. The
+            template's pool has no such VM to give, so the VM is booted.
     SchedulingSettings:
       type: object
       properties:
+        cpu_load_ratio:
+          type: number
+          format: double
+          description: |-
+            A VM charged by use counts none of its host's vCPUs: it is placed on a
+            host while the host's load average is under its CPU count times this.
         cpu_oversubscription_ratio:
           type: number
           format: double
         disk_headroom_bytes:
           type: integer
           format: int64
-        fork_memory_headroom_ratio:
+        memory_health_floor_ratio:
           type: number
           format: double
           description: |-
-            A fork's memory is its source's, copy-on-write: it is charged the
-            memory it was last measured to hold of its own plus this fraction of
-            its memory size, room for what it writes before the next measurement,
-            and never more than its size. 1 charges forks in full, as other VMs.
-        memory_health_floor_bytes:
-          type: integer
-          format: int64
+            No VM is placed on a host whose available memory is at or below this
+            fraction of its memory: the reserve that covers what the VMs charged
+            by use grow by between measurements.
         memory_oversubscription_ratio:
           type: number
           format: double
+        unmeasured_memory_ratio:
+          type: number
+          format: double
+          description: |-
+            A VM charged by use (a fork that shares its source's memory, or a VM
+            with an idle timeout) is charged the memory its node measures it to
+            hold, every 30 seconds. Until its node has, it is charged this fraction
+            of its memory size.
     SecurityGroup:
       type: object
       required:
@@ -6924,8 +6311,6 @@ components:
       - iso
       - snapshot
       - database_backup
-      - oci_image
-      - overlaybd_upper
     StoragePool:
       type: object
       required:
@@ -6982,8 +6367,106 @@ components:
       enum:
       - local
       - nfs
-      - overlay_bd
       - block
+    TemplatePool:
+      type: object
+      required:
+      - id
+      - vm_template_id
+      - vm_template_name
+      - min_ready
+      - fork
+      - seed_hosts
+      - seeds
+      - current_ready
+      - current_provisioning
+      - current_error
+      - created_at
+      - updated_at
+      properties:
+        created_at:
+          type: string
+          format: date-time
+        current_error:
+          type: integer
+          format: int64
+        current_provisioning:
+          type: integer
+          format: int64
+        current_ready:
+          type: integer
+          format: int64
+          description: Counts of the pool's members, not counting its seeds.
+        fork:
+          type: boolean
+          description: |-
+            The pool makes its members by forking its seeds, VMs of the template
+            it keeps booted, rather than booting each one, and forks a VM asked
+            for from a seed when it has no member ready.
+        id:
+          type: string
+          format: uuid
+        min_ready:
+          type: integer
+          format: int32
+        seed_hosts:
+          type: integer
+          format: int32
+          description: How many hosts the pool keeps a seed on, when it forks.
+        seeds:
+          type: array
+          items:
+            $ref: '#/components/schemas/TemplatePoolSeed'
+          description: 'The pool''s seeds, oldest first: at most one on a host.'
+        updated_at:
+          type: string
+          format: date-time
+        vm_template_id:
+          type: string
+          format: uuid
+        vm_template_name:
+          type: string
+    TemplatePoolMemberStatus:
+      type: string
+      enum:
+      - provisioning
+      - ready
+      - error
+      - destroying
+    TemplatePoolPage:
+      type: object
+      description: |-
+        One page of a list. Pass `next_cursor` as `cursor` to get the next
+        page; it is null on the last one.
+      required:
+      - items
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/TemplatePool'
+        next_cursor:
+          type:
+          - string
+          - 'null'
+    TemplatePoolSeed:
+      type: object
+      description: A VM of the template a forking pool keeps booted and forks from.
+      required:
+      - vm_id
+      - status
+      properties:
+        host_id:
+          type:
+          - string
+          - 'null'
+          format: uuid
+          description: The host it runs on.
+        status:
+          $ref: '#/components/schemas/TemplatePoolMemberStatus'
+        vm_id:
+          type: string
+          format: uuid
     TokenBucket:
       type: object
       description: |-
@@ -7180,6 +6663,7 @@ components:
       - memory_hugepages
       - memory_prefault
       - memory_thp
+      - last_activity_at
       - config
       properties:
         boot_mode:
@@ -7205,7 +6689,10 @@ components:
           - string
           - 'null'
         config: {}
-        cpu_topology: {}
+        cpu_topology:
+          oneOf:
+          - $ref: '#/components/schemas/CpuTopology'
+          - type: 'null'
         description:
           type:
           - string
@@ -7229,25 +6716,34 @@ components:
         id:
           type: string
           format: uuid
-        image_boot:
-          oneOf:
-          - $ref: '#/components/schemas/ImageBoot'
-            description: How the VM boots `image_ref`; set exactly when it is.
-          - type: 'null'
+        idle_timeout_secs:
+          type:
+          - integer
+          - 'null'
+          format: int32
+          description: |-
+            Seconds without a call to its guest after which the running VM is
+            deleted. Without one it is kept.
         image_ref:
           type:
           - string
           - 'null'
+          description: |-
+            The OCI image the VM boots: flattened into a read-only EROFS image on
+            its host and mounted under an overlay.
         image_resolved_ref:
           type:
           - string
           - 'null'
           description: |-
-            The image an EROFS-booted VM boots: `image_ref` pinned to its
-            manifest digest by the import on the VM's host, once that has
-            finished.
+            The image the VM boots: `image_ref` pinned to its manifest digest by
+            the import on the VM's host, once that has finished.
         kvm_hyperv:
           type: boolean
+        last_activity_at:
+          type: string
+          format: date-time
+          description: When its guest was last called, or else when the VM was made.
         max_vcpus:
           type: integer
           format: int32
@@ -7344,15 +6840,6 @@ components:
           - string
           - 'null'
           format: uuid
-        upper_storage_object_id:
-          type:
-          - string
-          - 'null'
-          format: uuid
-          description: |-
-            For OverlayBD disks: ID of the OverlaybdUpper StorageObject holding the
-            persistent upper layer (upper.data + upper.index) on a Local or NFS pool.
-            None = ephemeral (deleted on VM stop); Some = persistent across VM delete.
         vhost_socket:
           type:
           - string
@@ -7523,6 +7010,7 @@ components:
       - created
       - running
       - paused
+      - suspended
       - shutdown
       - migrating
       - committing
@@ -7560,7 +7048,10 @@ components:
           - string
           - 'null'
         config: {}
-        cpu_topology: {}
+        cpu_topology:
+          oneOf:
+          - $ref: '#/components/schemas/CpuTopology'
+          - type: 'null'
         description:
           type:
           - string
@@ -7572,13 +7063,6 @@ components:
         id:
           type: string
           format: uuid
-        image_boot:
-          oneOf:
-          - $ref: '#/components/schemas/ImageBoot'
-            description: |-
-              How its VMs boot `image_ref`, unless the request to create one says:
-              through OverlayBD when neither does. Needs `image_ref`.
-          - type: 'null'
         image_ref:
           type:
           - string
@@ -7694,10 +7178,8 @@ tags:
   description: Security group management endpoints
 - name: hooks
   description: Lifecycle hook management endpoints
-- name: sandboxes
-  description: Ephemeral sandbox environments for AI agents
-- name: sandbox-pools
-  description: Prewarmed sandbox pool management endpoints
+- name: template-pools
+  description: The pools of VMs kept ready for VM templates
 - name: scheduling
   description: Scheduling observability endpoints
 - name: audit-logs

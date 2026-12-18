@@ -298,7 +298,7 @@ WHERE id = $4
 }
 
 #[cfg(test)]
-mod tests {
+mod db_tests {
     use super::{copy_for_fork_tx, create, list_by_vm};
     use crate::model::{
         networks::{self, NewNetwork},

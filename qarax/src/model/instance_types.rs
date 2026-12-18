@@ -1,7 +1,7 @@
 use sqlx::{PgPool, types::Json};
 use uuid::Uuid;
 
-use crate::pagination::PageRequest;
+use crate::{model::vms::CpuTopology, pagination::PageRequest};
 pub use qarax_api::instance_types::{InstanceType, NewInstanceType};
 
 struct InstanceTypeRow {
@@ -11,7 +11,7 @@ struct InstanceTypeRow {
     pub architecture: Option<String>,
     pub boot_vcpus: i32,
     pub max_vcpus: i32,
-    pub cpu_topology: Option<Json<serde_json::Value>>,
+    pub cpu_topology: Option<Json<CpuTopology>>,
     pub kvm_hyperv: Option<bool>,
     pub memory_size: i64,
     pub memory_hotplug_size: Option<i64>,
@@ -170,7 +170,7 @@ VALUES (
         architecture,
         new_instance_type.boot_vcpus,
         new_instance_type.max_vcpus,
-        new_instance_type.cpu_topology,
+        new_instance_type.cpu_topology.map(Json) as Option<Json<CpuTopology>>,
         new_instance_type.kvm_hyperv,
         new_instance_type.memory_size,
         new_instance_type.memory_hotplug_size,

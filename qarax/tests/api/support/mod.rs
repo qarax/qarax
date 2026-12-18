@@ -48,6 +48,7 @@ static NODE_TLS_DIR: LazyLock<tempfile::TempDir> = LazyLock::new(|| {
         ))
         .arg(dir.path())
         .arg("127.0.0.1")
+        .arg("127.0.0.2")
         .status()
         .expect("failed to run gen-node-tls.sh");
     assert!(status.success(), "gen-node-tls.sh failed");
@@ -67,18 +68,23 @@ static UI_DIR: LazyLock<tempfile::TempDir> = LazyLock::new(|| {
     dir
 });
 
-/// The TLS a fake node registered as 127.0.0.1 serves with, as qarax-node
+/// The TLS a fake node registered as `address` serves with, as qarax-node
 /// does: it accepts only the control plane's client certificate.
-pub fn node_server_tls() -> tonic::transport::ServerTlsConfig {
+pub fn node_server_tls_for(address: &str) -> tonic::transport::ServerTlsConfig {
     use tonic::transport::{Certificate, Identity, ServerTlsConfig};
-    let read =
-        |name: &str| std::fs::read(NODE_TLS_DIR.path().join("nodes/127.0.0.1").join(name)).unwrap();
+    let read = |name: &str| {
+        std::fs::read(NODE_TLS_DIR.path().join("nodes").join(address).join(name)).unwrap()
+    };
     ServerTlsConfig::new()
         .identity(Identity::from_pem(
             read("server-cert.pem"),
             read("server-key.pem"),
         ))
         .client_ca_root(Certificate::from_pem(read("ca-cert.pem")))
+}
+
+pub fn node_server_tls() -> tonic::transport::ServerTlsConfig {
+    node_server_tls_for("127.0.0.1")
 }
 
 pub struct TestApp {
@@ -161,7 +167,7 @@ async fn spawn(auth: AuthSettings, app_pool: PgPoolOptions) -> TestApp {
                 database,
                 configuration.vm_defaults,
                 configuration.scheduling,
-                configuration.sandbox,
+                configuration.vm_run,
                 configuration.images,
                 auth,
                 configuration.ha,
@@ -335,21 +341,16 @@ pub async fn set_vm_status(pool: &PgPool, vm_id: Uuid, status: &str) {
         .unwrap();
 }
 
-/// A sandbox with `status` on VM `vm_id`, last active four minutes ago:
-/// within its idle timeout, so that the reaper leaves it, and long enough ago
-/// that a touch shows.
-pub async fn sandbox_on(app: &TestApp, vm_id: Uuid, status: &str) -> Uuid {
-    let sandbox_id = Uuid::new_v4();
+/// Gives a VM an idle timeout of five minutes and has it last active four
+/// minutes ago: within the timeout, so that the reaper leaves it, and long
+/// enough ago that a touch shows.
+pub async fn idle_for_four_minutes(app: &TestApp, vm_id: Uuid) {
     sqlx::query(
-        "INSERT INTO sandboxes (id, vm_id, name, status, idle_timeout_secs, last_activity_at) \
-         VALUES ($1, $2, $3, $4::sandbox_status, 300, NOW() - INTERVAL '4 minutes')",
+        "UPDATE vms SET idle_timeout_secs = 300, last_activity_at = NOW() - INTERVAL '4 minutes' \
+         WHERE id = $1",
     )
-    .bind(sandbox_id)
     .bind(vm_id)
-    .bind(format!("sandbox-{}", &sandbox_id.to_string()[..8]))
-    .bind(status)
     .execute(&app.pool)
     .await
     .unwrap();
-    sandbox_id
 }

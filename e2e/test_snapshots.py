@@ -172,6 +172,30 @@ async def test_restore_brings_back_the_disk(client, hypervisor):
         assert result["output"]["text"] == "before", result["output"]["text"]
 
 
+@pytest.mark.parametrize("hypervisor", ["cloud_hv", "firecracker"])
+async def test_a_snapshot_leaves_a_paused_vm_paused(client, hypervisor):
+    """
+    A snapshot pauses a running VM for as long as it takes and resumes it. A
+    VM that was paused already is snapshotted as it is and stays paused, on
+    its node too, until it is resumed.
+    """
+    async with running_vm_with_disk(client, hypervisor, "raw") as vm_id:
+        await client.post(f"/vms/{vm_id}/pause")
+
+        snapshot = await client.post(f"/vms/{vm_id}/snapshots", json={}, expect=201)
+        assert snapshot["status"] == "ready"
+
+        # The metrics carry the status the VM's node reports.
+        metrics = await client.get(f"/vms/{vm_id}/metrics")
+        assert metrics["status"] == "paused", metrics
+        vm = await client.get(f"/vms/{vm_id}")
+        assert vm["status"] == "paused", vm
+
+        await client.post(f"/vms/{vm_id}/resume")
+        result = await exec_when_ready(client, vm_id, "true")
+        assert result["exit_code"] == 0, result
+
+
 async def test_a_vm_with_a_qcow2_disk_is_not_snapshotted(client):
     """
     Cloud Hypervisor keeps a qcow2 disk's metadata in memory and writes it to

@@ -53,6 +53,9 @@
 									<a class="pf-v6-c-button pf-m-primary" href={resolve('/vms/new')}>
 										<span class="pf-v6-c-button__text">Create VM</span>
 									</a>
+									<a class="pf-v6-c-button pf-m-secondary" href={resolve('/vms/run')}>
+										<span class="pf-v6-c-button__text">Run from a template</span>
+									</a>
 								</div>
 							{/snippet}
 						</Empty>
@@ -69,6 +72,11 @@
 									<div class="pf-v6-c-toolbar__item">
 										<a class="pf-v6-c-button pf-m-primary" href={resolve('/vms/new')}>
 											<span class="pf-v6-c-button__text">Create VM</span>
+										</a>
+									</div>
+									<div class="pf-v6-c-toolbar__item">
+										<a class="pf-v6-c-button pf-m-secondary" href={resolve('/vms/run')}>
+											<span class="pf-v6-c-button__text">Run from a template</span>
 										</a>
 									</div>
 									<div class="pf-v6-c-toolbar__item pf-m-align-end qx-subtle count">

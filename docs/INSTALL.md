@@ -11,7 +11,7 @@ database, and the nodes that run VMs. For a local stack on one machine, use
   state in PostgreSQL 16 or later. Run one instance.
 - **Nodes**: hosts that run VMs. Each runs the appliance image, a bootc image
   with `qarax-node` (gRPC, port 50051), Cloud Hypervisor, Firecracker and
-  OverlayBD. The control plane installs and upgrades it over SSH. Nodes reach
+  erofs-utils. The control plane installs and upgrades it over SSH. Nodes reach
   each other on port 10809 (NBD) to copy backups between hosts.
 - **The CLI**, `qarax`, wherever you manage qarax from.
 

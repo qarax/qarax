@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE vms SET image_ref = NULL, image_resolved_ref = NULL WHERE id = $1",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "e4fb1441232aae52b5a6063137b3165c5d1018f5e2935a794a0ae96b365e9de0"
+}

@@ -77,8 +77,6 @@ enum ApiCommand {
     SecurityGroup(security_group::SecurityGroupArgs),
     /// Async job operations
     Job(job::JobArgs),
-    /// Sandbox operations (ephemeral microVM environments for AI agents)
-    Sandbox(sandbox::SandboxArgs),
     /// Audit log operations
     AuditLog(audit_log::AuditLogArgs),
 }
@@ -119,7 +117,6 @@ async fn main() -> Result<()> {
         ApiCommand::VmTemplate(args) => vm_template::run(args, client, output).await,
         ApiCommand::Hook(args) => hook::run(args, client, output).await,
         ApiCommand::Job(args) => job::run(args, client, output).await,
-        ApiCommand::Sandbox(args) => sandbox::run(args, client, output).await,
         ApiCommand::AuditLog(args) => audit_log::run(args, client, output).await,
     }
 }

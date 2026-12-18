@@ -1,5 +1,5 @@
 use crate::support::fake_node::{SNAPSHOT_REFUSAL, add_forking_node};
-use crate::support::{TestApp, add_up_host, create_vm, spawn_app};
+use crate::support::{TestApp, add_up_host, create_vm, set_vm_status, spawn_app};
 use reqwest::StatusCode;
 use serde_json::json;
 use uuid::Uuid;
@@ -87,6 +87,8 @@ async fn vm_with_failed_snapshot(
     )
     .await;
 
+    set_vm_status(&app.pool, vm_id, "RUNNING").await;
+
     let snapshots_url = format!("{}/vms/{}/snapshots", app.address, vm_id);
     let res = client.get(&snapshots_url).send().await.unwrap();
     assert_eq!(res.status(), StatusCode::OK);
@@ -167,6 +169,7 @@ async fn test_a_snapshot_the_node_refuses_is_422_with_its_reason() {
         }),
     )
     .await;
+    set_vm_status(&app.pool, vm_id, "RUNNING").await;
 
     let res = client
         .post(format!("{}/vms/{}/snapshots", app.address, vm_id))
@@ -187,6 +190,55 @@ async fn test_a_snapshot_the_node_refuses_is_422_with_its_reason() {
         .await
         .unwrap();
     assert_eq!(snapshots[0]["status"], "failed", "{snapshots}");
+}
+
+/// Only a running or paused VM has memory and devices to snapshot: any other
+/// is refused before anything is recorded or its node is asked.
+#[tokio::test]
+async fn test_a_snapshot_of_a_vm_that_is_not_running_is_refused() {
+    let app = spawn_app().await;
+    let client = reqwest::Client::new();
+    let (_, _node) = add_forking_node(&app, "snapshot-node").await;
+    ensure_storage_pool(&client, &app.address).await;
+    let vm_id = create_vm(
+        &client,
+        &app.address,
+        json!({
+            "name": "test-vm-snap-stopped",
+            "hypervisor": "cloud_hv",
+            "boot_vcpus": 1,
+            "max_vcpus": 1,
+            "memory_size": 268435456,
+            "config": {}
+        }),
+    )
+    .await;
+
+    for status in ["CREATED", "SHUTDOWN"] {
+        set_vm_status(&app.pool, vm_id, status).await;
+        let res = client
+            .post(format!("{}/vms/{}/snapshots", app.address, vm_id))
+            .json(&json!({}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::UNPROCESSABLE_ENTITY, "{status}");
+        let body: serde_json::Value = res.json().await.unwrap();
+        assert_eq!(
+            body["message"], "only a running or paused VM can be snapshotted",
+            "{status}: {body}"
+        );
+    }
+
+    let snapshots: serde_json::Value = client
+        .get(format!("{}/vms/{}/snapshots", app.address, vm_id))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(snapshots, json!([]));
 }
 
 #[tokio::test]

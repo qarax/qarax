@@ -33,9 +33,4 @@ pub struct VmDisk {
 
     // Legacy config
     pub config: serde_json::Value,
-
-    /// For OverlayBD disks: ID of the OverlaybdUpper StorageObject holding the
-    /// persistent upper layer (upper.data + upper.index) on a Local or NFS pool.
-    /// None = ephemeral (deleted on VM stop); Some = persistent across VM delete.
-    pub upper_storage_object_id: Option<Uuid>,
 }

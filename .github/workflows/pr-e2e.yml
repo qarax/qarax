@@ -21,7 +21,7 @@ jobs:
         run: make build-release
 
       - name: Upload binaries
-        uses: actions/upload-artifact@v6
+        uses: actions/upload-artifact@v7
         with:
           name: binaries
           path: |
@@ -29,6 +29,7 @@ jobs:
             target/x86_64-unknown-linux-musl/release/qarax-node
             target/x86_64-unknown-linux-musl/release/qarax-init
             target/x86_64-unknown-linux-musl/release/qarax
+            target/x86_64-unknown-linux-musl/release/xtask
           retention-days: 1
 
   e2e:

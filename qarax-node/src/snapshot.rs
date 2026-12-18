@@ -120,9 +120,8 @@ fn io_error(what: impl Into<String>) -> impl FnOnce(io::Error) -> SnapshotDisksE
 
 /// The image files of `config`'s writable disks, which a snapshot of the VM
 /// captures; its read-only disks stay as they are. Refuses a VM with a
-/// writable disk that can't be copied whole while the VM is paused: an OCI
-/// image's disk, whose writable layer OverlayBD holds open; a disk that isn't
-/// a file, such as an iSCSI LUN; and a qcow2 disk, whose metadata Cloud
+/// writable disk that can't be copied whole while the VM is paused: a disk
+/// that isn't a file, such as an iSCSI LUN, and a qcow2 disk, whose metadata Cloud
 /// Hypervisor keeps in memory, writing it to the file only when the guest
 /// flushes the disk.
 pub fn disks_to_capture(config: &VmConfig) -> Result<Vec<String>, SnapshotDisksError> {
@@ -135,11 +134,6 @@ pub fn disks_to_capture(config: &VmConfig) -> Result<Vec<String>, SnapshotDisksE
                     disk.id
                 ))
             };
-            if disk.oci_image_ref.is_some() {
-                return Err(refuse(
-                    "it is an OCI image's, whose writable layer snapshots don't capture yet",
-                ));
-            }
             let Some(path) = disk.path.as_deref() else {
                 return Err(refuse("it has no image file"));
             };
@@ -349,10 +343,6 @@ mod tests {
             DiskConfig {
                 image_format: ImageFormat::Qcow2 as i32,
                 ..disk("qcow2", &raw)
-            },
-            DiskConfig {
-                oci_image_ref: Some("registry:5000/alpine:latest".into()),
-                ..disk("oci", Path::new("/dev/sda"))
             },
             // A block device, as an iSCSI LUN is.
             disk("lun", Path::new("/dev/null")),

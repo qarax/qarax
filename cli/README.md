@@ -43,37 +43,47 @@ qarax vm start 3f6c2b1a-0000-0000-0000-000000000001
 | `qarax storage-object` | Storage object operations |
 | `qarax boot-source` | Boot source operations |
 | `qarax network` | Network operations |
+| `qarax security-group` | Security group operations |
 | `qarax instance-type` | Instance type operations |
 | `qarax vm-template` | VM template operations |
 | `qarax hook` | Lifecycle webhook operations |
 | `qarax transfer` | File transfer operations |
 | `qarax job` | Async job status |
-| `qarax sandbox` | Ephemeral sandbox VMs |
 | `qarax audit-log` | Audit log inspection |
 
 Run `qarax <command> --help` for full usage of any command.
 
-### Sandbox pools
+### Running a VM of a template
 
-Keep standby sandboxes ready for a template so `sandbox create` can claim one instantly:
-
-```bash
-qarax sandbox pool set --template ubuntu-base --min-ready 1
-qarax sandbox pool get --template ubuntu-base
-qarax sandbox pool list
-qarax sandbox create --template ubuntu-base --wait
-qarax sandbox pool delete --template ubuntu-base
-```
-
-Warm claims currently apply to plain template-based sandbox requests; if you pass extra create-time overrides such as `--network`, qarax falls back to the cold provisioning path.
-
-With `--fork`, the pool makes its standbys by forking one booted VM of the template, its seed, and `sandbox create` forks the seed when no standby is ready. `--min-ready 0 --fork` keeps only the seed, so nothing else idles (see [docs/SANDBOX_FORKING.md](../docs/SANDBOX_FORKING.md)):
+`qarax vm run` makes a VM of a template with the guest agent, starts it, and returns once it takes commands. With `--idle-timeout`, qarax suspends it once nothing has called its guest (`exec`, `cp`, `keepalive`...) for that many seconds: saved to its host's disk, it holds none of the host's memory or CPUs, and the next call wakes it where it left off. `qarax vm suspend` suspends one at once, and `qarax vm resume` wakes it (see [docs/VM_FORKING.md](../docs/VM_FORKING.md#suspended-vms)):
 
 ```bash
-qarax sandbox pool set --template ubuntu-base --min-ready 0 --fork
+qarax vm run --template ubuntu-base --name scratch --idle-timeout 600
+qarax vm exec scratch -- uname -a
+qarax vm keepalive scratch
+qarax vm suspend scratch
+qarax vm exec scratch -- uptime
+qarax vm delete scratch
 ```
 
-A template that boots an OCI image takes a pool too: its standby sandboxes have pulled and booted the image, so a claim skips both. With `--fork`, the pool pulls the image once, for its seed.
+A template's pool keeps VMs of it booted, so that `vm run` hands one out at once:
+
+```bash
+qarax vm-template pool set ubuntu-base --min-ready 1
+qarax vm-template pool get ubuntu-base
+qarax vm-template pool list
+qarax vm-template pool delete ubuntu-base
+```
+
+The pool serves a run that takes the template as it is; one that changes it, with `--network` say, boots a VM of its own.
+
+With `--fork`, the pool makes its standbys by forking one booted VM of the template, its seed, and `vm run` forks the seed when no standby is ready. `--min-ready 0 --fork` keeps only the seed, so nothing else idles (see [docs/VM_FORKING.md](../docs/VM_FORKING.md)):
+
+```bash
+qarax vm-template pool set ubuntu-base --min-ready 0 --fork
+```
+
+A template that boots an OCI image takes a pool too: its standbys have pulled and booted the image, so a run skips both. With `--fork`, the pool pulls the image once, for its seed.
 
 ## Provisioning a VM
 
@@ -125,19 +135,24 @@ qarax host gpus node-01
 
 Storage pools group directories where images live on hypervisor hosts.
 
-Pool types: `local`, `nfs`, `overlaybd`
+Pool types: `local`, `nfs`, `block`
 
 ```bash
 # Local pool (host-specific, must specify --host)
 qarax storage-pool create local --name local-images \
   --path /var/lib/qarax/local-images --host node-01
 
-# Shared pools (nfs, overlaybd) auto-attach all UP hosts
+# Shared pools (nfs, block) auto-attach all UP hosts
 qarax storage-pool create nfs --name shared-pool \
   --url nfs://10.0.0.5/export/vms
+```
 
-qarax storage-pool create overlaybd --name obd-pool \
-  --url http://registry:5000
+### Networks
+
+```bash
+# A network, then its bridge on a host (with DHCP and NAT)
+qarax network create --name my-network --subnet 192.168.100.0/24 --gateway 192.168.100.1
+qarax network attach-host --network my-network --host node-01 --bridge-name qbr0
 ```
 
 ### Storage objects and transfers
@@ -204,7 +219,7 @@ VM templates provide reusable VM blueprints:
 qarax vm-template create --name ubuntu-base --image-ref docker.io/library/ubuntu:22.04
 
 # From an existing VM
-qarax vm template create my-vm --name golden-ubuntu
+qarax vm-template create --name golden-ubuntu --from-vm my-vm
 ```
 
 When creating a VM, field precedence is:
@@ -256,7 +271,7 @@ qarax vm create --name my-vm --vcpus 2 --memory 536870912 \
   --boot-source linux-6.1 --tag dev --tag ci
 ```
 
-`--memory` is in bytes (536870912 = 512 MiB).
+`--memory` takes a size with a unit (`512MiB`, `2GiB`) or a number of bytes.
 
 ### VM lifecycle
 
@@ -349,7 +364,7 @@ qarax vm migrate my-vm --host node-02 --connections 4 --max-downtime-ms 500 --ti
 qarax vm migrate my-vm --host node-02 --memory-mode postcopy
 ```
 
-Requires shared storage (NFS or OverlayBD) between both hosts. The migration uses TLS when both hosts' nodes run with `--migration-tls-dir`. A migration between a node with it and one without is refused.
+Requires shared storage (NFS) between both hosts. The migration uses TLS when both hosts' nodes run with `--migration-tls-dir`. A migration between a node with it and one without is refused.
 
 By default a migration copies memory while the guest runs, then pauses it for up to `--max-downtime-ms` to switch over, and cancels at `--timeout-secs` (`--on-timeout finish` switches over anyway). `--memory-mode postcopy` switches over first and moves memory afterwards. That always finishes, even for a guest that writes memory faster than it can be copied, but the VM is lost if the source host or the network fails before all of its memory has moved.
 

@@ -3,9 +3,8 @@ use qarax_api::{
     hosts::{Host, HostStatus},
     storage_objects::{ImageFormat, NewStorageObject, StorageObject, StorageObjectType},
     storage_pools::{
-        AttachPoolHostRequest, CreateDiskRequest, CreateDiskResponse, ImportToPoolRequest,
-        ImportToPoolResponse, NewStoragePool, PoolHost, RegisterLunRequest, StoragePool,
-        StoragePoolType,
+        AttachPoolHostRequest, CreateDiskRequest, CreateDiskResponse, NewStoragePool, PoolHost,
+        RegisterLunRequest, StoragePool, StoragePoolType,
     },
 };
 use serde::Serialize;
@@ -102,18 +101,6 @@ enum StoragePoolCommand {
         #[arg(long, value_parser = parse_size)]
         size: i64,
     },
-    /// Import an OCI image into the pool (convert to OverlayBD)
-    Import {
-        /// Pool name or ID
-        #[arg(long)]
-        pool: String,
-        /// OCI image reference (e.g. public.ecr.aws/docker/library/alpine:latest)
-        #[arg(long)]
-        image_ref: String,
-        /// Name for the resulting storage object
-        #[arg(long)]
-        name: String,
-    },
 }
 
 /// A new pool, of each type with what that type needs. Shared pools (all but
@@ -136,15 +123,6 @@ enum NewPool {
         #[command(flatten)]
         pool: PoolArgs,
         /// The export (e.g. nfs://server/export)
-        #[arg(long)]
-        url: String,
-    },
-    /// An OCI registry serving OverlayBD images
-    #[command(name = "overlaybd")]
-    OverlayBd {
-        #[command(flatten)]
-        pool: PoolArgs,
-        /// The registry (e.g. http://registry:5000)
         #[arg(long)]
         url: String,
     },
@@ -279,12 +257,6 @@ pub async fn run_pool(
                     serde_json::json!({ "url": url }),
                     None,
                 ),
-                NewPool::OverlayBd { pool, url } => (
-                    pool,
-                    StoragePoolType::OverlayBd,
-                    serde_json::json!({ "url": url }),
-                    None,
-                ),
                 NewPool::Block { pool, portal, iqn } => (
                     pool,
                     StoragePoolType::Block,
@@ -396,24 +368,6 @@ pub async fn run_pool(
                 .fetch()
                 .await?;
             created("disk", disk.storage_object_id, output)
-        }
-        StoragePoolCommand::Import {
-            pool,
-            image_ref,
-            name,
-        } => {
-            let id = pool_id(pool).await?;
-            let request = ImportToPoolRequest { name, image_ref };
-            let import: ImportToPoolResponse = client
-                .post(&format!("/storage-pools/{id}/import"))
-                .json(&request)
-                .fetch()
-                .await?;
-            let what = format!(
-                "Importing into storage object: {}",
-                import.storage_object_id
-            );
-            wait::follow(client, &what, import.job_id, &import, output).await
         }
     }
 }

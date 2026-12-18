@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE vms SET last_activity_at = NOW() WHERE id = $1 AND status = 'RUNNING'",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "679d341770c8b55ab0455122397be4e7c37b04319c4ffee1319f9028ad6527b9"
+}

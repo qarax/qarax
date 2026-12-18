@@ -1,12 +1,12 @@
 //! The file routes, short of a guest: what qarax asks the guest agent for
 //! each request, what it sends it of a file, what it makes of each answer,
 //! and what it refuses before calling the agent. The agent itself is tested
-//! in qarax-init, and the whole path in e2e/test_sandboxes.py.
+//! in qarax-init, and the whole path in e2e/test_vm_run.py.
 
 use crate::support::{
     TestApp,
     fake_node::{ForkingNode, add_forking_node, agent_error, reply},
-    running_vm, sandbox_on, spawn_app,
+    running_vm, spawn_app,
 };
 use guest_protocol::{FrameKind, encode_frame};
 use reqwest::{StatusCode, header};
@@ -202,28 +202,4 @@ async fn what_the_guest_refuses_is_a_conflict_and_nothing_there_not_found() {
         .await
         .unwrap();
     assert_eq!(res.status(), StatusCode::NOT_FOUND);
-}
-
-#[tokio::test]
-async fn a_sandboxs_files_are_its_vms() {
-    let app = spawn_app().await;
-    let client = reqwest::Client::new();
-    let (host_id, node) = add_forking_node(&app, "guest-node").await;
-    let vm_id = running_vm(&app, host_id, true).await;
-    let sandbox_id = sandbox_on(&app, vm_id, "READY").await;
-    node.answer_guest_call(file_info("file", 2, 0o644));
-
-    let res = client
-        .put(format!(
-            "{}/sandboxes/{sandbox_id}/files?path=/work/a.py",
-            app.address
-        ))
-        .body("1\n")
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(res.status(), StatusCode::OK);
-    let calls = node.guest_calls();
-    assert_eq!(calls[0].vm_id, vm_id.to_string());
-    assert_eq!(calls[0].upload, b"1\n");
 }

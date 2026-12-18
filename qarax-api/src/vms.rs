@@ -1,3 +1,4 @@
+use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use strum_macros::{Display, EnumString};
@@ -28,6 +29,32 @@ pub struct PlacementPolicy {
     pub spread_tags: Vec<String>,
 }
 
+/// How a VM's vCPUs appear to its guest: as `packages` sockets, each of
+/// `dies_per_package` dies, each of `cores_per_die` cores, each of
+/// `threads_per_core` threads. The four multiply to the VM's `max_vcpus`.
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, ToSchema)]
+pub struct CpuTopology {
+    pub threads_per_core: u8,
+    pub cores_per_die: u8,
+    pub dies_per_package: u8,
+    pub packages: u8,
+}
+
+impl CpuTopology {
+    /// The vCPUs the topology describes.
+    pub fn vcpus(&self) -> u32 {
+        [
+            self.threads_per_core,
+            self.cores_per_die,
+            self.dies_per_package,
+            self.packages,
+        ]
+        .into_iter()
+        .map(u32::from)
+        .product()
+    }
+}
+
 #[derive(Serialize, Deserialize, Debug, Clone, ToSchema)]
 pub struct Vm {
     pub id: Uuid,
@@ -48,7 +75,7 @@ pub struct Vm {
     // CPU configuration
     pub boot_vcpus: i32,
     pub max_vcpus: i32,
-    pub cpu_topology: Option<serde_json::Value>,
+    pub cpu_topology: Option<CpuTopology>,
     pub kvm_hyperv: bool,
 
     // Memory configuration (in bytes)
@@ -61,13 +88,17 @@ pub struct Vm {
     pub memory_prefault: bool,
     pub memory_thp: bool,
 
-    // OCI image boot support
+    /// Seconds without a call to its guest after which the running VM is
+    /// deleted. Without one it is kept.
+    pub idle_timeout_secs: Option<i32>,
+    /// When its guest was last called, or else when the VM was made.
+    pub last_activity_at: DateTime<Utc>,
+
+    /// The OCI image the VM boots: flattened into a read-only EROFS image on
+    /// its host and mounted under an overlay.
     pub image_ref: Option<String>,
-    /// How the VM boots `image_ref`; set exactly when it is.
-    pub image_boot: Option<ImageBoot>,
-    /// The image an EROFS-booted VM boots: `image_ref` pinned to its
-    /// manifest digest by the import on the VM's host, once that has
-    /// finished.
+    /// The image the VM boots: `image_ref` pinned to its manifest digest by
+    /// the import on the VM's host, once that has finished.
     pub image_resolved_ref: Option<String>,
 
     // Cloud-init NoCloud seed data
@@ -111,13 +142,20 @@ pub enum BootMode {
     Firmware,
 }
 
-/// How a VM made from an OCI image boots it.
+/// How an EROFS image is attached to a VM.
 #[derive(
-    Deserialize, Serialize, Debug, Clone, Copy, Eq, PartialEq, EnumString, Display, ToSchema,
+    Deserialize,
+    Serialize,
+    Debug,
+    Clone,
+    Copy,
+    Default,
+    Eq,
+    PartialEq,
+    EnumString,
+    Display,
+    ToSchema,
 )]
-#[cfg_attr(feature = "sqlx", derive(sqlx::Type))]
-#[cfg_attr(feature = "sqlx", sqlx(rename_all = "SCREAMING_SNAKE_CASE"))]
-#[cfg_attr(feature = "sqlx", sqlx(type_name = "image_boot"))]
 #[serde(rename_all = "snake_case")]
 #[strum(serialize_all = "snake_case")]
 #[cfg_attr(
@@ -125,16 +163,17 @@ pub enum BootMode {
     derive(clap::ValueEnum),
     value(rename_all = "snake_case")
 )]
-pub enum ImageBoot {
-    /// The image as a block device, loaded lazily from the registry of an
-    /// OverlayBD pool attached to the VM's host. The root's writes go to a
-    /// writable layer on the host, which a persistent upper keeps.
-    Overlaybd,
-    /// The image flattened into a read-only EROFS image on the VM's host and
-    /// mapped into the guest through virtio-pmem, under an overlay. The
-    /// root's writes go to guest memory and are lost when the VM stops; it
-    /// can't be committed or live-migrated.
-    Erofs,
+pub enum ErofsTransport {
+    /// Use `virtio-pmem` with DAX when supported, falling back to read-only
+    /// `virtio-blk` otherwise (e.g. Firecracker on `<40`-bit physical address
+    /// hosts or Firecracker booting a lazy ublk image).
+    #[default]
+    Auto,
+    /// Require `virtio-pmem` with DAX.
+    Pmem,
+    /// Attach the EROFS image read-only over `virtio-blk` (no shared host
+    /// page cache across VMs; clean guest I/O errors on lazy timeouts).
+    VirtioBlk,
 }
 
 /// How a live migration moves guest memory.
@@ -209,6 +248,9 @@ pub enum VmStatus {
     Created,
     Running,
     Paused,
+    /// Saved to its host's disk and stopped there: a call to its guest, a
+    /// keepalive or a resume wakes it.
+    Suspended,
     Shutdown,
     Migrating,
     Committing,
@@ -274,17 +316,25 @@ pub struct NewVm {
     // CPU
     pub boot_vcpus: Option<i32>,
     pub max_vcpus: Option<i32>,
-    pub cpu_topology: Option<serde_json::Value>,
+    /// Cloud Hypervisor only, as are `kvm_hyperv`, `memory_mergeable`,
+    /// `memory_hugepage_size`, `memory_prefault` and `memory_thp`.
+    pub cpu_topology: Option<CpuTopology>,
+    /// Hyper-V enlightenments, for Windows guests.
     pub kvm_hyperv: Option<bool>,
 
     // Memory
     pub memory_size: Option<i64>,
     pub memory_hotplug_size: Option<i64>,
+    /// Let the host merge the VM's identical memory pages with other VMs' (KSM).
     pub memory_mergeable: Option<bool>,
     pub memory_shared: Option<bool>,
     pub memory_hugepages: Option<bool>,
+    /// The size of the huge pages, in bytes: a power of two, and only with
+    /// `memory_hugepages`. The host's default huge page size when unset.
     pub memory_hugepage_size: Option<i64>,
+    /// Allocate all of the VM's memory before it boots.
     pub memory_prefault: Option<bool>,
+    /// Back the VM's memory with transparent huge pages. On by default.
     pub memory_thp: Option<bool>,
 
     pub boot_source_id: Option<Uuid>,
@@ -292,9 +342,12 @@ pub struct NewVm {
     pub boot_mode: Option<BootMode>,
     pub description: Option<String>,
 
-    /// OCI image reference to use as root filesystem (e.g. "docker.io/library/ubuntu:22.04").
-    /// When set, the handler will check whether the selected host has an OverlayBD storage pool
-    /// and the image is served via lazy block loading (virtio-blk).
+    /// OCI image to boot (e.g. "docker.io/library/ubuntu:22.04"), the
+    /// request's or its template's: flattened into a read-only EROFS image on
+    /// the VM's host and mounted under an overlay. Ephemeral writes live in
+    /// guest memory (tmpfs) unless `image_upper_size_bytes` is set; persistent
+    /// writes go to an ext4 disk in `persistent_upper_pool_id`. Needs boot
+    /// mode `kernel`.
     pub image_ref: Option<String>,
 
     /// Cloud-init user-data (raw YAML). When provided a NoCloud seed image is
@@ -329,17 +382,25 @@ pub struct NewVm {
     /// is used instead and this field is ignored.
     pub numa_config: Option<serde_json::Value>,
 
-    /// When set alongside `image_ref`, the OverlayBD upper layer (upper.data +
-    /// upper.index) is stored as a persistent `OverlaybdUpper` StorageObject on
-    /// this pool instead of being ephemeral. The pool must be Local or NFS and
-    /// must be attached to the host running the VM. OverlayBD only.
+    /// When set alongside `image_ref`, the VM's writable upper layer is stored
+    /// persistently on this pool (Local or NFS, attached to the host running
+    /// the VM) instead of being ephemeral: a sparse ext4 `Disk` mounted as
+    /// the overlay's `upperdir`.
     pub persistent_upper_pool_id: Option<Uuid>,
 
-    /// How to boot `image_ref` (the request's or its template's):
-    /// `overlaybd` (the default) or `erofs`, which needs neither an
-    /// OverlayBD pool nor a registry of qarax's, but keeps the root's writes
-    /// in guest memory only. Needs `image_ref`, and boot mode `kernel`.
-    pub image_boot: Option<ImageBoot>,
+    /// Logical size in bytes of the writable ext4 upper disk of a VM booting
+    /// `image_ref`. When `persistent_upper_pool_id` is set, sizes that
+    /// persistent disk (default 64 GiB sparse). When `persistent_upper_pool_id`
+    /// is unset, creates a host-local ephemeral sparse ext4 upper disk of this
+    /// size instead of keeping writes in guest RAM (`tmpfs`).
+    #[serde(default)]
+    pub image_upper_size_bytes: Option<i64>,
+
+    /// How to attach the read-only EROFS image to the VM: `auto` (default:
+    /// `virtio-pmem` with DAX where supported, `virtio-blk` fallback
+    /// otherwise), `pmem`, or `virtio_blk`. Needs `image_ref`.
+    #[serde(default)]
+    pub image_transport: Option<ErofsTransport>,
 
     /// Placement policy controlling host reservation classes, labels, affinity,
     /// anti-affinity, and spread preferences during scheduling.
@@ -373,6 +434,22 @@ pub fn default_vm_config() -> serde_json::Value {
 pub struct CreateVmResponse {
     pub vm_id: Uuid,
     pub job_id: Uuid,
+}
+
+/// A VM of a template to run.
+#[derive(Serialize, Deserialize, Debug, Clone, ToSchema)]
+pub struct RunVmRequest {
+    pub name: String,
+    /// Delete the VM once nothing has called its guest for this many
+    /// seconds, counted from when it is ready. Unset, it is kept.
+    #[schema(minimum = 1)]
+    pub idle_timeout_secs: Option<i32>,
+    /// Size the VM by this instead of by its template. The template's pool
+    /// has no such VM to give, so the VM is booted.
+    pub instance_type_id: Option<Uuid>,
+    /// Attach the VM to this network instead of its template's. The
+    /// template's pool has no such VM to give, so the VM is booted.
+    pub network_id: Option<Uuid>,
 }
 
 #[derive(Deserialize, Serialize, ToSchema)]
@@ -410,7 +487,7 @@ pub struct CreateSnapshotRequest {
     /// Human-readable name for the snapshot (auto-generated if omitted).
     pub name: Option<String>,
     /// Storage pool to place the snapshot in. Defaults to the pool of the
-    /// VM's primary disk, or any active non-OverlayBD pool.
+    /// VM's primary disk, or any active pool.
     pub storage_pool_id: Option<Uuid>,
 }
 
@@ -421,7 +498,7 @@ pub struct RestoreRequest {
 
 #[derive(Serialize, Debug, Deserialize, ToSchema)]
 pub struct AttachDiskRequest {
-    /// Storage object ID (any type: disk, oci_image, iso, etc.).
+    /// Storage object ID (any type: disk, iso, etc.).
     pub storage_object_id: Uuid,
     /// Logical device name inside the VM (e.g. "vda"); auto-generated if omitted.
     pub logical_name: Option<String>,
@@ -484,4 +561,10 @@ pub struct CommitVmRequest {
 pub struct CommitVmResponse {
     pub vm_id: Uuid,
     pub job_id: Uuid,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, Default, ToSchema)]
+pub struct ForkVmRequest {
+    /// How many forks to make, from 1 to 16 (default 1).
+    pub count: Option<u32>,
 }

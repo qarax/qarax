@@ -23,9 +23,6 @@ pub struct StoragePool {
 pub enum StoragePoolType {
     Local,
     Nfs,
-    #[cfg_attr(feature = "sqlx", sqlx(rename = "OVERLAYBD"))]
-    #[serde(alias = "overlaybd")]
-    OverlayBd,
     Block,
 }
 
@@ -33,14 +30,10 @@ impl StoragePoolType {
     /// Whether this pool type represents shared storage accessible from multiple hosts.
     ///
     /// NFS pools are accessible from multiple hosts at the same path.
-    /// OverlayBD pools are backed by a shared OCI registry.
     /// BLOCK pools are iSCSI targets, reachable from any initiator on the network.
     /// Local pools are host-specific and must be attached explicitly.
     pub fn is_shared(&self) -> bool {
-        matches!(
-            self,
-            StoragePoolType::Nfs | StoragePoolType::OverlayBd | StoragePoolType::Block
-        )
+        matches!(self, StoragePoolType::Nfs | StoragePoolType::Block)
     }
 
     /// Whether VMs using this pool type can be live-migrated.
@@ -82,20 +75,6 @@ pub struct PoolHost {
 #[derive(Serialize, Debug, Deserialize, ToSchema)]
 pub struct AttachPoolHostRequest {
     pub host_id: Uuid,
-}
-
-#[derive(Serialize, Debug, Deserialize, ToSchema)]
-pub struct ImportToPoolRequest {
-    /// Human-readable name for the resulting storage object.
-    pub name: String,
-    /// OCI image reference (e.g. `public.ecr.aws/docker/library/alpine:latest`).
-    pub image_ref: String,
-}
-
-#[derive(Deserialize, Serialize, ToSchema)]
-pub struct ImportToPoolResponse {
-    pub job_id: Uuid,
-    pub storage_object_id: Uuid,
 }
 
 #[derive(Serialize, Debug, Deserialize, ToSchema)]

@@ -1,8 +1,8 @@
 use std::collections::BTreeMap;
 
-use serde::{Deserialize, Serialize};
+use chrono::{DateTime, Utc};
+use serde::Deserialize;
 use sqlx::{PgPool, Postgres, Transaction, types::Json};
-use utoipa::ToSchema;
 use uuid::Uuid;
 
 use crate::{
@@ -14,24 +14,74 @@ use crate::{
 use crate::model::network_interfaces::RateLimiterConfig;
 use qarax_api::vms::default_vm_config;
 pub use qarax_api::vms::{
-    BootMode, Hypervisor, ImageBoot, MigrationMemoryMode, MigrationOptions, MigrationTimeoutAction,
-    NewVm, NewVmNetwork, PlacementPolicy, Vm, VmStatus,
+    BootMode, CpuTopology, ErofsTransport, ForkVmRequest, Hypervisor, MigrationMemoryMode,
+    MigrationOptions, MigrationTimeoutAction, NewVm, NewVmNetwork, PlacementPolicy, RunVmRequest,
+    Vm, VmStatus,
 };
 use validator::Validate;
-
-#[derive(Serialize, Deserialize, Debug, Clone, ToSchema)]
-pub struct CpuTopology {
-    pub threads_per_core: Option<i32>,
-    pub cores_per_die: Option<i32>,
-    pub dies_per_package: Option<i32>,
-    pub packages: Option<i32>,
-}
 
 pub const GUEST_AGENT_CONFIG_KEY: &str = "guest_agent";
 const LEGACY_SANDBOX_EXEC_CONFIG_KEY: &str = "sandbox_exec";
 pub const HA_ENABLED_CONFIG_KEY: &str = "ha_enabled";
 pub const FAILED_OVER_FROM_CONFIG_KEY: &str = "failed_over_from";
 pub const DISK_RATE_LIMITER_CONFIG_KEY: &str = "disk_rate_limiter";
+pub const IMAGE_UPPER_SIZE_BYTES_CONFIG_KEY: &str = "image_upper_size_bytes";
+pub const IMAGE_TRANSPORT_CONFIG_KEY: &str = "image_transport";
+
+/// Logical name of the persistent ext4 upper disk attached to an EROFS VM,
+/// which the node uses as the disk's id (`IMAGE_UPPER_DISK_ID` there).
+pub const EROFS_UPPER_DISK_LOGICAL_NAME: &str = "image_upper";
+/// Default virtual size for a persistent EROFS ext4 upper disk (64 GiB sparse).
+pub const DEFAULT_EROFS_UPPER_SIZE_BYTES: i64 = 64 * 1024 * 1024 * 1024;
+/// Minimum size for an ext4 upper disk (16 MiB so mke2fs can create a journal).
+pub const MIN_EROFS_UPPER_SIZE_BYTES: i64 = 16 * 1024 * 1024;
+
+pub fn image_upper_size_bytes(config: &serde_json::Value) -> Option<i64> {
+    config
+        .get(IMAGE_UPPER_SIZE_BYTES_CONFIG_KEY)
+        .and_then(|v| v.as_i64())
+}
+
+pub fn set_image_upper_size_bytes(config: &mut serde_json::Value, size_bytes: Option<i64>) {
+    if !config.is_object() {
+        *config = default_vm_config();
+    }
+    if let Some(map) = config.as_object_mut() {
+        match size_bytes {
+            Some(size) => {
+                map.insert(
+                    IMAGE_UPPER_SIZE_BYTES_CONFIG_KEY.to_string(),
+                    serde_json::json!(size),
+                );
+            }
+            None => {
+                map.remove(IMAGE_UPPER_SIZE_BYTES_CONFIG_KEY);
+            }
+        }
+    }
+}
+
+pub fn image_transport(config: &serde_json::Value) -> Option<ErofsTransport> {
+    config
+        .get(IMAGE_TRANSPORT_CONFIG_KEY)
+        .and_then(|v| serde_json::from_value(v.clone()).ok())
+}
+
+pub fn set_image_transport(config: &mut serde_json::Value, transport: Option<ErofsTransport>) {
+    if !config.is_object() {
+        *config = default_vm_config();
+    }
+    if let Some(map) = config.as_object_mut() {
+        match transport {
+            Some(t) => {
+                map.insert(IMAGE_TRANSPORT_CONFIG_KEY.to_string(), serde_json::json!(t));
+            }
+            None => {
+                map.remove(IMAGE_TRANSPORT_CONFIG_KEY);
+            }
+        }
+    }
+}
 
 /// The VM-wide disk limit recorded in a VM's config, if any (see
 /// [`NewVm::disk_rate_limiter`]).
@@ -202,7 +252,7 @@ pub struct VmRow {
     // CPU configuration
     pub boot_vcpus: i32,
     pub max_vcpus: i32,
-    pub cpu_topology: Option<Json<serde_json::Value>>,
+    pub cpu_topology: Option<Json<CpuTopology>>,
     pub kvm_hyperv: bool,
 
     // Memory configuration
@@ -215,8 +265,10 @@ pub struct VmRow {
     pub memory_prefault: bool,
     pub memory_thp: bool,
 
+    pub idle_timeout_secs: Option<i32>,
+    pub last_activity_at: DateTime<Utc>,
+
     pub image_ref: Option<String>,
-    pub image_boot: Option<ImageBoot>,
     pub image_resolved_ref: Option<String>,
 
     pub cloud_init_user_data: Option<String>,
@@ -257,8 +309,10 @@ impl From<VmRow> for Vm {
             memory_prefault: row.memory_prefault,
             memory_thp: row.memory_thp,
 
+            idle_timeout_secs: row.idle_timeout_secs,
+            last_activity_at: row.last_activity_at,
+
             image_ref: row.image_ref,
-            image_boot: row.image_boot,
             image_resolved_ref: row.image_resolved_ref,
 
             cloud_init_user_data: row.cloud_init_user_data,
@@ -273,10 +327,11 @@ impl From<VmRow> for Vm {
 /// The operations that move a VM out of its current status: the statuses
 /// each one may start from, and the status it moves the VM to.
 ///
-/// `Pending`, `Migrating` and `Committing` belong to the job that set them,
-/// and only that job moves the VM out again (with [`transition`] from that
-/// status). The one exception is a force-stop, the way out for a VM whose job
-/// died with the control plane.
+/// `Pending`, `Migrating` and `Committing` belong to the job (or the suspend
+/// or wake) that set them, and only that moves the VM out again (with
+/// [`transition`] from that status). The one exception is a force-stop, the
+/// way out for a VM whose job died with the control plane. A `Suspended` VM is
+/// woken by a resume, which isn't a [`VmOp::Resume`] of it, or deleted.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum VmOp {
     Start,
@@ -284,6 +339,7 @@ pub enum VmOp {
     ForceStop,
     Pause,
     Resume,
+    Suspend,
     Restore,
     Migrate,
     Commit,
@@ -301,6 +357,7 @@ impl VmOp {
             VmOp::ForceStop => &[
                 Unknown, Pending, Created, Running, Paused, Shutdown, Migrating, Committing,
             ],
+            VmOp::Suspend => &[Running],
             VmOp::Migrate => &[Running, Paused],
             VmOp::Commit => &[Created, Shutdown],
             VmOp::Failover => &[Running, Paused, Unknown],
@@ -308,10 +365,10 @@ impl VmOp {
     }
 
     /// The status the VM takes: for a job (start, restore, migrate, commit)
-    /// the one it holds while the job runs, otherwise the final one.
+    /// or a suspend the one it holds while that runs, otherwise the final one.
     pub fn target(self) -> VmStatus {
         match self {
-            VmOp::Start | VmOp::Restore => VmStatus::Pending,
+            VmOp::Start | VmOp::Restore | VmOp::Suspend => VmStatus::Pending,
             VmOp::Stop | VmOp::ForceStop => VmStatus::Shutdown,
             VmOp::Pause => VmStatus::Paused,
             VmOp::Resume => VmStatus::Running,
@@ -340,6 +397,12 @@ impl VmOp {
             (VmOp::Start, VmStatus::Paused) => {
                 "VM is paused; use POST /vms/{vm_id}/resume instead".into()
             }
+            (VmOp::Start, VmStatus::Suspended) => {
+                "VM is suspended; use POST /vms/{vm_id}/resume instead".into()
+            }
+            (VmOp::Suspend, _) => {
+                format!("VM must be running to suspend (current status: {status})")
+            }
             (VmOp::Start, _) => "VM is already running".into(),
             (VmOp::Restore, _) => "VM must be stopped before restoring".into(),
             (VmOp::Migrate, _) => {
@@ -360,7 +423,7 @@ pub struct ResolvedNewVm {
     pub architecture: Option<String>,
     pub boot_vcpus: i32,
     pub max_vcpus: i32,
-    pub cpu_topology: Option<serde_json::Value>,
+    pub cpu_topology: Option<CpuTopology>,
     pub kvm_hyperv: Option<bool>,
     pub memory_size: i64,
     pub memory_hotplug_size: Option<i64>,
@@ -375,8 +438,6 @@ pub struct ResolvedNewVm {
     pub boot_mode: Option<BootMode>,
     pub description: Option<String>,
     pub image_ref: Option<String>,
-    /// Set exactly when `image_ref` is.
-    pub image_boot: Option<ImageBoot>,
     pub cloud_init_user_data: Option<String>,
     pub cloud_init_meta_data: Option<String>,
     pub cloud_init_network_config: Option<String>,
@@ -443,7 +504,8 @@ pub async fn resolve_create_request(pool: &PgPool, request: NewVm) -> Result<Res
         accelerator_config,
         numa_config,
         persistent_upper_pool_id,
-        image_boot,
+        image_upper_size_bytes,
+        image_transport,
         placement_policy,
         guest_agent,
         ha_enabled,
@@ -545,18 +607,31 @@ pub async fn resolve_create_request(pool: &PgPool, request: NewVm) -> Result<Res
             .as_ref()
             .and_then(|template| template.boot_mode.clone())
     });
-    let image_boot = resolve_image_boot(
-        image_ref.as_deref(),
-        image_boot.or_else(|| {
-            vm_template
-                .as_ref()
-                .and_then(|template| template.image_boot)
-        }),
-        boot_mode.as_ref(),
-        persistent_upper_pool_id,
-    )?;
+    check_image_boot_mode(image_ref.as_deref(), boot_mode.as_ref())?;
 
-    Ok(ResolvedNewVm {
+    if let Some(size) = image_upper_size_bytes {
+        if image_ref.is_none() {
+            return Err(Error::UnprocessableEntity(
+                "image_upper_size_bytes needs an image_ref".into(),
+            ));
+        }
+        if size < MIN_EROFS_UPPER_SIZE_BYTES {
+            return Err(Error::UnprocessableEntity(format!(
+                "image_upper_size_bytes must be at least {MIN_EROFS_UPPER_SIZE_BYTES} bytes (16 MiB)"
+            )));
+        }
+        set_image_upper_size_bytes(&mut config, Some(size));
+    }
+    if let Some(transport) = image_transport {
+        if image_ref.is_none() {
+            return Err(Error::UnprocessableEntity(
+                "image_transport needs an image_ref".into(),
+            ));
+        }
+        set_image_transport(&mut config, Some(transport));
+    }
+
+    let vm = ResolvedNewVm {
         name,
         tags: tags.unwrap_or_default(),
         hypervisor,
@@ -564,15 +639,11 @@ pub async fn resolve_create_request(pool: &PgPool, request: NewVm) -> Result<Res
         boot_vcpus,
         max_vcpus,
         cpu_topology: cpu_topology
-            .or_else(|| {
-                instance_type
-                    .as_ref()
-                    .and_then(|it| it.cpu_topology.clone())
-            })
+            .or_else(|| instance_type.as_ref().and_then(|it| it.cpu_topology))
             .or_else(|| {
                 vm_template
                     .as_ref()
-                    .and_then(|template| template.cpu_topology.clone())
+                    .and_then(|template| template.cpu_topology)
             }),
         kvm_hyperv: kvm_hyperv
             .or_else(|| instance_type.as_ref().and_then(|it| it.kvm_hyperv))
@@ -652,7 +723,6 @@ pub async fn resolve_create_request(pool: &PgPool, request: NewVm) -> Result<Res
                 .and_then(|template| template.description.clone())
         }),
         image_ref,
-        image_boot,
         cloud_init_user_data: cloud_init_user_data.or_else(|| {
             vm_template
                 .as_ref()
@@ -707,41 +777,64 @@ pub async fn resolve_create_request(pool: &PgPool, request: NewVm) -> Result<Res
                 .unwrap_or_else(default_vm_config),
             config,
         ),
-    })
+    };
+    check_tuning(&vm)?;
+    Ok(vm)
 }
 
-/// How a VM boots its image: as asked, through OverlayBD by default. A VM
-/// without an image has none.
-pub(crate) fn resolve_image_boot(
-    image_ref: Option<&str>,
-    image_boot: Option<ImageBoot>,
-    boot_mode: Option<&BootMode>,
-    persistent_upper_pool_id: Option<Uuid>,
-) -> Result<Option<ImageBoot>, Error> {
-    match (image_ref, image_boot) {
-        (None, None) => Ok(None),
-        (None, Some(_)) => Err(Error::UnprocessableEntity(
-            "image_boot needs an image_ref, from the request or its VM template".into(),
-        )),
-        (Some(_), None | Some(ImageBoot::Overlaybd)) => Ok(Some(ImageBoot::Overlaybd)),
-        (Some(_), Some(ImageBoot::Erofs)) => {
-            if persistent_upper_pool_id.is_some() {
-                return Err(Error::UnprocessableEntity(
-                    "persistent_upper_pool_id is for image_boot overlaybd: a VM booted from \
-                     EROFS keeps its root's writes in guest memory"
-                        .into(),
-                ));
-            }
-            if boot_mode == Some(&BootMode::Firmware) {
-                return Err(Error::UnprocessableEntity(
-                    "image_boot erofs boots the image with the VM's kernel: it needs boot_mode \
-                     kernel"
-                        .into(),
-                ));
-            }
-            Ok(Some(ImageBoot::Erofs))
+/// A VM's CPU and memory tuning is something its hypervisor can boot.
+fn check_tuning(vm: &ResolvedNewVm) -> Result<(), Error> {
+    if let Some(topology) = vm.cpu_topology
+        && i64::from(topology.vcpus()) != i64::from(vm.max_vcpus)
+    {
+        return Err(Error::UnprocessableEntity(format!(
+            "cpu_topology describes {} vCPUs, and the VM's max_vcpus is {}",
+            topology.vcpus(),
+            vm.max_vcpus
+        )));
+    }
+    if let Some(size) = vm.memory_hugepage_size {
+        if vm.memory_hugepages != Some(true) {
+            return Err(Error::UnprocessableEntity(
+                "memory_hugepage_size needs memory_hugepages".into(),
+            ));
+        }
+        if size <= 0 || size & (size - 1) != 0 {
+            return Err(Error::UnprocessableEntity(
+                "memory_hugepage_size must be a power of two".into(),
+            ));
         }
     }
+    if vm.hypervisor == Hypervisor::Firecracker {
+        let set = [
+            ("cpu_topology", vm.cpu_topology.is_some()),
+            ("kvm_hyperv", vm.kvm_hyperv == Some(true)),
+            ("memory_mergeable", vm.memory_mergeable == Some(true)),
+            ("memory_hugepage_size", vm.memory_hugepage_size.is_some()),
+            ("memory_prefault", vm.memory_prefault == Some(true)),
+            ("memory_thp", vm.memory_thp == Some(false)),
+        ];
+        if let Some((field, _)) = set.into_iter().find(|(_, set)| *set) {
+            return Err(Error::UnprocessableEntity(format!(
+                "{field} isn't supported for firecracker VMs"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Refuse an image for a VM that boots firmware: the image's EROFS root is
+/// mounted by an initramfs the VM's kernel boots.
+pub(crate) fn check_image_boot_mode(
+    image_ref: Option<&str>,
+    boot_mode: Option<&BootMode>,
+) -> Result<(), Error> {
+    if image_ref.is_some() && boot_mode == Some(&BootMode::Firmware) {
+        return Err(Error::UnprocessableEntity(
+            "an image_ref is booted with the VM's kernel: it needs boot_mode kernel".into(),
+        ));
+    }
+    Ok(())
 }
 
 /// Ordered by name.
@@ -775,8 +868,9 @@ SELECT id,
         memory_hugepage_size as "memory_hugepage_size?",
         memory_prefault as "memory_prefault!",
         memory_thp as "memory_thp!",
+        idle_timeout_secs as "idle_timeout_secs?",
+        last_activity_at,
         image_ref as "image_ref?",
-        image_boot as "image_boot: _",
         image_resolved_ref as "image_resolved_ref?",
         cloud_init_user_data as "cloud_init_user_data?",
         cloud_init_meta_data as "cloud_init_meta_data?",
@@ -827,8 +921,9 @@ SELECT id,
         memory_hugepage_size as "memory_hugepage_size?",
         memory_prefault as "memory_prefault!",
         memory_thp as "memory_thp!",
+        idle_timeout_secs as "idle_timeout_secs?",
+        last_activity_at,
         image_ref as "image_ref?",
-        image_boot as "image_boot: _",
         image_resolved_ref as "image_resolved_ref?",
         cloud_init_user_data as "cloud_init_user_data?",
         cloud_init_meta_data as "cloud_init_meta_data?",
@@ -871,8 +966,9 @@ SELECT id,
         memory_hugepage_size as "memory_hugepage_size?",
         memory_prefault as "memory_prefault!",
         memory_thp as "memory_thp!",
+        idle_timeout_secs as "idle_timeout_secs?",
+        last_activity_at,
         image_ref as "image_ref?",
-        image_boot as "image_boot: _",
         image_resolved_ref as "image_resolved_ref?",
         cloud_init_user_data as "cloud_init_user_data?",
         cloud_init_meta_data as "cloud_init_meta_data?",
@@ -898,6 +994,92 @@ pub async fn create_tx(
     create_tx_with_status(tx, vm, host_id, VmStatus::Created).await
 }
 
+/// Set a VM's idle timeout, which counts from now, or take it away.
+pub async fn set_idle_timeout<'e>(
+    executor: impl sqlx::PgExecutor<'e>,
+    vm_id: Uuid,
+    idle_timeout_secs: Option<i32>,
+) -> Result<(), sqlx::Error> {
+    sqlx::query!(
+        "UPDATE vms SET idle_timeout_secs = $2, last_activity_at = NOW() WHERE id = $1",
+        vm_id,
+        idle_timeout_secs
+    )
+    .execute(executor)
+    .await?;
+    Ok(())
+}
+
+/// The running VMs nothing has called the guest of for longer than their
+/// idle timeout.
+pub async fn list_idle(pool: &PgPool) -> Result<Vec<Uuid>, sqlx::Error> {
+    sqlx::query_scalar!(
+        r#"
+SELECT id
+FROM vms
+WHERE status = 'RUNNING'
+  AND last_activity_at + make_interval(secs => idle_timeout_secs) < NOW()
+        "#
+    )
+    .fetch_all(pool)
+    .await
+}
+
+/// Count now as the VM's last activity.
+pub async fn touch_activity(pool: &PgPool, vm_id: Uuid) -> Result<(), sqlx::Error> {
+    sqlx::query!(
+        "UPDATE vms SET last_activity_at = NOW() WHERE id = $1",
+        vm_id
+    )
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+/// Count now as the VM's last activity if it is running, and say whether it
+/// is. This and the idle reaper's [`claim_idle`] take turns on the VM's row:
+/// a touch after the claim finds the VM no longer running, and a claim after
+/// the touch finds it no longer idle.
+pub async fn touch_if_running(pool: &PgPool, vm_id: Uuid) -> Result<bool, sqlx::Error> {
+    let touched = sqlx::query!(
+        "UPDATE vms SET last_activity_at = NOW() WHERE id = $1 AND status = 'RUNNING'",
+        vm_id
+    )
+    .execute(pool)
+    .await?;
+    Ok(touched.rows_affected() == 1)
+}
+
+/// Move VM `vm_id` from `RUNNING` to `PENDING`, for the idle reaper to
+/// suspend it, if it is still idle past its timeout, and say whether it did:
+/// a call to its guest may have touched it ([`touch_if_running`]) since the
+/// reaper listed it.
+pub async fn claim_idle(pool: &PgPool, vm_id: Uuid) -> Result<bool, sqlx::Error> {
+    let mut tx = pool.begin().await?;
+    let idle = sqlx::query_scalar!(
+        r#"
+SELECT id
+FROM vms
+WHERE id = $1
+  AND status = 'RUNNING'
+  AND last_activity_at + make_interval(secs => idle_timeout_secs) < NOW()
+FOR UPDATE
+        "#,
+        vm_id
+    )
+    .fetch_optional(tx.as_mut())
+    .await?;
+    if idle.is_none() {
+        return Ok(false);
+    }
+    let previous = transition_tx(&mut tx, vm_id, &[VmStatus::Running], VmStatus::Pending).await?;
+    tx.commit().await?;
+    if let Some(previous) = previous {
+        announce_transition(pool, vm_id, previous, VmStatus::Pending).await;
+    }
+    Ok(previous.is_some())
+}
+
 /// Creates a VM row with a specific initial status inside the given transaction.
 pub async fn create_tx_with_status(
     tx: &mut Transaction<'_, Postgres>,
@@ -914,7 +1096,7 @@ INSERT INTO vms (
     boot_vcpus, max_vcpus, cpu_topology, kvm_hyperv,
     memory_size, memory_hotplug_size, memory_mergeable, memory_shared,
     memory_hugepages, memory_hugepage_size, memory_prefault, memory_thp,
-    boot_source_id, boot_mode, description, image_ref, image_boot,
+    boot_source_id, boot_mode, description, image_ref,
     cloud_init_user_data, cloud_init_meta_data, cloud_init_network_config,
     config
 )
@@ -923,9 +1105,9 @@ VALUES (
     $7, $8, $9, $10,
     $11, $12, $13, $14,
     $15, $16, $17, $18,
-    $19, $20, $21, $22, $23,
-    $24, $25, $26,
-    $27
+    $19, $20, $21, $22,
+    $23, $24, $25,
+    $26
 )
         "#,
         id,
@@ -936,7 +1118,7 @@ VALUES (
         vm.hypervisor.clone() as Hypervisor,
         vm.boot_vcpus,
         vm.max_vcpus,
-        vm.cpu_topology.as_ref(),
+        vm.cpu_topology.map(Json) as Option<Json<CpuTopology>>,
         vm.kvm_hyperv.unwrap_or(false),
         vm.memory_size,
         vm.memory_hotplug_size,
@@ -945,12 +1127,12 @@ VALUES (
         vm.memory_hugepages.unwrap_or(false),
         vm.memory_hugepage_size,
         vm.memory_prefault.unwrap_or(false),
-        vm.memory_thp.unwrap_or(false),
+        // Cloud Hypervisor's default.
+        vm.memory_thp.unwrap_or(true),
         vm.boot_source_id,
         vm.boot_mode.clone().unwrap_or(BootMode::Kernel) as BootMode,
         vm.description.as_deref(),
         vm.image_ref.as_deref(),
-        vm.image_boot as Option<ImageBoot>,
         vm.cloud_init_user_data.as_deref(),
         vm.cloud_init_meta_data.as_deref(),
         vm.cloud_init_network_config.as_deref(),
@@ -962,8 +1144,8 @@ VALUES (
     Ok(id)
 }
 
-/// A row for a VM forked from `source_id`: the source's host and
-/// configuration, its image and how it boots it included, under a new name,
+/// A row for a VM forked from `source_id`: the source's host,
+/// configuration and idle timeout, its image included, under a new name,
 /// `PENDING` until its node has started it.
 /// `memory_copy_on_write`: the fork's memory maps its source's memory image
 /// (see [`transition_tx`]).
@@ -981,8 +1163,8 @@ INSERT INTO vms (
     boot_vcpus, max_vcpus, cpu_topology, kvm_hyperv,
     memory_size, memory_hotplug_size, memory_mergeable, memory_shared,
     memory_hugepages, memory_hugepage_size, memory_prefault, memory_thp,
-    memory_copy_on_write,
-    boot_source_id, boot_mode, description, image_ref, image_boot, image_resolved_ref,
+    idle_timeout_secs, memory_copy_on_write,
+    boot_source_id, boot_mode, description, image_ref, image_resolved_ref,
     cloud_init_user_data, cloud_init_meta_data, cloud_init_network_config,
     config
 )
@@ -991,8 +1173,8 @@ SELECT
     boot_vcpus, max_vcpus, cpu_topology, kvm_hyperv,
     memory_size, memory_hotplug_size, memory_mergeable, memory_shared,
     memory_hugepages, memory_hugepage_size, memory_prefault, memory_thp,
-    $4,
-    boot_source_id, boot_mode, description, image_ref, image_boot, image_resolved_ref,
+    idle_timeout_secs, $4,
+    boot_source_id, boot_mode, description, image_ref, image_resolved_ref,
     cloud_init_user_data, cloud_init_meta_data, cloud_init_network_config,
     config
 FROM vms
@@ -1021,14 +1203,15 @@ pub struct ActiveVm {
 }
 
 /// VMs the VM monitor reconciles against their node. VMs held by a job
-/// (`Pending`, `Migrating`, `Committing`) are left to that job.
+/// (`Pending`, `Migrating`, `Committing`) are left to that job, and a
+/// suspended VM's node has nothing of it running.
 pub async fn list_active(pool: &PgPool) -> Result<Vec<ActiveVm>, sqlx::Error> {
     sqlx::query_as!(
         ActiveVm,
         r#"
 SELECT id, status AS "status: _", host_id AS "host_id!"
 FROM vms
-WHERE status NOT IN ('SHUTDOWN', 'UNKNOWN', 'PENDING', 'MIGRATING', 'COMMITTING')
+WHERE status NOT IN ('SHUTDOWN', 'UNKNOWN', 'PENDING', 'MIGRATING', 'COMMITTING', 'SUSPENDED')
   AND host_id IS NOT NULL
         "#
     )
@@ -1078,7 +1261,8 @@ pub async fn transition(
 /// A VM whose memory is copy-on-write (a fork's) stops being so when it moves
 /// on to a hypervisor process of its own: when it is started or restored
 /// (`PENDING`), migrated (`MIGRATING`) or failed over (`CREATED`). A fork
-/// is created `PENDING`, without a transition.
+/// is created `PENDING`, without a transition. The memory its node last
+/// measured it to hold was of the process before, and goes too.
 pub async fn transition_tx(
     tx: &mut Transaction<'_, Postgres>,
     vm_id: Uuid,
@@ -1093,7 +1277,11 @@ WITH previous AS (
 UPDATE vms
 SET status = $3,
     memory_copy_on_write = memory_copy_on_write
-        AND $3::vm_status NOT IN ('PENDING', 'MIGRATING', 'CREATED')
+        AND $3::vm_status NOT IN ('PENDING', 'MIGRATING', 'CREATED'),
+    memory_private_bytes = CASE
+        WHEN $3::vm_status IN ('PENDING', 'MIGRATING', 'CREATED') THEN NULL
+        ELSE memory_private_bytes
+    END
 FROM previous
 WHERE vms.id = previous.id
 RETURNING previous.status AS "status: VmStatus"
@@ -1110,9 +1298,9 @@ RETURNING previous.status AS "status: VmStatus"
 /// measured it (`(vm id, bytes)`). A VM that has left the host since keeps
 /// what it had.
 ///
-/// Only for VMs whose memory is copy-on-write, the ones charged by it: the
-/// node reports every VM on every probe, and writing each would rewrite the
-/// row of every VM there is twice a minute.
+/// Only for VMs charged by use (`vm_charged_by_use`), the ones charged by it:
+/// the node reports every VM on every probe, and writing each would rewrite
+/// the row of every VM there is twice a minute.
 pub async fn record_private_memory(
     pool: &PgPool,
     host_id: Uuid,
@@ -1124,7 +1312,7 @@ pub async fn record_private_memory(
 UPDATE vms SET memory_private_bytes = usage.bytes
 FROM UNNEST($2::uuid[], $3::bigint[]) AS usage(id, bytes)
 WHERE vms.id = usage.id AND vms.host_id = $1
-  AND vms.memory_copy_on_write
+  AND vm_charged_by_use(vms)
   AND vms.memory_private_bytes IS DISTINCT FROM usage.bytes
         "#,
         host_id,
@@ -1134,6 +1322,17 @@ WHERE vms.id = usage.id AND vms.host_id = $1
     .execute(pool)
     .await?;
     Ok(())
+}
+
+/// Whether the VM is charged by use (`hosts::Charge::ByUse`): a fork that
+/// shares its source's memory, or a VM with an idle timeout.
+pub async fn charged_by_use(pool: &PgPool, vm_id: Uuid) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar!(
+        r#"SELECT vm_charged_by_use(vms) AS "charged_by_use!" FROM vms WHERE id = $1"#,
+        vm_id
+    )
+    .fetch_one(pool)
+    .await
 }
 
 /// Emit the SSE event and enqueue lifecycle hooks for a committed status
@@ -1175,8 +1374,7 @@ pub async fn clear_image_ref<'e>(
     vm_id: Uuid,
 ) -> Result<(), sqlx::Error> {
     sqlx::query!(
-        "UPDATE vms SET image_ref = NULL, image_boot = NULL, image_resolved_ref = NULL \
-         WHERE id = $1",
+        "UPDATE vms SET image_ref = NULL, image_resolved_ref = NULL WHERE id = $1",
         vm_id
     )
     .execute(executor)
@@ -1243,8 +1441,9 @@ SELECT id,
         memory_hugepage_size as "memory_hugepage_size?",
         memory_prefault as "memory_prefault!",
         memory_thp as "memory_thp!",
+        idle_timeout_secs as "idle_timeout_secs?",
+        last_activity_at,
         image_ref as "image_ref?",
-        image_boot as "image_boot: _",
         image_resolved_ref as "image_resolved_ref?",
         cloud_init_user_data as "cloud_init_user_data?",
         cloud_init_meta_data as "cloud_init_meta_data?",
@@ -1347,9 +1546,33 @@ pub async fn delete(pool: &PgPool, vm_id: Uuid) -> Result<Vec<Uuid>, sqlx::Error
 
 #[cfg(test)]
 mod tests {
+    use super::{ha_enabled, set_ha_enabled_config};
+
+    #[test]
+    fn ha_enabled_defaults_to_false() {
+        assert!(!ha_enabled(&serde_json::json!({})));
+        assert!(!ha_enabled(&serde_json::Value::Null));
+        assert!(ha_enabled(&serde_json::json!({"ha_enabled": true})));
+    }
+
+    #[test]
+    fn set_ha_enabled_config_replaces_non_object_config() {
+        let mut config = serde_json::Value::Null;
+        set_ha_enabled_config(&mut config, true);
+        assert!(ha_enabled(&config));
+        set_ha_enabled_config(&mut config, false);
+        assert!(!ha_enabled(&config));
+    }
+}
+
+#[cfg(test)]
+mod db_tests {
     use serde_json::json;
 
-    use super::{create_tx, delete, ha_enabled, set_ha_enabled_config};
+    use super::{
+        VmStatus, claim_idle, create_tx, delete, get, set_idle_timeout, touch_if_running,
+        transition,
+    };
     use crate::model::{
         storage_objects::{self, NewStorageObject, StorageObjectType},
         storage_pools::{self, NewStoragePool, StoragePoolType},
@@ -1363,8 +1586,8 @@ mod tests {
             &db.pool,
             NewStoragePool {
                 name: "images".into(),
-                pool_type: StoragePoolType::OverlayBd,
-                config: json!({"url": "http://registry:5000"}),
+                pool_type: StoragePoolType::Local,
+                config: json!({"path": "/var/lib/qarax/storage"}),
                 capacity_bytes: None,
             },
         )
@@ -1376,7 +1599,7 @@ mod tests {
         let image = |name: &str| NewStorageObject {
             name: name.into(),
             storage_pool_id: Some(pool_id),
-            object_type: StorageObjectType::OciImage,
+            object_type: StorageObjectType::Disk,
             size_bytes: 1,
             config: json!({}),
             parent_id: None,
@@ -1419,19 +1642,38 @@ mod tests {
         );
     }
 
-    #[test]
-    fn ha_enabled_defaults_to_false() {
-        assert!(!ha_enabled(&serde_json::json!({})));
-        assert!(!ha_enabled(&serde_json::Value::Null));
-        assert!(ha_enabled(&serde_json::json!({"ha_enabled": true})));
-    }
+    /// The idle reaper claims a VM idle past its timeout once, and not one a
+    /// call to its guest touched after the reaper listed it; a touch after
+    /// the claim finds the VM no longer running.
+    #[tokio::test]
+    async fn an_idle_vm_is_claimed_once_and_one_touched_since_is_not() {
+        let db = TestDatabase::new().await;
+        let mut tx = db.pool.begin().await.unwrap();
+        let idle = create_tx(&mut tx, &resolved_vm("idle"), None)
+            .await
+            .unwrap();
+        let used = create_tx(&mut tx, &resolved_vm("used"), None)
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+        for vm in [idle, used] {
+            set_idle_timeout(&db.pool, vm, Some(1)).await.unwrap();
+            transition(&db.pool, vm, &[VmStatus::Created], VmStatus::Running)
+                .await
+                .unwrap();
+        }
+        sqlx::query("UPDATE vms SET last_activity_at = NOW() - INTERVAL '1 minute'")
+            .execute(&db.pool)
+            .await
+            .unwrap();
 
-    #[test]
-    fn set_ha_enabled_config_replaces_non_object_config() {
-        let mut config = serde_json::Value::Null;
-        set_ha_enabled_config(&mut config, true);
-        assert!(ha_enabled(&config));
-        set_ha_enabled_config(&mut config, false);
-        assert!(!ha_enabled(&config));
+        assert!(touch_if_running(&db.pool, used).await.unwrap());
+        assert!(!claim_idle(&db.pool, used).await.unwrap());
+        assert!(claim_idle(&db.pool, idle).await.unwrap());
+        assert!(!claim_idle(&db.pool, idle).await.unwrap());
+        assert!(!touch_if_running(&db.pool, idle).await.unwrap());
+
+        assert_eq!(get(&db.pool, idle).await.unwrap().status, VmStatus::Pending);
+        assert_eq!(get(&db.pool, used).await.unwrap().status, VmStatus::Running);
     }
 }

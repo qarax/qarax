@@ -21,7 +21,7 @@ them:
   Cloud Hypervisor and Firecracker (versions from `../versions/`)
 - **postgres**: database (internal to the compose network)
 - **nfs-server**: shared NFS export for shared-storage tests
-- **registry**: local OCI registry for OverlayBD image tests
+- **registry**: local OCI registry for the OCI image tests
 - **bootc-vm** (with `ENABLE_BOOTC_UPGRADE_E2E=1`): the appliance image as a
   Cloud Hypervisor microVM node for `test_node_upgrade.py` and
   `test_block_storage.py`, built by `build-bootc-node.sh` (see
@@ -98,10 +98,10 @@ locally: `E2E_SHARD=2/5 ./run_e2e_tests.sh`.
 | `test_node_upgrade.py` | bootc deploy and upgrade of the appliance as a Cloud Hypervisor microVM node (`ENABLE_BOOTC_UPGRADE_E2E=1`; CI's `bootc` shard) |
 | `test_numa.py` | NUMA topology discovery and NUMA-pinned VM boot |
 | `test_resize.py` | vCPU and memory hotplug on a running VM |
-| `test_sandboxes.py` | Sandbox create, exec, delete, warm pools and idle reaping |
+| `test_vm_run.py` | VMs run from a template: exec, files, forks, warm pools and idle reaping |
 | `test_snapshots.py` | Snapshot a running VM and restore it |
 | `test_storage_safety.py` | Pool capacity accounting and node file cleanup for local and NFS pools |
-| `test_storage_types.py` | OCI images via OverlayBD: create, preflight, persistent upper layer, commit |
+| `test_storage_types.py` | OCI images from EROFS: boot, sharing between hosts, lazy loading, upper layers, preflight, commit |
 | `test_telemetry.py` | OTLP trace propagation and metrics (needs `ENABLE_OTEL=1`) |
 | `test_transfers.py` | Local copy transfer into a storage pool |
 | `test_vm_lifecycle.py` | VM lifecycle, start/stop cycles, force stop, guest exec, monitor tick, the `/v1/events` stream of status changes |

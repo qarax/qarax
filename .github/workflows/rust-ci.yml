@@ -8,17 +8,22 @@ on:
     types: [opened, synchronize, reopened]
   workflow_dispatch:
 
-# Each check is a Makefile target (make ci-checks runs them all locally).
+# Every verification job is a thin wrapper around `cargo xtask verify` (the same
+# entrypoint used locally and via `make verify-*` / `make ci-checks`).
 jobs:
   fmt:
     name: Format
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
+      - uses: ./.github/actions/setup-rust
+        with:
+          cache-key: xtask
+          install-sys-deps: "false"
       - uses: dtolnay/rust-toolchain@nightly
         with:
           components: rustfmt
-      - run: make check-fmt
+      - run: cargo xtask verify --tier fast --only fmt
 
   clippy:
     name: Clippy
@@ -29,36 +34,24 @@ jobs:
         with:
           cache-key: clippy
           components: clippy
-      - run: make check-clippy
+      - run: cargo xtask verify --tier fast --only clippy
 
-  # Tests, then the checks that need the same debug build or the database:
-  # the generated OpenAPI spec and the offline query cache.
+  # The unit, spec and lint checks, then the DB-backed tests and sqlx check
+  # against the Postgres container xtask starts (versions/verify.env), as a
+  # local run does.
   test:
     name: Test
     runs-on: ubuntu-latest
     env:
-      # The workspace's sqlx (Cargo.lock); Renovate updates both together.
-      # renovate: datasource=crate depName=sqlx-cli versioning=semver
-      SQLX_CLI_VERSION: 0.8.6
       # Enough for a backtrace's file and line; full debug info is most of
       # what the linker has to write for each test binary.
       CARGO_PROFILE_DEV_DEBUG: line-tables-only
-    services:
-      postgres:
-        image: postgres:16
-        env:
-          POSTGRES_USER: qarax
-          POSTGRES_PASSWORD: qarax
-          POSTGRES_DB: qarax
-        ports:
-          - 5432:5432
-        options: >-
-          --health-cmd "pg_isready -U qarax"
-          --health-interval 2s
-          --health-timeout 5s
-          --health-retries 30
     steps:
       - uses: actions/checkout@v7
+      - name: Load pinned tool versions
+        run: |
+          grep '^SQLX_CLI_VERSION=' versions/verify.env >> "$GITHUB_ENV"
+          grep '^EROFS_UTILS_VERSION=' versions/node-artifacts.env >> "$GITHUB_ENV"
       - uses: ./.github/actions/setup-rust
         with:
           cache-key: test
@@ -79,14 +72,13 @@ jobs:
         if: steps.sqlx-cli.outputs.cache-hit != 'true'
         working-directory: ${{ runner.temp }}
         run: cargo install sqlx-cli --version "$SQLX_CLI_VERSION" --locked --no-default-features --features postgres,rustls
-      - uses: astral-sh/setup-uv@v10.4.0
+      - uses: astral-sh/setup-uv@v10.4.2
         with:
           enable-cache: true
           cache-dependency-glob: e2e/uv.lock
       # mkfs.erofs for the EROFS image builder's tests (qarax-node/src/erofs.rs),
       # whose layer merge needs 1.9.4 (Ubuntu 24.04 has 1.7.1, 26.04 has 1.9.1):
       # the version the appliance builds.
-      - run: grep '^EROFS_UTILS_VERSION=' versions/node-artifacts.env >> "$GITHUB_ENV"
       - uses: actions/cache@v6
         id: erofs-utils
         with:
@@ -103,39 +95,49 @@ jobs:
           ./configure --prefix="$HOME/.local/erofs-utils"
           make -j"$(nproc)" install
       - run: echo "$HOME/.local/erofs-utils/bin" >> "$GITHUB_PATH"
-      - run: make check-test
-      - run: make check-openapi
-      - run: make check-sqlx
-      - run: make check-e2e-lint
+      - run: cargo xtask verify --tier fast --only unit,openapi,e2e-lint
+      - run: cargo xtask verify --tier integration
 
   webui:
     name: Web UI
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
+      # The Node the control-plane image builds the web UI with.
+      - name: Read Node version
+        run: |
+          version=$(sed -n 's/^FROM node:\([0-9]*\)-alpine.*/\1/p' deployments/Containerfile.qarax)
+          test -n "$version"
+          echo "NODE_VERSION=$version" >> "$GITHUB_ENV"
+      - uses: ./.github/actions/setup-rust
+        with:
+          cache-key: xtask
+          install-sys-deps: "false"
       # Installs the pnpm that webui/package.json pins (packageManager).
       - uses: pnpm/action-setup@v4
         with:
           package_json_file: webui/package.json
       - uses: actions/setup-node@v7
         with:
-          node-version: 24
+          node-version: ${{ env.NODE_VERSION }}
           cache: pnpm
           cache-dependency-path: webui/pnpm-lock.yaml
-      - run: make check-webui
+      - run: cargo xtask verify --tier fast --only webui
 
   audit-and-shell:
     name: Audit and shell lint
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
+      - uses: ./.github/actions/setup-rust
+        with:
+          cache-key: xtask
+          install-sys-deps: "false"
       - uses: taiki-e/install-action@v2
         with:
           tool: cargo-audit,shfmt
       # shellcheck comes with the runner image.
-      - run: make check-audit
-      - run: make check-shell
-      - run: make check-conventions
+      - run: cargo xtask verify --tier fast --only audit,shell,conventions
 
   build:
     name: Build
@@ -151,7 +153,7 @@ jobs:
         run: make build-release
 
       - name: Upload binaries
-        uses: actions/upload-artifact@v6
+        uses: actions/upload-artifact@v7
         with:
           name: binaries
           path: |
@@ -159,6 +161,7 @@ jobs:
             target/x86_64-unknown-linux-musl/release/qarax-node
             target/x86_64-unknown-linux-musl/release/qarax-init
             target/x86_64-unknown-linux-musl/release/qarax
+            target/x86_64-unknown-linux-musl/release/xtask
           retention-days: 1
 
   e2e:

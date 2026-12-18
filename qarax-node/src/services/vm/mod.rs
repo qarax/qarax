@@ -19,19 +19,18 @@ use crate::networking::{
 };
 use crate::rpc::node::NetConfig;
 use crate::rpc::node::{
-    AddDeviceRequest, AddDiskDeviceRequest, AddNetworkDeviceRequest, AttachNetworkRequest,
-    AttachNetworkResponse, AttachStoragePoolRequest, AttachStoragePoolResponse, ConsoleInput,
-    ConsoleLogResponse, ConsoleOutput, ConsolePtyPathResponse, DeleteSnapshotRequest,
-    DetachNetworkRequest, DetachNetworkResponse, DetachStoragePoolRequest, DeviceCounters,
-    ForkVmRequest, GpuInfo, GuestAgentInfo, GuestCallInput, GuestCallOutput, HypervisorType,
-    ImportErofsImageRequest, ImportErofsImageResponse, ImportOverlayBdRequest,
-    ImportOverlayBdResponse, NodeInfo, NumaNode, PreflightCheck, PreflightImageRequest,
+    AddDiskDeviceRequest, AddNetworkDeviceRequest, AttachNetworkRequest, AttachNetworkResponse,
+    AttachStoragePoolRequest, AttachStoragePoolResponse, ConsoleInput, ConsoleLogResponse,
+    ConsoleOutput, DeleteSnapshotRequest, DetachNetworkRequest, DetachNetworkResponse,
+    DetachStoragePoolRequest, DeviceCounters, ForkVmRequest, GpuInfo, GuestAgentInfo,
+    GuestCallInput, GuestCallOutput, HypervisorType, ImportErofsImageRequest,
+    ImportErofsImageResponse, NodeInfo, NumaNode, PreflightCheck, PreflightImageRequest,
     PreflightImageResponse, ProbeImageFormatRequest, ProbeImageFormatResponse,
     ReceiveMigrationRequest, ReceiveMigrationResponse, RemoveDeviceRequest, ResizeDiskRequest,
     ResizeVmRequest, RestoreVmRequest, SendMigrationRequest, SnapshotVmRequest, StoragePoolKind,
     SyncNetworkIsolationRequest, SyncVmFirewallRequest, SyncVpcOverlaysRequest, VmConfig,
-    VmCounters, VmFirewallInterface, VmId, VmList, VmMemory, VmState, WaitForGuestAgentRequest,
-    guest_call_input, vm_service_server::VmService,
+    VmCounters, VmFirewallInterface, VmId, VmMemory, VmState, WaitForGuestAgentRequest,
+    WakeVmRequest, guest_call_input, vm_service_server::VmService,
 };
 use crate::vmm::{VmmError, VmmManager, guest_agent};
 use common::cpu_list::expand_cpu_list;
@@ -171,7 +170,7 @@ fn firewall_status(result: anyhow::Result<()>, nics_added: bool) -> Result<(), S
 #[derive(Clone)]
 pub struct VmServiceImpl {
     /// Direct reference to the Cloud Hypervisor manager for infrastructure
-    /// operations (storage, OverlayBD, networking, node info, console PTY).
+    /// operations (storage, networking, node info, console PTY).
     ch_manager: Arc<VmManager>,
     /// Firecracker manager (None if the binary is not configured / not found).
     fc_manager: Option<Arc<FirecrackerManager>>,
@@ -276,13 +275,16 @@ impl VmServiceImpl {
         Ok(Response::new(()))
     }
 
-    /// Find which manager currently owns the given VM, trying CH first then FC.
+    /// Find which manager currently owns the given VM, a suspended one too,
+    /// trying CH first then FC.
     async fn find_manager(&self, vm_id: &str) -> Option<Arc<dyn VmmManager>> {
-        if self.ch_manager.get_vm_info(vm_id).await.is_ok() {
+        if self.ch_manager.get_vm_info(vm_id).await.is_ok()
+            || VmmManager::is_suspended(self.ch_manager.as_ref(), vm_id)
+        {
             return Some(self.ch_manager.clone() as Arc<dyn VmmManager>);
         }
         if let Some(fc) = &self.fc_manager
-            && fc.get_vm_info(vm_id).await.is_ok()
+            && (fc.get_vm_info(vm_id).await.is_ok() || VmmManager::is_suspended(fc.as_ref(), vm_id))
         {
             return Some(fc.clone() as Arc<dyn VmmManager>);
         }
@@ -454,11 +456,9 @@ impl VmService for VmServiceImpl {
             // Before the hypervisor writes anything: a VM with a disk that
             // can't be captured isn't snapshotted at all.
             let disks = crate::snapshot::disks_to_capture(&config)?;
-            manager.snapshot_vm(&req.vm_id, &req.snapshot_url).await?;
-            // The VM is still paused, so the copies hold what its guest wrote
-            // up to the snapshot of its memory.
-            crate::snapshot::capture_disks(&req.snapshot_url, disks).await?;
-            Ok::<_, VmmError>(())
+            manager
+                .snapshot_vm(&req.vm_id, &req.snapshot_url, disks)
+                .await
         }
         .await;
         match result {
@@ -553,6 +553,75 @@ impl VmService for VmServiceImpl {
         Ok(response)
     }
 
+    async fn suspend_vm(&self, request: Request<VmId>) -> Result<Response<()>, Status> {
+        let vm_id = request.into_inner().id;
+        info!("Suspending VM {}", vm_id);
+        let manager = self
+            .find_manager(&vm_id)
+            .await
+            .ok_or_else(|| Status::not_found(format!("VM {} not found", vm_id)))?;
+        let node_vms = self.node_vms();
+        let nics_removed = node_vms
+            .config(&vm_id)
+            .await
+            .is_some_and(|config| !config.networks.is_empty());
+        manager.suspend_vm(&vm_id).await.map_err(|e| {
+            error!("Failed to suspend VM {}: {}", vm_id, e);
+            map_vmm_error(e)
+        })?;
+        if nics_removed {
+            firewall_status(node_vms.sync_nic_firewall().await, false)?;
+        }
+        Ok(Response::new(()))
+    }
+
+    async fn wake_vm(&self, request: Request<WakeVmRequest>) -> Result<Response<()>, Status> {
+        let req = request.into_inner();
+        info!("Waking VM {}", req.vm_id);
+        let manager = self.manager_for_create(req.hypervisor)?;
+        manager.wake_vm(&req.vm_id).await.map_err(|e| {
+            error!("Failed to wake VM {}: {}", req.vm_id, e);
+            map_vmm_error(e)
+        })?;
+        // Woken paused: its NICs are filtered before it runs.
+        let node_vms = self.node_vms();
+        let nics_added = node_vms
+            .config(&req.vm_id)
+            .await
+            .is_some_and(|config| !config.networks.is_empty());
+        let started = async {
+            if nics_added {
+                firewall_status(node_vms.sync_nic_firewall().await, true)?;
+            }
+            node_vms
+                .sync_security_groups(&req.vm_id, &req.firewall)
+                .await?;
+            manager
+                .resume_woken(&req.vm_id)
+                .await
+                .map_err(map_vmm_error)
+        }
+        .await;
+        if let Err(status) = started {
+            error!(
+                "Failed to start VM {} once woken: {}",
+                req.vm_id,
+                status.message()
+            );
+            // Suspended again: from the snapshot it woke from, or, once it
+            // ran, a new one.
+            if let Err(e) = manager.suspend_vm(&req.vm_id).await {
+                error!("Failed to suspend VM {} again: {}", req.vm_id, e);
+            }
+            if nics_added {
+                firewall_status(node_vms.sync_nic_firewall().await, false)?;
+            }
+            return Err(status);
+        }
+        info!("VM {} woken", req.vm_id);
+        Ok(Response::new(()))
+    }
+
     async fn get_vm_info(&self, request: Request<VmId>) -> Result<Response<VmState>, Status> {
         let vm_id = request.into_inner().id;
         debug!("Getting VM info: {}", vm_id);
@@ -565,14 +634,6 @@ impl VmService for VmServiceImpl {
             info = fc.get_vm_info(&vm_id).await;
         }
         info.map(Response::new).map_err(map_vmm_error)
-    }
-
-    async fn list_vms(&self, _request: Request<()>) -> Result<Response<VmList>, Status> {
-        info!("Listing VMs");
-
-        let vms = self.node_vms().states().await;
-        info!("Found {} VMs", vms.len());
-        Ok(Response::new(VmList { vms }))
     }
 
     async fn get_vm_counters(
@@ -795,64 +856,6 @@ impl VmService for VmServiceImpl {
         }
     }
 
-    async fn add_device(&self, request: Request<AddDeviceRequest>) -> Result<Response<()>, Status> {
-        let req = request.into_inner();
-        let config = req
-            .config
-            .ok_or_else(|| Status::invalid_argument("config is required"))?;
-        info!("Adding VFIO device {} to VM: {}", config.id, req.vm_id);
-
-        let manager = self
-            .find_manager(&req.vm_id)
-            .await
-            .ok_or_else(|| Status::not_found(format!("VM {} not found", req.vm_id)))?;
-        match manager.add_device(&req.vm_id, &config).await {
-            Ok(()) => {
-                info!("VFIO device {} added to VM {}", config.id, req.vm_id);
-                Ok(Response::new(()))
-            }
-            Err(e) => {
-                error!(
-                    "Failed to add VFIO device {} to VM {}: {}",
-                    config.id, req.vm_id, e
-                );
-                Err(map_vmm_error(e))
-            }
-        }
-    }
-
-    async fn remove_vfio_device(
-        &self,
-        request: Request<RemoveDeviceRequest>,
-    ) -> Result<Response<()>, Status> {
-        let req = request.into_inner();
-        info!(
-            "Removing VFIO device {} from VM: {}",
-            req.device_id, req.vm_id
-        );
-
-        let manager = self
-            .find_manager(&req.vm_id)
-            .await
-            .ok_or_else(|| Status::not_found(format!("VM {} not found", req.vm_id)))?;
-        match manager.remove_device(&req.vm_id, &req.device_id).await {
-            Ok(()) => {
-                info!(
-                    "VFIO device {} removed from VM {}",
-                    req.device_id, req.vm_id
-                );
-                Ok(Response::new(()))
-            }
-            Err(e) => {
-                error!(
-                    "Failed to remove VFIO device {} from VM {}: {}",
-                    req.device_id, req.vm_id, e
-                );
-                Err(map_vmm_error(e))
-            }
-        }
-    }
-
     async fn resize_disk(
         &self,
         request: Request<ResizeDiskRequest>,
@@ -965,24 +968,25 @@ impl VmService for VmServiceImpl {
             req.image_ref, architecture, boot_mode
         );
 
-        if req.registry_url.trim().is_empty() {
-            return Err(Status::invalid_argument(
-                "registry_url is required for overlaybd preflight",
-            ));
-        }
+        let image_boot = self.ch_manager.image_boot().ok_or_else(|| {
+            Status::unimplemented("EROFS image boot is not configured on this node")
+        })?;
+        let cache = req
+            .cache_registry
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .map(CacheRegistry::parse)
+            .transpose()
+            .map_err(|e| Status::invalid_argument(format!("invalid cache registry: {e}")))?;
 
-        let manager = self
-            .ch_manager
-            .overlaybd_manager()
-            .ok_or_else(|| Status::unimplemented("OverlayBD not configured on this node"))?;
-
-        let response = match manager
+        let response = match image_boot
+            .images()
             .preflight_boot(
                 &req.image_ref,
-                &req.registry_url,
+                cache.as_ref(),
                 &architecture,
                 boot_mode,
-                self.ch_manager.qarax_init_binary(),
+                Some(image_boot.qarax_init()),
             )
             .await
         {
@@ -993,51 +997,12 @@ impl VmService for VmServiceImpl {
                 req.image_ref,
                 architecture,
                 vec![crate::image_preflight::PreflightCheckResult::fail(
-                    "overlaybd_import",
+                    "erofs_import",
                     e.to_string(),
                 )],
             ),
         };
-
         Ok(Response::new(response))
-    }
-
-    async fn import_overlay_bd_image(
-        &self,
-        request: Request<ImportOverlayBdRequest>,
-    ) -> Result<Response<ImportOverlayBdResponse>, Status> {
-        let req = request.into_inner();
-        info!(
-            "Importing OverlayBD image: {} to registry {}",
-            req.image_ref, req.registry_url
-        );
-
-        let obd_manager = self
-            .ch_manager
-            .overlaybd_manager()
-            .ok_or_else(|| Status::unimplemented("OverlayBD not configured on this node"))?;
-
-        match obd_manager
-            .import_image(&req.image_ref, &req.registry_url)
-            .await
-        {
-            Ok(imported) => {
-                info!(
-                    "OverlayBD image imported: {} ({} bytes)",
-                    imported.image_ref, imported.size_bytes
-                );
-                Ok(Response::new(ImportOverlayBdResponse {
-                    image_ref: imported.image_ref,
-                    digest: imported.digest,
-                    available: true,
-                    size_bytes: imported.size_bytes,
-                }))
-            }
-            Err(e) => {
-                error!("Failed to import OverlayBD image {}: {}", req.image_ref, e);
-                Err(Status::internal(format!("OverlayBD import failed: {}", e)))
-            }
-        }
     }
 
     async fn import_erofs_image(
@@ -1080,6 +1045,7 @@ impl VmService for VmServiceImpl {
             image_ref: pinned.whole(),
             digest: image.digest,
             size_bytes: i64::try_from(image.size_bytes).unwrap_or(i64::MAX),
+            image_sha256: image.image_sha256,
         }))
     }
 
@@ -1194,7 +1160,7 @@ impl VmService for VmServiceImpl {
         // Get PTY path from VM manager
         let pty_path = self
             .ch_manager
-            .get_serial_pty_path(&vm_id)
+            .get_console_pty_path(&vm_id)
             .await
             .map_err(|e| {
                 error!("Failed to get PTY path for VM {}: {}", vm_id, e);
@@ -1353,29 +1319,6 @@ impl VmService for VmServiceImpl {
         Ok(Response::new(
             Box::pin(output_stream) as Self::AttachConsoleStream
         ))
-    }
-
-    async fn get_console_pty_path(
-        &self,
-        request: Request<VmId>,
-    ) -> Result<Response<ConsolePtyPathResponse>, Status> {
-        let vm_id = request.into_inner().id;
-        info!("Getting console PTY path for VM: {}", vm_id);
-
-        match self.ch_manager.get_serial_pty_path(&vm_id).await {
-            Ok(Some(pty_path)) => Ok(Response::new(ConsolePtyPathResponse {
-                pty_path,
-                available: true,
-            })),
-            Ok(None) => Ok(Response::new(ConsolePtyPathResponse {
-                pty_path: String::new(),
-                available: false,
-            })),
-            Err(e) => {
-                error!("Failed to get PTY path for VM {}: {}", vm_id, e);
-                Err(map_vmm_error(e.into()))
-            }
-        }
     }
 
     async fn attach_storage_pool(
@@ -1952,7 +1895,6 @@ fn map_vmm_error(e: VmmError) -> Status {
         VmmError::SpawnError(e) => Status::internal(format!("Failed to spawn VMM: {}", e)),
         VmmError::ProcessError(msg) => Status::internal(msg),
         VmmError::TapError(msg) => Status::internal(format!("TAP device error: {}", msg)),
-        VmmError::OverlayBdError(msg) => Status::internal(format!("OverlayBD error: {}", msg)),
         VmmError::MigrationError(msg) => Status::internal(format!("Migration error: {}", msg)),
         VmmError::StorageError(msg) => Status::internal(format!("Storage error: {}", msg)),
         VmmError::GuestAgentUnavailable(msg) => Status::failed_precondition(msg),

@@ -41,7 +41,6 @@
 	const sections = [
 		{ href: home, label: 'Overview' },
 		{ href: resolve('/vms'), label: 'Virtual machines' },
-		{ href: resolve('/sandboxes'), label: 'Sandboxes' },
 		{ href: resolve('/templates'), label: 'VM templates' },
 		{ href: resolve('/hosts'), label: 'Hosts' },
 		{ href: resolve('/networks'), label: 'Networks' },

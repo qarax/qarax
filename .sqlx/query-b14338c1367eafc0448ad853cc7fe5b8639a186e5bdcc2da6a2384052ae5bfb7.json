@@ -18,8 +18,6 @@
                 "INITRD",
                 "ISO",
                 "SNAPSHOT",
-                "OCI_IMAGE",
-                "OVERLAYBD_UPPER",
                 "DATABASE_BACKUP"
               ]
             }

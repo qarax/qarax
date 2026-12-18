@@ -1,12 +1,12 @@
 //! The process routes, short of a guest: what qarax asks the guest agent for
 //! each request, what it makes of each answer, and what it refuses before
 //! calling the agent. The agent itself is tested in qarax-init, and the
-//! whole path in e2e/test_sandboxes.py.
+//! whole path in e2e/test_vm_run.py.
 
 use crate::support::{
     TestApp,
     fake_node::{ForkingNode, add_forking_node, agent_error, reply},
-    running_vm, sandbox_on, set_vm_status, spawn_app,
+    idle_for_four_minutes, running_vm, set_vm_status, spawn_app,
 };
 use guest_protocol::{FrameKind, encode_frame};
 use reqwest::StatusCode;
@@ -342,44 +342,104 @@ async fn signal_defaults_to_sigterm() {
     assert_eq!(signals, ["SIGTERM", "SIGKILL"]);
 }
 
-async fn idle_secs(app: &TestApp, sandbox_id: Uuid) -> f64 {
+async fn idle_secs(app: &TestApp, vm_id: Uuid) -> f64 {
     sqlx::query_scalar(
-        "SELECT EXTRACT(EPOCH FROM NOW() - last_activity_at)::float8 FROM sandboxes WHERE id = $1",
+        "SELECT EXTRACT(EPOCH FROM NOW() - last_activity_at)::float8 FROM vms WHERE id = $1",
     )
-    .bind(sandbox_id)
+    .bind(vm_id)
     .fetch_one(&app.pool)
     .await
     .unwrap()
 }
 
+/// A call to a VM's guest is the VM's activity, which keeps it from counting
+/// as idle; a call that is refused is not.
 #[tokio::test]
-async fn a_call_to_a_sandbox_is_activity() {
+async fn a_call_to_a_guest_is_its_vms_activity() {
     let app = spawn_app().await;
     let client = reqwest::Client::new();
     let (host_id, node) = add_forking_node(&app, "guest-node").await;
     let vm_id = running_vm(&app, host_id, true).await;
-    let ready = sandbox_on(&app, vm_id, "READY").await;
+    idle_for_four_minutes(&app, vm_id).await;
     node.answer_guest_call(reply(running_process(1)));
 
     let res = client
-        .post(format!("{}/sandboxes/{ready}/exec", app.address))
+        .post(format!("{}/vms/{vm_id}/exec", app.address))
         .json(&json!({ "argv": ["sleep", "100"], "wait_secs": 0 }))
         .send()
         .await
         .unwrap();
     assert_eq!(res.status(), StatusCode::OK);
-    assert!(idle_secs(&app, ready).await < 60.0);
+    assert!(idle_secs(&app, vm_id).await < 60.0);
     assert_eq!(node.guest_calls()[0].vm_id, vm_id.to_string());
 
-    let other_vm = running_vm(&app, host_id, true).await;
-    let provisioning = sandbox_on(&app, other_vm, "PROVISIONING").await;
+    let stopped = running_vm(&app, host_id, true).await;
+    idle_for_four_minutes(&app, stopped).await;
+    set_vm_status(&app.pool, stopped, "SHUTDOWN").await;
     let res = client
-        .post(format!("{}/sandboxes/{provisioning}/exec", app.address))
+        .post(format!("{}/vms/{stopped}/exec", app.address))
         .json(&json!({ "argv": ["true"] }))
         .send()
         .await
         .unwrap();
     assert_eq!(res.status(), StatusCode::CONFLICT);
-    assert!(idle_secs(&app, provisioning).await > 200.0);
+    assert!(idle_secs(&app, stopped).await > 200.0);
     assert_eq!(node.guest_calls().len(), 1);
+}
+
+/// A keepalive is a VM's activity too, for one used in ways qarax doesn't
+/// see.
+#[tokio::test]
+async fn a_keepalive_is_a_vms_activity() {
+    let app = spawn_app().await;
+    let client = reqwest::Client::new();
+    let (host_id, _node) = add_forking_node(&app, "keepalive-node").await;
+    let vm_id = running_vm(&app, host_id, true).await;
+    idle_for_four_minutes(&app, vm_id).await;
+
+    let res = client
+        .post(format!("{}/vms/{vm_id}/keepalive", app.address))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::NO_CONTENT);
+    assert!(idle_secs(&app, vm_id).await < 60.0);
+
+    let res = client
+        .post(format!("{}/vms/{}/keepalive", app.address, Uuid::new_v4()))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::NOT_FOUND);
+}
+
+/// A call to a suspended VM's guest wakes the VM on its node first.
+#[tokio::test]
+async fn a_call_to_a_suspended_vms_guest_wakes_it() {
+    let app = spawn_app().await;
+    let client = reqwest::Client::new();
+    let (vm_id, node) = guest_vm(&app).await;
+    set_vm_status(&app.pool, vm_id, "SUSPENDED").await;
+    node.answer_guest_call(reply(timed_out_process(7)));
+
+    let res = client
+        .post(format!("{}/vms/{vm_id}/exec", app.address))
+        .json(&json!({ "command": "sleep 100" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let woken = node.woken();
+    assert_eq!(woken.len(), 1);
+    assert_eq!(woken[0].vm_id, vm_id.to_string());
+    assert_eq!(node.guest_calls().len(), 1);
+    let vm: Value = client
+        .get(format!("{}/vms/{vm_id}", app.address))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(vm["status"], "running");
 }

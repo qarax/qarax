@@ -85,6 +85,11 @@ services:
         CLOUD_HYPERVISOR_VERSION: ${CLOUD_HYPERVISOR_VERSION}
         FIRECRACKER_VERSION: ${FIRECRACKER_VERSION}
     privileged: true
+    # As qarax-node's.
+    ulimits:
+      nofile:
+        soft: 1024
+        hard: 524288
     devices:
       - /dev/kvm:/dev/kvm
       - /dev/net/tun:/dev/net/tun
@@ -93,14 +98,10 @@ services:
       - ${PRODUCTION_IMAGES_DIR:-/tmp/qarax-no-production-images}:/var/lib/qarax/production-images:rw
       - qarax_storage_2:/var/lib/qarax/storage
       - qarax_vms_2:/var/lib/qarax/vms
-      - qarax_overlaybd_2:/var/lib/qarax/overlaybd
       - migration_tls:/var/lib/qarax/migration-tls:ro
       - node_tls:/var/lib/qarax/node-tls:ro
       - /lib/modules:/lib/modules:ro
-      - /sys/kernel/config:/sys/kernel/config
     environment:
-      START_OVERLAYBD_TCMU: "0"
-      OVERLAYBD_REGISTRY_URL: http://registry:5000
       INSECURE_REGISTRIES: registry:5000
       OTEL_ENABLED: ${OTEL_ENABLED:-false}
       OTEL_EXPORTER_OTLP_ENDPOINT: ${OTEL_EXPORTER_OTLP_ENDPOINT:-http://host.docker.internal:14318}
@@ -140,7 +141,6 @@ services:
       VM_KERNEL: ${VM_KERNEL:-/var/lib/qarax/images/vmlinux}
       VM_INITRAMFS: ${VM_INITRAMFS:-/var/lib/qarax/images/test-initramfs.gz}
       VM_CMDLINE: ${VM_CMDLINE:-console=ttyS0 reboot=k panic=1}
-      VM_ROOTFS: ${PRODUCTION_ROOTFS:-}
       VM_FIRMWARE: ${VM_FIRMWARE:-/usr/share/cloud-hypervisor/CLOUDHV.fd}
       # Reduce disk headroom for CI — runners have limited free disk
       SCHEDULING_DISK_HEADROOM_BYTES: ${SCHEDULING_DISK_HEADROOM_BYTES:-1073741824}
@@ -202,6 +202,12 @@ services:
         CLOUD_HYPERVISOR_VERSION: ${CLOUD_HYPERVISOR_VERSION}
         FIRECRACKER_VERSION: ${FIRECRACKER_VERSION}
     privileged: true
+    # The limit on open files a node starts with where Docker or systemd runs
+    # it, which it raises. Some Docker hosts, such as CI's, start it higher.
+    ulimits:
+      nofile:
+        soft: 1024
+        hard: 524288
     devices:
       - /dev/kvm:/dev/kvm
       - /dev/net/tun:/dev/net/tun # Required for VM network interfaces (virtio-net/tap)
@@ -213,16 +219,11 @@ services:
       - ${PRODUCTION_IMAGES_DIR:-/tmp/qarax-no-production-images}:/var/lib/qarax/production-images:rw
       - qarax_storage:/var/lib/qarax/storage
       - qarax_vms:/var/lib/qarax/vms
-      - qarax_overlaybd:/var/lib/qarax/overlaybd
       - migration_tls:/var/lib/qarax/migration-tls:ro
       - node_tls:/var/lib/qarax/node-tls:ro
-      # Required for modprobe to load host kernel modules (e.g. target_core_user for overlaybd-tcmu)
+      # Required for modprobe to load host kernel modules (e.g. ublk_drv for lazy EROFS images)
       - /lib/modules:/lib/modules:ro
-      # Share host configfs so overlaybd-tcmu can see the target subsystem after modprobe
-      - /sys/kernel/config:/sys/kernel/config
     environment:
-      # Registry URL for OverlayBD image imports
-      OVERLAYBD_REGISTRY_URL: http://registry:5000
       # Allow HTTP pulls from the local test registry (oci-client defaults to HTTPS)
       INSECURE_REGISTRIES: registry:5000
       OTEL_ENABLED: ${OTEL_ENABLED:-false}
@@ -283,10 +284,8 @@ volumes:
   registry_data:
   qarax_storage:
   qarax_vms:
-  qarax_overlaybd:
   qarax_storage_2:
   qarax_vms_2:
-  qarax_overlaybd_2:
   migration_tls:
   node_tls:
   nfs_export:

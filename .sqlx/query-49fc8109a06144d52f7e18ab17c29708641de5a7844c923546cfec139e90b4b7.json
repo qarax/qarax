@@ -1,0 +1,22 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\nSELECT id\nFROM vms\nWHERE id = $1\n  AND status = 'RUNNING'\n  AND last_activity_at + make_interval(secs => idle_timeout_secs) < NOW()\nFOR UPDATE\n        ",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Uuid"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "49fc8109a06144d52f7e18ab17c29708641de5a7844c923546cfec139e90b4b7"
+}

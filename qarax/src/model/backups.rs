@@ -243,7 +243,7 @@ LIMIT $5
 }
 
 #[cfg(test)]
-mod tests {
+mod db_tests {
     use serde_json::json;
 
     use super::*;

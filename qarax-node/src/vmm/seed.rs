@@ -1,4 +1,4 @@
-//! A seed's snapshot: what the forks of a seed, a VM forked as a sandbox
+//! A seed's snapshot: what the forks of a seed, a VM forked as a template
 //! pool's, load. A seed's first fork as a seed pauses it and takes the
 //! snapshot, as a fork of its current state would, and the node keeps it; its
 //! forks after that load the kept snapshot without touching the seed. So they
@@ -6,22 +6,19 @@
 //! whose page cache they share, instead of one image per fork round.
 //!
 //! The snapshot is the hypervisor's (the seed's memory and device state), the
-//! seed's config then, its OCI image disk's writable layer as it was, sealed,
-//! and a copy of each of its data disks. Its files live in the runtime
-//! directory's `seeds/` (the sealed layer in OverlayBD's cache) until the last
-//! of its users lets go of it: the seed holds it until it stops or is deleted,
-//! and a fork round in progress holds it until its forks have loaded. The
-//! forks don't need them after that: a Firecracker fork maps the memory image,
-//! which outlives its name; a Cloud Hypervisor fork, an OCI disk and a data
-//! disk copy have files of their own.
+//! seed's config then, and a copy of each of its data disks. Its files live in
+//! the runtime directory's `seeds/` until the last of its users lets go of it:
+//! the seed holds it until it stops or is deleted, and a fork round in progress
+//! holds it until its forks have loaded. The forks don't need them after that:
+//! a Firecracker fork maps the memory image, which outlives its name; a Cloud
+//! Hypervisor fork and a data disk copy have files of their own.
 
 use std::path::{Path, PathBuf};
 
 use tracing::warn;
 
 use super::VmmError;
-use super::fork::{DataDisk, ForkDisks, SourceDisk, blocking, data_disks, mount_fork_disks};
-use crate::overlaybd::FrozenUpper;
+use super::fork::{DataDisk, ForkDisks, blocking, data_disks};
 use crate::rpc::node::{Fork, VmConfig as ProtoVmConfig};
 
 /// The runtime directory's directory of seed snapshots.
@@ -68,13 +65,9 @@ impl SeedDir {
         self.0.join("vm")
     }
 
-    /// The seed's disks to keep: `oci`, its OCI image disk, and `data`, its
-    /// data disks, each copied into this directory. Returns the copies too.
-    pub(crate) fn disks<'a>(
-        &self,
-        oci: Option<&'a SourceDisk>,
-        data: &[DataDisk],
-    ) -> (ForkDisks<'a>, Vec<DataDisk>) {
+    /// The seed's disks to keep: `data`, its data disks, each copied into
+    /// this directory. Returns the copies too.
+    pub(crate) fn disks(&self, data: &[DataDisk]) -> (ForkDisks, Vec<DataDisk>) {
         let kept: Vec<DataDisk> = data
             .iter()
             .enumerate()
@@ -88,36 +81,18 @@ impl SeedDir {
             .zip(&kept)
             .map(|(disk, copy)| (disk.path.clone(), vec![copy.path.clone()]))
             .collect();
-        (ForkDisks::with_copies(oci, copies), kept)
+        (ForkDisks::with_copies(copies), kept)
     }
 
     /// The snapshot of the seed, whose config was `config`, once the
-    /// hypervisor has written it here and the pause froze `frozen`, the OCI
-    /// disk's writable layer, which this seals; `data` are the copies
-    /// [`Self::disks`] made.
-    pub(crate) async fn keep(
-        self,
-        config: ProtoVmConfig,
-        oci: Option<SourceDisk>,
-        frozen: Option<FrozenUpper>,
-        data: Vec<DataDisk>,
-    ) -> Result<SeedSnapshot, VmmError> {
-        let oci = match (oci, frozen) {
-            (Some(disk), Some(frozen)) => {
-                disk.overlaybd
-                    .seal(&frozen)
-                    .await
-                    .map_err(super::fork::overlaybd_err)?;
-                Some((disk, frozen))
-            }
-            _ => None,
-        };
-        Ok(SeedSnapshot {
+    /// hypervisor has written it here; `data` are the copies [`Self::disks`]
+    /// made.
+    pub(crate) fn keep(self, config: ProtoVmConfig, data: Vec<DataDisk>) -> SeedSnapshot {
+        SeedSnapshot {
             config,
             dir: self,
-            oci,
             data,
-        })
+        }
     }
 }
 
@@ -137,8 +112,6 @@ pub(crate) struct SeedSnapshot {
     /// it.
     pub(crate) config: ProtoVmConfig,
     dir: SeedDir,
-    /// The seed's OCI image disk, and its writable layer as it was, sealed.
-    oci: Option<(SourceDisk, FrozenUpper)>,
     /// Its data disks, each the copy in `dir`.
     data: Vec<DataDisk>,
 }
@@ -149,25 +122,18 @@ impl SeedSnapshot {
         self.dir.vm()
     }
 
-    /// The seed's OCI image disk, which each fork gets a disk of its own on.
-    pub(crate) fn oci_disk(&self) -> Option<&SourceDisk> {
-        self.oci.as_ref().map(|(disk, _)| disk)
-    }
-
     /// The seed's data disks, each fork's copied from the snapshot's.
     pub(crate) fn data(&self) -> &[DataDisk] {
         &self.data
     }
 
-    /// Give each of `forks`, whose configs are `configs`, its disks: a copy of
-    /// each data disk as it was, and a disk of its own on the OCI disk's
-    /// sealed layer. Returns each fork's OCI disk device, in order. The forks
-    /// must copy the disks the snapshot has.
+    /// Give each of `forks`, whose configs are `configs`, a copy of each data
+    /// disk as it was. The forks must copy the disks the snapshot has.
     pub(crate) async fn give_disks(
         &self,
         forks: &[Fork],
         configs: &[ProtoVmConfig],
-    ) -> Result<Vec<Option<String>>, VmmError> {
+    ) -> Result<(), VmmError> {
         let ids = |disks: &[DataDisk]| {
             let mut ids: Vec<String> = disks.iter().map(|disk| disk.drive_id.clone()).collect();
             ids.sort();
@@ -200,15 +166,7 @@ impl SeedSnapshot {
                 .await?;
             }
         }
-        let fork_ids: Vec<String> = configs.iter().map(|config| config.vm_id.clone()).collect();
-        match &self.oci {
-            Some((disk, frozen)) => Ok(mount_fork_disks(&disk.overlaybd, frozen, &fork_ids)
-                .await?
-                .into_iter()
-                .map(Some)
-                .collect()),
-            None => Ok(vec![None; fork_ids.len()]),
-        }
+        Ok(())
     }
 }
 
@@ -257,10 +215,10 @@ mod tests {
         }];
 
         let seed_dir = SeedDir::new(dir.path(), "seed").await.unwrap();
-        let (disks, kept) = seed_dir.disks(None, &data);
+        let (disks, kept) = seed_dir.disks(&data);
         // What the pause does, after the hypervisor's snapshot.
-        assert!(disks.freeze("seed").await.unwrap().is_none());
-        let snapshot = seed_dir.keep(config, None, None, kept).await.unwrap();
+        disks.freeze().await.unwrap();
+        let snapshot = seed_dir.keep(config, kept);
         std::fs::write(&disk, b"since").unwrap();
 
         for round in ["first", "second"] {
@@ -276,8 +234,7 @@ mod tests {
                 .iter()
                 .map(|fork| fork_config(&snapshot.config, fork).unwrap())
                 .collect();
-            let devices = snapshot.give_disks(&forks, &configs).await.unwrap();
-            assert_eq!(devices, [None, None]);
+            snapshot.give_disks(&forks, &configs).await.unwrap();
             for copy in &copies {
                 assert_eq!(std::fs::read(copy).unwrap(), b"at the snapshot");
             }
@@ -309,13 +266,10 @@ mod tests {
         assert_eq!(std::fs::read_dir(&seeds).unwrap().count(), 0);
 
         let seed_dir = SeedDir::new(runtime.path(), "seed").await.unwrap();
-        let (disks, kept) = seed_dir.disks(None, &data);
-        disks.freeze("seed").await.unwrap();
+        let (disks, kept) = seed_dir.disks(&data);
+        disks.freeze().await.unwrap();
         std::fs::write(seed_dir.vm().join("mem.snap"), b"memory").unwrap();
-        let snapshot = seed_dir
-            .keep(seed_config(&disk), None, None, kept)
-            .await
-            .unwrap();
+        let snapshot = seed_dir.keep(seed_config(&disk), kept);
         assert!(snapshot.vm().join("mem.snap").is_file());
         assert!(snapshot.data()[0].path.is_file());
         drop(snapshot);

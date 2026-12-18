@@ -1,7 +1,6 @@
 import type {
 	HostStatus,
 	NetworkStatus,
-	SandboxStatus,
 	SnapshotStatus,
 	StoragePoolStatus,
 	TransferStatus,
@@ -25,6 +24,7 @@ export interface StatusLook {
 export const VM_STATUS: Record<VmStatus, StatusLook> = {
 	running: { tone: 'run', text: 'Running' },
 	paused: { tone: 'hold', text: 'Paused' },
+	suspended: { tone: 'hold', text: 'Suspended' },
 	pending: { tone: 'busy', text: 'Pending' },
 	migrating: { tone: 'busy', text: 'Migrating' },
 	committing: { tone: 'busy', text: 'Committing' },
@@ -37,6 +37,8 @@ export const VM_STATUS: Record<VmStatus, StatusLook> = {
 export const VM_STATUS_HELP: Record<VmStatus, string> = {
 	running: 'Its guest is up and running.',
 	paused: 'Its vCPUs are stopped and its memory is kept. Resume it to carry on where it left off.',
+	suspended:
+		"It is saved to its host's disk, memory included, and holds none of the host's memory or CPUs. A call to its guest or a resume wakes it where it left off.",
 	created: 'It has never been started. Start it to boot it on its host.',
 	shutdown:
 		'Its guest is off. Its disks and settings are kept, so it boots again when you start it.',
@@ -51,23 +53,6 @@ export const VM_STATUS_HELP: Record<VmStatus, string> = {
 export function vmStatusLook(status: string): StatusLook {
 	return status in VM_STATUS ? VM_STATUS[status as VmStatus] : { tone: 'unknown', text: status };
 }
-
-/** A sandbox's status; a pool's seeds have the same ones. */
-export const SANDBOX_STATUS: Record<SandboxStatus, StatusLook> = {
-	ready: { tone: 'run', text: 'Ready' },
-	provisioning: { tone: 'busy', text: 'Provisioning' },
-	destroying: { tone: 'busy', text: 'Deleting' },
-	error: { tone: 'fault', text: 'Error' }
-};
-
-/** What a sandbox's status means (SandboxStatus in qarax/src/model/sandboxes.rs). */
-export const SANDBOX_STATUS_HELP: Record<SandboxStatus, string> = {
-	ready: 'Its guest agent answers, so it runs commands.',
-	provisioning:
-		'Its VM is booting. It is ready once the guest agent in it answers, usually within seconds.',
-	destroying: 'qarax is deleting it and its VM.',
-	error: "It didn't get ready, so it can't run commands. Delete it and create another."
-};
 
 export const SNAPSHOT_STATUS: Record<SnapshotStatus, StatusLook> = {
 	ready: { tone: 'run', text: 'Ready' },

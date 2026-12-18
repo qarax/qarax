@@ -21,6 +21,7 @@ pub enum AuditAction {
     ForceStop,
     Pause,
     Resume,
+    Suspend,
     Deploy,
     Init,
     Migrate,
@@ -58,7 +59,6 @@ pub enum AuditResourceType {
     InstanceType,
     LifecycleHook,
     Transfer,
-    Sandbox,
     Backup,
 }
 

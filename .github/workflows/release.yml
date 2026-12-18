@@ -34,7 +34,7 @@ jobs:
         run: |
           version="${GITHUB_REF_NAME#v}"
           cargo metadata --no-deps --format-version 1 |
-            jq -r '.packages[] | "\(.name) \(.version)"' |
+            jq -r '.packages[] | select(.name != "xtask") | "\(.name) \(.version)"' |
             while read -r name crate_version; do
               if [ "$crate_version" != "$version" ]; then
                 echo "$name is $crate_version, but the tag is $GITHUB_REF_NAME" >&2

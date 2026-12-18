@@ -1,6 +1,6 @@
 use std::net::SocketAddr;
 
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use sqlx::{PgPool, types::Json};
 use uuid::Uuid;
 
@@ -8,18 +8,6 @@ use crate::pagination::PageRequest;
 pub use qarax_api::storage_pools::{
     NewStoragePool, PoolHost, StoragePool, StoragePoolStatus, StoragePoolType,
 };
-
-/// Configuration for an OverlayBD storage pool, extracted from the JSONB `config` column.
-#[derive(Serialize, Deserialize, Debug, Clone)]
-pub struct OverlayBdPoolConfig {
-    pub url: String,
-}
-
-impl OverlayBdPoolConfig {
-    pub fn from_value(v: &serde_json::Value) -> Option<Self> {
-        serde_json::from_value(v.clone()).ok()
-    }
-}
 
 /// Configuration for a BLOCK (iSCSI) storage pool, extracted from the JSONB `config` column.
 ///
@@ -197,16 +185,14 @@ pub async fn delete(pool: &PgPool, pool_id: Uuid) -> Result<(), sqlx::Error> {
     Ok(())
 }
 
-/// Return any active non-OverlayBD pool. If `prefer_pool_id` is given and it
-/// is active and not OverlayBD, it is returned directly; otherwise a random
-/// qualifying pool is chosen.
-pub async fn pick_active_non_overlaybd(
+/// Return `prefer_pool_id` if it is active, and any active pool otherwise.
+pub async fn pick_active_preferring(
     pool: &PgPool,
     prefer_pool_id: Option<Uuid>,
 ) -> Result<Option<Uuid>, sqlx::Error> {
     if let Some(id) = prefer_pool_id {
         let row = sqlx::query_scalar!(
-            "SELECT id FROM storage_pools WHERE id = $1 AND status = 'ACTIVE' AND pool_type != 'OVERLAYBD'",
+            "SELECT id FROM storage_pools WHERE id = $1 AND status = 'ACTIVE'",
             id,
         )
         .fetch_optional(pool)
@@ -215,12 +201,7 @@ pub async fn pick_active_non_overlaybd(
             return Ok(Some(found_id));
         }
     }
-    let row = sqlx::query_scalar!(
-        "SELECT id FROM storage_pools WHERE status = 'ACTIVE' AND pool_type != 'OVERLAYBD' LIMIT 1"
-    )
-    .fetch_optional(pool)
-    .await?;
-    Ok(row)
+    pick_active(pool).await
 }
 
 /// Return any active Local pool. Database backups are written by the control
@@ -411,29 +392,4 @@ pub async fn host_has_pool<'e>(
     .await?;
 
     Ok(row > 0)
-}
-
-/// Return the first active OverlayBD storage pool that the given host is attached to, if any.
-pub async fn find_overlaybd_for_host<'e>(
-    executor: impl sqlx::PgExecutor<'e>,
-    host_id: Uuid,
-) -> Result<Option<StoragePool>, sqlx::Error> {
-    let row = sqlx::query_as!(
-        StoragePoolRow,
-        r#"
-SELECT sp.id, sp.name, sp.pool_type AS "pool_type: _", sp.status AS "status: _", sp.config, sp.capacity_bytes, sp.allocated_bytes
-FROM storage_pools sp
-JOIN host_storage_pools hsp ON hsp.storage_pool_id = sp.id
-WHERE hsp.host_id = $1
-  AND sp.pool_type = 'OVERLAYBD'
-  AND sp.status = 'ACTIVE'
-ORDER BY sp.name
-LIMIT 1
-        "#,
-        host_id,
-    )
-    .fetch_optional(executor)
-    .await?;
-
-    Ok(row.map(|r| r.into()))
 }

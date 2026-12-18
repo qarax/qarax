@@ -1,5 +1,4 @@
-//! The commands for the files in a guest, which `qarax vm` and
-//! `qarax sandbox` share.
+//! The `qarax vm` commands for the files in a guest.
 
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -49,7 +48,7 @@ impl FileCommand {
 /// A copy into or out of a guest.
 #[derive(Debug, PartialEq)]
 pub struct Copy {
-    /// The VM or sandbox, by its name or ID.
+    /// The VM, by its name or ID.
     pub target: String,
     direction: Direction,
 }
@@ -107,7 +106,7 @@ fn guest_file(arg: &str) -> anyhow::Result<Option<(String, String)>> {
         return Ok(None);
     };
     if name.is_empty() {
-        bail!("{arg:?} names no VM or sandbox before its colon");
+        bail!("{arg:?} names no VM before its colon");
     }
     if !path.starts_with('/') {
         bail!("{arg:?}: the path in the guest must be absolute");

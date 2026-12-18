@@ -52,16 +52,31 @@ impl crate::vmm::VmmManager for VmManager {
         &self,
         vm_id: &str,
         destination_url: &str,
+        disks: Vec<String>,
     ) -> Result<(), crate::vmm::VmmError> {
-        VmManager::snapshot_vm(self, vm_id, destination_url)
-            .await
-            .map_err(Into::into)
+        VmManager::snapshot_vm(self, vm_id, destination_url, disks).await
     }
 
     async fn restore_vm(&self, vm_id: &str, source_url: &str) -> Result<(), crate::vmm::VmmError> {
         VmManager::restore_vm(self, vm_id, source_url)
             .await
             .map_err(Into::into)
+    }
+
+    async fn suspend_vm(&self, vm_id: &str) -> Result<(), crate::vmm::VmmError> {
+        self.suspend(vm_id).await
+    }
+
+    async fn wake_vm(&self, vm_id: &str) -> Result<(), crate::vmm::VmmError> {
+        self.wake(vm_id).await
+    }
+
+    async fn resume_woken(&self, vm_id: &str) -> Result<(), crate::vmm::VmmError> {
+        VmManager::resume_woken(self, vm_id).await
+    }
+
+    fn is_suspended(&self, vm_id: &str) -> bool {
+        VmManager::is_suspended(self, vm_id)
     }
 
     async fn recover_vms(&self) {
@@ -112,26 +127,6 @@ impl crate::vmm::VmmManager for VmManager {
         device_id: &str,
     ) -> Result<(), crate::vmm::VmmError> {
         VmManager::remove_disk_device(self, vm_id, device_id)
-            .await
-            .map_err(Into::into)
-    }
-
-    async fn add_device(
-        &self,
-        vm_id: &str,
-        config: &crate::rpc::node::VfioDeviceConfig,
-    ) -> Result<(), crate::vmm::VmmError> {
-        VmManager::add_device(self, vm_id, config)
-            .await
-            .map_err(Into::into)
-    }
-
-    async fn remove_device(
-        &self,
-        vm_id: &str,
-        device_id: &str,
-    ) -> Result<(), crate::vmm::VmmError> {
-        VmManager::remove_device(self, vm_id, device_id)
             .await
             .map_err(Into::into)
     }
@@ -222,11 +217,11 @@ impl crate::vmm::VmmManager for VmManager {
             .map_err(Into::into)
     }
 
-    async fn get_serial_pty_path(
+    async fn get_console_pty_path(
         &self,
         vm_id: &str,
     ) -> Result<Option<String>, crate::vmm::VmmError> {
-        VmManager::get_serial_pty_path(self, vm_id)
+        VmManager::get_console_pty_path(self, vm_id)
             .await
             .map_err(Into::into)
     }

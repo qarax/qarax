@@ -49,7 +49,7 @@ pub(crate) enum ControlRequest {
     /// to `unix_time_ns`.
     Forked { entropy: String, unix_time_ns: u64 },
     /// qarax-node asks whether the agent is up, and which protocol it
-    /// speaks, before it reports a sandbox ready.
+    /// speaks, before it reports a VM ready.
     Ping {},
     /// This guest is a fork with NICs of its own, which still have their
     /// source's addresses: give each the fork's.
