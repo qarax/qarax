@@ -132,6 +132,7 @@ pub struct BackupListQuery {
         vm::handler::pause,
         vm::fork::fork,
         vm::handler::resume,
+        vm::suspend::suspend,
         vm::handler::list_snapshots,
         vm::handler::create_snapshot,
         vm::handler::delete_snapshot,
@@ -538,6 +539,7 @@ fn vms() -> Router {
         .route("/vms/{vm_id}/pause", post(vm::handler::pause))
         .route("/vms/{vm_id}/fork", post(vm::fork::fork))
         .route("/vms/{vm_id}/resume", post(vm::handler::resume))
+        .route("/vms/{vm_id}/suspend", post(vm::suspend::suspend))
         .route("/vms/{vm_id}/metrics", get(vm::handler::metrics))
         .route("/vms/{vm_id}/console", get(vm::handler::console_log))
         .route(

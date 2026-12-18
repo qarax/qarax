@@ -1,6 +1,7 @@
 //! A qarax-node that forks VMs and does little else, for what the control
 //! plane does around a fork: it answers ForkVM and ForkSeed, keeping each
-//! request, pauses and resumes VMs, refuses to snapshot them for
+//! request, pauses and resumes VMs, suspends and wakes them, keeping each
+//! request, refuses to snapshot them for
 //! [`SNAPSHOT_REFUSAL`], and refuses every other call. It also answers
 //! ImportErofsImage with [`EROFS_PINNED_REF`], and keeps each CreateVM
 //! request it refuses, for what the control plane asks a node to boot, and
@@ -56,6 +57,8 @@ pub struct ForkingNode {
     create_disks: Arc<Mutex<Vec<node::CreateDiskRequest>>>,
     received_migrations: Arc<Mutex<Vec<node::ReceiveMigrationRequest>>>,
     sent_migrations: Arc<Mutex<Vec<node::SendMigrationRequest>>>,
+    suspended: Arc<Mutex<Vec<String>>>,
+    woken: Arc<Mutex<Vec<node::WakeVmRequest>>>,
     connections: Arc<AtomicUsize>,
     frozen: Arc<AtomicBool>,
     server: Arc<Mutex<Option<Running>>>,
@@ -141,6 +144,16 @@ impl ForkingNode {
     /// The SendMigration requests it has answered, oldest first.
     pub fn sent_migrations(&self) -> Vec<node::SendMigrationRequest> {
         self.sent_migrations.lock().unwrap().clone()
+    }
+
+    /// The IDs of the VMs it was told to suspend, oldest first.
+    pub fn suspended(&self) -> Vec<String> {
+        self.suspended.lock().unwrap().clone()
+    }
+
+    /// The WakeVM requests it has answered, oldest first.
+    pub fn woken(&self) -> Vec<node::WakeVmRequest> {
+        self.woken.lock().unwrap().clone()
     }
 
     /// Answer the next guest call with `bytes`, as the agent would send them.
@@ -299,6 +312,8 @@ pub async fn add_forking_node_at(app: &TestApp, name: &str, address: &str) -> (U
         create_disks: Default::default(),
         received_migrations: Default::default(),
         sent_migrations: Default::default(),
+        suspended: Default::default(),
+        woken: Default::default(),
         connections: Default::default(),
         frozen: Default::default(),
         server: Default::default(),
@@ -426,6 +441,19 @@ vm_service! {
 
         async fn delete_vm(&self, request: Request<node::VmId>) -> Result<Response<()>, Status> {
             self.deleted.lock().unwrap().push(request.into_inner().id);
+            Ok(Response::new(()))
+        }
+
+        async fn suspend_vm(&self, request: Request<node::VmId>) -> Result<Response<()>, Status> {
+            self.suspended.lock().unwrap().push(request.into_inner().id);
+            Ok(Response::new(()))
+        }
+
+        async fn wake_vm(
+            &self,
+            request: Request<node::WakeVmRequest>,
+        ) -> Result<Response<()>, Status> {
+            self.woken.lock().unwrap().push(request.into_inner());
             Ok(Response::new(()))
         }
 

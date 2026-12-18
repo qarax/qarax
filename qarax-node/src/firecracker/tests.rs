@@ -166,6 +166,16 @@ async fn add_vm_whose_vmm_does_not_answer(
         watch::channel(None).1,
     );
     add_running_vm(manager, vm_id).await;
+    // The Firecracker process this node started, which the test stands in for: the
+    // test serves its socket. One found at startup is the process that serves
+    // the socket, which here is the test's.
+    manager.lock_vm(vm_id).await.unwrap().process = Some(
+        tokio::process::Command::new("sleep")
+            .arg("60")
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap(),
+    );
     let monitor = tokio::spawn({
         let (manager, vm_id) = (manager.clone(), vm_id.to_string());
         async move { manager.get_vm_info(&vm_id).await }

@@ -514,6 +514,14 @@ message Fork {
   repeated DiskCopy disks               = 4;
 }
 
+// WakeVmRequest wakes a VM SuspendVM suspended, on its hypervisor, with its
+// security groups.
+message WakeVmRequest {
+  string vm_id                          = 1;
+  HypervisorType hypervisor             = 2;
+  repeated VmFirewallInterface firewall = 3;
+}
+
 // A fork's copy of the source's data disk drive_id: a new file at path, which
 // the node copies from the source's as it was at the fork.
 message DiskCopy {
@@ -596,6 +604,18 @@ service VmService {
   // takes a new one, as it does once the seed's config has changed (a resize,
   // a device added).
   rpc ForkSeed(ForkVmRequest) returns (google.protobuf.Empty) {}
+
+  // SuspendVM writes a running VM's memory and device state to the node's
+  // disk and stops its hypervisor process, which frees the memory it held.
+  // Its config, disks, cloud-init seed and initramfs stay, and it is none of
+  // the node's VMs (GetVmInfo doesn't find it) until WakeVM restores it,
+  // copy-on-write from that snapshot as a fork is restored, onto TAPs of its
+  // own, with its security groups in place before it runs. Its guest agent
+  // then gets the notice a fork's does, and sets the clock. A VM that fails to
+  // suspend runs on, and one that fails to wake stays suspended. DeleteVM
+  // deletes a suspended VM's snapshot and files. VMs with the guest agent only.
+  rpc SuspendVM(VmID) returns (google.protobuf.Empty) {}
+  rpc WakeVM(WakeVmRequest) returns (google.protobuf.Empty) {}
   // Remove a snapshot directory written by SnapshotVM. Missing is not an error.
   rpc DeleteSnapshot(DeleteSnapshotRequest) returns (google.protobuf.Empty) {}
   rpc DeleteVM(VmID) returns (google.protobuf.Empty) {}

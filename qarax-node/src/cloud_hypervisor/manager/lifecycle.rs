@@ -2,7 +2,7 @@ use super::*;
 use crate::vmm::VmmError;
 
 impl VmManager {
-    async fn load_persisted_vm_config(
+    pub(super) async fn load_persisted_vm_config(
         &self,
         vm_id: &str,
     ) -> Result<Option<ProtoVmConfig>, VmManagerError> {
@@ -148,6 +148,7 @@ impl VmManager {
                 console_pty_path: None,
                 vsock_socket_path,
                 seed_snapshot: None,
+                woken: false,
             };
 
             self.vms.insert(vm_id.clone(), ManagedVm::new(instance));
@@ -411,6 +412,7 @@ impl VmManager {
             console_pty_path: console_pty,
             vsock_socket_path,
             seed_snapshot: None,
+            woken: false,
         };
 
         let state = instance.summary.borrow().to_vm_state();
@@ -634,15 +636,43 @@ impl VmManager {
         done
     }
 
-    /// Delete a VM
+    /// Delete a VM, a suspended one too.
     pub async fn delete_vm(&self, vm_id: &str) -> Result<(), VmManagerError> {
         info!("Deleting VM: {}", vm_id);
 
-        let mut instance = self
-            .remove_vm(vm_id)
-            .await
-            .ok_or_else(|| VmManagerError::VmNotFound(vm_id.to_string()))?;
+        match self.remove_vm(vm_id).await {
+            Some(instance) => self.release(vm_id, instance).await,
+            // A suspended VM is its files.
+            None if self.is_suspended(vm_id) => {}
+            None => return Err(VmManagerError::VmNotFound(vm_id.to_string())),
+        }
 
+        // Clean up persisted config
+        let config_path = self.config_path(vm_id);
+        if config_path.exists() {
+            let _ = tokio::fs::remove_file(&config_path).await;
+        }
+
+        // Clean up cloud-init seed image if present
+        let seed_path = self.cloud_init_seed_path(vm_id);
+        if tokio::fs::try_exists(&seed_path).await.unwrap_or(false) {
+            let _ = tokio::fs::remove_file(&seed_path).await;
+        }
+        let _ = tokio::fs::remove_file(self.initramfs_path(vm_id)).await;
+        let _ = tokio::fs::remove_file(self.ephemeral_upper_path(vm_id)).await;
+
+        if let Err(e) = crate::vmm::suspend::remove(&self.suspended_dir(vm_id)).await {
+            warn!("{e}");
+        }
+
+        info!("VM {} deleted successfully", vm_id);
+        Ok(())
+    }
+
+    /// Stop `instance`'s Cloud Hypervisor, and let go of what its run held:
+    /// its sockets, TAPs, passt backends, events, and the snapshot it was
+    /// restored from (a fork's, or a woken VM's own). Its files stay.
+    pub(super) async fn release(&self, vm_id: &str, mut instance: VmInstance) {
         // Try to shutdown via SDK first, without waiting on a VMM that has
         // stopped answering.
         match tokio::time::timeout(VMM_ANSWER_TIMEOUT, instance.vm.shutdown()).await {
@@ -655,12 +685,8 @@ impl VmManager {
             ),
         }
 
-        // Kill the process if we have it
-        if let Some(mut process) = instance.process.take()
-            && let Err(e) = process.kill().await
-        {
-            warn!("Failed to kill CH process: {}", e);
-        }
+        // The process this node started, or the one it found at startup.
+        crate::vmm::kill_vmm(instance.process.take(), &instance.socket_path).await;
 
         // Clean up socket
         if instance.socket_path.exists() {
@@ -672,27 +698,18 @@ impl VmManager {
             let _ = tokio::fs::remove_file(vsock_socket_path).await;
         }
 
-        // Clean up persisted config and Cloud Hypervisor's events
-        for path in [self.config_path(vm_id), self.events_path(vm_id)] {
-            if path.exists() {
-                let _ = tokio::fs::remove_file(&path).await;
-            }
+        // Cloud Hypervisor's events
+        let events_path = self.events_path(vm_id);
+        if events_path.exists() {
+            let _ = tokio::fs::remove_file(&events_path).await;
         }
 
-        // A fork's snapshot, which its memory mapped.
+        // The snapshot it was restored from, which its memory mapped.
         if let Err(e) = tokio::fs::remove_dir_all(self.fork_dir(vm_id)).await
             && e.kind() != std::io::ErrorKind::NotFound
         {
             warn!("Failed to remove the fork snapshot of VM {}: {}", vm_id, e);
         }
-
-        // Clean up cloud-init seed image if present
-        let seed_path = self.cloud_init_seed_path(vm_id);
-        if tokio::fs::try_exists(&seed_path).await.unwrap_or(false) {
-            let _ = tokio::fs::remove_file(&seed_path).await;
-        }
-        let _ = tokio::fs::remove_file(self.initramfs_path(vm_id)).await;
-        let _ = tokio::fs::remove_file(self.ephemeral_upper_path(vm_id)).await;
 
         // Clean up TAP devices created by qarax-node
         for tap in &instance.tap_devices {
@@ -701,9 +718,6 @@ impl VmManager {
 
         // Stop passt backends created by qarax-node
         Self::cleanup_passt_processes(&mut instance.passt_processes).await;
-
-        info!("VM {} deleted successfully", vm_id);
-        Ok(())
     }
 
     /// Get VM info

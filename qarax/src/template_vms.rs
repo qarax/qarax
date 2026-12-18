@@ -218,7 +218,11 @@ async fn handle_vm_status(
             },
             ReadyWait::Starting { .. } => None,
         },
-        VmStatus::Pending | VmStatus::Paused | VmStatus::Migrating | VmStatus::Committing => None,
+        VmStatus::Pending
+        | VmStatus::Paused
+        | VmStatus::Suspended
+        | VmStatus::Migrating
+        | VmStatus::Committing => None,
     }
 }
 

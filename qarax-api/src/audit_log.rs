@@ -21,6 +21,7 @@ pub enum AuditAction {
     ForceStop,
     Pause,
     Resume,
+    Suspend,
     Deploy,
     Init,
     Migrate,

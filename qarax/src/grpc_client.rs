@@ -276,7 +276,7 @@ use node::{
     ResizeDiskRequest, ResizeVmRequest, RestoreVmRequest, SendMigrationRequest, SnapshotVmRequest,
     StoragePoolKind, SyncNetworkIsolationRequest, SyncVmFirewallRequest, SyncVpcOverlaysRequest,
     TransferResponse, UrlDiskSource, VfioDeviceConfig, VmConfig, VmCounters, VmFirewallInterface,
-    VmId, VmState, VpcOverlayConfig, VsockConfig, WaitForGuestAgentRequest,
+    VmId, VmState, VpcOverlayConfig, VsockConfig, WaitForGuestAgentRequest, WakeVmRequest,
     file_transfer_service_client::FileTransferServiceClient, guest_call_input,
     vm_service_client::VmServiceClient,
 };
@@ -799,6 +799,48 @@ impl NodeClient {
             .context("Failed to resume VM on qarax-node")?;
 
         debug!("VM {} resumed successfully", vm_id);
+        Ok(())
+    }
+
+    /// Suspend a running VM on the node: its snapshot goes to the node's
+    /// disk, and its hypervisor process stops. A refusal is a 422
+    /// ([`refusal_error`]).
+    #[instrument(skip(self))]
+    pub async fn suspend_vm(&self, vm_id: Uuid) -> Result<()> {
+        let mut client = self.connect_vm_service().await?;
+        client
+            .suspend_vm(VmId {
+                id: vm_id.to_string(),
+            })
+            .await
+            .map_err(|status| refusal_error(status, "Failed to suspend VM on qarax-node"))?;
+        Ok(())
+    }
+
+    /// Wake a VM the node suspended: restored from its snapshot, its NICs
+    /// filtered by `firewall` before it runs, and running. A refusal is a
+    /// 422 ([`refusal_error`]).
+    #[instrument(skip(self, firewall))]
+    pub async fn wake_vm(
+        &self,
+        vm_id: Uuid,
+        hypervisor: &crate::model::vms::Hypervisor,
+        firewall: Vec<VmFirewallInterface>,
+    ) -> Result<()> {
+        let mut client = self.connect_vm_service().await?;
+        client
+            .wake_vm(WakeVmRequest {
+                vm_id: vm_id.to_string(),
+                hypervisor: match hypervisor {
+                    crate::model::vms::Hypervisor::Firecracker => {
+                        HypervisorType::Firecracker as i32
+                    }
+                    crate::model::vms::Hypervisor::CloudHv => HypervisorType::CloudHv as i32,
+                },
+                firewall,
+            })
+            .await
+            .map_err(|status| refusal_error(status, "Failed to wake VM on qarax-node"))?;
         Ok(())
     }
 

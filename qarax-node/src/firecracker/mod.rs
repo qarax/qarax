@@ -45,6 +45,7 @@ mod api;
 mod fork;
 use fork::{ForkMemory, ForkMemoryLock, tracks_dirty_pages};
 mod helpers;
+mod suspend;
 #[cfg(test)]
 mod tests;
 
@@ -112,6 +113,9 @@ struct FcVmInstance {
     phase: FcPhase,
     /// `phase`'s status as the VM's lock was last released (see [`VmGuard`]).
     published: watch::Sender<VmStatus>,
+    /// Woken from its suspended snapshot ([`FirecrackerManager::wake`]) and
+    /// not resumed since, so that snapshot still holds all of it.
+    woken: bool,
 }
 
 impl FcVmInstance {
@@ -129,6 +133,7 @@ impl FcVmInstance {
             socket_path,
             tap_devices,
             phase,
+            woken: false,
         }
     }
 
@@ -853,19 +858,11 @@ impl VmmManager for FirecrackerManager {
     async fn delete_vm(&self, vm_id: &str) -> Result<(), VmmError> {
         info!("FC: Deleting VM {}", vm_id);
 
-        let mut instance = self
-            .remove_vm(vm_id)
-            .await
-            .ok_or_else(|| VmmError::VmNotFound(vm_id.to_string()))?;
-
-        if let Some(mut process) = instance.process.take()
-            && let Err(e) = process.kill().await
-        {
-            warn!("FC: Failed to kill process for VM {}: {}", vm_id, e);
-        }
-
-        if instance.socket_path.exists() {
-            let _ = tokio::fs::remove_file(&instance.socket_path).await;
+        match self.remove_vm(vm_id).await {
+            Some(instance) => self.release(instance).await,
+            // A suspended VM is its files.
+            None if self.is_suspended(vm_id) => {}
+            None => return Err(VmmError::VmNotFound(vm_id.to_string())),
         }
 
         let config_path = self.config_path(vm_id);
@@ -880,15 +877,8 @@ impl VmmManager for FirecrackerManager {
         let _ = tokio::fs::remove_file(self.initramfs_path(vm_id)).await;
         let _ = tokio::fs::remove_file(self.ephemeral_upper_path(vm_id)).await;
 
-        if let Some(vsock_socket_path) =
-            Self::vsock_socket_path_from_config(&instance.proto_config.vsock)
-            && vsock_socket_path.exists()
-        {
-            let _ = tokio::fs::remove_file(vsock_socket_path).await;
-        }
-
-        for tap in &instance.tap_devices {
-            Self::delete_tap_device(tap).await;
+        if let Err(e) = crate::vmm::suspend::remove(&self.suspended_dir(vm_id)).await {
+            warn!("FC: {e}");
         }
 
         info!("FC: VM {} deleted", vm_id);
@@ -1084,6 +1074,22 @@ impl VmmManager for FirecrackerManager {
 
     async fn resume_forks(&self, source_id: &str, fork_ids: &[String]) -> Result<(), VmmError> {
         FirecrackerManager::resume_forks(self, source_id, fork_ids).await
+    }
+
+    async fn suspend_vm(&self, vm_id: &str) -> Result<(), VmmError> {
+        self.suspend(vm_id).await
+    }
+
+    async fn wake_vm(&self, vm_id: &str) -> Result<(), VmmError> {
+        self.wake(vm_id).await
+    }
+
+    async fn resume_woken(&self, vm_id: &str) -> Result<(), VmmError> {
+        FirecrackerManager::resume_woken(self, vm_id).await
+    }
+
+    fn is_suspended(&self, vm_id: &str) -> bool {
+        FirecrackerManager::is_suspended(self, vm_id)
     }
 
     async fn recover_vms(&self) {

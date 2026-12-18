@@ -327,10 +327,11 @@ impl From<VmRow> for Vm {
 /// The operations that move a VM out of its current status: the statuses
 /// each one may start from, and the status it moves the VM to.
 ///
-/// `Pending`, `Migrating` and `Committing` belong to the job that set them,
-/// and only that job moves the VM out again (with [`transition`] from that
-/// status). The one exception is a force-stop, the way out for a VM whose job
-/// died with the control plane.
+/// `Pending`, `Migrating` and `Committing` belong to the job (or the suspend
+/// or wake) that set them, and only that moves the VM out again (with
+/// [`transition`] from that status). The one exception is a force-stop, the
+/// way out for a VM whose job died with the control plane. A `Suspended` VM is
+/// woken by a resume, which isn't a [`VmOp::Resume`] of it, or deleted.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum VmOp {
     Start,
@@ -338,6 +339,7 @@ pub enum VmOp {
     ForceStop,
     Pause,
     Resume,
+    Suspend,
     Restore,
     Migrate,
     Commit,
@@ -355,6 +357,7 @@ impl VmOp {
             VmOp::ForceStop => &[
                 Unknown, Pending, Created, Running, Paused, Shutdown, Migrating, Committing,
             ],
+            VmOp::Suspend => &[Running],
             VmOp::Migrate => &[Running, Paused],
             VmOp::Commit => &[Created, Shutdown],
             VmOp::Failover => &[Running, Paused, Unknown],
@@ -362,10 +365,10 @@ impl VmOp {
     }
 
     /// The status the VM takes: for a job (start, restore, migrate, commit)
-    /// the one it holds while the job runs, otherwise the final one.
+    /// or a suspend the one it holds while that runs, otherwise the final one.
     pub fn target(self) -> VmStatus {
         match self {
-            VmOp::Start | VmOp::Restore => VmStatus::Pending,
+            VmOp::Start | VmOp::Restore | VmOp::Suspend => VmStatus::Pending,
             VmOp::Stop | VmOp::ForceStop => VmStatus::Shutdown,
             VmOp::Pause => VmStatus::Paused,
             VmOp::Resume => VmStatus::Running,
@@ -393,6 +396,12 @@ impl VmOp {
             (_, VmStatus::Committing) => "VM is being committed; wait for commit to finish".into(),
             (VmOp::Start, VmStatus::Paused) => {
                 "VM is paused; use POST /vms/{vm_id}/resume instead".into()
+            }
+            (VmOp::Start, VmStatus::Suspended) => {
+                "VM is suspended; use POST /vms/{vm_id}/resume instead".into()
+            }
+            (VmOp::Suspend, _) => {
+                format!("VM must be running to suspend (current status: {status})")
             }
             (VmOp::Start, _) => "VM is already running".into(),
             (VmOp::Restore, _) => "VM must be stopped before restoring".into(),
@@ -1027,6 +1036,50 @@ pub async fn touch_activity(pool: &PgPool, vm_id: Uuid) -> Result<(), sqlx::Erro
     Ok(())
 }
 
+/// Count now as the VM's last activity if it is running, and say whether it
+/// is. This and the idle reaper's [`claim_idle`] take turns on the VM's row:
+/// a touch after the claim finds the VM no longer running, and a claim after
+/// the touch finds it no longer idle.
+pub async fn touch_if_running(pool: &PgPool, vm_id: Uuid) -> Result<bool, sqlx::Error> {
+    let touched = sqlx::query!(
+        "UPDATE vms SET last_activity_at = NOW() WHERE id = $1 AND status = 'RUNNING'",
+        vm_id
+    )
+    .execute(pool)
+    .await?;
+    Ok(touched.rows_affected() == 1)
+}
+
+/// Move VM `vm_id` from `RUNNING` to `PENDING`, for the idle reaper to
+/// suspend it, if it is still idle past its timeout, and say whether it did:
+/// a call to its guest may have touched it ([`touch_if_running`]) since the
+/// reaper listed it.
+pub async fn claim_idle(pool: &PgPool, vm_id: Uuid) -> Result<bool, sqlx::Error> {
+    let mut tx = pool.begin().await?;
+    let idle = sqlx::query_scalar!(
+        r#"
+SELECT id
+FROM vms
+WHERE id = $1
+  AND status = 'RUNNING'
+  AND last_activity_at + make_interval(secs => idle_timeout_secs) < NOW()
+FOR UPDATE
+        "#,
+        vm_id
+    )
+    .fetch_optional(tx.as_mut())
+    .await?;
+    if idle.is_none() {
+        return Ok(false);
+    }
+    let previous = transition_tx(&mut tx, vm_id, &[VmStatus::Running], VmStatus::Pending).await?;
+    tx.commit().await?;
+    if let Some(previous) = previous {
+        announce_transition(pool, vm_id, previous, VmStatus::Pending).await;
+    }
+    Ok(previous.is_some())
+}
+
 /// Creates a VM row with a specific initial status inside the given transaction.
 pub async fn create_tx_with_status(
     tx: &mut Transaction<'_, Postgres>,
@@ -1150,14 +1203,15 @@ pub struct ActiveVm {
 }
 
 /// VMs the VM monitor reconciles against their node. VMs held by a job
-/// (`Pending`, `Migrating`, `Committing`) are left to that job.
+/// (`Pending`, `Migrating`, `Committing`) are left to that job, and a
+/// suspended VM's node has nothing of it running.
 pub async fn list_active(pool: &PgPool) -> Result<Vec<ActiveVm>, sqlx::Error> {
     sqlx::query_as!(
         ActiveVm,
         r#"
 SELECT id, status AS "status: _", host_id AS "host_id!"
 FROM vms
-WHERE status NOT IN ('SHUTDOWN', 'UNKNOWN', 'PENDING', 'MIGRATING', 'COMMITTING')
+WHERE status NOT IN ('SHUTDOWN', 'UNKNOWN', 'PENDING', 'MIGRATING', 'COMMITTING', 'SUSPENDED')
   AND host_id IS NOT NULL
         "#
     )
@@ -1515,7 +1569,10 @@ mod tests {
 mod db_tests {
     use serde_json::json;
 
-    use super::{create_tx, delete};
+    use super::{
+        VmStatus, claim_idle, create_tx, delete, get, set_idle_timeout, touch_if_running,
+        transition,
+    };
     use crate::model::{
         storage_objects::{self, NewStorageObject, StorageObjectType},
         storage_pools::{self, NewStoragePool, StoragePoolType},
@@ -1583,5 +1640,40 @@ mod db_tests {
                 .owner_vm_id,
             None
         );
+    }
+
+    /// The idle reaper claims a VM idle past its timeout once, and not one a
+    /// call to its guest touched after the reaper listed it; a touch after
+    /// the claim finds the VM no longer running.
+    #[tokio::test]
+    async fn an_idle_vm_is_claimed_once_and_one_touched_since_is_not() {
+        let db = TestDatabase::new().await;
+        let mut tx = db.pool.begin().await.unwrap();
+        let idle = create_tx(&mut tx, &resolved_vm("idle"), None)
+            .await
+            .unwrap();
+        let used = create_tx(&mut tx, &resolved_vm("used"), None)
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+        for vm in [idle, used] {
+            set_idle_timeout(&db.pool, vm, Some(1)).await.unwrap();
+            transition(&db.pool, vm, &[VmStatus::Created], VmStatus::Running)
+                .await
+                .unwrap();
+        }
+        sqlx::query("UPDATE vms SET last_activity_at = NOW() - INTERVAL '1 minute'")
+            .execute(&db.pool)
+            .await
+            .unwrap();
+
+        assert!(touch_if_running(&db.pool, used).await.unwrap());
+        assert!(!claim_idle(&db.pool, used).await.unwrap());
+        assert!(claim_idle(&db.pool, idle).await.unwrap());
+        assert!(!claim_idle(&db.pool, idle).await.unwrap());
+        assert!(!touch_if_running(&db.pool, idle).await.unwrap());
+
+        assert_eq!(get(&db.pool, idle).await.unwrap().status, VmStatus::Pending);
+        assert_eq!(get(&db.pool, used).await.unwrap().status, VmStatus::Running);
     }
 }

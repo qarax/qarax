@@ -1,5 +1,5 @@
 """E2E tests for VMs run from a template: guest commands and files, forks,
-pools and the idle timeout."""
+pools, the idle timeout and suspend."""
 
 import asyncio
 import contextlib
@@ -30,10 +30,11 @@ from helpers import (
     up_hosts,
     vm_diagnostics,
     wait_for_job,
+    wait_for_status,
 )
 
 RUN_READY_TIMEOUT = int(os.getenv("RUN_READY_TIMEOUT", "120"))
-# Idle timeout + reaper interval (10s) + slack for the VM teardown.
+# Idle timeout + reaper interval (10s) + slack for the VM's suspend.
 REAPER_GRACE_SECS = 60
 TRANSFER_TIMEOUT = 30
 
@@ -1154,9 +1155,9 @@ async def test_a_forking_pool_keeps_a_seed_on_each_of_its_seed_hosts(client):
             assert seed["status"] == "running", seed["status"]
 
 
-async def test_an_idle_vm_is_deleted(client, run_template):
-    """A VM run with an idle timeout of 1 second is deleted once it has been
-    ready, and unused, for that long."""
+async def test_an_idle_vm_is_suspended(client, run_template):
+    """A VM run with an idle timeout of 1 second is suspended once it has been
+    ready, and unused, for that long; a keepalive wakes it."""
     created = await run_vm(
         client,
         f"e2e-run-reap-{uuid.uuid4().hex[:8]}",
@@ -1167,19 +1168,50 @@ async def test_an_idle_vm_is_deleted(client, run_template):
     try:
         # Its timeout counts from when it is ready, so it gets there first.
         await wait_until_ready(client, created)
-    except BaseException:
+        await wait_for_status(client, created["vm_id"], "suspended", REAPER_GRACE_SECS)
+        await client.post(f"{path}/keepalive", expect=204)
+        assert (await client.get(path))["status"] == "running"
+    finally:
         await delete_tolerating_404(client, path)
-        raise
 
-    deadline = time.monotonic() + REAPER_GRACE_SECS
-    while (response := await client.http.get(path)).status_code != 404:
-        assert response.status_code == 200, (
-            f"GET {path}: HTTP {response.status_code} {response.text}"
+
+@pytest.mark.parametrize("hypervisor", ["firecracker", "cloud_hv"])
+async def test_a_suspended_vm_wakes_where_it_left_off(client, hypervisor):
+    """A suspended VM is saved to its host's disk and stopped there. A call to
+    its guest wakes it where it left off, its files and running processes as
+    they were and its clock set to now; deleted while suspended, it goes."""
+    counter = (
+        "/bin/busybox setsid /bin/sh -c "
+        "'i=0; while :; do i=$((i+1)); echo $i > /root/counter; sleep 0.1; done' "
+        "</dev/null >/dev/null 2>&1 &"
+    )
+
+    async with (
+        bootable_template(client, hypervisor) as template_id,
+        vm_cleanup(client) as made,
+    ):
+        created = await ready_vm(
+            client, made, f"e2e-run-suspend-{uuid.uuid4().hex[:8]}", template_id
         )
-        if time.monotonic() >= deadline:
-            await delete_tolerating_404(client, path)
-            raise AssertionError(
-                f"VM {created['vm_id']} was not deleted within {REAPER_GRACE_SECS}s "
-                f"of being ready: {response.json()}"
-            )
+        vm_id = created["vm_id"]
+        path = f"/vms/{vm_id}"
+        await sh(client, vm_id, f"echo kept > /root/state && {counter}")
+
+        await client.post(f"{path}/suspend", expect=204)
+        assert (await client.get(path))["status"] == "suspended"
+        # Long enough for a clock that stood still while it slept to show it.
+        await asyncio.sleep(5)
+
+        assert await sh(client, vm_id, "cat /root/state") == "kept"
+        assert (await client.get(path))["status"] == "running"
+        guest_now = int(await sh(client, vm_id, "/bin/busybox date +%s"))
+        assert abs(guest_now - time.time()) < 3, "the woken VM's clock wasn't set"
+        before = int(await sh(client, vm_id, "cat /root/counter"))
         await asyncio.sleep(1)
+        after = int(await sh(client, vm_id, "cat /root/counter"))
+        assert after > before, "the VM's counting process didn't continue"
+
+        await client.post(f"{path}/suspend", expect=204)
+        await client.delete(path)
+        made.remove(path)
+        await client.get(path, expect=404)

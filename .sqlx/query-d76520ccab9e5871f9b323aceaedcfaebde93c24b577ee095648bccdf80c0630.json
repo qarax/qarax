@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "\nSELECT h.id AS host_id,\n       h.architecture,\n       h.total_cpus,\n       COALESCE(alloc.allocated_vcpus, 0)::bigint AS \"allocated_vcpus!\",\n       h.total_memory_bytes,\n       COALESCE(alloc.allocated_memory_bytes, 0)::bigint AS \"allocated_memory_bytes!\",\n       h.available_memory_bytes,\n       h.disk_total_bytes,\n       h.disk_available_bytes\nFROM hosts h\nLEFT JOIN (\n    SELECT host_id,\n           SUM(vm_memory_charge(vms, $2))::bigint AS allocated_memory_bytes,\n           SUM(boot_vcpus) FILTER (WHERE NOT vm_charged_by_use(vms))::bigint AS allocated_vcpus\n    FROM vms\n    WHERE status NOT IN ('SHUTDOWN', 'UNKNOWN')\n      AND host_id IS NOT NULL\n    GROUP BY host_id\n) alloc ON alloc.host_id = h.id\nWHERE h.id = $1\n        ",
+  "query": "\nSELECT h.id AS host_id,\n       h.architecture,\n       h.total_cpus,\n       COALESCE(alloc.allocated_vcpus, 0)::bigint AS \"allocated_vcpus!\",\n       h.total_memory_bytes,\n       COALESCE(alloc.allocated_memory_bytes, 0)::bigint AS \"allocated_memory_bytes!\",\n       h.available_memory_bytes,\n       h.disk_total_bytes,\n       h.disk_available_bytes\nFROM hosts h\nLEFT JOIN (\n    SELECT host_id,\n           SUM(vm_memory_charge(vms, $2))::bigint AS allocated_memory_bytes,\n           SUM(boot_vcpus) FILTER (WHERE NOT vm_charged_by_use(vms))::bigint AS allocated_vcpus\n    FROM vms\n    WHERE status NOT IN ('SHUTDOWN', 'UNKNOWN', 'SUSPENDED')\n      AND host_id IS NOT NULL\n    GROUP BY host_id\n) alloc ON alloc.host_id = h.id\nWHERE h.id = $1\n        ",
   "describe": {
     "columns": [
       {
@@ -67,5 +67,5 @@
       true
     ]
   },
-  "hash": "c12e3f525b7548ab44640255a97ff301372642953ec1989967144fb2678f4012"
+  "hash": "d76520ccab9e5871f9b323aceaedcfaebde93c24b577ee095648bccdf80c0630"
 }

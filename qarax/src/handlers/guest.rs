@@ -10,10 +10,10 @@ use crate::{
     errors::Error,
     grpc_client::NodeClient,
     guest::Guest,
-    handlers::Result,
+    handlers::{Result, vm::suspend::awake},
     model::{
         hosts,
-        vms::{self, Vm, VmStatus},
+        vms::{self, Vm},
     },
 };
 
@@ -21,17 +21,8 @@ use crate::{
 /// doesn't count as idle in the middle of one.
 const ACTIVITY_INTERVAL: Duration = Duration::from_secs(15);
 
-/// The guest agent of `vm`, which must be running.
+/// The guest agent of `vm`, which runs.
 async fn guest_of(env: &App, vm: Vm) -> Result<Guest> {
-    if !vm.guest_agent {
-        return Err(Error::UnprocessableEntity(format!(
-            "VM {} has no guest agent",
-            vm.id
-        )));
-    }
-    if vm.status != VmStatus::Running {
-        return Err(Error::Conflict(format!("VM {} is not running", vm.id)));
-    }
     let host_id = vm
         .host_id
         .ok_or_else(|| Error::Conflict(format!("VM {} has no host", vm.id)))?;
@@ -44,16 +35,21 @@ async fn guest_of(env: &App, vm: Vm) -> Result<Guest> {
     })
 }
 
-/// The guest agent of a running VM, and the VM's activity for as long as
-/// the call lasts.
+/// The guest agent of a running VM, woken first if it is suspended
+/// ([`awake`]), and the VM's activity for as long as the call lasts.
 pub(super) async fn vm_guest(env: &App, vm_id: Uuid) -> Result<(Guest, Activity)> {
     let vm = vms::get(env.pool(), vm_id).await?;
-    let guest = guest_of(env, vm).await?;
-    Ok((guest, Activity::start(env, vm_id).await?))
+    if !vm.guest_agent {
+        return Err(Error::UnprocessableEntity(format!(
+            "VM {vm_id} has no guest agent"
+        )));
+    }
+    let guest = guest_of(env, awake(env, vm).await?).await?;
+    Ok((guest, Activity::start(env, vm_id)))
 }
 
-/// A call to a VM's guest, as activity: touched when it starts, while it runs
-/// and when it ends.
+/// A call to a VM's guest, as activity: touched when it starts ([`awake`]),
+/// while it runs and when it ends.
 pub(super) struct Activity {
     env: App,
     vm_id: Uuid,
@@ -61,8 +57,7 @@ pub(super) struct Activity {
 }
 
 impl Activity {
-    async fn start(env: &App, vm_id: Uuid) -> Result<Self> {
-        vms::touch_activity(env.pool(), vm_id).await?;
+    fn start(env: &App, vm_id: Uuid) -> Self {
         let ticker = tokio::spawn({
             let env = env.clone();
             async move {
@@ -75,11 +70,11 @@ impl Activity {
                 }
             }
         });
-        Ok(Activity {
+        Activity {
             env: env.clone(),
             vm_id,
             ticker,
-        })
+        }
     }
 }
 

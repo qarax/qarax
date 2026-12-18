@@ -2048,17 +2048,16 @@ async fn stopping_a_vm_on_an_unreachable_node_fails_and_leaves_it_running() {
     }
 }
 
-/// A running VM past its idle timeout is deleted. One that isn't running or
-/// has no timeout is kept.
+/// A running VM past its idle timeout is suspended on its node. One that
+/// isn't running or has no timeout is left as it is.
 #[tokio::test]
-async fn an_idle_running_vm_is_deleted() {
+async fn an_idle_running_vm_is_suspended() {
     let app = spawn_app().await;
-    let client = reqwest::Client::new();
-    let (host_id, _node) = add_forking_node(&app, "idle-node").await;
+    let (host_id, node) = add_forking_node(&app, "idle-node").await;
     let idle = running_vm(&app, host_id, true).await;
     let stopped = running_vm(&app, host_id, true).await;
     let no_timeout = running_vm(&app, host_id, true).await;
-    // Stopped before it is past its idle timeout: the reaper, which deletes
+    // Stopped before it is past its idle timeout: the reaper, which suspends
     // running VMs past theirs, must not find it running in between.
     set_vm_status(&app.pool, stopped, "SHUTDOWN").await;
     for vm_id in [idle, stopped] {
@@ -2077,26 +2076,20 @@ async fn an_idle_running_vm_is_deleted() {
         .await
         .unwrap();
 
-    let status_of = async |vm_id: Uuid| {
-        client
-            .get(format!("{}/vms/{vm_id}", app.address))
-            .send()
-            .await
-            .unwrap()
-            .status()
-    };
+    let status_of = async |vm_id: Uuid| vms::get(&app.pool, vm_id).await.unwrap().status;
     // The reaper looks every 10 s.
     let deadline = std::time::Instant::now() + Duration::from_secs(30);
-    while status_of(idle).await != StatusCode::NOT_FOUND {
+    while status_of(idle).await != VmStatus::Suspended {
         assert!(
             std::time::Instant::now() < deadline,
-            "the idle VM is still there"
+            "the idle VM is still {}",
+            status_of(idle).await
         );
         tokio::time::sleep(Duration::from_millis(200)).await;
     }
-    for kept in [stopped, no_timeout] {
-        assert_eq!(status_of(kept).await, StatusCode::OK);
-    }
+    assert_eq!(node.suspended(), [idle.to_string()]);
+    assert_eq!(status_of(stopped).await, VmStatus::Shutdown);
+    assert_eq!(status_of(no_timeout).await, VmStatus::Running);
 }
 
 /// Deleting a VM that is starting tells its node to delete it: the node may

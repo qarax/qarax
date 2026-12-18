@@ -30,7 +30,7 @@ use crate::rpc::node::{
     ResizeVmRequest, RestoreVmRequest, SendMigrationRequest, SnapshotVmRequest, StoragePoolKind,
     SyncNetworkIsolationRequest, SyncVmFirewallRequest, SyncVpcOverlaysRequest, VmConfig,
     VmCounters, VmFirewallInterface, VmId, VmMemory, VmState, WaitForGuestAgentRequest,
-    guest_call_input, vm_service_server::VmService,
+    WakeVmRequest, guest_call_input, vm_service_server::VmService,
 };
 use crate::vmm::{VmmError, VmmManager, guest_agent};
 use common::cpu_list::expand_cpu_list;
@@ -275,13 +275,16 @@ impl VmServiceImpl {
         Ok(Response::new(()))
     }
 
-    /// Find which manager currently owns the given VM, trying CH first then FC.
+    /// Find which manager currently owns the given VM, a suspended one too,
+    /// trying CH first then FC.
     async fn find_manager(&self, vm_id: &str) -> Option<Arc<dyn VmmManager>> {
-        if self.ch_manager.get_vm_info(vm_id).await.is_ok() {
+        if self.ch_manager.get_vm_info(vm_id).await.is_ok()
+            || VmmManager::is_suspended(self.ch_manager.as_ref(), vm_id)
+        {
             return Some(self.ch_manager.clone() as Arc<dyn VmmManager>);
         }
         if let Some(fc) = &self.fc_manager
-            && fc.get_vm_info(vm_id).await.is_ok()
+            && (fc.get_vm_info(vm_id).await.is_ok() || VmmManager::is_suspended(fc.as_ref(), vm_id))
         {
             return Some(fc.clone() as Arc<dyn VmmManager>);
         }
@@ -548,6 +551,75 @@ impl VmService for VmServiceImpl {
             firewall_status(node_vms.sync_nic_firewall().await, false)?;
         }
         Ok(response)
+    }
+
+    async fn suspend_vm(&self, request: Request<VmId>) -> Result<Response<()>, Status> {
+        let vm_id = request.into_inner().id;
+        info!("Suspending VM {}", vm_id);
+        let manager = self
+            .find_manager(&vm_id)
+            .await
+            .ok_or_else(|| Status::not_found(format!("VM {} not found", vm_id)))?;
+        let node_vms = self.node_vms();
+        let nics_removed = node_vms
+            .config(&vm_id)
+            .await
+            .is_some_and(|config| !config.networks.is_empty());
+        manager.suspend_vm(&vm_id).await.map_err(|e| {
+            error!("Failed to suspend VM {}: {}", vm_id, e);
+            map_vmm_error(e)
+        })?;
+        if nics_removed {
+            firewall_status(node_vms.sync_nic_firewall().await, false)?;
+        }
+        Ok(Response::new(()))
+    }
+
+    async fn wake_vm(&self, request: Request<WakeVmRequest>) -> Result<Response<()>, Status> {
+        let req = request.into_inner();
+        info!("Waking VM {}", req.vm_id);
+        let manager = self.manager_for_create(req.hypervisor)?;
+        manager.wake_vm(&req.vm_id).await.map_err(|e| {
+            error!("Failed to wake VM {}: {}", req.vm_id, e);
+            map_vmm_error(e)
+        })?;
+        // Woken paused: its NICs are filtered before it runs.
+        let node_vms = self.node_vms();
+        let nics_added = node_vms
+            .config(&req.vm_id)
+            .await
+            .is_some_and(|config| !config.networks.is_empty());
+        let started = async {
+            if nics_added {
+                firewall_status(node_vms.sync_nic_firewall().await, true)?;
+            }
+            node_vms
+                .sync_security_groups(&req.vm_id, &req.firewall)
+                .await?;
+            manager
+                .resume_woken(&req.vm_id)
+                .await
+                .map_err(map_vmm_error)
+        }
+        .await;
+        if let Err(status) = started {
+            error!(
+                "Failed to start VM {} once woken: {}",
+                req.vm_id,
+                status.message()
+            );
+            // Suspended again: from the snapshot it woke from, or, once it
+            // ran, a new one.
+            if let Err(e) = manager.suspend_vm(&req.vm_id).await {
+                error!("Failed to suspend VM {} again: {}", req.vm_id, e);
+            }
+            if nics_added {
+                firewall_status(node_vms.sync_nic_firewall().await, false)?;
+            }
+            return Err(status);
+        }
+        info!("VM {} woken", req.vm_id);
+        Ok(Response::new(()))
     }
 
     async fn get_vm_info(&self, request: Request<VmId>) -> Result<Response<VmState>, Status> {

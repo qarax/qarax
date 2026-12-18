@@ -24,6 +24,7 @@ export interface StatusLook {
 export const VM_STATUS: Record<VmStatus, StatusLook> = {
 	running: { tone: 'run', text: 'Running' },
 	paused: { tone: 'hold', text: 'Paused' },
+	suspended: { tone: 'hold', text: 'Suspended' },
 	pending: { tone: 'busy', text: 'Pending' },
 	migrating: { tone: 'busy', text: 'Migrating' },
 	committing: { tone: 'busy', text: 'Committing' },
@@ -36,6 +37,8 @@ export const VM_STATUS: Record<VmStatus, StatusLook> = {
 export const VM_STATUS_HELP: Record<VmStatus, string> = {
 	running: 'Its guest is up and running.',
 	paused: 'Its vCPUs are stopped and its memory is kept. Resume it to carry on where it left off.',
+	suspended:
+		"It is saved to its host's disk, memory included, and holds none of the host's memory or CPUs. A call to its guest or a resume wakes it where it left off.",
 	created: 'It has never been started. Start it to boot it on its host.',
 	shutdown:
 		'Its guest is off. Its disks and settings are kept, so it boots again when you start it.',

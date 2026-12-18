@@ -522,7 +522,7 @@ LEFT JOIN (
         r#"))::bigint AS allocated_memory_bytes,
            SUM(boot_vcpus) FILTER (WHERE NOT vm_charged_by_use(vms))::bigint AS allocated_vcpus
     FROM vms
-    WHERE status NOT IN ('SHUTDOWN', 'UNKNOWN')
+    WHERE status NOT IN ('SHUTDOWN', 'UNKNOWN', 'SUSPENDED')
       AND host_id IS NOT NULL
     GROUP BY host_id
 ) alloc ON alloc.host_id = h.id
@@ -844,7 +844,7 @@ LEFT JOIN (
            SUM(vm_memory_charge(vms, $2))::bigint AS allocated_memory_bytes,
            SUM(boot_vcpus) FILTER (WHERE NOT vm_charged_by_use(vms))::bigint AS allocated_vcpus
     FROM vms
-    WHERE status NOT IN ('SHUTDOWN', 'UNKNOWN')
+    WHERE status NOT IN ('SHUTDOWN', 'UNKNOWN', 'SUSPENDED')
       AND host_id IS NOT NULL
     GROUP BY host_id
 ) alloc ON alloc.host_id = h.id
@@ -1476,6 +1476,12 @@ mod db_tests {
             .await
             .expect("start idle VM");
         assert_eq!(allocated(&db, host_id).await, (3 * 1024 + 256, 3));
+
+        // A suspended VM holds nothing on its host.
+        vms::transition(&db.pool, idle, &[VmStatus::Pending], VmStatus::Suspended)
+            .await
+            .expect("suspend idle VM");
+        assert_eq!(allocated(&db, host_id).await, (3 * 1024, 3));
     }
 
     #[tokio::test]

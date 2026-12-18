@@ -1304,8 +1304,9 @@ pub async fn start(
 
 /// Count now as the VM's last activity
 ///
-/// Restarts the VM's idle timeout, as a call to its guest does: for a VM
-/// that is used in a way qarax doesn't see, over its network, say.
+/// Restarts the VM's idle timeout, as a call to its guest does, and wakes it
+/// if it is suspended: for a VM that is used in a way qarax doesn't see, over
+/// its network, say.
 #[utoipa::path(
     post,
     path = "/v1/vms/{vm_id}/keepalive",
@@ -1313,9 +1314,11 @@ pub async fn start(
         ("vm_id" = uuid::Uuid, Path, description = "VM unique identifier")
     ),
     responses(
-        (status = 204, description = "The VM's idle timeout counts from now"),
+        (status = 204, description = "The VM runs, and its idle timeout counts from now"),
         (status = 404, description = "VM not found"),
-        (status = 500, description = "Internal server error")
+        (status = 409, description = "The VM isn't running, nor suspended"),
+        (status = 500, description = "Internal server error"),
+        (status = 503, description = "The suspended VM's host is down or has no room to wake it")
     ),
     tag = "vms"
 )]
@@ -1324,8 +1327,7 @@ pub async fn keepalive(
     Extension(env): Extension<App>,
     Path(vm_id): Path<Uuid>,
 ) -> Result<ApiResponse<()>> {
-    vms::get(env.pool(), vm_id).await?;
-    vms::touch_activity(env.pool(), vm_id).await?;
+    super::suspend::awake(&env, vms::get(env.pool(), vm_id).await?).await?;
 
     Ok(ApiResponse {
         data: (),
@@ -1693,6 +1695,9 @@ pub async fn pause(
     }))
 }
 
+/// Resume a paused or suspended VM
+///
+/// A suspended VM is woken on its host, where it left off.
 #[utoipa::path(
     post,
     path = "/v1/vms/{vm_id}/resume",
@@ -1703,7 +1708,8 @@ pub async fn pause(
         (status = 200, description = "VM resumed successfully"),
         (status = 404, description = "VM not found"),
         (status = 422, description = "VM is held by a running start, migrate or commit job"),
-        (status = 500, description = "Internal server error")
+        (status = 500, description = "Internal server error"),
+        (status = 503, description = "The suspended VM's host is down or has no room to wake it")
     ),
     tag = "vms"
 )]
@@ -1712,15 +1718,20 @@ pub async fn resume(
     Extension(env): Extension<App>,
     Path(vm_id): Path<Uuid>,
 ) -> Result<axum::response::Response> {
-    VmOp::Resume.check(vms::get(env.pool(), vm_id).await?.status)?;
-    let host = host_for_vm(&env, vm_id).await?;
-    let node_client = NodeClient::new(&host.address, host.port as u16);
-    node_client.resume_vm(vm_id).await.map_err(|e| {
-        tracing::error!("Failed to resume VM on qarax-node: {}", e);
-        crate::errors::Error::InternalServerError
-    })?;
+    let vm = vms::get(env.pool(), vm_id).await?;
+    if vm.status == VmStatus::Suspended {
+        super::suspend::awake(&env, vm).await?;
+    } else {
+        VmOp::Resume.check(vm.status)?;
+        let host = host_for_vm(&env, vm_id).await?;
+        let node_client = NodeClient::new(&host.address, host.port as u16);
+        node_client.resume_vm(vm_id).await.map_err(|e| {
+            tracing::error!("Failed to resume VM on qarax-node: {}", e);
+            crate::errors::Error::InternalServerError
+        })?;
 
-    vms::apply(env.pool(), vm_id, VmOp::Resume).await?;
+        vms::apply(env.pool(), vm_id, VmOp::Resume).await?;
+    }
 
     Ok(ApiResponse {
         data: (),
