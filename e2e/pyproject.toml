@@ -22,7 +22,7 @@ dev = [
 
 [dependency-groups]
 dev = [
-    "ruff==0.17.6",
+    "ruff==0.17.7",
 ]
 
 # Pyflakes only (undefined names, unused imports). E2E runs on master and
