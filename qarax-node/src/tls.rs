@@ -30,7 +30,7 @@ pub fn server_tls_config(dir: &Path) -> Result<ServerTlsConfig> {
     // tonic builds its rustls configs from the process-wide crypto provider,
     // and the dependency tree enables both of rustls' providers, so rustls
     // can't pick one itself. Err only means one is installed already.
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let read = |name: &str| {
         let path = dir.join(name);
         std::fs::read(&path).with_context(|| format!("failed to read {}", path.display()))
@@ -69,7 +69,7 @@ fn ca_roots(dir: &Path) -> Result<Arc<RootCertStore>> {
 /// The NBD server's TLS config from the files in `dir`: the node's
 /// certificate, and clients need one from its CA.
 pub fn nbd_server_config(dir: &Path) -> Result<rustls::ServerConfig> {
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
     let verifier =
         WebPkiClientVerifier::builder_with_provider(ca_roots(dir)?, provider.clone()).build()?;
     rustls::ServerConfig::builder_with_provider(provider)
@@ -87,7 +87,7 @@ pub fn nbd_server_config(dir: &Path) -> Result<rustls::ServerConfig> {
 /// which `scripts/gen-node-tls.sh` issues to directories from before nodes had
 /// one when run again.
 pub fn nbd_client_config(dir: &Path) -> Result<rustls::ClientConfig> {
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
     rustls::ClientConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()?
         .with_root_certificates(ca_roots(dir)?)

@@ -160,7 +160,7 @@ impl NodeTls {
         // provider, and the dependency tree enables both of rustls' providers,
         // so rustls can't pick one itself. Err only means one is installed
         // already.
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         let read = |name: &str| {
             let path = dir.join(name);
             std::fs::read(&path).with_context(|| format!("failed to read {}", path.display()))
