@@ -17,10 +17,11 @@ COPY openapi.yaml /src/openapi.yaml
 COPY webui/ ./
 RUN pnpm build
 
-FROM alpine:3.24
+FROM alpine:3.25
 
-# pg_dump and pg_restore for database backups, curl for health checks.
-RUN apk add --no-cache postgresql16-client curl
+# pg_dump and pg_restore for database backups, curl for health checks. 18 is
+# the oldest client Alpine 3.25 has; it dumps and restores servers from 16 on.
+RUN apk add --no-cache postgresql18-client curl
 
 COPY --chmod=0755 target/x86_64-unknown-linux-musl/release/qarax-server /usr/local/bin/qarax-server
 COPY configuration /etc/qarax/configuration
