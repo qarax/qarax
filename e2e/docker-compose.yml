@@ -51,7 +51,7 @@ services:
       retries: 3
 
   registry:
-    image: registry:2
+    image: registry:3
     ports:
       - "5001:5000"
     volumes:
