@@ -1,4 +1,5 @@
 use clap::Parser;
+use nix::sys::resource::{Resource, getrlimit, setrlimit};
 use std::path::PathBuf;
 use std::sync::Arc;
 use tonic::transport::Server;
@@ -119,6 +120,16 @@ pub struct Args {
     otel_endpoint: String,
 }
 
+/// Raise this process's soft limit on open files to its hard limit, and return
+/// it. The node holds a few files for each VM, and the soft limit Docker and
+/// systemd give it, 1024, stopped a node at ~500 VMs. A process may always
+/// raise its soft limit up to its hard one; the VMMs it starts inherit it.
+fn raise_open_files_limit() -> nix::Result<u64> {
+    let (_, hard) = getrlimit(Resource::RLIMIT_NOFILE)?;
+    setrlimit(Resource::RLIMIT_NOFILE, hard, hard)?;
+    Ok(hard)
+}
+
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     #[cfg(feature = "dhat-heap")]
@@ -162,6 +173,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // Before anything else, so a node without its certificates fails at once.
     let tls = qarax_node::tls::server_tls_config(&args.tls_dir)?;
+
+    let open_files = raise_open_files_limit()?;
+    info!("Open files limit: {}", open_files);
 
     let addr = format!("0.0.0.0:{}", args.port).parse()?;
 

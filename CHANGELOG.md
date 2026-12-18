@@ -21,7 +21,9 @@ The first release.
   `memory_thp`), from the request, its instance type or its template. A VM
   whose hypervisor process exits, as one does when KVM can't enter its guest,
   is reported `shutdown` within the monitor's next check, and starts again
-  on a new one.
+  on a new one. A node raises its soft limit on open files to its hard limit
+  as it starts: it holds a few for each VM, and the 1024 Docker and systemd
+  give it stopped it at ~500 VMs.
 - Processes in a guest, through its guest agent (`POST /v1/vms/{id}/exec`,
   `GET /v1/vms/{id}/processes`; `qarax vm exec`, `ps`, `logs`, `kill`). A
   call to a VM's guest counts as the VM's activity, for its idle timeout. An

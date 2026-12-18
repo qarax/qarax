@@ -63,7 +63,7 @@ libublk = "0.4.8"
 io-uring = "0.7"
 smol = "2"
 libc = "0.2"
-nix = { version = "0.32", features = ["term", "fs"] }
+nix = { version = "0.32", features = ["term", "fs", "resource"] }
 fatfs = "0.3"
 edge-dhcp = { version = "0.8", default-features = false, features = ["log"] }
 socket2 = "0.6"
