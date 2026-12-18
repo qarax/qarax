@@ -80,14 +80,16 @@
 										<td class="pf-v6-c-table__td" data-label="Name">
 											<a href={resolve('/storage/[id]', { id: pool.id })}>{pool.name}</a>
 										</td>
-										<td class="pf-v6-c-table__td" data-label="Status"
-											><Status look={POOL_STATUS[pool.status]} /></td
-										>
+										<td class="pf-v6-c-table__td" data-label="Status">
+											<Status look={POOL_STATUS[pool.status]} />
+										</td>
 										<td class="pf-v6-c-table__td" data-label="Type">{POOL_TYPE[pool.pool_type]}</td>
 										<td class="pf-v6-c-table__td" data-label="Location">
 											{#if location}<span class="qx-mono location">{location}</span>{:else}<span
-													class="qx-subtle">Not set</span
-												>{/if}
+													class="qx-subtle"
+												>
+													Not set
+												</span>{/if}
 										</td>
 										<td class="pf-v6-c-table__td bar" data-label="Allocated">
 											{#if pool.capacity_bytes}

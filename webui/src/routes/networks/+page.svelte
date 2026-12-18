@@ -71,22 +71,24 @@
 										<td class="pf-v6-c-table__td" data-label="Name">
 											<a href={resolve('/networks/[id]', { id: network.id })}>{network.name}</a>
 										</td>
-										<td class="pf-v6-c-table__td" data-label="Status"
-											><Status look={NETWORK_STATUS[network.status]} /></td
-										>
+										<td class="pf-v6-c-table__td" data-label="Status">
+											<Status look={NETWORK_STATUS[network.status]} />
+										</td>
 										<td class="pf-v6-c-table__td qx-mono" data-label="Subnet">{network.subnet}</td>
 										<td class="pf-v6-c-table__td" data-label="Gateway">
-											{#if network.gateway}<span class="qx-mono">{network.gateway}</span
-												>{:else}<span class="qx-subtle">None</span>{/if}
+											{#if network.gateway}<span class="qx-mono">
+													{network.gateway}
+												</span>{:else}<span class="qx-subtle">None</span>{/if}
 										</td>
 										<td class="pf-v6-c-table__td" data-label="Type">
-											{#if network.type}{network.type}{:else}<span class="qx-subtle">Not set</span
-												>{/if}
+											{#if network.type}{network.type}{:else}<span class="qx-subtle">
+													Not set
+												</span>{/if}
 										</td>
 										<td class="pf-v6-c-table__td" data-label="VPC">
-											{#if network.vpc_name}{network.vpc_name}{:else}<span class="qx-subtle"
-													>None</span
-												>{/if}
+											{#if network.vpc_name}{network.vpc_name}{:else}<span class="qx-subtle">
+													None
+												</span>{/if}
 										</td>
 									</tr>
 								{/each}

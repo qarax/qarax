@@ -113,9 +113,9 @@
 					<div class="pf-v6-c-card__body">
 						{#if disks.length === 0}
 							<p class="qx-subtle">
-								None: it boots from a kernel and initramfs alone. Attach one with <code
-									>qarax vm attach-disk</code
-								>.
+								None: it boots from a kernel and initramfs alone. Attach one with <code>
+									qarax vm attach-disk
+								</code>.
 							</p>
 						{:else}
 							<table class="pf-v6-c-table pf-m-compact pf-m-grid-md" aria-label="Disks">
@@ -197,9 +197,9 @@
 									</div>
 									<div class="pf-v6-c-input-group__item">
 										<button class="pf-v6-c-button pf-m-secondary" type="submit" disabled={busy}>
-											<span class="pf-v6-c-button__text"
-												>{doing('take') ? 'Taking…' : 'Take snapshot'}</span
-											>
+											<span class="pf-v6-c-button__text">
+												{doing('take') ? 'Taking…' : 'Take snapshot'}
+											</span>
 										</button>
 									</div>
 								</div>
@@ -213,9 +213,9 @@
 
 						{#if action.kind === 'failed'}
 							<div class="failed">
-								<Notice tone="danger" title="That didn't work"
-									><span class="message">{action.message}</span></Notice
-								>
+								<Notice tone="danger" title="That didn't work">
+									<span class="message">{action.message}</span>
+								</Notice>
 							</div>
 						{/if}
 
@@ -238,9 +238,9 @@
 									{#each snapshots as snapshot (snapshot.id)}
 										<tr class="pf-v6-c-table__tr">
 											<td class="pf-v6-c-table__td" data-label="Name">{snapshot.name}</td>
-											<td class="pf-v6-c-table__td" data-label="Status"
-												><Status look={SNAPSHOT_STATUS[snapshot.status]} /></td
-											>
+											<td class="pf-v6-c-table__td" data-label="Status">
+												<Status look={SNAPSHOT_STATUS[snapshot.status]} />
+											</td>
 											<td class="pf-v6-c-table__td" data-label="Taken">
 												<time datetime={snapshot.created_at}>{ago(snapshot.created_at)}</time>
 											</td>
@@ -255,9 +255,9 @@
 															onclick={() =>
 																(action = { kind: 'confirming', what: 'restore', snapshot })}
 														>
-															<span class="pf-v6-c-button__text"
-																>{doing('restore', snapshot.id) ? 'Restoring…' : 'Restore'}</span
-															>
+															<span class="pf-v6-c-button__text">
+																{doing('restore', snapshot.id) ? 'Restoring…' : 'Restore'}
+															</span>
 														</button>
 													{/if}
 													{#if snapshot.status !== 'creating'}
@@ -269,9 +269,9 @@
 															onclick={() =>
 																(action = { kind: 'confirming', what: 'delete', snapshot })}
 														>
-															<span class="pf-v6-c-button__text"
-																>{doing('delete', snapshot.id) ? 'Deleting…' : 'Delete'}</span
-															>
+															<span class="pf-v6-c-button__text">
+																{doing('delete', snapshot.id) ? 'Deleting…' : 'Delete'}
+															</span>
 														</button>
 													{/if}
 												</div>
