@@ -40,7 +40,7 @@ nbdwire = { git = "https://github.com/qarax/nbdwire.git", tag = "v0.1.0" }
 
 # Firecracker SDK
 firecracker-rust-sdk = { git = "https://github.com/qarax/firecracker-rust-sdk.git", tag = "v1.19.0" }
-gethostname = "0.5"
+gethostname = "1.0"
 
 # HTTP client dependencies (same as SDK uses)
 bytes = "1.5.0"
