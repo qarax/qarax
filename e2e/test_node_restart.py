@@ -1,5 +1,6 @@
 """
-E2E tests for VMs whose node restarted.
+E2E tests for qarax-node itself: VMs whose node restarted, and the limits the
+node runs with.
 
 A node that restarts the way a host reboot leaves it has lost its VM
 processes, and forgets the VMs it doesn't find running. Starting one of them
@@ -15,10 +16,13 @@ import uuid
 from helpers import (
     MIB,
     compose,
+    compose_container,
     create_vm,
+    docker,
     get_host,
     init_host,
     start_vm,
+    up_hosts,
     wait_for_job,
     wait_for_status,
 )
@@ -26,6 +30,21 @@ from helpers import (
 VM_OPERATION_TIMEOUT = 60
 # The VM monitor finds a VM gone from its node on its next 30 s tick.
 VM_MONITOR_TIMEOUT = 90
+
+
+async def test_a_node_may_open_as_many_files_as_its_hard_limit_allows(client):
+    """A node holds a few files for each VM, so the soft limit of 1024 its
+    container gives it stopped it at ~500 VMs ("No file descriptors
+    available"): it raises its soft limit to the hard one."""
+    for host in await up_hosts(client):
+        container = compose_container(host["address"])
+        # The entrypoint execs qarax-node: it is the container's process 1.
+        comm = docker("exec", container, "cat", "/proc/1/comm").stdout.strip()
+        assert comm == "qarax-node", comm
+        limits = docker("exec", container, "cat", "/proc/1/limits").stdout.splitlines()
+        [line] = [row for row in limits if row.startswith("Max open files")]
+        soft, hard = line.split()[3:5]
+        assert soft == hard, line
 
 
 async def test_vms_start_again_after_their_node_restarts(
