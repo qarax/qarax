@@ -60,9 +60,9 @@
 									{@const reason = host.status === 'up' ? null : hostSituation(host)}
 									<tr class="pf-v6-c-table__tr">
 										<td class="pf-v6-c-table__td" data-label="Name">
-											<strong
-												><a href={resolve('/hosts/[id]', { id: host.id })}>{host.name}</a></strong
-											>
+											<strong>
+												<a href={resolve('/hosts/[id]', { id: host.id })}>{host.name}</a>
+											</strong>
 											<div class="qx-mono qx-subtle">{host.address}:{host.port}</div>
 											<div class="qx-subtle">
 												{[host.architecture, host.node_version && `qarax-node ${host.node_version}`]
@@ -119,8 +119,10 @@
 										</td>
 										<td class="pf-v6-c-table__td" data-label="Load">
 											{#if host.load_average != null}{host.load_average.toFixed(2)}{:else}<span
-													class="qx-subtle">Not reported</span
-												>{/if}
+													class="qx-subtle"
+												>
+													Not reported
+												</span>{/if}
 										</td>
 									</tr>
 								{/each}

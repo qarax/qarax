@@ -115,17 +115,17 @@
 							disabled={action.kind === 'deleting'}
 							onclick={() => (action = { kind: 'confirming-delete' })}
 						>
-							<span class="pf-v6-c-button__text"
-								>{action.kind === 'deleting' ? 'Deleting…' : 'Delete'}</span
-							>
+							<span class="pf-v6-c-button__text">
+								{action.kind === 'deleting' ? 'Deleting…' : 'Delete'}
+							</span>
 						</button>
 					</div>
 				</div>
 				{#if action.kind === 'failed'}
 					<div class="failed">
-						<Notice tone="danger" title="That didn't work"
-							><span class="message">{action.message}</span></Notice
-						>
+						<Notice tone="danger" title="That didn't work">
+							<span class="message">{action.message}</span>
+						</Notice>
 					</div>
 				{/if}
 			</div>
@@ -147,32 +147,37 @@
 									<Fact term="Hypervisor">
 										{#if template.hypervisor}{HYPERVISOR[template.hypervisor]}{:else}<span
 												class="qx-subtle"
-												>Not set: a VM created from it picks one, one run from it is on Firecracker</span
-											>{/if}
+											>
+												Not set: a VM created from it picks one, one run from it is on Firecracker
+											</span>{/if}
 									</Fact>
 									<Fact term="vCPUs">
 										{#if template.boot_vcpus}{template.boot_vcpus}{#if template.max_vcpus && template.max_vcpus > template.boot_vcpus}<span
-													class="qx-subtle">, can grow to {template.max_vcpus}</span
-												>{/if}{:else}<span class="qx-subtle">Not set</span>{/if}
+													class="qx-subtle"
+												>
+													, can grow to {template.max_vcpus}
+												</span>{/if}{:else}<span class="qx-subtle">Not set</span>{/if}
 									</Fact>
 									<Fact term="Memory">
 										{#if template.memory_size}{bytes(template.memory_size)}{:else}<span
-												class="qx-subtle">Not set</span
-											>{/if}
+												class="qx-subtle"
+											>
+												Not set
+											</span>{/if}
 									</Fact>
 									<Fact term="Network">
 										{#if template.network_id}
-											<a href={resolve('/networks/[id]', { id: template.network_id })}
-												>{networkNames.get(template.network_id) ?? template.network_id}</a
-											>
+											<a href={resolve('/networks/[id]', { id: template.network_id })}>
+												{networkNames.get(template.network_id) ?? template.network_id}
+											</a>
 										{:else}
 											<span class="qx-subtle">None</span>
 										{/if}
 									</Fact>
 									<Fact term="Cloud-init">
-										{#if template.cloud_init_user_data}User data{:else}<span class="qx-subtle"
-												>None</span
-											>{/if}
+										{#if template.cloud_init_user_data}User data{:else}<span class="qx-subtle">
+												None
+											</span>{/if}
 									</Fact>
 									<Fact term="ID"><span class="qx-mono">{template.id}</span></Fact>
 								</dl>
@@ -206,9 +211,9 @@
 								{:else}
 									<p class="qx-subtle">
 										None. A pool keeps VMs of it booted ahead of time, so that running one hands it
-										out at once: <code
-											>qarax vm-template pool set {template.name} --min-ready 2</code
-										>.
+										out at once: <code>
+											qarax vm-template pool set {template.name} --min-ready 2
+										</code>.
 									</p>
 								{/if}
 							</div>

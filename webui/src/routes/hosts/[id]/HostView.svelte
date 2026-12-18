@@ -134,9 +134,9 @@
 								disabled={busy}
 								onclick={() => setStatus('up')}
 							>
-								<span class="pf-v6-c-button__text"
-									>{running('end-maintenance') ? 'Ending maintenance…' : 'End maintenance'}</span
-								>
+								<span class="pf-v6-c-button__text">
+									{running('end-maintenance') ? 'Ending maintenance…' : 'End maintenance'}
+								</span>
 							</button>
 						{/if}
 						{#if canEvacuate}
@@ -146,9 +146,9 @@
 								disabled={busy}
 								onclick={() => (action = { kind: 'confirming-evacuation' })}
 							>
-								<span class="pf-v6-c-button__text"
-									>{running('evacuate') ? 'Evacuating…' : 'Evacuate'}</span
-								>
+								<span class="pf-v6-c-button__text">
+									{running('evacuate') ? 'Evacuating…' : 'Evacuate'}
+								</span>
 							</button>
 						{/if}
 						{#if host.status === 'up'}
@@ -158,18 +158,18 @@
 								disabled={busy}
 								onclick={() => setStatus('maintenance')}
 							>
-								<span class="pf-v6-c-button__text"
-									>{running('maintenance') ? 'Starting maintenance…' : 'Start maintenance'}</span
-								>
+								<span class="pf-v6-c-button__text">
+									{running('maintenance') ? 'Starting maintenance…' : 'Start maintenance'}
+								</span>
 							</button>
 						{/if}
 					</div>
 				</div>
 				{#if action.kind === 'failed'}
 					<div class="failed">
-						<Notice tone="danger" title="That didn't work"
-							><span class="message">{action.message}</span></Notice
-						>
+						<Notice tone="danger" title="That didn't work">
+							<span class="message">{action.message}</span>
+						</Notice>
 					</div>
 				{/if}
 			</div>
@@ -185,15 +185,14 @@
 							</div>
 							<div class="pf-v6-c-card__body">
 								<dl class="pf-v6-c-description-list pf-m-horizontal">
-									<Fact term="Address"><span class="qx-mono">{host.address}:{host.port}</span></Fact
-									>
+									<Fact term="Address">
+										<span class="qx-mono">{host.address}:{host.port}</span>
+									</Fact>
 									<Fact term="Architecture">{host.architecture ?? notReported}</Fact>
 									<Fact term="CPUs">{host.total_cpus ?? notReported}</Fact>
-									<Fact term="Memory"
-										>{host.total_memory_bytes != null
-											? bytes(host.total_memory_bytes)
-											: notReported}</Fact
-									>
+									<Fact term="Memory">
+										{host.total_memory_bytes != null ? bytes(host.total_memory_bytes) : notReported}
+									</Fact>
 									<Fact term="Kernel">{host.kernel_version ?? notReported}</Fact>
 									<Fact term="qarax-node">
 										{host.node_version ?? notReported}
@@ -205,13 +204,14 @@
 											</span>
 										{/if}
 									</Fact>
-									<Fact term="Cloud Hypervisor">{host.cloud_hypervisor_version ?? notReported}</Fact
-									>
+									<Fact term="Cloud Hypervisor">
+										{host.cloud_hypervisor_version ?? notReported}
+									</Fact>
 									<Fact term="Firecracker">{host.firecracker_version ?? notReported}</Fact>
 									{#if host.last_deployed_image}
-										<Fact term="Image"
-											><span class="qx-mono wrap">{host.last_deployed_image}</span></Fact
-										>
+										<Fact term="Image">
+											<span class="qx-mono wrap">{host.last_deployed_image}</span>
+										</Fact>
 									{/if}
 									<Fact term="ID"><span class="qx-mono">{host.id}</span></Fact>
 								</dl>
@@ -261,9 +261,9 @@
 											format={bytes}
 										/>
 									</Fact>
-									<Fact term="Load average"
-										>{host.load_average != null ? host.load_average.toFixed(2) : notReported}</Fact
-									>
+									<Fact term="Load average">
+										{host.load_average != null ? host.load_average.toFixed(2) : notReported}
+									</Fact>
 								</dl>
 								<p class="qx-subtle reported">
 									Allocated is what its VMs were given; in use is what the host's memory holds.
@@ -303,16 +303,16 @@
 													<td class="pf-v6-c-table__td" data-label="Name">
 														<a href={resolve('/vms/[id]', { id: vm.id })}>{vm.name}</a>
 													</td>
-													<td class="pf-v6-c-table__td" data-label="Status"
-														><Status look={VM_STATUS[vm.status]} /></td
-													>
+													<td class="pf-v6-c-table__td" data-label="Status">
+														<Status look={VM_STATUS[vm.status]} />
+													</td>
 													<td class="pf-v6-c-table__td" data-label="vCPUs">{vm.boot_vcpus}</td>
-													<td class="pf-v6-c-table__td" data-label="Memory"
-														>{bytes(vm.memory_size)}</td
-													>
-													<td class="pf-v6-c-table__td" data-label="Hypervisor"
-														>{HYPERVISOR[vm.hypervisor]}</td
-													>
+													<td class="pf-v6-c-table__td" data-label="Memory">
+														{bytes(vm.memory_size)}
+													</td>
+													<td class="pf-v6-c-table__td" data-label="Hypervisor">
+														{HYPERVISOR[vm.hypervisor]}
+													</td>
 												</tr>
 											{/each}
 										</tbody>
@@ -329,11 +329,13 @@
 							</div>
 							<div class="pf-v6-c-card__body">
 								<dl class="pf-v6-c-description-list pf-m-horizontal">
-									<Fact term="Reservation class"
-										>{#if host.reservation_class}{host.reservation_class}{:else}<span
-												class="qx-subtle">None</span
-											>{/if}</Fact
-									>
+									<Fact term="Reservation class">
+										{#if host.reservation_class}{host.reservation_class}{:else}<span
+												class="qx-subtle"
+											>
+												None
+											</span>{/if}
+									</Fact>
 									<Fact term="Labels">
 										{#if labels.length}
 											<div class="pf-v6-c-label-group">
@@ -383,14 +385,12 @@
 											{#each numa as node (node.id)}
 												<tr class="pf-v6-c-table__tr">
 													<td class="pf-v6-c-table__td" data-label="Node">{node.node_id}</td>
-													<td class="pf-v6-c-table__td qx-mono" data-label="CPUs"
-														>{node.cpu_list}</td
-													>
-													<td class="pf-v6-c-table__td" data-label="Memory"
-														>{node.memory_bytes != null
-															? bytes(node.memory_bytes)
-															: notReported}</td
-													>
+													<td class="pf-v6-c-table__td qx-mono" data-label="CPUs">
+														{node.cpu_list}
+													</td>
+													<td class="pf-v6-c-table__td" data-label="Memory">
+														{node.memory_bytes != null ? bytes(node.memory_bytes) : notReported}
+													</td>
 												</tr>
 											{/each}
 										</tbody>
@@ -420,21 +420,21 @@
 										<tbody class="pf-v6-c-table__tbody">
 											{#each gpus as gpu (gpu.id)}
 												<tr class="pf-v6-c-table__tr">
-													<td class="pf-v6-c-table__td qx-mono" data-label="PCI address"
-														>{gpu.pci_address}</td
-													>
-													<td class="pf-v6-c-table__td" data-label="Model"
-														>{[gpu.vendor, gpu.model].filter(Boolean).join(' ') || notReported}</td
-													>
-													<td class="pf-v6-c-table__td" data-label="Memory"
-														>{gpu.vram_bytes != null ? bytes(gpu.vram_bytes) : notReported}</td
-													>
+													<td class="pf-v6-c-table__td qx-mono" data-label="PCI address">
+														{gpu.pci_address}
+													</td>
+													<td class="pf-v6-c-table__td" data-label="Model">
+														{[gpu.vendor, gpu.model].filter(Boolean).join(' ') || notReported}
+													</td>
+													<td class="pf-v6-c-table__td" data-label="Memory">
+														{gpu.vram_bytes != null ? bytes(gpu.vram_bytes) : notReported}
+													</td>
 													<td class="pf-v6-c-table__td" data-label="NUMA node">{gpu.numa_node}</td>
 													<td class="pf-v6-c-table__td" data-label="Used by">
 														{#if gpu.vm_id}
-															<a href={resolve('/vms/[id]', { id: gpu.vm_id })}
-																>{vmNames.get(gpu.vm_id) ?? gpu.vm_id}</a
-															>
+															<a href={resolve('/vms/[id]', { id: gpu.vm_id })}>
+																{vmNames.get(gpu.vm_id) ?? gpu.vm_id}
+															</a>
 														{:else}
 															<span class="qx-subtle">Free</span>
 														{/if}

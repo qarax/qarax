@@ -102,9 +102,9 @@
 		{#if link.kind === 'connecting'}
 			<span class="qx-status"><StatusIcon tone="busy" />Connecting to the console…</span>
 		{:else if link.kind === 'open'}
-			<span class="qx-status"
-				><StatusIcon tone="run" />Connected. What you type goes to the VM's serial console.</span
-			>
+			<span class="qx-status">
+				<StatusIcon tone="run" />Connected. What you type goes to the VM's serial console.
+			</span>
 		{:else}
 			<span class="qx-status"><StatusIcon tone="idle" />{link.reason}</span>
 			<button class="pf-v6-c-button pf-m-secondary" type="button" onclick={connect}>

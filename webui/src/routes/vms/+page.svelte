@@ -123,9 +123,9 @@
 													</div>
 												{/if}
 											</td>
-											<td class="pf-v6-c-table__td" data-label="Status"
-												><Status look={VM_STATUS[vm.status]} /></td
-											>
+											<td class="pf-v6-c-table__td" data-label="Status">
+												<Status look={VM_STATUS[vm.status]} />
+											</td>
 											<td class="pf-v6-c-table__td" data-label="Host">
 												{#if !vm.host_id}
 													<span class="qx-subtle">Not placed yet</span>
@@ -137,9 +137,9 @@
 											</td>
 											<td class="pf-v6-c-table__td" data-label="vCPUs">{vm.boot_vcpus}</td>
 											<td class="pf-v6-c-table__td" data-label="Memory">{bytes(vm.memory_size)}</td>
-											<td class="pf-v6-c-table__td" data-label="Hypervisor"
-												>{HYPERVISOR[vm.hypervisor]}</td
-											>
+											<td class="pf-v6-c-table__td" data-label="Hypervisor">
+												{HYPERVISOR[vm.hypervisor]}
+											</td>
 											<td class="pf-v6-c-table__td" data-label="Boots from">
 												{#if vm.image_ref}
 													<span class="qx-mono">{vm.image_ref}</span>
