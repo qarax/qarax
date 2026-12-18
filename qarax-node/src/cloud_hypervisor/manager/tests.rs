@@ -234,7 +234,7 @@ async fn add_running_vm(manager: &VmManager, vm_id: &str) {
             },
             status: VmStatus::Running,
         }),
-        process: None,
+        vmm: Vmm::Found,
         vm,
         socket_path: socket,
         tap_devices: Vec::new(),
@@ -342,6 +342,28 @@ async fn status_of_a_vm_whose_vmm_does_not_answer_is_its_last_known_one() {
     assert_eq!(info.status(), VmStatus::Paused);
 }
 
+/// A VM whose Cloud Hypervisor exited on its own, as one does when KVM can't
+/// enter its guest, is reported stopped. Its socket here still says the VM
+/// runs: the process the node started is what tells.
+#[tokio::test]
+async fn a_vm_whose_vmm_exits_is_reported_stopped() {
+    let directory = TempDir::new().unwrap();
+    let manager = test_manager(&directory);
+    let vm_id = Uuid::new_v4().to_string();
+    serve_vmm(
+        tokio::net::UnixListener::bind(manager.socket_path(&vm_id)).unwrap(),
+        watch::channel(Some(vm_info(models::VmState::Running))).1,
+    );
+    add_running_vm(&manager, &vm_id).await;
+    // The VMM this node started, which has exited.
+    let mut vmm = tokio::process::Command::new("true").spawn().unwrap();
+    vmm.wait().await.unwrap();
+    manager.lock_vm(&vm_id).await.unwrap().vmm = Vmm::Started(vmm);
+
+    let info = manager.get_vm_info(&vm_id).await.unwrap();
+    assert_eq!(info.status(), VmStatus::Shutdown);
+}
+
 /// Make `vm_id` one of `manager`'s VMs, running, on a VMM that has stopped
 /// answering, and have the VM monitor's status query of it in flight.
 async fn add_vm_whose_vmm_does_not_answer(
@@ -356,7 +378,7 @@ async fn add_vm_whose_vmm_does_not_answer(
     // The VMM process this node started, which the test stands in for: the
     // test serves its socket. One found at startup is the process that serves
     // the socket, which here is the test's.
-    manager.lock_vm(vm_id).await.unwrap().process = Some(
+    manager.lock_vm(vm_id).await.unwrap().vmm = Vmm::Started(
         tokio::process::Command::new("sleep")
             .arg("60")
             .kill_on_drop(true)

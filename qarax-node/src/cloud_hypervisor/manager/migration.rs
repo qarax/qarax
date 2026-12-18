@@ -73,9 +73,8 @@ impl VmManager {
 
         // Clean up any existing CH process for this vm_id.
         if let Some(mut instance) = self.remove_vm(vm_id).await {
-            if let Some(mut process) = instance.process.take() {
-                let _ = process.kill().await;
-            }
+            let vmm = instance.vmm.take();
+            vmm.kill(&instance.socket_path).await;
             if instance.socket_path.exists() {
                 let _ = tokio::fs::remove_file(&instance.socket_path).await;
             }
@@ -168,7 +167,7 @@ impl VmManager {
                 config: proto_config,
                 status: VmStatus::Running,
             }),
-            process: Some(process),
+            vmm: Vmm::Started(process),
             vm,
             socket_path: socket_path.clone(),
             tap_devices: vec![],
@@ -351,7 +350,7 @@ impl VmManager {
                 config: mutable_config,
                 status: VmStatus::Created,
             }),
-            process: Some(process),
+            vmm: Vmm::Started(process),
             vm,
             socket_path: socket_path.clone(),
             tap_devices,

@@ -93,6 +93,9 @@ def node_memory():
             words[i].rstrip(":"): int(words[i + 1]) / 1024
             for i in range(1, len(words) - 1, 3)
         }
+        # A VMM that exited between the listing and the read has no stats.
+        if "Rss" not in values:
+            continue
         if words[0] == "node":
             memory["node_rss"] = values["Rss"]
             continue

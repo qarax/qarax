@@ -899,6 +899,21 @@ impl VmmManager for FirecrackerManager {
         let mut guard = guard?;
         let instance = &mut *guard;
 
+        // A Firecracker that exited on its own, as one does when KVM fails to
+        // enter its guest, leaves its VM stopped, as a force stop does: a
+        // start launches a new one. Waiting for it reaps it.
+        if !matches!(instance.phase, FcPhase::Stopped)
+            && let Some(process) = &mut instance.process
+            && let Ok(Some(status)) = process.try_wait()
+        {
+            warn!(
+                "FC: VM {}'s Firecracker exited ({}), so the VM is stopped",
+                vm_id, status
+            );
+            instance.process = None;
+            instance.phase = FcPhase::Stopped;
+        }
+
         // Only a live VM is asked: a stopped one recovered after a node
         // restart may still answer on its socket. One that can't say keeps
         // its last known state.
