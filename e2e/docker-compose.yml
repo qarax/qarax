@@ -85,6 +85,11 @@ services:
         CLOUD_HYPERVISOR_VERSION: ${CLOUD_HYPERVISOR_VERSION}
         FIRECRACKER_VERSION: ${FIRECRACKER_VERSION}
     privileged: true
+    # As qarax-node's.
+    ulimits:
+      nofile:
+        soft: 1024
+        hard: 524288
     devices:
       - /dev/kvm:/dev/kvm
       - /dev/net/tun:/dev/net/tun
@@ -197,6 +202,12 @@ services:
         CLOUD_HYPERVISOR_VERSION: ${CLOUD_HYPERVISOR_VERSION}
         FIRECRACKER_VERSION: ${FIRECRACKER_VERSION}
     privileged: true
+    # The limit on open files a node starts with where Docker or systemd runs
+    # it, which it raises. Some Docker hosts, such as CI's, start it higher.
+    ulimits:
+      nofile:
+        soft: 1024
+        hard: 524288
     devices:
       - /dev/kvm:/dev/kvm
       - /dev/net/tun:/dev/net/tun # Required for VM network interfaces (virtio-net/tap)
