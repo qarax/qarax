@@ -63,7 +63,7 @@ services:
       retries: 5
 
   postgres:
-    image: postgres:16-alpine
+    image: postgres:19-alpine
     environment:
       POSTGRES_USER: qarax
       POSTGRES_PASSWORD: qarax
@@ -74,7 +74,9 @@ services:
       timeout: 5s
       retries: 5
     volumes:
-      - postgres_data:/var/lib/postgresql/data
+      # From 18 on, the image keeps its data in a directory per major version
+      # under /var/lib/postgresql.
+      - postgres_data:/var/lib/postgresql
 
   qarax-node-2:
     profiles: [ multi-node ]
