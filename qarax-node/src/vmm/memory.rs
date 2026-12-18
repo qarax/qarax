@@ -27,7 +27,7 @@ pub async fn private_memory(api_socket: &Path) -> io::Result<u64> {
 
 /// The process listening on `socket`: the peer of a connection to it, whether
 /// this node started the process or recovered it.
-async fn listening_pid(socket: &Path) -> io::Result<i32> {
+pub(crate) async fn listening_pid(socket: &Path) -> io::Result<i32> {
     UnixStream::connect(socket)
         .await?
         .peer_cred()?

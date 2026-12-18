@@ -571,8 +571,9 @@ impl FirecrackerManager {
         Ok(kept)
     }
 
-    /// Load one fork, `config`, paused from the snapshot in `dir`, onto TAPs
-    /// of its own and with `disk`'s drive on the fork's own device.
+    /// Load one fork, `config`, paused from the snapshot in `dir`: with a
+    /// cloud-init seed and initramfs of its own, onto TAPs of its own, and
+    /// with `data`'s drives on the fork's own files.
     async fn load_fork(
         &self,
         mut config: ProtoVmConfig,
@@ -581,11 +582,6 @@ impl FirecrackerManager {
         image: &Path,
     ) -> Result<FcVmInstance, VmmError> {
         let fork_id = config.vm_id.clone();
-        let tracked = tracks_dirty_pages(&config);
-        let vsock_path = self.vsock_socket_path(&fork_id);
-        if let Some(vsock) = config.vsock.as_mut() {
-            vsock.socket = Some(vsock_path.display().to_string());
-        }
         // The drives to point at the fork's own files once it has loaded: the
         // snapshot names its source's.
         let mut drives = Vec::new();
@@ -598,33 +594,57 @@ impl FirecrackerManager {
                 drives.push((drive.id.clone(), path.clone()));
             }
         }
-        let tap_devices = Self::create_taps(&fork_id, &mut config.networks).await?;
-        match give_fork_its_seed(&mut config, &self.cloud_init_seed_path(&fork_id)).await {
-            Ok(Some(seed)) => drives.push((cloud_init::SEED_DRIVE.to_string(), seed)),
-            Ok(None) => {}
-            Err(e) => {
-                self.discard_fork(&fork_id, None, &tap_devices).await;
-                return Err(e);
+        let given = async {
+            if let Some(seed) =
+                give_fork_its_seed(&mut config, &self.cloud_init_seed_path(&fork_id)).await?
+            {
+                drives.push((cloud_init::SEED_DRIVE.to_string(), seed));
             }
+            give_fork_its_initramfs(&mut config, &self.initramfs_path(&fork_id)).await
         }
-        if let Err(e) = give_fork_its_initramfs(&mut config, &self.initramfs_path(&fork_id)).await {
-            self.discard_fork(&fork_id, None, &tap_devices).await;
-            return Err(e);
+        .await;
+        let loaded = match given {
+            Ok(()) => self.load_snapshot(config, &drives, dir, image).await,
+            Err(e) => Err(e),
+        };
+        if loaded.is_err() {
+            self.remove_fork_files(&fork_id).await;
         }
+        loaded
+    }
+
+    /// Load `config`'s VM paused from the snapshot in `dir` with the memory
+    /// image `image`, onto TAPs of its own (and new ones for those with none),
+    /// and point `drives`, `(drive id, file)`, at their files: the snapshot
+    /// names the ones it was taken with. Nothing it made is left if it fails.
+    pub(super) async fn load_snapshot(
+        &self,
+        mut config: ProtoVmConfig,
+        drives: &[(String, String)],
+        dir: &Path,
+        image: &Path,
+    ) -> Result<FcVmInstance, VmmError> {
+        let vm_id = config.vm_id.clone();
+        let tracked = tracks_dirty_pages(&config);
+        let vsock_path = self.vsock_socket_path(&vm_id);
+        if let Some(vsock) = config.vsock.as_mut() {
+            vsock.socket = Some(vsock_path.display().to_string());
+        }
+        let tap_devices = Self::create_taps(&vm_id, &mut config.networks).await?;
         let network_overrides = config
             .networks
             .iter()
             .filter_map(|net| Some(NetworkOverride::new(net.id.clone(), net.tap.clone()?)))
             .collect();
 
-        let process = match self.spawn_process(&fork_id).await {
+        let process = match self.spawn_process(&vm_id).await {
             Ok(process) => process,
             Err(e) => {
-                self.discard_fork(&fork_id, None, &tap_devices).await;
+                self.discard_loaded(&vm_id, None, &tap_devices).await;
                 return Err(e);
             }
         };
-        let socket_path = self.socket_path(&fork_id);
+        let socket_path = self.socket_path(&vm_id);
         let loaded = async {
             let machine = Machine::attach(&socket_path).await.map_err(sdk_err)?;
             let micro_vm = machine
@@ -639,14 +659,14 @@ impl FirecrackerManager {
                     vsock_override: Some(Box::new(VsockOverride::new(
                         vsock_path.display().to_string(),
                     ))),
-                    // Paused: the snapshot names the source's drives, and the
-                    // fork's firewall comes before it runs.
+                    // Paused: the snapshot names the drives it was taken
+                    // with, and the VM's firewall comes before it runs.
                     resume_vm: Some(false),
                     ..Default::default()
                 })
                 .await
                 .map_err(sdk_err)?;
-            for (drive_id, path) in &drives {
+            for (drive_id, path) in drives {
                 let mut drive = PartialDrive::new(drive_id.clone());
                 drive.path_on_host = Some(path.clone());
                 Self::api_request(
@@ -674,26 +694,43 @@ impl FirecrackerManager {
                 },
             )),
             Err(e) => {
-                self.discard_fork(&fork_id, Some(process), &tap_devices)
+                self.discard_loaded(&vm_id, Some(process), &tap_devices)
                     .await;
                 Err(e)
             }
         }
     }
-    /// Stop a fork that won't be kept and remove its sockets, TAPs and seed.
-    /// Its log stays, as a deleted VM's does.
+    /// Stop a fork that won't be kept and remove its sockets, TAPs, seed,
+    /// initramfs and image upper disk. Its log stays, as a deleted VM's does.
     async fn discard_fork(&self, fork_id: &str, process: Option<Child>, taps: &[String]) {
+        self.discard_loaded(fork_id, process, taps).await;
+        self.remove_fork_files(fork_id).await;
+    }
+
+    /// Stop a VM [`Self::load_snapshot`] loaded, and remove its sockets and
+    /// TAPs.
+    async fn discard_loaded(&self, vm_id: &str, process: Option<Child>, taps: &[String]) {
         if let Some(mut process) = process
             && let Err(e) = process.kill().await
         {
-            warn!("FC: Failed to kill fork {}: {}", fork_id, e);
+            warn!("FC: Failed to kill VM {}: {}", vm_id, e);
         }
         for tap in taps {
             Self::delete_tap_device(tap).await;
         }
+        for path in [self.socket_path(vm_id), self.vsock_socket_path(vm_id)] {
+            if let Err(e) = tokio::fs::remove_file(&path).await
+                && e.kind() != std::io::ErrorKind::NotFound
+            {
+                warn!("FC: Failed to remove {}: {}", path.display(), e);
+            }
+        }
+    }
+
+    /// Remove the files a fork got of its own: its seed, initramfs and image
+    /// upper disk.
+    async fn remove_fork_files(&self, fork_id: &str) {
         for path in [
-            self.socket_path(fork_id),
-            self.vsock_socket_path(fork_id),
             self.cloud_init_seed_path(fork_id),
             self.initramfs_path(fork_id),
             self.ephemeral_upper_path(fork_id),

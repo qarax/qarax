@@ -19,6 +19,7 @@ pub mod fork;
 pub mod guest_agent;
 pub mod memory;
 pub mod seed;
+pub mod suspend;
 pub(crate) mod vms;
 
 /// How long a VMM gets to answer a request it serves at once (its VM's
@@ -30,6 +31,43 @@ pub(crate) mod vms;
 /// operation that holds its VM. The control plane's VM monitor asks for a
 /// host's VMs in turn, so each of these adds this much to its tick.
 pub const VMM_ANSWER_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Stop a VMM: `process`, if this node started it, or else the process that
+/// serves its API on `api_socket` (one the node found running at startup), and
+/// wait until it is gone, so that nothing it had open, such as its VM's disks,
+/// is still written to.
+pub(crate) async fn kill_vmm(process: Option<tokio::process::Child>, api_socket: &Path) {
+    const GONE_TIMEOUT: Duration = Duration::from_secs(5);
+    const POLL_INTERVAL: Duration = Duration::from_millis(10);
+
+    if let Some(mut process) = process {
+        if let Err(e) = process.kill().await {
+            tracing::warn!("Failed to kill the VMM on {}: {e}", api_socket.display());
+        }
+        return;
+    }
+    let pid = match memory::listening_pid(api_socket).await {
+        Ok(pid) => pid,
+        // Nothing serves the socket: the VMM is gone already.
+        Err(e) => {
+            tracing::debug!("No VMM answers on {}: {e}", api_socket.display());
+            return;
+        }
+    };
+    // SAFETY: kill only sends a signal.
+    if unsafe { nix::libc::kill(pid, nix::libc::SIGKILL) } < 0 {
+        tracing::warn!(
+            "Failed to kill VMM {pid}: {}",
+            std::io::Error::last_os_error()
+        );
+        return;
+    }
+    let proc_dir = PathBuf::from(format!("/proc/{pid}"));
+    let deadline = tokio::time::Instant::now() + GONE_TIMEOUT;
+    while proc_dir.exists() && tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(POLL_INTERVAL).await;
+    }
+}
 
 #[derive(Debug, thiserror::Error)]
 pub enum VmmError {
@@ -142,6 +180,28 @@ pub trait VmmManager: Send + Sync + 'static {
         disks: Vec<String>,
     ) -> Result<(), VmmError>;
     async fn restore_vm(&self, vm_id: &str, source_url: &str) -> Result<(), VmmError>;
+
+    // ── Suspend ─────────────────────────────────────────────────────────────
+
+    /// Suspend a running VM with the guest agent ([`suspend`]): write its
+    /// memory and device state to the node's disk, stop its VMM, and let go
+    /// of what its run held but its files. It is then none of the manager's
+    /// VMs. One that fails to suspend runs on. A VM [`Self::wake_vm`] woke
+    /// and that hasn't run since is suspended again from the snapshot it
+    /// woke from.
+    async fn suspend_vm(&self, vm_id: &str) -> Result<(), VmmError>;
+
+    /// Restore a suspended VM, paused, for its firewall to come first, from
+    /// its snapshot, which stays until [`Self::resume_woken`]. It stays
+    /// suspended when this fails.
+    async fn wake_vm(&self, vm_id: &str) -> Result<(), VmmError>;
+
+    /// Resume a VM [`Self::wake_vm`] woke, its snapshot gone, and give its
+    /// guest the notice a fork's gets, which sets its clock.
+    async fn resume_woken(&self, vm_id: &str) -> Result<(), VmmError>;
+
+    /// Whether `vm_id` is suspended on this node, or woken and not resumed.
+    fn is_suspended(&self, vm_id: &str) -> bool;
 
     // ── Recovery ────────────────────────────────────────────────────────────
 

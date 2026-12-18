@@ -29,7 +29,8 @@ qarax vm fork my-vm --count 3
   of its own plus headroom rather than the source's memory size (see "What a
   fork counts against its host").
 - A fork gets the source's VM configuration and idle timeout, after which it
-  is deleted when nothing calls its guest, and the name
+  is suspended when nothing calls its guest (see "Suspended VMs"), and the
+  name
   `<source>-fork-<8 hex digits>`.
 
 ## How it works
@@ -202,6 +203,31 @@ timeout, and a VM charged by use counts as unmeasured until its node has
 measured the new process. A fork of a Cloud Hypervisor VM with shared memory
 or huge pages has a copy of its source's memory, and is charged by use only
 if it has an idle timeout.
+
+## Suspended VMs
+
+A VM with the guest agent can be suspended (`POST /v1/vms/{id}/suspend`,
+`qarax vm suspend`), and one with an idle timeout is once nothing has called
+its guest for that long. Its node pauses it, writes a snapshot of it, memory
+included, to its runtime directory (`<vm>.suspended` for Cloud Hypervisor,
+`<vm>.fc.suspended` for Firecracker), syncs that to disk and stops the VM's
+hypervisor process. The VM is `suspended`: it holds none of its host's memory
+or vCPUs, and its snapshot takes about its memory size on the host's disk.
+
+A call to its guest (`exec`, the process and file routes), a keepalive or a
+resume (`qarax vm resume`) wakes it on its host, if the host is up and has
+room for it (a 503 otherwise): its node restores the snapshot as it restores a
+fork's, paused, filters its NICs and resumes it, and the guest agent sets its
+clock and reseeds its random generator. It maps the snapshot's memory
+copy-on-write, so it wakes as fast as a fork starts, and reads the pages back
+as its guest touches them. A call that comes while the VM is being suspended
+or woken waits for that to finish. If the node fails to suspend a VM, the VM
+runs on, its idle timeout counting anew; if it fails to wake one, the VM stays
+suspended.
+
+A suspended VM stays so until it is woken or deleted. It can't be started,
+stopped or migrated, and a host with one can't be evacuated. The NICs, disks
+and VMs that can't be forked can't be suspended either, for the same reasons.
 
 ## Pools that fork
 

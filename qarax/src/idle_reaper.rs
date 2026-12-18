@@ -1,9 +1,9 @@
-//! Deletes the running VMs that are past their idle timeout.
+//! Suspends the running VMs that are past their idle timeout.
 
 use tokio::time::{Duration, interval};
-use tracing::{info, warn};
+use tracing::warn;
 
-use crate::{App, model::vms, template_vms::destroy_vm};
+use crate::{App, handlers::vm::suspend::suspend_idle, model::vms};
 
 pub async fn start_idle_reaper(env: App) {
     let mut ticker = interval(Duration::from_secs(env.vm_run().reaper_interval_secs));
@@ -24,8 +24,9 @@ pub async fn start_idle_reaper(env: App) {
         };
 
         for vm_id in idle {
-            info!(vm_id = %vm_id, "Reaping idle VM");
-            destroy_vm(env.pool(), vm_id).await;
+            if let Err(e) = suspend_idle(&env, vm_id).await {
+                warn!(vm_id = %vm_id, error = %e, "Idle reaper: failed to suspend VM");
+            }
         }
     }
 }

@@ -365,8 +365,8 @@ impl VmManager {
         Ok(forks)
     }
 
-    /// Restore one fork, `config`, paused, from the snapshot in `dir`: onto
-    /// TAPs of its own.
+    /// Restore one fork, `config`, paused, from the snapshot in `dir`: with
+    /// a cloud-init seed and initramfs of its own, onto TAPs of its own.
     async fn restore_fork(
         &self,
         source_id: &str,
@@ -374,30 +374,52 @@ impl VmManager {
         dir: &Path,
     ) -> Result<VmInstance, VmmError> {
         let fork_id = config.vm_id.clone();
-        let vsock_path = self.vsock_socket_path(&fork_id);
-        if let Some(vsock) = config.vsock.as_mut() {
-            vsock.socket = Some(vsock_path.display().to_string());
-        }
-        let tap_devices = self
-            .create_fork_taps(&fork_id, &mut config.networks)
-            .await?;
-
-        let mut process = None;
         let restored = async {
             give_fork_its_seed(&mut config, &self.cloud_init_seed_path(&fork_id)).await?;
             give_fork_its_initramfs(&mut config, &self.initramfs_path(&fork_id)).await?;
-            let fork_dir = self.fork_dir(&fork_id);
+            self.restore_paused(source_id, config, dir).await
+        }
+        .await;
+        if restored.is_err() {
+            self.remove_fork_files(&fork_id).await;
+        }
+        restored
+    }
+
+    /// Restore `config`'s VM, paused, from `source_id`'s snapshot in `dir`
+    /// (its own, for a VM that wakes), copy-on-write, onto TAPs of its own.
+    /// Nothing it made is left if it fails.
+    pub(super) async fn restore_paused(
+        &self,
+        source_id: &str,
+        mut config: ProtoVmConfig,
+        dir: &Path,
+    ) -> Result<VmInstance, VmmError> {
+        let vm_id = config.vm_id.clone();
+        let vsock_path = self.vsock_socket_path(&vm_id);
+        if let Some(vsock) = config.vsock.as_mut() {
+            vsock.socket = Some(vsock_path.display().to_string());
+        }
+        let tap_devices = self.create_fork_taps(&vm_id, &mut config.networks).await?;
+
+        let mut process = None;
+        let restored = async {
+            let fork_dir = self.fork_dir(&vm_id);
             self.link_snapshot(dir, &fork_dir, source_id, &config, &vsock_path)
                 .await?;
 
-            let socket_path = self.socket_path(&fork_id);
-            let log_file = tokio::fs::File::create(self.log_path(&fork_id))
+            let socket_path = self.socket_path(&vm_id);
+            // Appended to: a VM that wakes keeps the log of its runs before.
+            let log_file = tokio::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(self.log_path(&vm_id))
                 .await
                 .map_err(VmmError::SpawnError)?
                 .into_std()
                 .await;
             process = Some(
-                self.spawn_cloud_hypervisor(&fork_id, log_file)
+                self.spawn_cloud_hypervisor(&vm_id, log_file)
                     .map_err(VmmError::SpawnError)?,
             );
             Self::wait_for_api_socket(&socket_path).await?;
@@ -417,7 +439,7 @@ impl VmManager {
             .await?;
 
             let vm = Machine::connect(MachineConfig {
-                vm_id: Uuid::parse_str(&fork_id)
+                vm_id: Uuid::parse_str(&vm_id)
                     .map_err(|e| VmmError::InvalidConfig(format!("Invalid VM ID: {e}")))?,
                 socket_path: Cow::Owned(socket_path.clone()),
                 exec_path: Cow::Owned(self.ch_binary.clone()),
@@ -445,9 +467,10 @@ impl VmManager {
                 console_pty_path,
                 vsock_socket_path: Some(vsock_path),
                 seed_snapshot: None,
+                woken: false,
             }),
             Err(e) => {
-                self.discard_fork(&fork_id, process, &tap_devices).await;
+                self.discard_restored(&vm_id, process, &tap_devices).await;
                 Err(e)
             }
         }
@@ -540,19 +563,42 @@ impl VmManager {
     }
 
     /// Stop a fork that won't be kept, and remove its TAPs, sockets, snapshot
-    /// directory and seed. Its log stays, as a deleted VM's does.
+    /// directory, seed, initramfs and image upper disk. Its log stays, as a
+    /// deleted VM's does.
     async fn discard_fork(&self, fork_id: &str, process: Option<Child>, taps: &[String]) {
+        self.discard_restored(fork_id, process, taps).await;
+        self.remove_fork_files(fork_id).await;
+    }
+
+    /// Stop a VM [`Self::restore_paused`] restored, and remove its TAPs,
+    /// sockets and snapshot directory.
+    async fn discard_restored(&self, vm_id: &str, process: Option<Child>, taps: &[String]) {
         if let Some(mut process) = process
             && let Err(e) = process.kill().await
         {
-            warn!("Failed to kill fork {}: {}", fork_id, e);
+            warn!("Failed to kill VM {}: {}", vm_id, e);
         }
         for tap in taps {
             Self::delete_tap_device(tap).await;
         }
+        for path in [self.socket_path(vm_id), self.vsock_socket_path(vm_id)] {
+            if let Err(e) = tokio::fs::remove_file(&path).await
+                && e.kind() != std::io::ErrorKind::NotFound
+            {
+                warn!("Failed to remove {}: {}", path.display(), e);
+            }
+        }
+        if let Err(e) = tokio::fs::remove_dir_all(self.fork_dir(vm_id)).await
+            && e.kind() != std::io::ErrorKind::NotFound
+        {
+            warn!("Failed to remove the snapshot of VM {}: {}", vm_id, e);
+        }
+    }
+
+    /// Remove the files a fork got of its own: its seed, initramfs and image
+    /// upper disk.
+    async fn remove_fork_files(&self, fork_id: &str) {
         for path in [
-            self.socket_path(fork_id),
-            self.vsock_socket_path(fork_id),
             self.cloud_init_seed_path(fork_id),
             self.initramfs_path(fork_id),
             self.ephemeral_upper_path(fork_id),
@@ -562,11 +608,6 @@ impl VmManager {
             {
                 warn!("Failed to remove {}: {}", path.display(), e);
             }
-        }
-        if let Err(e) = tokio::fs::remove_dir_all(self.fork_dir(fork_id)).await
-            && e.kind() != std::io::ErrorKind::NotFound
-        {
-            warn!("Failed to remove the snapshot of fork {}: {}", fork_id, e);
         }
     }
 }

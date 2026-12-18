@@ -55,12 +55,14 @@ Run `qarax <command> --help` for full usage of any command.
 
 ### Running a VM of a template
 
-`qarax vm run` makes a VM of a template with the guest agent, starts it, and returns once it takes commands. With `--idle-timeout`, qarax deletes it once nothing has called its guest (`exec`, `cp`, `keepalive`...) for that many seconds:
+`qarax vm run` makes a VM of a template with the guest agent, starts it, and returns once it takes commands. With `--idle-timeout`, qarax suspends it once nothing has called its guest (`exec`, `cp`, `keepalive`...) for that many seconds: saved to its host's disk, it holds none of the host's memory or CPUs, and the next call wakes it where it left off. `qarax vm suspend` suspends one at once, and `qarax vm resume` wakes it (see [docs/VM_FORKING.md](../docs/VM_FORKING.md#suspended-vms)):
 
 ```bash
 qarax vm run --template ubuntu-base --name scratch --idle-timeout 600
 qarax vm exec scratch -- uname -a
 qarax vm keepalive scratch
+qarax vm suspend scratch
+qarax vm exec scratch -- uptime
 qarax vm delete scratch
 ```
 

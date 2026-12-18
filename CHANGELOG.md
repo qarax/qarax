@@ -75,8 +75,12 @@ The first release.
   a template (`POST /v1/vm-templates/{id}/run`, `qarax vm run --template`)
   makes one with the guest agent and starts it, and its job completes once it
   takes commands. With an idle timeout (`idle_timeout_secs`), a running VM is
-  deleted once nothing has called its guest for that long (`POST
-  /v1/vms/{id}/keepalive`, `qarax vm keepalive`, counts as a call). A
+  suspended once nothing has called its guest for that long (`POST
+  /v1/vms/{id}/keepalive`, `qarax vm keepalive`, counts as a call): saved to
+  its host's disk, it holds none of the host's memory or vCPUs, and the next
+  call wakes it where it left off (`POST /v1/vms/{id}/suspend` and `.../resume`,
+  `qarax vm suspend|resume`, do it by hand; see "Suspended VMs" in
+  [docs/VM_FORKING.md](docs/VM_FORKING.md)). A
   template's pool (`qarax vm-template pool set`) keeps VMs of it booted for
   a run to hand out at once, of templates booting a kernel or an OCI image,
   and can make them by forking booted VMs of the template, on one host or
@@ -112,6 +116,12 @@ The first release.
 
 These need action if you ran a build from before them:
 
+- A VM idle past its timeout is suspended, no longer deleted, and its status
+  is then `suspended` (a new `vm_status`, added by a migration). Nodes
+  suspend and wake VMs with new calls (`SuspendVM`, `WakeVM`): upgrade the
+  nodes with the control plane. A keepalive wakes a suspended VM, and answers
+  409 for a VM that is neither running nor suspended (it was 204 whatever the
+  VM's status).
 - The REST API is under `/v1` (`/v1/vms`, ...). Only `/`, `/swagger-ui` and
   `/api-docs/openapi.json` stay at the root.
 - Lists that grow with use return `{"items": [...], "next_cursor": ...}` and

@@ -248,6 +248,9 @@ pub enum VmStatus {
     Created,
     Running,
     Paused,
+    /// Saved to its host's disk and stopped there: a call to its guest, a
+    /// keepalive or a resume wakes it.
+    Suspended,
     Shutdown,
     Migrating,
     Committing,

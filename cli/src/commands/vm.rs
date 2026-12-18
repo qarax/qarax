@@ -80,6 +80,7 @@ enum VmCommand {
         network: Option<String>,
     },
     /// Count now as a VM's last activity, which restarts its idle timeout
+    /// and wakes it if it is suspended
     Keepalive {
         /// VM name or ID
         vm: String,
@@ -116,8 +117,12 @@ enum VmCommand {
     ForceStop(Power),
     /// Pause a VM
     Pause(Power),
-    /// Resume a paused VM
+    /// Resume a paused VM, or wake a suspended one
     Resume(Power),
+    /// Suspend a running VM to its host's disk: it holds none of the host's
+    /// memory or vCPUs until a call to its guest, a keepalive or a resume
+    /// wakes it where it left off
+    Suspend(Power),
     /// Fork a running VM: new VMs on its host that continue from its current
     /// state (memory, processes, files)
     Fork {
@@ -595,6 +600,11 @@ pub async fn run(args: VmArgs, client: &Client, output: OutputFormat) -> anyhow:
         VmCommand::Resume(power) => {
             power
                 .run(client, "resume", VmStatus::Running, "Resumed")
+                .await
+        }
+        VmCommand::Suspend(power) => {
+            power
+                .run(client, "suspend", VmStatus::Suspended, "Suspended")
                 .await
         }
         VmCommand::Fork { vm, count } => {

@@ -177,6 +177,7 @@ impl VmManager {
             console_pty_path: console_pty,
             vsock_socket_path,
             seed_snapshot: None,
+            woken: false,
         };
 
         adding.finish([(vm_id.to_string(), ManagedVm::new(instance))]);
@@ -359,6 +360,7 @@ impl VmManager {
             console_pty_path: None,
             vsock_socket_path,
             seed_snapshot: None,
+            woken: false,
         };
 
         adding.finish([(vm_id.to_string(), ManagedVm::new(instance))]);

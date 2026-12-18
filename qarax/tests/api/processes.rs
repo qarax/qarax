@@ -412,3 +412,34 @@ async fn a_keepalive_is_a_vms_activity() {
         .unwrap();
     assert_eq!(res.status(), StatusCode::NOT_FOUND);
 }
+
+/// A call to a suspended VM's guest wakes the VM on its node first.
+#[tokio::test]
+async fn a_call_to_a_suspended_vms_guest_wakes_it() {
+    let app = spawn_app().await;
+    let client = reqwest::Client::new();
+    let (vm_id, node) = guest_vm(&app).await;
+    set_vm_status(&app.pool, vm_id, "SUSPENDED").await;
+    node.answer_guest_call(reply(timed_out_process(7)));
+
+    let res = client
+        .post(format!("{}/vms/{vm_id}/exec", app.address))
+        .json(&json!({ "command": "sleep 100" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let woken = node.woken();
+    assert_eq!(woken.len(), 1);
+    assert_eq!(woken[0].vm_id, vm_id.to_string());
+    assert_eq!(node.guest_calls().len(), 1);
+    let vm: Value = client
+        .get(format!("{}/vms/{vm_id}", app.address))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(vm["status"], "running");
+}

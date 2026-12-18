@@ -163,6 +163,9 @@ struct VmInstance {
     /// Its snapshot as a seed, which its forks as a seed load
     /// ([`VmManager::fork_seed`]): taken at the first, dropped when it stops.
     seed_snapshot: Option<Arc<SeedSnapshot>>,
+    /// Woken from its suspended snapshot ([`VmManager::wake`]) and not
+    /// resumed since, so that snapshot still holds all of it.
+    woken: bool,
 }
 
 impl VmInstance {
@@ -342,6 +345,7 @@ mod helpers;
 mod hotplug;
 mod lifecycle;
 mod migration;
+mod suspend;
 mod vmm_impl;
 
 #[cfg(test)]

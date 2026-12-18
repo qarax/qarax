@@ -18,7 +18,8 @@
                 "SHUTDOWN",
                 "PENDING",
                 "MIGRATING",
-                "COMMITTING"
+                "COMMITTING",
+                "SUSPENDED"
               ]
             }
           }
@@ -44,7 +45,8 @@
                       "SHUTDOWN",
                       "PENDING",
                       "MIGRATING",
-                      "COMMITTING"
+                      "COMMITTING",
+                      "SUSPENDED"
                     ]
                   }
                 }
@@ -64,7 +66,8 @@
                 "SHUTDOWN",
                 "PENDING",
                 "MIGRATING",
-                "COMMITTING"
+                "COMMITTING",
+                "SUSPENDED"
               ]
             }
           }

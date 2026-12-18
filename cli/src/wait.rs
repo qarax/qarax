@@ -115,6 +115,7 @@ pub async fn vm(client: &Client, id: Uuid, target: VmStatus) -> anyhow::Result<(
             | VmStatus::Created
             | VmStatus::Running
             | VmStatus::Paused
+            | VmStatus::Suspended
             | VmStatus::Shutdown
             | VmStatus::Migrating
             | VmStatus::Committing) => Poll::Pending(format!("[{status}]")),

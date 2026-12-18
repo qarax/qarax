@@ -2784,8 +2784,9 @@ paths:
       - vms
       summary: Count now as the VM's last activity
       description: |-
-        Restarts the VM's idle timeout, as a call to its guest does: for a VM
-        that is used in a way qarax doesn't see, over its network, say.
+        Restarts the VM's idle timeout, as a call to its guest does, and wakes it
+        if it is suspended: for a VM that is used in a way qarax doesn't see, over
+        its network, say.
       operationId: keepalive
       parameters:
       - name: vm_id
@@ -2797,11 +2798,15 @@ paths:
           format: uuid
       responses:
         '204':
-          description: The VM's idle timeout counts from now
+          description: The VM runs, and its idle timeout counts from now
         '404':
           description: VM not found
+        '409':
+          description: The VM isn't running, nor suspended
         '500':
           description: Internal server error
+        '503':
+          description: The suspended VM's host is down or has no room to wake it
   /v1/vms/{vm_id}/metrics:
     get:
       tags:
@@ -3283,6 +3288,8 @@ paths:
     post:
       tags:
       - vms
+      summary: Resume a paused or suspended VM
+      description: A suspended VM is woken on its host, where it left off.
       operationId: resume
       parameters:
       - name: vm_id
@@ -3301,6 +3308,8 @@ paths:
           description: VM is held by a running start, migrate or commit job
         '500':
           description: Internal server error
+        '503':
+          description: The suspended VM's host is down or has no room to wake it
   /v1/vms/{vm_id}/security-groups:
     get:
       tags:
@@ -3537,6 +3546,39 @@ paths:
           description: VM is held by a running start, migrate or commit job
         '500':
           description: Internal server error
+  /v1/vms/{vm_id}/suspend:
+    post:
+      tags:
+      - vms
+      summary: Suspend a VM
+      description: |-
+        Saves the running VM to its host's disk, its memory included, and stops it
+        there: it holds none of the host's memory or vCPUs until it is woken. A
+        call to its guest (its processes and files), a keepalive or a resume wakes
+        it on that host where it left off, with its clock set and its random
+        generator reseeded. A VM with an idle timeout is suspended once it has been
+        idle that long. Only VMs with the guest agent are suspended, and their
+        node refuses those it can't fork.
+      operationId: suspend
+      parameters:
+      - name: vm_id
+        in: path
+        description: VM unique identifier
+        required: true
+        schema:
+          type: string
+          format: uuid
+      responses:
+        '204':
+          description: The VM is suspended
+        '404':
+          description: VM not found
+        '422':
+          description: The VM isn't running, or can't be suspended
+        '500':
+          description: Internal server error
+        '502':
+          description: Its node failed to suspend it, and it runs on
   /v1/vms/{vm_id}/template:
     post:
       tags:
@@ -3663,6 +3705,7 @@ components:
       - force_stop
       - pause
       - resume
+      - suspend
       - deploy
       - init
       - migrate
@@ -6967,6 +7010,7 @@ components:
       - created
       - running
       - paused
+      - suspended
       - shutdown
       - migrating
       - committing

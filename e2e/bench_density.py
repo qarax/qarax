@@ -35,7 +35,7 @@ BOOTC_SERVICE = "bootc-vm"
 # nothing. Firecracker has no virtio console, and its guests don't come up
 # with console=hvc0, so they log on the serial port.
 KERNEL_PARAMS = {"cloud_hv": "console=hvc0", "firecracker": "console=ttyS0"}
-# Long enough that nothing is deleted as idle while the benchmark runs.
+# Long enough that nothing is suspended as idle while the benchmark runs.
 IDLE_TIMEOUT_SECS = 3600
 RUN_TIMEOUT_SECS = 180
 BOOTED = 3
