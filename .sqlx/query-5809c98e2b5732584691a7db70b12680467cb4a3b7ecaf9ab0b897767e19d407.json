@@ -6,12 +6,24 @@
       {
         "ordinal": 0,
         "name": "pool_id",
-        "type_info": "Uuid"
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "storage_cleanup",
+            "name": "pool_id"
+          }
+        }
       },
       {
         "ordinal": 1,
         "name": "host_ids",
-        "type_info": "UuidArray"
+        "type_info": "UuidArray",
+        "origin": {
+          "Table": {
+            "table": "storage_cleanup",
+            "name": "host_ids"
+          }
+        }
       }
     ],
     "parameters": {

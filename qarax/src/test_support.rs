@@ -30,7 +30,10 @@ impl TestDatabase {
                 .await
                 .expect("Failed to connect to Postgres");
         connection
-            .execute(format!(r#"CREATE DATABASE "{}";"#, configuration.database.name).as_str())
+            .execute(sqlx::AssertSqlSafe(format!(
+                r#"CREATE DATABASE "{}";"#,
+                configuration.database.name
+            )))
             .await
             .expect("Failed to create test database");
 
@@ -101,7 +104,9 @@ impl Drop for TestDatabase {
                             .await
                             .expect("Failed to connect to Postgres");
                     connection
-                        .execute(format!(r#"DROP DATABASE "{db_name}" WITH (FORCE)"#).as_str())
+                        .execute(sqlx::AssertSqlSafe(format!(
+                            r#"DROP DATABASE "{db_name}" WITH (FORCE)"#
+                        )))
                         .await
                         .expect("Failed to drop test database");
                 });

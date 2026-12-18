@@ -6,12 +6,24 @@
       {
         "ordinal": 0,
         "name": "id",
-        "type_info": "Uuid"
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "backups",
+            "name": "id"
+          }
+        }
       },
       {
         "ordinal": 1,
         "name": "name",
-        "type_info": "Text"
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "backups",
+            "name": "name"
+          }
+        }
       },
       {
         "ordinal": 2,
@@ -25,6 +37,12 @@
                 "DATABASE"
               ]
             }
+          }
+        },
+        "origin": {
+          "Table": {
+            "table": "backups",
+            "name": "backup_type"
           }
         }
       },
@@ -42,37 +60,79 @@
               ]
             }
           }
+        },
+        "origin": {
+          "Table": {
+            "table": "backups",
+            "name": "status"
+          }
         }
       },
       {
         "ordinal": 4,
         "name": "vm_id",
-        "type_info": "Uuid"
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "backups",
+            "name": "vm_id"
+          }
+        }
       },
       {
         "ordinal": 5,
         "name": "snapshot_id",
-        "type_info": "Uuid"
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "backups",
+            "name": "snapshot_id"
+          }
+        }
       },
       {
         "ordinal": 6,
         "name": "storage_object_id",
-        "type_info": "Uuid"
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "backups",
+            "name": "storage_object_id"
+          }
+        }
       },
       {
         "ordinal": 7,
         "name": "error_message",
-        "type_info": "Text"
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "backups",
+            "name": "error_message"
+          }
+        }
       },
       {
         "ordinal": 8,
         "name": "created_at",
-        "type_info": "Timestamptz"
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "backups",
+            "name": "created_at"
+          }
+        }
       },
       {
         "ordinal": 9,
         "name": "updated_at",
-        "type_info": "Timestamptz"
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "backups",
+            "name": "updated_at"
+          }
+        }
       }
     ],
     "parameters": {

@@ -506,9 +506,9 @@ SELECT h.id, h.name, h.address, h.port, h.host_user, h.credential_ref,
 }
 
 /// FROM and WHERE of the hosts, `h`, that can take `request`.
-fn push_candidate_hosts<'a>(
-    qb: &mut QueryBuilder<'a, Postgres>,
-    request: &'a SchedulingRequest,
+fn push_candidate_hosts(
+    qb: &mut QueryBuilder<Postgres>,
+    request: &SchedulingRequest,
     config: &crate::configuration::SchedulingSettings,
 ) {
     qb.push(

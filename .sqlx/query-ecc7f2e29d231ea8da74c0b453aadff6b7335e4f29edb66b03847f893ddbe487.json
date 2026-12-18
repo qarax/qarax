@@ -23,6 +23,12 @@
               ]
             }
           }
+        },
+        "origin": {
+          "Table": {
+            "table": "vms",
+            "name": "status"
+          }
         }
       }
     ],
