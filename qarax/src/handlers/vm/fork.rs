@@ -17,7 +17,7 @@ use crate::{
     },
     handlers::{ApiResponse, Result},
     model::{
-        hosts::{self, Host, SchedulingRequest},
+        hosts::{self, Charge, Host, SchedulingRequest},
         network_interfaces, networks, security_groups,
         storage_objects::{self, StorageObject, StorageObjectType},
         storage_pools::{self, StoragePoolType},
@@ -126,16 +126,17 @@ pub(crate) async fn create_forks_tx(
 
     let count = names.len();
     let memory_copy_on_write = forks_share_memory(vm);
-    let fork_memory = if memory_copy_on_write {
-        unmeasured_fork_memory(vm.memory_size, env.scheduling().fork_memory_headroom_ratio)
-    } else {
-        vm.memory_size
-    };
     let host = hosts::pick_host_tx(
         tx,
         &SchedulingRequest {
-            memory_bytes: fork_memory * count as i64,
+            memory_bytes: vm.memory_size * count as i64,
             vcpus: vm.boot_vcpus * count as i32,
+            // As `vm_charged_by_use` will have it of their rows.
+            charge: if memory_copy_on_write || vm.idle_timeout_secs.is_some() {
+                Charge::ByUse
+            } else {
+                Charge::Reserved
+            },
             disk_bytes: 0,
             architecture: None,
             storage_pool_id: None,
@@ -312,13 +313,6 @@ fn forks_share_memory(vm: &Vm) -> bool {
         Hypervisor::Firecracker => true,
         Hypervisor::CloudHv => !(vm.memory_shared || vm.memory_hugepages),
     }
-}
-
-/// What a fork whose memory is copy-on-write is charged before its node has
-/// measured it: its headroom alone (`vm_memory_charge` in SQL, which rounds
-/// the same way).
-fn unmeasured_fork_memory(memory_size: i64, headroom_ratio: f64) -> i64 {
-    memory_size.min((memory_size as f64 * headroom_ratio).round_ties_even() as i64)
 }
 
 /// Only a running VM with the guest agent forks. Its disks are

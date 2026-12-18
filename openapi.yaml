@@ -4553,11 +4553,16 @@ components:
           format: int64
           description: |-
             The memory of the host's VMs that aren't shut down: each one's memory
-            size, a fork's the memory it holds of its own plus headroom (see
-            `scheduling.fork_memory_headroom_ratio`).
+            size, or for a VM charged by use the memory its node last measured it
+            to hold (`scheduling.unmeasured_memory_ratio` of its size before it
+            has).
         allocated_vcpus:
           type: integer
           format: int64
+          description: |-
+            The vCPUs of the host's VMs that aren't shut down, but for those
+            charged by use (forks that share their source's memory and VMs with an
+            idle timeout), which count none.
         architecture:
           type:
           - string
@@ -6052,26 +6057,36 @@ components:
     SchedulingSettings:
       type: object
       properties:
+        cpu_load_ratio:
+          type: number
+          format: double
+          description: |-
+            A VM charged by use counts none of its host's vCPUs: it is placed on a
+            host while the host's load average is under its CPU count times this.
         cpu_oversubscription_ratio:
           type: number
           format: double
         disk_headroom_bytes:
           type: integer
           format: int64
-        fork_memory_headroom_ratio:
+        memory_health_floor_ratio:
           type: number
           format: double
           description: |-
-            A fork's memory is its source's, copy-on-write: it is charged the
-            memory it was last measured to hold of its own plus this fraction of
-            its memory size, room for what it writes before the next measurement,
-            and never more than its size. 1 charges forks in full, as other VMs.
-        memory_health_floor_bytes:
-          type: integer
-          format: int64
+            No VM is placed on a host whose available memory is at or below this
+            fraction of its memory: the reserve that covers what the VMs charged
+            by use grow by between measurements.
         memory_oversubscription_ratio:
           type: number
           format: double
+        unmeasured_memory_ratio:
+          type: number
+          format: double
+          description: |-
+            A VM charged by use (a fork that shares its source's memory, or a VM
+            with an idle timeout) is charged the memory its node measures it to
+            hold, every 30 seconds. Until its node has, it is charged this fraction
+            of its memory size.
     SecurityGroup:
       type: object
       required:

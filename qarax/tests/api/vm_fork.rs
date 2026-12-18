@@ -381,8 +381,8 @@ async fn a_fork_needs_room_on_its_source_host_and_a_failed_one_leaves_no_rows() 
     let client = reqwest::Client::new();
     let host_id = add_up_host(&client, &app.address, "fork-host").await;
     // Room for the source and one fork, which shares the source's memory and
-    // is charged a quarter of it until its node measures what it holds of its
-    // own (scheduling.fork_memory_headroom_ratio).
+    // is charged a quarter of it until its node measures what it holds
+    // (scheduling.unmeasured_memory_ratio).
     set_total_memory(&app, host_id, (256 + 100) * MIB).await;
     // With a data disk, a NIC on a network and a security group: they all
     // fork with it.

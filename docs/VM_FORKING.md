@@ -168,33 +168,40 @@ the memory image the fork shares with its siblings is never written.
 ## What a fork counts against its host
 
 The scheduler charges each VM its memory size against its host's memory
-(times `scheduling.memory_oversubscription_ratio`). A fork whose memory is its
-source's, copy-on-write, is charged instead the memory it holds of its own, as
-its node last measured it, plus `scheduling.fork_memory_headroom_ratio` (0.25
-by default) of its memory size for what it writes before the next
-measurement, and never more than its memory size. With the default, a host
-with room for 10 more 1 GiB VMs takes 40 forks of one before any is measured,
-and more once the measurements show how little each holds.
-`GET /v1/hosts/{id}/resources` (`qarax host resources`) shows the total.
+(times `scheduling.memory_oversubscription_ratio`), and its vCPUs against the
+host's CPUs (times `scheduling.cpu_oversubscription_ratio`). VMs that come and
+go are charged by use instead: a fork whose memory is its source's,
+copy-on-write, and any VM with an idle timeout. Such a VM is charged the
+memory its node last measured it to hold, never more than its memory size, and
+`scheduling.unmeasured_memory_ratio` (0.25 by default) of its size before its
+node has measured it. Its vCPUs don't count: it is placed on a host while the
+host's load average is under its CPU count (times `scheduling.cpu_load_ratio`,
+1 by default). With the defaults, a host with room for 10 more 1 GiB VMs takes
+40 forks of one before any is measured, and more once the measurements show
+how little each holds. `GET /v1/hosts/{id}/resources` (`qarax host resources`)
+shows the totals.
 
 The node measures a VM's hypervisor process, found through its API socket:
 its anonymous, shared memory and huge pages (`RssAnon`, `RssShmem` and
 `HugetlbPages` in `/proc/<pid>/status`). The pages a fork hasn't written
 are file pages of its source's memory image, which the kernel can drop and
-read back from the node's runtime directory, and aren't counted. The control
+read back from the node's runtime directory, and aren't counted, and the pages
+a guest frees its hypervisor drops (see the balloon above). The control
 plane's resource monitor records the measurements every 30 seconds.
 
-This is overcommit: a fork that writes all of its memory holds all of it, and
-nothing stops it from growing between measurements. What guards the host is
-`scheduling.memory_health_floor_bytes`: no VM, fork or not, is placed on a
-host whose available memory is below it. A `fork_memory_headroom_ratio` of 1
-charges forks in full, as other VMs.
+This is overcommit: a VM charged by use that writes all of its memory holds
+all of it, and nothing stops it from growing between measurements. What
+guards the host is `scheduling.memory_health_floor_ratio` (0.1 by default):
+no VM is placed on a host whose available memory is at or below that fraction
+of its memory, and no VM's memory is grown there.
 
 A fork stops sharing its source's memory when it moves on to a hypervisor
 process of its own, started again after a stop, restored, migrated or failed
-over, and is charged its memory size from then on. A fork of a Cloud
-Hypervisor VM with shared memory or huge pages has a copy of its source's
-memory, and is charged in full from the start.
+over. From then on it is charged its memory size, unless it has an idle
+timeout, and a VM charged by use counts as unmeasured until its node has
+measured the new process. A fork of a Cloud Hypervisor VM with shared memory
+or huge pages has a copy of its source's memory, and is charged by use only
+if it has an idle timeout.
 
 ## Pools that fork
 

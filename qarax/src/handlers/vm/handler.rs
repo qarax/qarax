@@ -227,6 +227,9 @@ async fn scheduling_request_for_vm(
     Ok(hosts::SchedulingRequest {
         memory_bytes: vm.memory_size,
         vcpus: vm.boot_vcpus,
+        // A VM made here has no idle timeout yet: `vm run` sets it once the
+        // VM is ready.
+        charge: hosts::Charge::Reserved,
         disk_bytes,
         architecture: Some(resolved_vm_architecture(env, vm.architecture.as_deref())),
         storage_pool_id,
@@ -298,6 +301,7 @@ async fn select_preflight_host(
                 &hosts::SchedulingRequest {
                     memory_bytes: 0,
                     vcpus: 0,
+                    charge: hosts::Charge::Reserved,
                     disk_bytes: 0,
                     architecture: Some(architecture.to_string()),
                     storage_pool_id: None,
@@ -605,8 +609,13 @@ async fn ensure_resize_capacity(
         return Err(crate::errors::Error::NotFound);
     };
 
+    // A VM charged by use counts against neither oversubscription ratio: it
+    // is charged the memory it holds, not its size, and none of the host's
+    // vCPUs.
+    let charged_by_use = vms::charged_by_use(env.pool(), vm.id).await?;
+
     let target_vcpus = desired_vcpus.unwrap_or(vm.boot_vcpus) as i64;
-    if let Some(total_cpus) = capacity.total_cpus {
+    if !charged_by_use && let Some(total_cpus) = capacity.total_cpus {
         let allocated_vcpus = capacity.allocated_vcpus - i64::from(vm.boot_vcpus) + target_vcpus;
         let max_vcpus =
             (f64::from(total_cpus) * env.scheduling().cpu_oversubscription_ratio).floor();
@@ -619,7 +628,7 @@ async fn ensure_resize_capacity(
     }
 
     let target_memory = desired_ram.unwrap_or(vm.memory_size);
-    if let Some(total_memory_bytes) = capacity.total_memory_bytes {
+    if !charged_by_use && let Some(total_memory_bytes) = capacity.total_memory_bytes {
         let allocated_memory = capacity.allocated_memory_bytes - vm.memory_size + target_memory;
         let max_memory =
             (total_memory_bytes as f64 * env.scheduling().memory_oversubscription_ratio).floor();
@@ -632,8 +641,9 @@ async fn ensure_resize_capacity(
     }
 
     if desired_ram.is_some_and(|ram| ram > vm.memory_size)
-        && let Some(available_memory_bytes) = capacity.available_memory_bytes
-        && available_memory_bytes <= env.scheduling().memory_health_floor_bytes
+        && let (Some(available), Some(total)) =
+            (capacity.available_memory_bytes, capacity.total_memory_bytes)
+        && available as f64 <= total as f64 * env.scheduling().memory_health_floor_ratio
     {
         return Err(crate::errors::Error::UnprocessableEntity(format!(
             "host {} is below the configured memory health floor",

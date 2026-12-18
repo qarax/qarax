@@ -1207,7 +1207,8 @@ pub async fn transition(
 /// A VM whose memory is copy-on-write (a fork's) stops being so when it moves
 /// on to a hypervisor process of its own: when it is started or restored
 /// (`PENDING`), migrated (`MIGRATING`) or failed over (`CREATED`). A fork
-/// is created `PENDING`, without a transition.
+/// is created `PENDING`, without a transition. The memory its node last
+/// measured it to hold was of the process before, and goes too.
 pub async fn transition_tx(
     tx: &mut Transaction<'_, Postgres>,
     vm_id: Uuid,
@@ -1222,7 +1223,11 @@ WITH previous AS (
 UPDATE vms
 SET status = $3,
     memory_copy_on_write = memory_copy_on_write
-        AND $3::vm_status NOT IN ('PENDING', 'MIGRATING', 'CREATED')
+        AND $3::vm_status NOT IN ('PENDING', 'MIGRATING', 'CREATED'),
+    memory_private_bytes = CASE
+        WHEN $3::vm_status IN ('PENDING', 'MIGRATING', 'CREATED') THEN NULL
+        ELSE memory_private_bytes
+    END
 FROM previous
 WHERE vms.id = previous.id
 RETURNING previous.status AS "status: VmStatus"
@@ -1239,9 +1244,9 @@ RETURNING previous.status AS "status: VmStatus"
 /// measured it (`(vm id, bytes)`). A VM that has left the host since keeps
 /// what it had.
 ///
-/// Only for VMs whose memory is copy-on-write, the ones charged by it: the
-/// node reports every VM on every probe, and writing each would rewrite the
-/// row of every VM there is twice a minute.
+/// Only for VMs charged by use (`vm_charged_by_use`), the ones charged by it:
+/// the node reports every VM on every probe, and writing each would rewrite
+/// the row of every VM there is twice a minute.
 pub async fn record_private_memory(
     pool: &PgPool,
     host_id: Uuid,
@@ -1253,7 +1258,7 @@ pub async fn record_private_memory(
 UPDATE vms SET memory_private_bytes = usage.bytes
 FROM UNNEST($2::uuid[], $3::bigint[]) AS usage(id, bytes)
 WHERE vms.id = usage.id AND vms.host_id = $1
-  AND vms.memory_copy_on_write
+  AND vm_charged_by_use(vms)
   AND vms.memory_private_bytes IS DISTINCT FROM usage.bytes
         "#,
         host_id,
@@ -1263,6 +1268,17 @@ WHERE vms.id = usage.id AND vms.host_id = $1
     .execute(pool)
     .await?;
     Ok(())
+}
+
+/// Whether the VM is charged by use (`hosts::Charge::ByUse`): a fork that
+/// shares its source's memory, or a VM with an idle timeout.
+pub async fn charged_by_use(pool: &PgPool, vm_id: Uuid) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar!(
+        r#"SELECT vm_charged_by_use(vms) AS "charged_by_use!" FROM vms WHERE id = $1"#,
+        vm_id
+    )
+    .fetch_one(pool)
+    .await
 }
 
 /// Emit the SSE event and enqueue lifecycle hooks for a committed status

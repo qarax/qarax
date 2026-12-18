@@ -19,14 +19,21 @@ pub struct SchedulingSettings {
     pub cpu_oversubscription_ratio: f64,
     #[serde(default = "default_disk_headroom_bytes")]
     pub disk_headroom_bytes: i64,
-    #[serde(default = "default_memory_health_floor_bytes")]
-    pub memory_health_floor_bytes: i64,
-    /// A fork's memory is its source's, copy-on-write: it is charged the
-    /// memory it was last measured to hold of its own plus this fraction of
-    /// its memory size, room for what it writes before the next measurement,
-    /// and never more than its size. 1 charges forks in full, as other VMs.
-    #[serde(default = "default_fork_memory_headroom_ratio")]
-    pub fork_memory_headroom_ratio: f64,
+    /// No VM is placed on a host whose available memory is at or below this
+    /// fraction of its memory: the reserve that covers what the VMs charged
+    /// by use grow by between measurements.
+    #[serde(default = "default_memory_health_floor_ratio")]
+    pub memory_health_floor_ratio: f64,
+    /// A VM charged by use (a fork that shares its source's memory, or a VM
+    /// with an idle timeout) is charged the memory its node measures it to
+    /// hold, every 30 seconds. Until its node has, it is charged this fraction
+    /// of its memory size.
+    #[serde(default = "default_unmeasured_memory_ratio")]
+    pub unmeasured_memory_ratio: f64,
+    /// A VM charged by use counts none of its host's vCPUs: it is placed on a
+    /// host while the host's load average is under its CPU count times this.
+    #[serde(default = "default_cpu_load_ratio")]
+    pub cpu_load_ratio: f64,
 }
 
 impl Default for SchedulingSettings {
@@ -35,8 +42,9 @@ impl Default for SchedulingSettings {
             memory_oversubscription_ratio: default_memory_oversubscription_ratio(),
             cpu_oversubscription_ratio: default_cpu_oversubscription_ratio(),
             disk_headroom_bytes: default_disk_headroom_bytes(),
-            memory_health_floor_bytes: default_memory_health_floor_bytes(),
-            fork_memory_headroom_ratio: default_fork_memory_headroom_ratio(),
+            memory_health_floor_ratio: default_memory_health_floor_ratio(),
+            unmeasured_memory_ratio: default_unmeasured_memory_ratio(),
+            cpu_load_ratio: default_cpu_load_ratio(),
         }
     }
 }
@@ -53,12 +61,16 @@ fn default_disk_headroom_bytes() -> i64 {
     10 * 1024 * 1024 * 1024
 }
 
-fn default_memory_health_floor_bytes() -> i64 {
-    1024 * 1024 * 1024
+fn default_memory_health_floor_ratio() -> f64 {
+    0.1
 }
 
-fn default_fork_memory_headroom_ratio() -> f64 {
+fn default_unmeasured_memory_ratio() -> f64 {
     0.25
+}
+
+fn default_cpu_load_ratio() -> f64 {
+    1.0
 }
 
 #[derive(Debug, Clone, serde::Deserialize, serde::Serialize, utoipa::ToSchema)]
@@ -339,8 +351,8 @@ pub fn get_configuration() -> Result<Settings, config::ConfigError> {
                 .filter(|s| !s.is_empty()),
         )?
         .set_override_option(
-            "scheduling.memory_health_floor_bytes",
-            std::env::var("SCHEDULING_MEMORY_HEALTH_FLOOR_BYTES")
+            "scheduling.memory_health_floor_ratio",
+            std::env::var("SCHEDULING_MEMORY_HEALTH_FLOOR_RATIO")
                 .ok()
                 .filter(|s| !s.is_empty()),
         )?
@@ -405,11 +417,21 @@ pub fn get_configuration() -> Result<Settings, config::ConfigError> {
         )?
         .build()?;
     let settings = settings.try_deserialize::<Settings>()?;
-    let ratio = settings.scheduling.fork_memory_headroom_ratio;
-    if !(0.0..=1.0).contains(&ratio) {
-        return Err(config::ConfigError::Message(format!(
-            "scheduling.fork_memory_headroom_ratio must be between 0 and 1, not {ratio}"
-        )));
+    for (key, ratio) in [
+        (
+            "memory_health_floor_ratio",
+            settings.scheduling.memory_health_floor_ratio,
+        ),
+        (
+            "unmeasured_memory_ratio",
+            settings.scheduling.unmeasured_memory_ratio,
+        ),
+    ] {
+        if !(0.0..=1.0).contains(&ratio) {
+            return Err(config::ConfigError::Message(format!(
+                "scheduling.{key} must be between 0 and 1, not {ratio}"
+            )));
+        }
     }
     if let Some(url) = &settings.images.registry_url {
         let host = url

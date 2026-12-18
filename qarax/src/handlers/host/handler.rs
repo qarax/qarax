@@ -112,6 +112,13 @@ pub(crate) async fn evacuation_scheduling_request(
     Ok(hosts::SchedulingRequest {
         memory_bytes: vm.memory_size,
         vcpus: vm.boot_vcpus,
+        // On its new host the VM has a hypervisor process of its own: a fork
+        // no longer shares its source's memory there (`vms::transition_tx`).
+        charge: if vm.idle_timeout_secs.is_some() {
+            hosts::Charge::ByUse
+        } else {
+            hosts::Charge::Reserved
+        },
         disk_bytes: 0,
         architecture: persisted_vm_architecture(vm),
         storage_pool_id: None,
