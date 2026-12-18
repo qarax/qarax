@@ -308,9 +308,11 @@ async fn run(
 async fn a_forking_pool_s_seed_is_never_handed_out() {
     let app = spawn_app().await;
     let client = reqwest::Client::new();
-    // Room for the pool's two VMs and no more.
+    // Once a run has the member, room for neither a fork nor a booted VM:
+    // the seed is charged its 256 MiB, and the member, charged by use once
+    // the run gives it an idle timeout, 64 MiB until it is measured.
     let host_id = add_up_host(&client, &app.address, "pool-host").await;
-    set_total_memory(&app, host_id, 512 * MIB).await;
+    set_total_memory(&app, host_id, 300 * MIB).await;
     let template_id = create_template(&client, &app.address, "fork-pool-template", json!({})).await;
     // Without the guest agent, the seed can't fork.
     let seed_vm = running_vm(&app, host_id, false).await;
@@ -396,6 +398,41 @@ async fn a_run_forks_the_seed_of_a_pool_with_no_member_ready() {
         json!([{ "vm_id": seed_vm, "host_id": host_id, "status": "ready" }])
     );
     assert_eq!(pool["current_ready"], 0);
+}
+
+/// A run places a VM it boots as the VM will be charged: with an idle
+/// timeout, by use, so a host too loaded to fork the pool's seed is given no
+/// booted VM in its place; without one, by its reservation, which the host's
+/// load doesn't count against.
+#[tokio::test]
+async fn a_run_boots_a_vm_with_an_idle_timeout_only_where_it_could_fork_one() {
+    let app = spawn_app().await;
+    let client = reqwest::Client::new();
+    let (host_id, node) = add_forking_node(&app, "loaded-node").await;
+    let template_id = create_template(&client, &app.address, "loaded-template", json!({})).await;
+    let seed_vm = running_vm(&app, host_id, true).await;
+    forking_pool(&app, template_id, 0, 1, &[seed_vm], &[]).await;
+    // Its load average is up to its CPU count, as its node reports it.
+    sqlx::query("UPDATE hosts SET total_cpus = 4, load_average = 4.0 WHERE id = $1")
+        .bind(host_id)
+        .execute(&app.pool)
+        .await
+        .unwrap();
+
+    let res = run(&client, &app, template_id, "by-use").await;
+    assert_eq!(res.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    let body = res.text().await.unwrap();
+    assert!(body.contains("no hosts in UP state"), "{body}");
+    assert!(node.seed_forks().is_empty());
+    assert!(node.created().is_empty());
+
+    let res = client
+        .post(format!("{}/vm-templates/{template_id}/run", app.address))
+        .json(&json!({ "name": "kept" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::ACCEPTED);
 }
 
 #[tokio::test]

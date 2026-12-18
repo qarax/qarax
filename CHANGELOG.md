@@ -98,7 +98,9 @@ The first release.
   continue from its state, with its idle timeout; forking a Firecracker VM
   again writes only the memory it changed since, and a fork counts against
   its host's memory for what it holds of its own, not its memory size
-  ([docs/VM_FORKING.md](docs/VM_FORKING.md)).
+  ([docs/VM_FORKING.md](docs/VM_FORKING.md)). A run places a VM it boots
+  with an idle timeout by its host's load too, as it does a fork, so that a
+  host too loaded to fork a seed isn't given a booted VM instead.
 - Lifecycle hooks (webhooks), a Server-Sent Events stream of VM changes, an
   audit log of API mutations, OpenTelemetry traces and metrics.
 - A CLI (`qarax`).
