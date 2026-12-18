@@ -194,11 +194,13 @@ async fn wait_for_job(client: &reqwest::Client, address: &str, job_id: &str) -> 
 }
 
 async fn count_for_vm(pool: &PgPool, table: &str, vm_id: Uuid) -> i64 {
-    sqlx::query_scalar(&format!("SELECT COUNT(*) FROM {table} WHERE vm_id = $1"))
-        .bind(vm_id)
-        .fetch_one(pool)
-        .await
-        .unwrap()
+    sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+        "SELECT COUNT(*) FROM {table} WHERE vm_id = $1"
+    )))
+    .bind(vm_id)
+    .fetch_one(pool)
+    .await
+    .unwrap()
 }
 
 #[tokio::test]

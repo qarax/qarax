@@ -63,7 +63,7 @@ async fn assert_refused(app: &TestApp, client: &reqwest::Client, vm_id: Uuid, be
 }
 
 async fn count(app: &TestApp, table: &str) -> i64 {
-    sqlx::query_scalar(&format!("SELECT COUNT(*) FROM {table}"))
+    sqlx::query_scalar(sqlx::AssertSqlSafe(format!("SELECT COUNT(*) FROM {table}")))
         .fetch_one(&app.pool)
         .await
         .unwrap()
