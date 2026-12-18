@@ -6,47 +6,91 @@
       {
         "ordinal": 0,
         "name": "host_id",
-        "type_info": "Uuid"
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "hosts",
+            "name": "id"
+          }
+        }
       },
       {
         "ordinal": 1,
         "name": "architecture",
-        "type_info": "Varchar"
+        "type_info": "Varchar",
+        "origin": {
+          "Table": {
+            "table": "hosts",
+            "name": "architecture"
+          }
+        }
       },
       {
         "ordinal": 2,
         "name": "total_cpus",
-        "type_info": "Int4"
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "hosts",
+            "name": "total_cpus"
+          }
+        }
       },
       {
         "ordinal": 3,
         "name": "allocated_vcpus!",
-        "type_info": "Int8"
+        "type_info": "Int8",
+        "origin": "Expression"
       },
       {
         "ordinal": 4,
         "name": "total_memory_bytes",
-        "type_info": "Int8"
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "hosts",
+            "name": "total_memory_bytes"
+          }
+        }
       },
       {
         "ordinal": 5,
         "name": "allocated_memory_bytes!",
-        "type_info": "Int8"
+        "type_info": "Int8",
+        "origin": "Expression"
       },
       {
         "ordinal": 6,
         "name": "available_memory_bytes",
-        "type_info": "Int8"
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "hosts",
+            "name": "available_memory_bytes"
+          }
+        }
       },
       {
         "ordinal": 7,
         "name": "disk_total_bytes",
-        "type_info": "Int8"
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "hosts",
+            "name": "disk_total_bytes"
+          }
+        }
       },
       {
         "ordinal": 8,
         "name": "disk_available_bytes",
-        "type_info": "Int8"
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "hosts",
+            "name": "disk_available_bytes"
+          }
+        }
       }
     ],
     "parameters": {

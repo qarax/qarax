@@ -6,17 +6,35 @@
       {
         "ordinal": 0,
         "name": "id",
-        "type_info": "Uuid"
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "vm_templates",
+            "name": "id"
+          }
+        }
       },
       {
         "ordinal": 1,
         "name": "name",
-        "type_info": "Varchar"
+        "type_info": "Varchar",
+        "origin": {
+          "Table": {
+            "table": "vm_templates",
+            "name": "name"
+          }
+        }
       },
       {
         "ordinal": 2,
         "name": "description",
-        "type_info": "Text"
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "vm_templates",
+            "name": "description"
+          }
+        }
       },
       {
         "ordinal": 3,
@@ -32,77 +50,167 @@
               ]
             }
           }
+        },
+        "origin": {
+          "Table": {
+            "table": "vm_templates",
+            "name": "hypervisor"
+          }
         }
       },
       {
         "ordinal": 4,
         "name": "boot_vcpus",
-        "type_info": "Int4"
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "vm_templates",
+            "name": "boot_vcpus"
+          }
+        }
       },
       {
         "ordinal": 5,
         "name": "max_vcpus",
-        "type_info": "Int4"
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "vm_templates",
+            "name": "max_vcpus"
+          }
+        }
       },
       {
         "ordinal": 6,
         "name": "cpu_topology: _",
-        "type_info": "Jsonb"
+        "type_info": "Jsonb",
+        "origin": {
+          "Table": {
+            "table": "vm_templates",
+            "name": "cpu_topology"
+          }
+        }
       },
       {
         "ordinal": 7,
         "name": "kvm_hyperv",
-        "type_info": "Bool"
+        "type_info": "Bool",
+        "origin": {
+          "Table": {
+            "table": "vm_templates",
+            "name": "kvm_hyperv"
+          }
+        }
       },
       {
         "ordinal": 8,
         "name": "memory_size",
-        "type_info": "Int8"
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "vm_templates",
+            "name": "memory_size"
+          }
+        }
       },
       {
         "ordinal": 9,
         "name": "memory_hotplug_size",
-        "type_info": "Int8"
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "vm_templates",
+            "name": "memory_hotplug_size"
+          }
+        }
       },
       {
         "ordinal": 10,
         "name": "memory_mergeable",
-        "type_info": "Bool"
+        "type_info": "Bool",
+        "origin": {
+          "Table": {
+            "table": "vm_templates",
+            "name": "memory_mergeable"
+          }
+        }
       },
       {
         "ordinal": 11,
         "name": "memory_shared",
-        "type_info": "Bool"
+        "type_info": "Bool",
+        "origin": {
+          "Table": {
+            "table": "vm_templates",
+            "name": "memory_shared"
+          }
+        }
       },
       {
         "ordinal": 12,
         "name": "memory_hugepages",
-        "type_info": "Bool"
+        "type_info": "Bool",
+        "origin": {
+          "Table": {
+            "table": "vm_templates",
+            "name": "memory_hugepages"
+          }
+        }
       },
       {
         "ordinal": 13,
         "name": "memory_hugepage_size",
-        "type_info": "Int8"
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "vm_templates",
+            "name": "memory_hugepage_size"
+          }
+        }
       },
       {
         "ordinal": 14,
         "name": "memory_prefault",
-        "type_info": "Bool"
+        "type_info": "Bool",
+        "origin": {
+          "Table": {
+            "table": "vm_templates",
+            "name": "memory_prefault"
+          }
+        }
       },
       {
         "ordinal": 15,
         "name": "memory_thp",
-        "type_info": "Bool"
+        "type_info": "Bool",
+        "origin": {
+          "Table": {
+            "table": "vm_templates",
+            "name": "memory_thp"
+          }
+        }
       },
       {
         "ordinal": 16,
         "name": "boot_source_id",
-        "type_info": "Uuid"
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "vm_templates",
+            "name": "boot_source_id"
+          }
+        }
       },
       {
         "ordinal": 17,
         "name": "root_disk_object_id",
-        "type_info": "Uuid"
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "vm_templates",
+            "name": "root_disk_object_id"
+          }
+        }
       },
       {
         "ordinal": 18,
@@ -117,42 +225,90 @@
               ]
             }
           }
+        },
+        "origin": {
+          "Table": {
+            "table": "vm_templates",
+            "name": "boot_mode"
+          }
         }
       },
       {
         "ordinal": 19,
         "name": "image_ref",
-        "type_info": "Text"
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "vm_templates",
+            "name": "image_ref"
+          }
+        }
       },
       {
         "ordinal": 20,
         "name": "cloud_init_user_data",
-        "type_info": "Text"
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "vm_templates",
+            "name": "cloud_init_user_data"
+          }
+        }
       },
       {
         "ordinal": 21,
         "name": "cloud_init_meta_data",
-        "type_info": "Text"
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "vm_templates",
+            "name": "cloud_init_meta_data"
+          }
+        }
       },
       {
         "ordinal": 22,
         "name": "cloud_init_network_config",
-        "type_info": "Text"
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "vm_templates",
+            "name": "cloud_init_network_config"
+          }
+        }
       },
       {
         "ordinal": 23,
         "name": "network_id",
-        "type_info": "Uuid"
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "vm_templates",
+            "name": "network_id"
+          }
+        }
       },
       {
         "ordinal": 24,
         "name": "networks: _",
-        "type_info": "Jsonb"
+        "type_info": "Jsonb",
+        "origin": {
+          "Table": {
+            "table": "vm_templates",
+            "name": "networks"
+          }
+        }
       },
       {
         "ordinal": 25,
         "name": "config: _",
-        "type_info": "Jsonb"
+        "type_info": "Jsonb",
+        "origin": {
+          "Table": {
+            "table": "vm_templates",
+            "name": "config"
+          }
+        }
       }
     ],
     "parameters": {

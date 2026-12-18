@@ -6,87 +6,189 @@
       {
         "ordinal": 0,
         "name": "id",
-        "type_info": "Uuid"
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "vm_disks",
+            "name": "id"
+          }
+        }
       },
       {
         "ordinal": 1,
         "name": "vm_id",
-        "type_info": "Uuid"
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "vm_disks",
+            "name": "vm_id"
+          }
+        }
       },
       {
         "ordinal": 2,
         "name": "storage_object_id?",
-        "type_info": "Uuid"
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "vm_disks",
+            "name": "storage_object_id"
+          }
+        }
       },
       {
         "ordinal": 3,
         "name": "logical_name",
-        "type_info": "Varchar"
+        "type_info": "Varchar",
+        "origin": {
+          "Table": {
+            "table": "vm_disks",
+            "name": "logical_name"
+          }
+        }
       },
       {
         "ordinal": 4,
         "name": "device_path",
-        "type_info": "Varchar"
+        "type_info": "Varchar",
+        "origin": {
+          "Table": {
+            "table": "vm_disks",
+            "name": "device_path"
+          }
+        }
       },
       {
         "ordinal": 5,
         "name": "boot_order?",
-        "type_info": "Int4"
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "vm_disks",
+            "name": "boot_order"
+          }
+        }
       },
       {
         "ordinal": 6,
         "name": "read_only!",
-        "type_info": "Bool"
+        "type_info": "Bool",
+        "origin": {
+          "Table": {
+            "table": "vm_disks",
+            "name": "read_only"
+          }
+        }
       },
       {
         "ordinal": 7,
         "name": "direct!",
-        "type_info": "Bool"
+        "type_info": "Bool",
+        "origin": {
+          "Table": {
+            "table": "vm_disks",
+            "name": "direct"
+          }
+        }
       },
       {
         "ordinal": 8,
         "name": "vhost_user!",
-        "type_info": "Bool"
+        "type_info": "Bool",
+        "origin": {
+          "Table": {
+            "table": "vm_disks",
+            "name": "vhost_user"
+          }
+        }
       },
       {
         "ordinal": 9,
         "name": "vhost_socket?",
-        "type_info": "Varchar"
+        "type_info": "Varchar",
+        "origin": {
+          "Table": {
+            "table": "vm_disks",
+            "name": "vhost_socket"
+          }
+        }
       },
       {
         "ordinal": 10,
         "name": "num_queues!",
-        "type_info": "Int4"
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "vm_disks",
+            "name": "num_queues"
+          }
+        }
       },
       {
         "ordinal": 11,
         "name": "queue_size!",
-        "type_info": "Int4"
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "vm_disks",
+            "name": "queue_size"
+          }
+        }
       },
       {
         "ordinal": 12,
         "name": "rate_limiter: _",
-        "type_info": "Jsonb"
+        "type_info": "Jsonb",
+        "origin": {
+          "Table": {
+            "table": "vm_disks",
+            "name": "rate_limiter"
+          }
+        }
       },
       {
         "ordinal": 13,
         "name": "rate_limit_group?",
-        "type_info": "Varchar"
+        "type_info": "Varchar",
+        "origin": {
+          "Table": {
+            "table": "vm_disks",
+            "name": "rate_limit_group"
+          }
+        }
       },
       {
         "ordinal": 14,
         "name": "pci_segment!",
-        "type_info": "Int4"
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "vm_disks",
+            "name": "pci_segment"
+          }
+        }
       },
       {
         "ordinal": 15,
         "name": "serial_number?",
-        "type_info": "Varchar"
+        "type_info": "Varchar",
+        "origin": {
+          "Table": {
+            "table": "vm_disks",
+            "name": "serial_number"
+          }
+        }
       },
       {
         "ordinal": 16,
         "name": "config: _",
-        "type_info": "Jsonb"
+        "type_info": "Jsonb",
+        "origin": {
+          "Table": {
+            "table": "vm_disks",
+            "name": "config"
+          }
+        }
       }
     ],
     "parameters": {
