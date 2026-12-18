@@ -156,13 +156,13 @@
 		>
 			{#each scale.ticks as tick (tick)}
 				<line class="grid" x1={LEFT} x2={LEFT + plotWidth} y1={y(tick)} y2={y(tick)} />
-				<text class="axis" x={LEFT - 8} y={y(tick)} text-anchor="end" dominant-baseline="middle"
-					>{rate(tick)}</text
-				>
+				<text class="axis" x={LEFT - 8} y={y(tick)} text-anchor="end" dominant-baseline="middle">
+					{rate(tick)}
+				</text>
 			{/each}
-			<text class="axis" x={LEFT} y={HEIGHT - 6} text-anchor="start"
-				>{Math.round(span / 60_000)} min ago</text
-			>
+			<text class="axis" x={LEFT} y={HEIGHT - 6} text-anchor="start">
+				{Math.round(span / 60_000)} min ago
+			</text>
 			<text class="axis" x={LEFT + plotWidth} y={HEIGHT - 6} text-anchor="end">now</text>
 			{#each series as s, i (s.label)}
 				<path class="line series-{i}" d={path(i)} />

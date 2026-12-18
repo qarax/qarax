@@ -120,9 +120,9 @@
 				</li>
 				<li class="pf-v6-c-breadcrumb__item">
 					<span class="pf-v6-c-breadcrumb__item-divider"><Icon name="chevronRight" /></span>
-					<span class="pf-v6-c-breadcrumb__link pf-m-current" aria-current="page"
-						>Run a VM of a template</span
-					>
+					<span class="pf-v6-c-breadcrumb__link pf-m-current" aria-current="page">
+						Run a VM of a template
+					</span>
 				</li>
 			</ol>
 		</nav>
@@ -232,11 +232,9 @@
 									bind:value={form.networkId}
 									aria-describedby="run-network-helper"
 								>
-									<option value=""
-										>{templateNetwork
-											? `${templateNetwork.name} (the template's)`
-											: 'No network'}</option
-									>
+									<option value="">
+										{templateNetwork ? `${templateNetwork.name} (the template's)` : 'No network'}
+									</option>
 									{#each networks.filter((network) => network.id !== templateNetwork?.id) as network (network.id)}
 										<option value={network.id}>{network.name} ({network.subnet})</option>
 									{/each}
@@ -264,9 +262,9 @@
 												type="submit"
 												disabled={submit.kind === 'running'}
 											>
-												<span class="pf-v6-c-button__text"
-													>{submit.kind === 'running' ? 'Running…' : 'Run'}</span
-												>
+												<span class="pf-v6-c-button__text">
+													{submit.kind === 'running' ? 'Running…' : 'Run'}
+												</span>
 											</button>
 										</div>
 										<div class="pf-v6-c-action-list__item">

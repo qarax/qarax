@@ -116,9 +116,9 @@
 				</li>
 				<li class="pf-v6-c-breadcrumb__item">
 					<span class="pf-v6-c-breadcrumb__item-divider"><Icon name="chevronRight" /></span>
-					<span class="pf-v6-c-breadcrumb__link pf-m-current" aria-current="page"
-						>Create network</span
-					>
+					<span class="pf-v6-c-breadcrumb__link pf-m-current" aria-current="page">
+						Create network
+					</span>
 				</li>
 			</ol>
 		</nav>
@@ -215,9 +215,9 @@
 							aria-describedby="network-type-{type.value}-description"
 						/>
 						<label class="pf-v6-c-radio__label" for="network-type-{type.value}">{type.label}</label>
-						<span class="pf-v6-c-radio__description" id="network-type-{type.value}-description"
-							>{type.about}</span
-						>
+						<span class="pf-v6-c-radio__description" id="network-type-{type.value}-description">
+							{type.about}
+						</span>
 					</div>
 				{/each}
 			</FormGroup>
@@ -254,9 +254,9 @@
 									type="submit"
 									disabled={submit.kind === 'creating'}
 								>
-									<span class="pf-v6-c-button__text"
-										>{submit.kind === 'creating' ? 'Creating…' : 'Create'}</span
-									>
+									<span class="pf-v6-c-button__text">
+										{submit.kind === 'creating' ? 'Creating…' : 'Create'}
+									</span>
 								</button>
 							</div>
 							<div class="pf-v6-c-action-list__item">

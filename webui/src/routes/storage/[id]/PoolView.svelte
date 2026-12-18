@@ -139,19 +139,17 @@
 							disabled={busy}
 							onclick={() => (action = { kind: 'confirming-delete' })}
 						>
-							<span class="pf-v6-c-button__text"
-								>{action.kind === 'running' && action.action === 'delete'
-									? 'Deleting…'
-									: 'Delete'}</span
-							>
+							<span class="pf-v6-c-button__text">
+								{action.kind === 'running' && action.action === 'delete' ? 'Deleting…' : 'Delete'}
+							</span>
 						</button>
 					</div>
 				</div>
 				{#if action.kind === 'failed'}
 					<div class="failed">
-						<Notice tone="danger" title="That didn't work"
-							><span class="message">{action.message}</span></Notice
-						>
+						<Notice tone="danger" title="That didn't work">
+							<span class="message">{action.message}</span>
+						</Notice>
 					</div>
 				{/if}
 			</div>
@@ -170,8 +168,10 @@
 									<Fact term="Type">{POOL_TYPE[pool.pool_type]}</Fact>
 									<Fact term="Location">
 										{#if location}<span class="qx-mono wrap">{location}</span>{:else}<span
-												class="qx-subtle">Not set</span
-											>{/if}
+												class="qx-subtle"
+											>
+												Not set
+											</span>{/if}
 									</Fact>
 									<Fact term="Allocated">
 										{#if pool.capacity_bytes}
@@ -210,9 +210,9 @@
 											{#each hosts as host (host.host_id)}
 												<tr class="pf-v6-c-table__tr">
 													<td class="pf-v6-c-table__td" data-label="Host">
-														<a href={resolve('/hosts/[id]', { id: host.host_id })}
-															>{host.host_name}</a
-														>
+														<a href={resolve('/hosts/[id]', { id: host.host_id })}>
+															{host.host_name}
+														</a>
 													</td>
 													<td class="pf-v6-c-table__td pf-v6-c-table__action">
 														<button
@@ -251,11 +251,11 @@
 													type="submit"
 													disabled={busy || !attachHostId}
 												>
-													<span class="pf-v6-c-button__text"
-														>{action.kind === 'running' && action.action === 'attach'
+													<span class="pf-v6-c-button__text">
+														{action.kind === 'running' && action.action === 'attach'
 															? 'Attaching…'
-															: 'Attach'}</span
-													>
+															: 'Attach'}
+													</span>
 												</button>
 											</div>
 										</div>
@@ -297,17 +297,17 @@
 													<td class="pf-v6-c-table__td" data-label="Name">
 														<span class="wrap">{object.name}</span>
 													</td>
-													<td class="pf-v6-c-table__td" data-label="Type"
-														>{OBJECT_TYPE[object.object_type]}</td
-													>
-													<td class="pf-v6-c-table__td" data-label="Size"
-														>{bytes(object.size_bytes)}</td
-													>
+													<td class="pf-v6-c-table__td" data-label="Type">
+														{OBJECT_TYPE[object.object_type]}
+													</td>
+													<td class="pf-v6-c-table__td" data-label="Size">
+														{bytes(object.size_bytes)}
+													</td>
 													<td class="pf-v6-c-table__td" data-label="Deleted with">
 														{#if object.owner_vm_id}
-															<a href={resolve('/vms/[id]', { id: object.owner_vm_id })}
-																>{vmNames.get(object.owner_vm_id) ?? object.owner_vm_id}</a
-															>
+															<a href={resolve('/vms/[id]', { id: object.owner_vm_id })}>
+																{vmNames.get(object.owner_vm_id) ?? object.owner_vm_id}
+															</a>
 														{:else}
 															<span class="qx-subtle">Kept until you delete it</span>
 														{/if}

@@ -78,22 +78,24 @@
 												<div class="qx-subtle">{template.description}</div>
 											{/if}
 										</td>
-										<td class="pf-v6-c-table__td boots" data-label="Boots"
-											>{capitalize(templateBoots(template, names))}</td
-										>
+										<td class="pf-v6-c-table__td boots" data-label="Boots">
+											{capitalize(templateBoots(template, names))}
+										</td>
 										<td class="pf-v6-c-table__td" data-label="Size">
 											{#if size}{size}{:else}<span class="qx-subtle">Not set</span>{/if}
 										</td>
 										<td class="pf-v6-c-table__td" data-label="Hypervisor">
 											{#if template.hypervisor}{HYPERVISOR[template.hypervisor]}{:else}<span
-													class="qx-subtle">Not set</span
-												>{/if}
+													class="qx-subtle"
+												>
+													Not set
+												</span>{/if}
 										</td>
 										<td class="pf-v6-c-table__td" data-label="Network">
 											{#if template.network_id}
-												<a href={resolve('/networks/[id]', { id: template.network_id })}
-													>{networkNames.get(template.network_id) ?? template.network_id}</a
-												>
+												<a href={resolve('/networks/[id]', { id: template.network_id })}>
+													{networkNames.get(template.network_id) ?? template.network_id}
+												</a>
 											{:else}
 												<span class="qx-subtle">None</span>
 											{/if}
