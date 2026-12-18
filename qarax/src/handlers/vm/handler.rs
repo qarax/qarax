@@ -185,6 +185,7 @@ async fn scheduling_request_for_vm(
     env: &App,
     vm: &ResolvedNewVm,
     accel: Option<&host_gpus::AcceleratorConfig>,
+    charge: hosts::Charge,
 ) -> Result<hosts::SchedulingRequest> {
     let (disk_bytes, root_pool_id) =
         root_disk_scheduling_requirements(env, vm.root_disk_object_id).await?;
@@ -227,9 +228,7 @@ async fn scheduling_request_for_vm(
     Ok(hosts::SchedulingRequest {
         memory_bytes: vm.memory_size,
         vcpus: vm.boot_vcpus,
-        // A VM made here has no idle timeout yet: `vm run` sets it once the
-        // VM is ready.
-        charge: hosts::Charge::Reserved,
+        charge,
         disk_bytes,
         architecture: Some(resolved_vm_architecture(env, vm.architecture.as_deref())),
         storage_pool_id,
@@ -809,7 +808,7 @@ pub async fn create(
     }
 
     let vm_name = vm.name.clone();
-    let id = create_vm_internal(&env, vm).await?;
+    let id = create_vm_internal(&env, vm, hosts::Charge::Reserved).await?;
 
     Ok(ApiResponse {
         data: id.to_string(),
@@ -826,13 +825,22 @@ pub async fn create(
 
 /// Create a VM from a resolved config: pick host, write DB records, allocate network.
 /// Does NOT contact the node. Node provisioning is deferred to VM start.
-pub(crate) async fn create_vm_internal(env: &App, vm: ResolvedNewVm) -> Result<Uuid> {
+///
+/// The VM is placed as `charge` says its host will be charged for it. A VM
+/// made here has no idle timeout: `vm run` gives it one once it is ready, so
+/// it places such a VM by use, as it will be charged from then on.
+pub(crate) async fn create_vm_internal(
+    env: &App,
+    vm: ResolvedNewVm,
+    charge: hosts::Charge,
+) -> Result<Uuid> {
     let accel_config = vm
         .accelerator_config
         .as_ref()
         .and_then(host_gpus::AcceleratorConfig::from_value);
     let mut vm = vm;
-    let scheduling_request = scheduling_request_for_vm(env, &vm, accel_config.as_ref()).await?;
+    let scheduling_request =
+        scheduling_request_for_vm(env, &vm, accel_config.as_ref(), charge).await?;
     let target_architecture = scheduling_request
         .architecture
         .clone()
@@ -885,7 +893,7 @@ pub(crate) async fn create_vm_internal(env: &App, vm: ResolvedNewVm) -> Result<U
 /// Async path: pull OCI image and create VM in a background job, return 202 immediately.
 async fn create_with_image(env: App, vm: ResolvedNewVm) -> Result<axum::response::Response> {
     let vm_name = vm.name.clone();
-    let (vm_id, job_id) = create_vm_with_image_internal(&env, vm).await?;
+    let (vm_id, job_id) = create_vm_with_image_internal(&env, vm, hosts::Charge::Reserved).await?;
 
     Ok(ApiResponse {
         data: CreateVmResponse { vm_id, job_id },
@@ -902,9 +910,11 @@ async fn create_with_image(env: App, vm: ResolvedNewVm) -> Result<axum::response
 
 /// Resolve, schedule, persist, and kick off the OCI image-pull background task.
 /// Returns (vm_id, image_pull_job_id). VM is left in `Created` once the pull completes.
+/// It is placed as `charge` says, as `create_vm_internal` places a VM.
 pub(crate) async fn create_vm_with_image_internal(
     env: &App,
     vm: ResolvedNewVm,
+    charge: hosts::Charge,
 ) -> Result<(Uuid, Uuid)> {
     let image_ref = vm
         .image_ref
@@ -917,7 +927,8 @@ pub(crate) async fn create_vm_with_image_internal(
         .as_ref()
         .and_then(host_gpus::AcceleratorConfig::from_value);
     let mut vm = vm;
-    let scheduling_request = scheduling_request_for_vm(env, &vm, accel_config.as_ref()).await?;
+    let scheduling_request =
+        scheduling_request_for_vm(env, &vm, accel_config.as_ref(), charge).await?;
     let target_architecture = scheduling_request
         .architecture
         .clone()

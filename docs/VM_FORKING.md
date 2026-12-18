@@ -180,7 +180,10 @@ host's load average is under its CPU count (times `scheduling.cpu_load_ratio`,
 1 by default). With the defaults, a host with room for 10 more 1 GiB VMs takes
 40 forks of one before any is measured, and more once the measurements show
 how little each holds. `GET /v1/hosts/{id}/resources` (`qarax host resources`)
-shows the totals.
+shows the totals. A run that boots a VM with an idle timeout, because the
+template's pool has none to give or its seeds' hosts can't take a fork, places
+it by use too: its idle timeout starts once it is ready, and a host too loaded
+to fork a seed takes no booted VM either.
 
 The node measures a VM's hypervisor process, found through its API socket:
 its anonymous, shared memory and huge pages (`RssAnon`, `RssShmem` and
