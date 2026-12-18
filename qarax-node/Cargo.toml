@@ -26,8 +26,8 @@ tracing = { version = "0.1.40", features = ["log"] }
 tracing-subscriber = "0.3.18"
 tonic = { version = "0.12.3", features = ["tls"] }
 # tonic builds its TLS configs from rustls' process-wide crypto provider (see
-# qarax_node::tls).
-rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
+# qarax_node::tls): aws-lc-rs's, as ring's has no post-quantum key exchange.
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std"] }
 
 anyhow = "1.0.75"
 async-trait = "0.1"

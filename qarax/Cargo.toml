@@ -51,8 +51,8 @@ sha2 = "0.11"
 hex = "0.4"
 tonic = { version = "0.12.3", features = ["tls"] }
 # tonic builds its TLS configs from rustls' process-wide crypto provider (see
-# grpc_client::NodeTls).
-rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
+# grpc_client::NodeTls): aws-lc-rs's, as ring's has no post-quantum key exchange.
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std"] }
 prost = "0.13.5"
 russh = "0.66.0"
 async-stream = "0.3"
