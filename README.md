@@ -21,11 +21,13 @@ Communication flow: control plane -> gRPC (`proto/node.proto`) -> qarax-node -> 
 
 ```bash
 make build       # build all packages and generate OpenAPI spec
-make test        # run tests (auto-starts Postgres via Docker)
-make lint        # cargo clippy --workspace -- -D warnings
+make test        # run tests (the DB tests in a throwaway Postgres container)
+make lint        # clippy and the e2e lint
 make webui       # build the web UI (needs pnpm)
-make ci-checks   # run every CI check (make test-deps first)
+make ci-checks   # run every CI check but E2E (cargo xtask verify, fast and integration tiers)
 ```
+
+Building qarax-node needs libclang: the ublk bindings it uses are generated at build time.
 
 ## Running locally
 
@@ -46,7 +48,8 @@ local stack). [webui/README.md](webui/README.md) covers working on it.
 
 ## Installing a release
 
-Releases are published as static binaries (GitHub releases) and images
+No release is published yet: 0.1.0 will be the first. A release is static
+binaries (GitHub releases) and images
 (`ghcr.io/qarax/qarax` for the control plane, `ghcr.io/qarax/qarax-vmm-host`
 for nodes). [docs/INSTALL.md](docs/INSTALL.md) sets one up on real hosts, and
 [CHANGELOG.md](CHANGELOG.md) lists what each release changes and what an
@@ -166,20 +169,3 @@ vm_defaults:
   initramfs: "/var/lib/qarax/images/initramfs.gz"
   cmdline: "console=ttyS0 console=hvc0 root=/dev/vda1"
 ```
-
-## Demos
-
-Working demo setups in `demos/`:
-
-| Demo | Description |
-|------|-------------|
-| `oci/` | OverlayBD lazy-pull disk workflow |
-| `boot-source/` | Direct kernel + initramfs boot |
-| `hooks/` | Lifecycle webhooks |
-| `etcd-cluster/` | 3-node etcd cluster on VMs |
-| `k8s-cluster/` | 3-node kubeadm Kubernetes cluster |
-| `gpu-passthrough/` | VFIO GPU passthrough |
-| `firecracker/` | Firecracker backend lifecycle demo |
-| `hyperconverged/` | Single-VM control plane + node |
-| `sandbox/` | Ephemeral auto-reaping VMs with prewarmed pool claims |
-| `sse-events/` | Server-Sent Events stream |

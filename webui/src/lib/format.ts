@@ -54,7 +54,6 @@ export const HYPERVISOR: Record<Hypervisor, string> = {
 export const POOL_TYPE: Record<StoragePoolType, string> = {
 	local: 'Local',
 	nfs: 'NFS',
-	overlay_bd: 'OverlayBD',
 	block: 'iSCSI block'
 };
 
@@ -62,8 +61,6 @@ export const POOL_TYPE: Record<StoragePoolType, string> = {
 export const POOL_ABOUT: Record<StoragePoolType, string> = {
 	local: 'A directory on each host it is attached to. What it holds stays on that host.',
 	nfs: 'An NFS export each host it is attached to mounts. Its disks can follow a VM to another host.',
-	overlay_bd:
-		'A registry VMs boot OCI images from, reading blocks as the guest needs them instead of downloading the image first.',
 	block: 'LUNs on an iSCSI target, which each host it is attached to logs in to.'
 };
 
@@ -73,14 +70,12 @@ export const OBJECT_TYPE: Record<StorageObjectType, string> = {
 	initrd: 'Initramfs',
 	iso: 'ISO image',
 	snapshot: 'Snapshot',
-	database_backup: 'Database backup',
-	oci_image: 'OCI image',
-	overlaybd_upper: 'Writable image layer'
+	database_backup: 'Database backup'
 };
 
 /**
  * Where a pool keeps its data, from its config (qarax/src/model/storage_pools.rs):
- * a directory, an NFS export or registry URL, or an iSCSI target. Null when the
+ * a directory, an NFS export, or an iSCSI target. Null when the
  * config doesn't say, as a pool created through the API without one can.
  */
 export function poolLocation(pool: StoragePool): string | null {
@@ -95,7 +90,6 @@ export function poolLocation(pool: StoragePool): string | null {
 		case 'local':
 			return text('path');
 		case 'nfs':
-		case 'overlay_bd':
 			return text('url');
 		case 'block': {
 			const iqn = text('iqn');

@@ -49,15 +49,10 @@ pub(super) async fn paths(req: DeleteStorageFilesRequest) -> Result<Vec<PathBuf>
             "Pool path must be absolute without traversal",
         ));
     }
-    let names = if req.upper_layer {
-        vec![
-            format!("{object_id}.upper.data"),
-            format!("{object_id}.upper.index"),
-        ]
-    } else {
-        vec![object_id.to_string(), format!("{object_id}.tmp")]
-    };
-    Ok(names.into_iter().map(|name| root.join(name)).collect())
+    Ok([object_id.to_string(), format!("{object_id}.tmp")]
+        .into_iter()
+        .map(|name| root.join(name))
+        .collect())
 }
 
 #[allow(clippy::result_large_err)]
@@ -89,53 +84,46 @@ mod tests {
             .map(|_| ())
     }
 
-    fn request(root: &Path, upper_layer: bool) -> DeleteStorageFilesRequest {
+    fn request(root: &Path) -> DeleteStorageFilesRequest {
         DeleteStorageFilesRequest {
             pool_id: Uuid::new_v4().to_string(),
             object_id: Uuid::new_v4().to_string(),
             pool_kind: StoragePoolKind::Local as i32,
             config_json: serde_json::json!({"path": root}).to_string(),
-            upper_layer,
         }
     }
 
     #[tokio::test]
     async fn deletes_owned_files_idempotently_and_preserves_neighbors() {
         let dir = tempfile::tempdir().unwrap();
-        for upper in [false, true] {
-            let req = request(dir.path(), upper);
-            let suffixes = if upper {
-                vec![".upper.data", ".upper.index"]
-            } else {
-                vec!["", ".tmp"]
-            };
-            for suffix in &suffixes {
-                tokio::fs::write(
-                    dir.path().join(format!("{}{suffix}", req.object_id)),
-                    b"data",
-                )
-                .await
-                .unwrap();
-            }
-            let external = dir.path().join("external.img");
-            tokio::fs::write(&external, b"keep").await.unwrap();
-            delete(req.clone()).await.unwrap();
-            delete(req.clone()).await.unwrap();
-            for suffix in suffixes {
-                assert!(
-                    !dir.path()
-                        .join(format!("{}{suffix}", req.object_id))
-                        .exists()
-                );
-            }
-            assert_eq!(tokio::fs::read(external).await.unwrap(), b"keep");
+        let req = request(dir.path());
+        let suffixes = ["", ".tmp"];
+        for suffix in suffixes {
+            tokio::fs::write(
+                dir.path().join(format!("{}{suffix}", req.object_id)),
+                b"data",
+            )
+            .await
+            .unwrap();
         }
+        let external = dir.path().join("external.img");
+        tokio::fs::write(&external, b"keep").await.unwrap();
+        delete(req.clone()).await.unwrap();
+        delete(req.clone()).await.unwrap();
+        for suffix in suffixes {
+            assert!(
+                !dir.path()
+                    .join(format!("{}{suffix}", req.object_id))
+                    .exists()
+            );
+        }
+        assert_eq!(tokio::fs::read(external).await.unwrap(), b"keep");
     }
 
     #[tokio::test]
     async fn refuses_directories_traversal_and_unmounted_nfs() {
         let dir = tempfile::tempdir().unwrap();
-        let mut req = request(dir.path(), false);
+        let mut req = request(dir.path());
         let object_dir = dir.path().join(&req.object_id);
         tokio::fs::create_dir(&object_dir).await.unwrap();
         assert_eq!(

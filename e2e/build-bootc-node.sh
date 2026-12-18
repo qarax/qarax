@@ -59,16 +59,16 @@ build_image e2e-test-initramfs \
 	"$REPO_ROOT"
 
 # The test layer builds FROM the images loaded above, which only the daemon's
-# own builder can see: CI's docker-container builder (buildx) would try to
-# pull them, and its localhost isn't this host's registry.
+# own builder can see: a docker-container builder would try to pull them, and
+# its localhost isn't this host's registry. BuildKit pushes it for the
+# installer: `docker push` spends ~20 s on a bootc image before uploading.
 echo "Building the test node image (${NODE_IMAGE})..."
-docker buildx build --builder default \
+docker buildx build --builder default --push \
 	-f "${E2E_DIR}/Containerfile.bootc-node" \
 	--build-arg "BASE_IMAGE=${APPLIANCE_IMAGE}" \
 	--build-arg "TEST_INITRAMFS_IMAGE=${INITRAMFS_IMAGE}" \
 	-t "$NODE_IMAGE" \
 	"$E2E_DIR"
-docker push -q "$NODE_IMAGE"
 
 image_id=$(docker image inspect --format '{{.Id}}' "$NODE_IMAGE")
 if [[ -f "$BASE_DISK" && "$(cat "${BASE_DISK}.image-id" 2>/dev/null)" == "$image_id" ]]; then

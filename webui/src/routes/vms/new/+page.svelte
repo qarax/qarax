@@ -10,7 +10,6 @@
 		allNetworks,
 		allSecurityGroups,
 		allStorageObjects,
-		allStoragePools,
 		allVmTemplates,
 		api,
 		call
@@ -28,14 +27,13 @@
 	// What the form offers to pick from. Loaded once: choices that changed
 	// under someone filling in the form would be worse than ones a minute old.
 	const choices = new Remote(async () => {
-		const [instanceTypes, bootSources, disks, networks, securityGroups, pools, hosts, templates] =
+		const [instanceTypes, bootSources, disks, networks, securityGroups, hosts, templates] =
 			await Promise.all([
 				allInstanceTypes(),
 				allBootSources(),
 				allStorageObjects({ objectType: 'disk' }),
 				allNetworks(),
 				allSecurityGroups(),
-				allStoragePools(),
 				allHosts(),
 				allVmTemplates()
 			]);
@@ -46,7 +44,7 @@
 			disks,
 			networks,
 			securityGroups,
-			hasOverlayBd: pools.some((pool) => pool.pool_type === 'overlay_bd'),
+			bootsImages: hosts.some((host) => host.status === 'up' && host.erofs_image_boot),
 			hostsUp: hosts.filter((host) => host.status === 'up').length
 		};
 	});
@@ -149,7 +147,7 @@
 				disks,
 				networks,
 				securityGroups,
-				hasOverlayBd,
+				bootsImages,
 				hostsUp
 			})}
 				{#snippet noDisks()}
@@ -312,15 +310,13 @@
 										/>
 									</FormControl>
 									{#snippet helper()}
-										{#if hasOverlayBd}
+										{#if bootsImages}
 											qarax prepares the image on the VM's host before the VM can start, which can
 											take a minute for a large one.
 										{:else}
-											Booting an image needs an OverlayBD storage pool on the VM's host, and there
-											is none yet. Create one with <code
-												>qarax storage-pool create --name overlaybd --pool-type overlaybd --url
-												&lt;registry&gt;</code
-											>, then <code>qarax storage-pool attach-host overlaybd --all</code>.
+											Booting an image needs a host whose qarax-node makes EROFS images (it has
+											mkfs.erofs from erofs-utils 1.9.4 or later, and qarax-init), and no host that
+											is up does. The qarax-node appliance has both.
 										{/if}
 									{/snippet}
 								</FormGroup>

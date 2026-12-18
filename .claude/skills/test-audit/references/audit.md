@@ -17,7 +17,7 @@ Reject new matches unless the [retention bar](../SKILL.md#retention-bar) names a
 
 - A shared helper tested again in each crate that calls it (e.g. `common::cpu_list` replayed in `qarax` and `qarax-node`). The owner crate keeps the table; callers keep one test only if they add behaviour.
 - Private helper or call-shape tests duplicating an HTTP integration or e2e test of the same contract.
-- The same contract in `qarax/tests/api/*.rs` and in `e2e/` with no distinct transport or lifecycle risk. The Rust test usually owns REST semantics; e2e owns the real VM, gRPC and SDK path.
+- The same contract in `qarax/tests/api/*.rs` and in `e2e/` with no distinct transport or lifecycle risk. The Rust test usually owns REST semantics; e2e owns the real VM and gRPC path.
 - Copied setup: `spawn_app`, `configure_database`, `TestDatabase` and `Drop` cleanup duplicated per file. Consolidate into one shared module.
 
 **Couples to implementation**
@@ -49,7 +49,7 @@ Reject new matches unless the [retention bar](../SKILL.md#retention-bar) names a
 - **Never runs**: e2e tests skipped in every recent master run; env-gated tests (`ENABLE_BOOTC_UPGRADE_E2E`, `ENABLE_OTEL`) whose gate CI never sets; `#[ignore]`. Check several runs, not one.
 - **Flaky**: grep recent master logs for `FLAKY` and `TRY 2`. nextest retries once, so a flake never turns CI red.
 - **Timeout-dominated**: per-test durations clustering near a timeout. Find what waits: pool or connection timeouts, monitors, server shutdown, `Drop` cleanup, gRPC connect (5 s). A fast test can be slow only because of its harness.
-- **E2E hygiene**: fixed `time.sleep` waits, cleanup that swallows errors and leaks VMs into later tests, ordering dependencies between tests. `e2e/` is not linted in CI (`make ruff-check` only covers `python-sdk/`).
+- **E2E hygiene**: fixed `time.sleep` waits, cleanup that swallows errors and leaks VMs into later tests, ordering dependencies between tests. CI lints `e2e/` with pyflakes only (`make check-e2e-lint`), so none of these are caught.
 
 ## Baseline
 
@@ -60,13 +60,13 @@ gh run list --repo qarax/qarax --branch master --workflow rust-ci.yml --limit 5 
   --json databaseId,conclusion,headSha,displayTitle
 gh run view <run-id> --repo qarax/qarax --json jobs --jq '.jobs[] | [.name, .conclusion, .databaseId] | @tsv'
 
-# Rust (job "CI Checks"): summary, slow, flaky, per-test durations
+# Rust (job "Test"): summary, slow, flaky, per-test durations
 gh run view --repo qarax/qarax --job <check-job-id> --log | sed -E 's/\x1b\[[0-9;]*m//g' > ci.log
 grep -E 'Summary \[|SLOW|FLAKY|TRY [0-9]' ci.log
 grep -oE 'PASS \[ *[0-9.]+s\].*' ci.log | sed -E 's/PASS \[ *([0-9.]+)s\] *(\([^)]*\) *)?/\1 /' | sort -rn | head -30
 
-# E2E (job "E2E Tests")
-gh run view --repo qarax/qarax --job <e2e-job-id> --log | grep -E ' (SKIPPED|FAILED|ERROR)|[0-9]+ passed'
+# E2E (jobs "E2E Tests / E2E (<shard>)", one per shard: bootc, 1/4 .. 4/4)
+for id in <e2e-job-ids>; do gh run view --repo qarax/qarax --job "$id" --log; done | grep -E ' (SKIPPED|FAILED|ERROR)|[0-9]+ (passed|deselected)'
 ```
 
 ## Candidate evidence
@@ -99,7 +99,7 @@ git diff --check && git diff --numstat
 
 - CI tests with `--features qarax/otel,qarax-node/otel`; add them when timing or tracing matters.
 - Clippy flags private dead code after a deletion, not `pub` items: grep for remaining callers of anything a deleted test used. Check `[dev-dependencies]` (`once_cell`, `tempfile`) and `e2e/helpers.py` / `conftest.py` fixtures for orphans.
-- E2E changes: `cd e2e && uv run --with ruff ruff check .`, then `./run_e2e_tests.sh -k <expr>` only with the user's go-ahead (Docker, KVM). Release binaries are reused if present; rebuild after code changes.
+- E2E changes: `cd e2e && uv run ruff check .`, then `./run_e2e_tests.sh -k <expr>` only with the user's go-ahead (Docker, KVM). Release binaries are reused if present; rebuild after code changes.
 - For each keeper that absorbed coverage, mutate the production owner once, confirm the keeper goes red, then restore it byte for byte.
-- Changed SQL: `cargo sqlx prepare --workspace`. Never edit `openapi.yaml` or `python-sdk/` by hand.
+- Changed SQL: `cargo sqlx prepare --workspace`. Never edit `openapi.yaml` by hand.
 - Finish with `/code-review` on the diff.

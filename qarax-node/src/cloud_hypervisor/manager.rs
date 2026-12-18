@@ -23,17 +23,16 @@ use cloud_hypervisor_sdk::models::{
 use futures::stream::StreamExt;
 use http_body_util::{Empty, Full, combinators::BoxBody};
 use hyper::Request;
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt};
 use tokio::net::UnixStream;
 
 use prost::Message;
 
-use crate::overlaybd::OverlayBdManager;
+use crate::image_boot::ImageBoot;
 use crate::rpc::node::StoragePoolKind;
 use crate::rpc::node::{
     ConsoleConfig as ProtoConsoleConfig, ConsoleMode as ProtoConsoleMode,
     CpuTopology as ProtoCpuTopology, CpusConfig as ProtoCpusConfig, DiskConfig as ProtoDiskConfig,
-    ExecVmResponse, ImageFormat as ProtoImageFormat, MemoryConfig as ProtoMemoryConfig,
+    ImageFormat as ProtoImageFormat, MemoryConfig as ProtoMemoryConfig,
     MigrationMemoryMode as ProtoMigrationMemoryMode,
     MigrationTimeoutAction as ProtoMigrationTimeoutAction, NetConfig as ProtoNetConfig,
     NumaPlacement as ProtoNumaPlacement, PayloadConfig as ProtoPayloadConfig,
@@ -104,11 +103,14 @@ pub enum VmManagerError {
     #[error("Process error: {0}")]
     ProcessError(String),
 
+    /// Cloud Hypervisor took a request, named by its method and path, and
+    /// didn't answer it within [`VMM_ANSWER_TIMEOUT`]. It may still carry
+    /// the request out.
+    #[error("Cloud Hypervisor did not answer {0} within {secs}s", secs = VMM_ANSWER_TIMEOUT.as_secs())]
+    NoAnswer(String),
+
     #[error("TAP device error: {0}")]
     TapError(String),
-
-    #[error("OverlayBD error: {0}")]
-    OverlayBdError(#[from] crate::overlaybd::OverlayBdError),
 
     #[error("Migration error: {0}")]
     MigrationError(String),
@@ -116,17 +118,8 @@ pub enum VmManagerError {
     #[error("Storage backend error: {0}")]
     StorageError(String),
 
-    #[error("Exec agent not configured for VM {0}")]
-    ExecUnavailable(String),
-
-    #[error("Exec request is invalid: {0}")]
-    ExecInvalid(String),
-
-    #[error("Exec guest agent error: {0}")]
-    ExecError(String),
-
-    #[error("Exec guest agent timed out after {0}s")]
-    ExecTimeout(u64),
+    #[error("Guest agent unavailable: {0}")]
+    GuestAgentUnavailable(String),
 }
 
 /// A VM's config and status, as reads of the node's VMs see them.
@@ -145,14 +138,53 @@ impl VmSummary {
     }
 }
 
+/// The Cloud Hypervisor process that serves a VM.
+enum Vmm {
+    /// One this node started: its child, which it can wait for.
+    Started(Child),
+    /// One that served the VM's socket when the node started. It isn't this
+    /// node's child: it is known, and stopped, through that socket.
+    Found,
+    /// None: it was killed (a force stop), or it exited on its own. Starting
+    /// the VM gives it a new one.
+    Gone,
+}
+
+impl Vmm {
+    /// Take it, leaving `Gone`.
+    fn take(&mut self) -> Self {
+        std::mem::replace(self, Self::Gone)
+    }
+
+    /// Stop it, and wait until it is gone (see [`crate::vmm::kill_vmm`]).
+    async fn kill(self, api_socket: &Path) {
+        match self {
+            Self::Started(process) => crate::vmm::kill_vmm(Some(process), api_socket).await,
+            Self::Found => crate::vmm::kill_vmm(None, api_socket).await,
+            Self::Gone => {}
+        }
+    }
+
+    /// How it exited, if it is a process this node started and it has,
+    /// which leaves it `Gone`. Waiting for it reaps it.
+    fn exited(&mut self) -> Option<std::process::ExitStatus> {
+        let Self::Started(process) = self else {
+            return None;
+        };
+        let status = process.try_wait().ok().flatten()?;
+        *self = Self::Gone;
+        Some(status)
+    }
+}
+
 /// Represents a running VM instance
 struct VmInstance {
     /// The VM's config and current status, published for the reads that
     /// don't wait for the VM's lock (see [`ManagedVm`]). Only the instance
     /// sends on it, so only a task holding the lock changes them.
     summary: watch::Sender<VmSummary>,
-    /// Cloud Hypervisor process (None for recovered VMs)
-    process: Option<Child>,
+    /// Its Cloud Hypervisor.
+    vmm: Vmm,
     /// SDK VM handle
     vm: VM<'static>,
     /// Path to the API socket
@@ -167,12 +199,12 @@ struct VmInstance {
     console_pty_path: Option<String>,
     /// Host-side UNIX socket used for virtio-vsock guest-agent access
     vsock_socket_path: Option<PathBuf>,
-    /// Which storage backend mapped a disk for this VM (if any).
-    /// Used by delete_vm to call the correct backend's unmap().
-    storage_backend_kind: Option<StoragePoolKind>,
     /// Its snapshot as a seed, which its forks as a seed load
     /// ([`VmManager::fork_seed`]): taken at the first, dropped when it stops.
     seed_snapshot: Option<Arc<SeedSnapshot>>,
+    /// Woken from its suspended snapshot ([`VmManager::wake`]) and not
+    /// resumed since, so that snapshot still holds all of it.
+    woken: bool,
 }
 
 impl VmInstance {
@@ -194,19 +226,23 @@ impl VmInstance {
 
     /// Mark it stopped. A seed's snapshot goes with its run, as a Firecracker
     /// seed's does: the next fork as a seed of the VM started again takes a
-    /// new one.
+    /// new one. So does the suspended snapshot a woken VM ran from: one
+    /// started again is suspended to a new one.
     fn stopped(&mut self) {
         self.set_status(VmStatus::Shutdown);
         self.seed_snapshot = None;
+        self.woken = false;
     }
 }
 
 /// A VM the manager knows. Operations on it hold its lock to use or change its
-/// instance, some of them across requests to its VMM (`get_vm_info`, for at
-/// most [`VMM_ANSWER_TIMEOUT`]; adding a device; a fork's snapshot of its
-/// source), so a VMM that is slow or hung holds up its own VM's operations
-/// only. Reads of all the node's VMs take each one's last known config and
-/// status from `summary`, without the lock.
+/// instance, some of them across requests to its VMM (one it answers at
+/// once, such as `get_vm_info` or adding a device, for at most
+/// [`VMM_ANSWER_TIMEOUT`]; a snapshot of it, a fork's or its own, for as long
+/// as that takes), so a VMM that is slow or hung holds up its own VM's
+/// operations only. Reads of all the node's VMs take each one's last known config and
+/// status from `summary`, without the lock, and so does a `get_vm_info`
+/// that has waited [`VMM_ANSWER_TIMEOUT`] for the lock.
 struct ManagedVm {
     summary: watch::Receiver<VmSummary>,
     /// `None` once the VM is deleted, for the operations that were waiting.
@@ -233,11 +269,8 @@ pub struct VmManager {
     ch_binary: PathBuf,
     /// The VMs, and the ids of those being added.
     vms: Vms<ManagedVm>,
-    /// Storage backend registry for attach/detach/map/unmap operations
+    /// Storage backend registry for attach/detach operations
     storage_backends: StorageBackendRegistry,
-    /// Direct reference to OverlayBdManager for import operations
-    /// (shared Arc with the OverlayBD storage backend)
-    overlaybd_manager: Option<Arc<OverlayBdManager>>,
     /// Path to qarax-init used for OCI boot injection and preflight checks.
     qarax_init_binary: Option<PathBuf>,
     /// How long `stop_vm` waits for a guest to power off after pressing its
@@ -245,6 +278,9 @@ pub struct VmManager {
     graceful_stop_timeout: Duration,
     /// Certificates for migrating VMs in and out over TLS; plain TCP without.
     migration_tls: Option<MigrationTlsDir>,
+    /// Boots OCI images from EROFS; `None` on a node without mkfs.erofs or
+    /// qarax-init.
+    image_boot: Option<Arc<ImageBoot>>,
 }
 
 impl VmManager {
@@ -253,7 +289,6 @@ impl VmManager {
         runtime_dir: impl Into<PathBuf>,
         ch_binary: impl Into<PathBuf>,
         storage_backends: StorageBackendRegistry,
-        overlaybd_manager: Option<Arc<OverlayBdManager>>,
         qarax_init_binary: Option<PathBuf>,
         graceful_stop_timeout: Duration,
         migration_tls: Option<MigrationTlsDir>,
@@ -272,21 +307,26 @@ impl VmManager {
             ch_binary,
             vms: Vms::default(),
             storage_backends,
-            overlaybd_manager,
             qarax_init_binary,
             graceful_stop_timeout,
             migration_tls,
+            image_boot: None,
         }
+    }
+
+    /// Boot the OCI images of VMs that ask for EROFS through `image_boot`.
+    pub fn with_image_boot(mut self, image_boot: Option<Arc<ImageBoot>>) -> Self {
+        self.image_boot = image_boot;
+        self
+    }
+
+    pub fn image_boot(&self) -> Option<&Arc<ImageBoot>> {
+        self.image_boot.as_ref()
     }
 
     /// Whether migrations in and out of this node use TLS.
     pub fn has_migration_tls(&self) -> bool {
         self.migration_tls.is_some()
-    }
-
-    /// Get the OverlayBD manager if configured (used for import operations)
-    pub fn overlaybd_manager(&self) -> Option<&Arc<OverlayBdManager>> {
-        self.overlaybd_manager.as_ref()
     }
 
     pub fn qarax_init_binary(&self) -> Option<&Path> {
@@ -340,12 +380,13 @@ impl Drop for VmManager {
 
 mod api;
 mod config;
-mod exec;
 mod fork;
+mod guest_io;
 mod helpers;
 mod hotplug;
 mod lifecycle;
 mod migration;
+mod suspend;
 mod vmm_impl;
 
 #[cfg(test)]

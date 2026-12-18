@@ -2,46 +2,50 @@
 //! 7000 in the guest. Both VMMs expose a guest's vsock as a Unix socket on the
 //! host, where a client writes `CONNECT <port>` and the VMM answers
 //! `OK <port>` once a guest process accepts; while nothing listens on the
-//! port, it closes the connection instead. A connection carries one request
-//! line and its answer.
+//! port, it closes the connection instead. A connection carries one call:
+//! one of the node's own requests (ping, shutdown, fork notices), answered
+//! with a line of JSON, or one of qarax's, which the node passes through
+//! ([`guest_protocol`]).
 
 use std::path::Path;
 use std::time::Duration;
 
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::time::Instant;
 use tracing::debug;
 
 use super::{VmmError, VmmManager};
 
-const PORT: u32 = 7000;
-const MAX_HANDSHAKE_BYTES: u64 = 4096;
-const MAX_RESPONSE_BYTES: u64 = 10 * 1024 * 1024;
+const MAX_HANDSHAKE_BYTES: usize = 4096;
+const MAX_RESPONSE_BYTES: u64 = 1024 * 1024;
 
 /// Asks the agent whether it is up.
 const PING: &[u8] = b"{\"ping\":{}}\n";
 
-/// The agent's answer to a request other than exec: an exec response, whose
-/// exit code is 0 when it accepted, with why it didn't on stderr.
+/// The agent's answer to one of the node's requests: an exit code, 0 when
+/// it was done, with why it wasn't on stderr.
 #[derive(serde::Deserialize)]
 pub(crate) struct Ack {
     pub(crate) exit_code: i32,
     #[serde(default)]
     pub(crate) stderr: String,
+    /// In the answer to a ping: the protocol the agent speaks. Agents that
+    /// predate the protocols leave it out.
+    #[serde(default)]
+    pub(crate) protocol: u32,
 }
 
-/// Send one request line to the guest agent behind `vsock_socket_path`
-/// and read its whole response, within `timeout`.
-pub(crate) async fn request(
+/// A connection to the guest agent behind `vsock_socket_path`, within
+/// `timeout`.
+pub(crate) async fn connect(
     vsock_socket_path: &Path,
-    request_json: &[u8],
     timeout: Duration,
-) -> Result<Vec<u8>, VmmError> {
+) -> Result<tokio::net::UnixStream, VmmError> {
     tokio::time::timeout(timeout, async {
         let mut stream = tokio::net::UnixStream::connect(&vsock_socket_path)
             .await
             .map_err(|e| {
-                VmmError::ExecError(format!(
+                VmmError::GuestAgentError(format!(
                     "failed to connect to guest-agent socket {}: {}",
                     vsock_socket_path.display(),
                     e
@@ -49,43 +53,55 @@ pub(crate) async fn request(
             })?;
 
         stream
-            .write_all(format!("CONNECT {}\n", PORT).as_bytes())
+            .write_all(format!("CONNECT {}\n", guest_protocol::PORT).as_bytes())
             .await
             .map_err(|e| {
-                VmmError::ExecError(format!("failed to open vsock stream to guest agent: {}", e))
+                VmmError::GuestAgentError(format!(
+                    "failed to open vsock stream to guest agent: {}",
+                    e
+                ))
             })?;
 
+        // Byte by byte: what follows the handshake is the agent's.
         let mut handshake = Vec::new();
-        {
-            let mut reader = tokio::io::BufReader::new(&mut stream);
-            let mut limited = (&mut reader).take(MAX_HANDSHAKE_BYTES + 1);
-            limited
-                .read_until(b'\n', &mut handshake)
-                .await
-                .map_err(|e| {
-                    VmmError::ExecError(format!("failed to read guest-agent handshake: {}", e))
-                })?;
+        while !handshake.ends_with(b"\n") {
+            if handshake.len() >= MAX_HANDSHAKE_BYTES {
+                return Err(VmmError::GuestAgentError(format!(
+                    "guest-agent handshake exceeds {MAX_HANDSHAKE_BYTES} bytes"
+                )));
+            }
+            let byte = stream.read_u8().await.map_err(|e| {
+                VmmError::GuestAgentError(format!("failed to read guest-agent handshake: {}", e))
+            })?;
+            handshake.push(byte);
         }
-
-        if !handshake.ends_with(b"\n") || handshake.len() > MAX_HANDSHAKE_BYTES as usize {
-            return Err(VmmError::ExecError(format!(
-                "guest-agent handshake exceeds {} bytes or is missing a newline terminator",
-                MAX_HANDSHAKE_BYTES
-            )));
-        }
-
-        let handshake = String::from_utf8(handshake).map_err(|e| {
-            VmmError::ExecError(format!("guest-agent handshake was not valid UTF-8: {}", e))
-        })?;
-        if !handshake.starts_with("OK") {
-            return Err(VmmError::ExecError(format!(
+        if !handshake.starts_with(b"OK") {
+            return Err(VmmError::GuestAgentError(format!(
                 "guest-agent connect failed: {}",
-                handshake.trim_end()
+                String::from_utf8_lossy(&handshake).trim_end()
             )));
         }
+        Ok(stream)
+    })
+    .await
+    .map_err(|_| VmmError::GuestAgentTimeout(timeout.as_secs()))?
+}
 
+/// Send one of the node's own request lines to the guest agent behind
+/// `vsock_socket_path` and read its whole answer, within `timeout`.
+pub(crate) async fn request(
+    vsock_socket_path: &Path,
+    request_json: &[u8],
+    timeout: Duration,
+) -> Result<Vec<u8>, VmmError> {
+    let started = Instant::now();
+    let mut stream = connect(vsock_socket_path, timeout).await?;
+    tokio::time::timeout(timeout.saturating_sub(started.elapsed()), async {
         stream.write_all(request_json).await.map_err(|e| {
-            VmmError::ExecError(format!("failed to send exec request to guest agent: {}", e))
+            VmmError::GuestAgentError(format!(
+                "failed to send a request to the guest agent: {}",
+                e
+            ))
         })?;
 
         let mut response = Vec::new();
@@ -94,10 +110,10 @@ pub(crate) async fn request(
             .read_to_end(&mut response)
             .await
             .map_err(|e| {
-                VmmError::ExecError(format!("failed to read guest-agent response: {}", e))
+                VmmError::GuestAgentError(format!("failed to read guest-agent response: {}", e))
             })?;
         if response.len() > MAX_RESPONSE_BYTES as usize {
-            return Err(VmmError::ExecError(format!(
+            return Err(VmmError::GuestAgentError(format!(
                 "guest-agent response exceeds {} bytes",
                 MAX_RESPONSE_BYTES
             )));
@@ -105,16 +121,16 @@ pub(crate) async fn request(
         Ok::<_, VmmError>(response)
     })
     .await
-    .map_err(|_| VmmError::ExecTimeout(timeout.as_secs()))?
+    .map_err(|_| VmmError::GuestAgentTimeout(timeout.as_secs()))?
 }
 
-/// Wait until `vm_id`'s guest agent answers, at most `timeout`. Fails as
-/// soon as the VM stops running.
+/// Wait until `vm_id`'s guest agent answers, at most `timeout`, and return
+/// the protocol it speaks. Fails as soon as the VM stops running.
 pub(crate) async fn wait_until_up(
     manager: &dyn VmmManager,
     vm_id: &str,
     timeout: Duration,
-) -> Result<(), VmmError> {
+) -> Result<u32, VmmError> {
     // Until the agent listens, the VMM refuses a connection at once.
     const RETRY_INTERVAL: Duration = Duration::from_millis(50);
 
@@ -122,33 +138,34 @@ pub(crate) async fn wait_until_up(
     loop {
         let socket = manager.guest_agent_socket(vm_id).await?;
         match ping(&socket).await {
-            Ok(()) => return Ok(()),
+            Ok(protocol) => return Ok(protocol),
             Err(e) if Instant::now() < deadline => {
                 debug!("Guest agent of VM {vm_id} does not answer yet: {e}");
                 tokio::time::sleep(RETRY_INTERVAL).await;
             }
             Err(e) => {
                 debug!("Guest agent of VM {vm_id} did not answer: {e}");
-                return Err(VmmError::ExecTimeout(timeout.as_secs()));
+                return Err(VmmError::GuestAgentTimeout(timeout.as_secs()));
             }
         }
     }
 }
 
-/// Whether the agent behind `socket` answers. One older than the ping
-/// answers it as an invalid exec request: an answer all the same.
-async fn ping(socket: &Path) -> Result<(), VmmError> {
+/// Whether the agent behind `socket` answers, and the protocol it speaks.
+/// One older than the ping answers it as an invalid exec request: an answer
+/// all the same.
+async fn ping(socket: &Path) -> Result<u32, VmmError> {
     const TIMEOUT: Duration = Duration::from_secs(2);
 
     let response = request(socket, PING, TIMEOUT).await?;
     serde_json::from_slice(&response)
-        .map(|_: Ack| ())
-        .map_err(|e| VmmError::ExecError(format!("invalid guest-agent response: {e}")))
+        .map(|ack: Ack| ack.protocol)
+        .map_err(|e| VmmError::GuestAgentError(format!("invalid guest-agent response: {e}")))
 }
 
 #[cfg(test)]
 mod tests {
-    use tokio::io::BufReader;
+    use tokio::io::{AsyncBufReadExt, BufReader};
     use tokio::net::UnixListener;
 
     use super::*;
@@ -173,13 +190,14 @@ mod tests {
 
     #[tokio::test]
     async fn an_agent_answers_a_ping_whatever_its_version() {
-        let current = r#"{"exit_code":0,"stdout":"","stderr":"","timed_out":false}"#;
+        let current = r#"{"exit_code":0,"stdout":"","stderr":"","timed_out":false,"protocol":2}"#;
+        let ping_only = r#"{"exit_code":0,"stdout":"","stderr":"","timed_out":false}"#;
         let older = r#"{"exit_code":2,"stdout":"","stderr":"invalid exec request: missing field `command`","timed_out":false}"#;
-        for answer in [current, older] {
+        for (answer, protocol) in [(current, 2), (ping_only, 0), (older, 0)] {
             let dir = tempfile::tempdir().unwrap();
             let socket = dir.path().join("vsock");
             let served = agent(&socket, answer);
-            ping(&socket).await.unwrap();
+            assert_eq!(ping(&socket).await.unwrap(), protocol);
             assert_eq!(served.await.unwrap().as_bytes(), PING);
         }
     }

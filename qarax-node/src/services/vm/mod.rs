@@ -1,14 +1,15 @@
-use futures::Stream;
+use futures::{Stream, StreamExt};
 use std::net::Ipv4Addr;
 use std::path::Path;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tonic::{Request, Response, Status};
 use tracing::{debug, error, info, instrument, warn};
 
 use crate::cloud_hypervisor::VmManager;
+use crate::erofs::CacheRegistry;
 use crate::firecracker::FirecrackerManager;
 use crate::networking::{
     Ipv4Cidr,
@@ -18,18 +19,18 @@ use crate::networking::{
 };
 use crate::rpc::node::NetConfig;
 use crate::rpc::node::{
-    AddDeviceRequest, AddDiskDeviceRequest, AddNetworkDeviceRequest, AttachNetworkRequest,
-    AttachNetworkResponse, AttachStoragePoolRequest, AttachStoragePoolResponse, ConsoleInput,
-    ConsoleLogResponse, ConsoleOutput, ConsolePtyPathResponse, DeleteSnapshotRequest,
-    DetachNetworkRequest, DetachNetworkResponse, DetachStoragePoolRequest, DeviceCounters,
-    ExecVmRequest, ExecVmResponse, ForkVmRequest, GpuInfo, HypervisorType, ImportOverlayBdRequest,
-    ImportOverlayBdResponse, NodeInfo, NumaNode, PreflightCheck, PreflightImageRequest,
+    AddDiskDeviceRequest, AddNetworkDeviceRequest, AttachNetworkRequest, AttachNetworkResponse,
+    AttachStoragePoolRequest, AttachStoragePoolResponse, ConsoleInput, ConsoleLogResponse,
+    ConsoleOutput, DeleteSnapshotRequest, DetachNetworkRequest, DetachNetworkResponse,
+    DetachStoragePoolRequest, DeviceCounters, ForkVmRequest, GpuInfo, GuestAgentInfo,
+    GuestCallInput, GuestCallOutput, HypervisorType, ImportErofsImageRequest,
+    ImportErofsImageResponse, NodeInfo, NumaNode, PreflightCheck, PreflightImageRequest,
     PreflightImageResponse, ProbeImageFormatRequest, ProbeImageFormatResponse,
     ReceiveMigrationRequest, ReceiveMigrationResponse, RemoveDeviceRequest, ResizeDiskRequest,
     ResizeVmRequest, RestoreVmRequest, SendMigrationRequest, SnapshotVmRequest, StoragePoolKind,
     SyncNetworkIsolationRequest, SyncVmFirewallRequest, SyncVpcOverlaysRequest, VmConfig,
-    VmCounters, VmFirewallInterface, VmId, VmList, VmMemory, VmState, WaitForGuestAgentRequest,
-    vm_service_server::VmService,
+    VmCounters, VmFirewallInterface, VmId, VmMemory, VmState, WaitForGuestAgentRequest,
+    WakeVmRequest, guest_call_input, vm_service_server::VmService,
 };
 use crate::vmm::{VmmError, VmmManager, guest_agent};
 use common::cpu_list::expand_cpu_list;
@@ -169,7 +170,7 @@ fn firewall_status(result: anyhow::Result<()>, nics_added: bool) -> Result<(), S
 #[derive(Clone)]
 pub struct VmServiceImpl {
     /// Direct reference to the Cloud Hypervisor manager for infrastructure
-    /// operations (storage, OverlayBD, networking, node info, console PTY).
+    /// operations (storage, networking, node info, console PTY).
     ch_manager: Arc<VmManager>,
     /// Firecracker manager (None if the binary is not configured / not found).
     fc_manager: Option<Arc<FirecrackerManager>>,
@@ -274,13 +275,16 @@ impl VmServiceImpl {
         Ok(Response::new(()))
     }
 
-    /// Find which manager currently owns the given VM, trying CH first then FC.
+    /// Find which manager currently owns the given VM, a suspended one too,
+    /// trying CH first then FC.
     async fn find_manager(&self, vm_id: &str) -> Option<Arc<dyn VmmManager>> {
-        if self.ch_manager.get_vm_info(vm_id).await.is_ok() {
+        if self.ch_manager.get_vm_info(vm_id).await.is_ok()
+            || VmmManager::is_suspended(self.ch_manager.as_ref(), vm_id)
+        {
             return Some(self.ch_manager.clone() as Arc<dyn VmmManager>);
         }
         if let Some(fc) = &self.fc_manager
-            && fc.get_vm_info(vm_id).await.is_ok()
+            && (fc.get_vm_info(vm_id).await.is_ok() || VmmManager::is_suspended(fc.as_ref(), vm_id))
         {
             return Some(fc.clone() as Arc<dyn VmmManager>);
         }
@@ -452,11 +456,9 @@ impl VmService for VmServiceImpl {
             // Before the hypervisor writes anything: a VM with a disk that
             // can't be captured isn't snapshotted at all.
             let disks = crate::snapshot::disks_to_capture(&config)?;
-            manager.snapshot_vm(&req.vm_id, &req.snapshot_url).await?;
-            // The VM is still paused, so the copies hold what its guest wrote
-            // up to the snapshot of its memory.
-            crate::snapshot::capture_disks(&req.snapshot_url, disks).await?;
-            Ok::<_, VmmError>(())
+            manager
+                .snapshot_vm(&req.vm_id, &req.snapshot_url, disks)
+                .await
         }
         .await;
         match result {
@@ -551,6 +553,75 @@ impl VmService for VmServiceImpl {
         Ok(response)
     }
 
+    async fn suspend_vm(&self, request: Request<VmId>) -> Result<Response<()>, Status> {
+        let vm_id = request.into_inner().id;
+        info!("Suspending VM {}", vm_id);
+        let manager = self
+            .find_manager(&vm_id)
+            .await
+            .ok_or_else(|| Status::not_found(format!("VM {} not found", vm_id)))?;
+        let node_vms = self.node_vms();
+        let nics_removed = node_vms
+            .config(&vm_id)
+            .await
+            .is_some_and(|config| !config.networks.is_empty());
+        manager.suspend_vm(&vm_id).await.map_err(|e| {
+            error!("Failed to suspend VM {}: {}", vm_id, e);
+            map_vmm_error(e)
+        })?;
+        if nics_removed {
+            firewall_status(node_vms.sync_nic_firewall().await, false)?;
+        }
+        Ok(Response::new(()))
+    }
+
+    async fn wake_vm(&self, request: Request<WakeVmRequest>) -> Result<Response<()>, Status> {
+        let req = request.into_inner();
+        info!("Waking VM {}", req.vm_id);
+        let manager = self.manager_for_create(req.hypervisor)?;
+        manager.wake_vm(&req.vm_id).await.map_err(|e| {
+            error!("Failed to wake VM {}: {}", req.vm_id, e);
+            map_vmm_error(e)
+        })?;
+        // Woken paused: its NICs are filtered before it runs.
+        let node_vms = self.node_vms();
+        let nics_added = node_vms
+            .config(&req.vm_id)
+            .await
+            .is_some_and(|config| !config.networks.is_empty());
+        let started = async {
+            if nics_added {
+                firewall_status(node_vms.sync_nic_firewall().await, true)?;
+            }
+            node_vms
+                .sync_security_groups(&req.vm_id, &req.firewall)
+                .await?;
+            manager
+                .resume_woken(&req.vm_id)
+                .await
+                .map_err(map_vmm_error)
+        }
+        .await;
+        if let Err(status) = started {
+            error!(
+                "Failed to start VM {} once woken: {}",
+                req.vm_id,
+                status.message()
+            );
+            // Suspended again: from the snapshot it woke from, or, once it
+            // ran, a new one.
+            if let Err(e) = manager.suspend_vm(&req.vm_id).await {
+                error!("Failed to suspend VM {} again: {}", req.vm_id, e);
+            }
+            if nics_added {
+                firewall_status(node_vms.sync_nic_firewall().await, false)?;
+            }
+            return Err(status);
+        }
+        info!("VM {} woken", req.vm_id);
+        Ok(Response::new(()))
+    }
+
     async fn get_vm_info(&self, request: Request<VmId>) -> Result<Response<VmState>, Status> {
         let vm_id = request.into_inner().id;
         debug!("Getting VM info: {}", vm_id);
@@ -563,14 +634,6 @@ impl VmService for VmServiceImpl {
             info = fc.get_vm_info(&vm_id).await;
         }
         info.map(Response::new).map_err(map_vmm_error)
-    }
-
-    async fn list_vms(&self, _request: Request<()>) -> Result<Response<VmList>, Status> {
-        info!("Listing VMs");
-
-        let vms = self.node_vms().states().await;
-        info!("Found {} VMs", vms.len());
-        Ok(Response::new(VmList { vms }))
     }
 
     async fn get_vm_counters(
@@ -601,33 +664,54 @@ impl VmService for VmServiceImpl {
         }
     }
 
-    async fn exec_vm(
+    async fn guest_call(
         &self,
-        request: Request<ExecVmRequest>,
-    ) -> Result<Response<ExecVmResponse>, Status> {
-        let req = request.into_inner();
-        info!("Executing command inside VM: {}", req.vm_id);
+        request: Request<tonic::Streaming<GuestCallInput>>,
+    ) -> Result<Response<Self::GuestCallStream>, Status> {
+        /// How long the agent has to take the connection.
+        const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 
-        let manager = self
-            .find_manager(&req.vm_id)
-            .await
-            .ok_or_else(|| Status::not_found(format!("VM {} not found", req.vm_id)))?;
-        match manager
-            .exec_vm(&req.vm_id, req.command, req.timeout_secs)
-            .await
-        {
-            Ok(response) => Ok(Response::new(response)),
-            Err(e) => {
-                error!("Failed to exec command in VM {}: {}", req.vm_id, e);
-                Err(map_vmm_error(e))
+        let mut input = request.into_inner();
+        let open = match input.message().await? {
+            Some(GuestCallInput {
+                input: Some(guest_call_input::Input::Open(open)),
+            }) => open,
+            _ => {
+                return Err(Status::invalid_argument(
+                    "a guest call starts with an open message",
+                ));
             }
-        }
+        };
+        let vm_id = open.vm_id;
+        debug!("Guest call to VM {vm_id}");
+        let manager = self
+            .find_manager(&vm_id)
+            .await
+            .ok_or_else(|| Status::not_found(format!("VM {} not found", vm_id)))?;
+        let socket = manager
+            .guest_agent_socket(&vm_id)
+            .await
+            .map_err(map_vmm_error)?;
+        let agent = guest_agent::connect(&socket, CONNECT_TIMEOUT)
+            .await
+            .map_err(|e| {
+                Status::unavailable(format!(
+                    "the guest agent of VM {vm_id} does not answer: {e}"
+                ))
+            })?;
+        let idle = Duration::from_secs(open.idle_timeout_secs.max(1).into());
+
+        let (tx, rx) = tokio::sync::mpsc::channel(8);
+        tokio::spawn(tunnel(vm_id, input, agent, idle, tx));
+        Ok(Response::new(
+            Box::pin(tokio_stream::wrappers::ReceiverStream::new(rx)) as Self::GuestCallStream,
+        ))
     }
 
     async fn wait_for_guest_agent(
         &self,
         request: Request<WaitForGuestAgentRequest>,
-    ) -> Result<Response<()>, Status> {
+    ) -> Result<Response<GuestAgentInfo>, Status> {
         let req = request.into_inner();
         info!("Waiting for the guest agent of VM: {}", req.vm_id);
 
@@ -635,7 +719,7 @@ impl VmService for VmServiceImpl {
             .find_manager(&req.vm_id)
             .await
             .ok_or_else(|| Status::not_found(format!("VM {} not found", req.vm_id)))?;
-        guest_agent::wait_until_up(
+        let protocol = guest_agent::wait_until_up(
             manager.as_ref(),
             &req.vm_id,
             Duration::from_secs(req.timeout_secs),
@@ -645,7 +729,7 @@ impl VmService for VmServiceImpl {
             warn!("Guest agent of VM {} did not answer: {}", req.vm_id, e);
             map_vmm_error(e)
         })?;
-        Ok(Response::new(()))
+        Ok(Response::new(GuestAgentInfo { protocol }))
     }
 
     async fn add_network_device(
@@ -772,64 +856,6 @@ impl VmService for VmServiceImpl {
         }
     }
 
-    async fn add_device(&self, request: Request<AddDeviceRequest>) -> Result<Response<()>, Status> {
-        let req = request.into_inner();
-        let config = req
-            .config
-            .ok_or_else(|| Status::invalid_argument("config is required"))?;
-        info!("Adding VFIO device {} to VM: {}", config.id, req.vm_id);
-
-        let manager = self
-            .find_manager(&req.vm_id)
-            .await
-            .ok_or_else(|| Status::not_found(format!("VM {} not found", req.vm_id)))?;
-        match manager.add_device(&req.vm_id, &config).await {
-            Ok(()) => {
-                info!("VFIO device {} added to VM {}", config.id, req.vm_id);
-                Ok(Response::new(()))
-            }
-            Err(e) => {
-                error!(
-                    "Failed to add VFIO device {} to VM {}: {}",
-                    config.id, req.vm_id, e
-                );
-                Err(map_vmm_error(e))
-            }
-        }
-    }
-
-    async fn remove_vfio_device(
-        &self,
-        request: Request<RemoveDeviceRequest>,
-    ) -> Result<Response<()>, Status> {
-        let req = request.into_inner();
-        info!(
-            "Removing VFIO device {} from VM: {}",
-            req.device_id, req.vm_id
-        );
-
-        let manager = self
-            .find_manager(&req.vm_id)
-            .await
-            .ok_or_else(|| Status::not_found(format!("VM {} not found", req.vm_id)))?;
-        match manager.remove_device(&req.vm_id, &req.device_id).await {
-            Ok(()) => {
-                info!(
-                    "VFIO device {} removed from VM {}",
-                    req.device_id, req.vm_id
-                );
-                Ok(Response::new(()))
-            }
-            Err(e) => {
-                error!(
-                    "Failed to remove VFIO device {} from VM {}: {}",
-                    req.device_id, req.vm_id, e
-                );
-                Err(map_vmm_error(e))
-            }
-        }
-    }
-
     async fn resize_disk(
         &self,
         request: Request<ResizeDiskRequest>,
@@ -942,24 +968,25 @@ impl VmService for VmServiceImpl {
             req.image_ref, architecture, boot_mode
         );
 
-        if req.registry_url.trim().is_empty() {
-            return Err(Status::invalid_argument(
-                "registry_url is required for overlaybd preflight",
-            ));
-        }
+        let image_boot = self.ch_manager.image_boot().ok_or_else(|| {
+            Status::unimplemented("EROFS image boot is not configured on this node")
+        })?;
+        let cache = req
+            .cache_registry
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .map(CacheRegistry::parse)
+            .transpose()
+            .map_err(|e| Status::invalid_argument(format!("invalid cache registry: {e}")))?;
 
-        let manager = self
-            .ch_manager
-            .overlaybd_manager()
-            .ok_or_else(|| Status::unimplemented("OverlayBD not configured on this node"))?;
-
-        let response = match manager
+        let response = match image_boot
+            .images()
             .preflight_boot(
                 &req.image_ref,
-                &req.registry_url,
+                cache.as_ref(),
                 &architecture,
                 boot_mode,
-                self.ch_manager.qarax_init_binary(),
+                Some(image_boot.qarax_init()),
             )
             .await
         {
@@ -970,51 +997,56 @@ impl VmService for VmServiceImpl {
                 req.image_ref,
                 architecture,
                 vec![crate::image_preflight::PreflightCheckResult::fail(
-                    "overlaybd_import",
+                    "erofs_import",
                     e.to_string(),
                 )],
             ),
         };
-
         Ok(Response::new(response))
     }
 
-    async fn import_overlay_bd_image(
+    async fn import_erofs_image(
         &self,
-        request: Request<ImportOverlayBdRequest>,
-    ) -> Result<Response<ImportOverlayBdResponse>, Status> {
-        let req = request.into_inner();
-        info!(
-            "Importing OverlayBD image: {} to registry {}",
-            req.image_ref, req.registry_url
-        );
-
-        let obd_manager = self
-            .ch_manager
-            .overlaybd_manager()
-            .ok_or_else(|| Status::unimplemented("OverlayBD not configured on this node"))?;
-
-        match obd_manager
-            .import_image(&req.image_ref, &req.registry_url)
+        request: Request<ImportErofsImageRequest>,
+    ) -> Result<Response<ImportErofsImageResponse>, Status> {
+        let ImportErofsImageRequest {
+            image_ref,
+            cache_registry,
+        } = request.into_inner();
+        let source = oci_client::Reference::try_from(image_ref.as_str())
+            .map_err(|e| Status::invalid_argument(format!("invalid image {image_ref}: {e}")))?;
+        let cache = cache_registry
+            .as_deref()
+            .map(CacheRegistry::parse)
+            .transpose()
+            .map_err(|e| Status::invalid_argument(format!("invalid cache registry: {e}")))?;
+        let image_boot = self.ch_manager.image_boot().ok_or_else(|| {
+            Status::unimplemented("EROFS image boot is not configured on this node")
+        })?;
+        let image = image_boot
+            .images()
+            .import(&image_ref, cache.as_ref())
             .await
-        {
-            Ok((target_ref, size_bytes)) => {
-                info!(
-                    "OverlayBD image imported: {} ({} bytes)",
-                    target_ref, size_bytes
-                );
-                Ok(Response::new(ImportOverlayBdResponse {
-                    image_ref: target_ref,
-                    digest: String::new(), // digest resolved by node at mount time
-                    available: true,
-                    size_bytes,
-                }))
-            }
-            Err(e) => {
-                error!("Failed to import OverlayBD image {}: {}", req.image_ref, e);
-                Err(Status::internal(format!("OverlayBD import failed: {}", e)))
-            }
-        }
+            .map_err(|e| {
+                error!("Failed to import EROFS image {image_ref}: {e}");
+                Status::internal(format!("EROFS import of {image_ref} failed: {e}"))
+            })?;
+        let pinned = oci_client::Reference::with_digest(
+            source.registry().to_string(),
+            source.repository().to_string(),
+            image.digest.clone(),
+        );
+        info!(
+            "EROFS image of {image_ref} ready at {} ({} bytes)",
+            image.path.display(),
+            image.size_bytes
+        );
+        Ok(Response::new(ImportErofsImageResponse {
+            image_ref: pinned.whole(),
+            digest: image.digest,
+            size_bytes: i64::try_from(image.size_bytes).unwrap_or(i64::MAX),
+            image_sha256: image.image_sha256,
+        }))
     }
 
     async fn read_console_log(
@@ -1104,6 +1136,7 @@ impl VmService for VmServiceImpl {
             architecture,
             firecracker_version,
             migration_tls: self.ch_manager.has_migration_tls(),
+            erofs_image_boot: self.ch_manager.image_boot().is_some(),
             vm_memory: self.node_vms().memory().await,
         }))
     }
@@ -1127,7 +1160,7 @@ impl VmService for VmServiceImpl {
         // Get PTY path from VM manager
         let pty_path = self
             .ch_manager
-            .get_serial_pty_path(&vm_id)
+            .get_console_pty_path(&vm_id)
             .await
             .map_err(|e| {
                 error!("Failed to get PTY path for VM {}: {}", vm_id, e);
@@ -1286,29 +1319,6 @@ impl VmService for VmServiceImpl {
         Ok(Response::new(
             Box::pin(output_stream) as Self::AttachConsoleStream
         ))
-    }
-
-    async fn get_console_pty_path(
-        &self,
-        request: Request<VmId>,
-    ) -> Result<Response<ConsolePtyPathResponse>, Status> {
-        let vm_id = request.into_inner().id;
-        info!("Getting console PTY path for VM: {}", vm_id);
-
-        match self.ch_manager.get_serial_pty_path(&vm_id).await {
-            Ok(Some(pty_path)) => Ok(Response::new(ConsolePtyPathResponse {
-                pty_path,
-                available: true,
-            })),
-            Ok(None) => Ok(Response::new(ConsolePtyPathResponse {
-                pty_path: String::new(),
-                available: false,
-            })),
-            Err(e) => {
-                error!("Failed to get PTY path for VM {}: {}", vm_id, e);
-                Err(map_vmm_error(e.into()))
-            }
-        }
     }
 
     async fn attach_storage_pool(
@@ -1600,6 +1610,9 @@ impl VmService for VmServiceImpl {
 
     type AttachConsoleStream =
         Pin<Box<dyn Stream<Item = Result<ConsoleOutput, Status>> + Send + 'static>>;
+
+    type GuestCallStream =
+        Pin<Box<dyn Stream<Item = Result<GuestCallOutput, Status>> + Send + 'static>>;
 }
 /// Discover GPUs bound to vfio-pci by scanning /sys/bus/pci/devices.
 // PCI class codes for display controllers
@@ -1882,14 +1895,12 @@ fn map_vmm_error(e: VmmError) -> Status {
         VmmError::SpawnError(e) => Status::internal(format!("Failed to spawn VMM: {}", e)),
         VmmError::ProcessError(msg) => Status::internal(msg),
         VmmError::TapError(msg) => Status::internal(format!("TAP device error: {}", msg)),
-        VmmError::OverlayBdError(msg) => Status::internal(format!("OverlayBD error: {}", msg)),
         VmmError::MigrationError(msg) => Status::internal(format!("Migration error: {}", msg)),
         VmmError::StorageError(msg) => Status::internal(format!("Storage error: {}", msg)),
-        VmmError::ExecUnavailable(msg) => Status::failed_precondition(msg),
-        VmmError::ExecInvalid(msg) => Status::invalid_argument(msg),
-        VmmError::ExecError(msg) => Status::internal(msg),
-        VmmError::ExecTimeout(secs) => {
-            Status::deadline_exceeded(format!("guest exec timed out after {}s", secs))
+        VmmError::GuestAgentUnavailable(msg) => Status::failed_precondition(msg),
+        VmmError::GuestAgentError(msg) => Status::unavailable(msg),
+        VmmError::GuestAgentTimeout(secs) => {
+            Status::deadline_exceeded(format!("the guest agent did not answer within {secs}s"))
         }
         VmmError::Unsupported(op) => Status::unimplemented(format!(
             "Operation not supported by this hypervisor: {}",
@@ -1919,10 +1930,224 @@ fn preflight_response(
     }
 }
 
+/// Pass a guest call's bytes between its caller and the guest agent, until
+/// the agent closes the connection, no bytes pass either way for `idle`, or
+/// the caller goes away. Bytes from the caller count, so that a long upload
+/// keeps its call. The caller's end of its input is not the end of the call:
+/// the agent's answer follows the request.
+async fn tunnel(
+    vm_id: String,
+    mut input: impl Stream<Item = Result<GuestCallInput, Status>> + Unpin,
+    mut agent: impl AsyncRead + AsyncWrite + Unpin,
+    idle: Duration,
+    tx: tokio::sync::mpsc::Sender<Result<GuestCallOutput, Status>>,
+) {
+    let mut buf = vec![0u8; 64 * 1024];
+    let mut caller_sending = true;
+    loop {
+        tokio::select! {
+            read = tokio::time::timeout(idle, agent.read(&mut buf)) => {
+                let output = match read {
+                    Ok(Ok(0)) => break,
+                    Ok(Ok(n)) => Ok(GuestCallOutput { data: buf[..n].to_vec() }),
+                    Ok(Err(e)) => Err(Status::unavailable(format!(
+                        "reading from the guest agent of VM {vm_id}: {e}"
+                    ))),
+                    Err(_) => Err(Status::deadline_exceeded(format!(
+                        "the guest agent of VM {vm_id} sent nothing for {}s",
+                        idle.as_secs()
+                    ))),
+                };
+                let failed = output.is_err();
+                // A failed send: the caller went away.
+                if tx.send(output).await.is_err() || failed {
+                    break;
+                }
+            }
+            message = input.next(), if caller_sending => match message {
+                Some(Ok(GuestCallInput {
+                    input: Some(guest_call_input::Input::Data(data)),
+                })) => {
+                    let failed = match tokio::time::timeout(idle, agent.write_all(&data)).await {
+                        Ok(Ok(())) => None,
+                        Ok(Err(e)) => Some(Status::unavailable(format!(
+                            "writing to the guest agent of VM {vm_id}: {e}"
+                        ))),
+                        Err(_) => Some(Status::deadline_exceeded(format!(
+                            "the guest agent of VM {vm_id} read nothing for {}s",
+                            idle.as_secs()
+                        ))),
+                    };
+                    if let Some(status) = failed {
+                        let _ = tx.send(Err(status)).await;
+                        break;
+                    }
+                }
+                None => caller_sending = false,
+                Some(Ok(_)) => {
+                    let _ = tx
+                        .send(Err(Status::invalid_argument("a guest call opens once")))
+                        .await;
+                    break;
+                }
+                Some(Err(_)) => break,
+            },
+            // The caller went away while the agent was quiet.
+            () = tx.closed() => break,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use tempfile::TempDir;
+    use tokio::net::UnixStream;
+    use tokio::sync::mpsc;
+    use tokio_stream::wrappers::ReceiverStream;
+
+    fn data(bytes: &[u8]) -> GuestCallInput {
+        GuestCallInput {
+            input: Some(guest_call_input::Input::Data(bytes.to_vec())),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_guest_call_carries_the_answer_after_the_request_ends() {
+        let (agent, mut guest) = UnixStream::pair().unwrap();
+        let (caller, input) = mpsc::channel(4);
+        let (tx, mut rx) = mpsc::channel(8);
+        let call = tokio::spawn(tunnel(
+            "vm".into(),
+            ReceiverStream::new(input),
+            agent,
+            Duration::from_secs(5),
+            tx,
+        ));
+
+        caller.send(Ok(data(b"{\"v\":2,"))).await.unwrap();
+        caller.send(Ok(data(b"\"op\":\"list\"}\n"))).await.unwrap();
+        // The caller has sent all it will, well before the agent answers.
+        drop(caller);
+        let mut request = [0u8; 20];
+        guest.read_exact(&mut request).await.unwrap();
+        assert_eq!(&request, b"{\"v\":2,\"op\":\"list\"}\n");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        guest.write_all(b"the answer").await.unwrap();
+        drop(guest);
+
+        let mut answer = Vec::new();
+        while let Some(output) = rx.recv().await {
+            answer.extend(output.unwrap().data);
+        }
+        assert_eq!(answer, b"the answer");
+        call.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_guest_call_stays_open_while_its_caller_sends() {
+        let (agent, mut guest) = UnixStream::pair().unwrap();
+        let (caller, input) = mpsc::channel(4);
+        let (tx, mut rx) = mpsc::channel(8);
+        let call = tokio::spawn(tunnel(
+            "vm".into(),
+            ReceiverStream::new(input),
+            agent,
+            Duration::from_millis(200),
+            tx,
+        ));
+
+        // An upload that lasts three times the idle time, while the agent
+        // only reads.
+        for _ in 0..6 {
+            caller.send(Ok(data(b"chunk"))).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        drop(caller);
+        let mut upload = [0u8; 30];
+        guest.read_exact(&mut upload).await.unwrap();
+        guest.write_all(b"stored").await.unwrap();
+        drop(guest);
+
+        let mut answer = Vec::new();
+        while let Some(output) = rx.recv().await {
+            answer.extend(output.unwrap().data);
+        }
+        assert_eq!(answer, b"stored");
+        call.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_guest_call_ends_when_its_caller_goes_away() {
+        let (agent, mut guest) = UnixStream::pair().unwrap();
+        let (caller, input) = mpsc::channel(1);
+        let (tx, rx) = mpsc::channel(8);
+        let call = tokio::spawn(tunnel(
+            "vm".into(),
+            ReceiverStream::new(input),
+            agent,
+            Duration::from_secs(30),
+            tx,
+        ));
+        drop(caller);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        drop(rx);
+
+        tokio::time::timeout(Duration::from_secs(2), call)
+            .await
+            .expect("the call outlived its caller")
+            .unwrap();
+        // The agent sees its connection close.
+        assert_eq!(guest.read(&mut [0u8; 1]).await.unwrap(), 0);
+    }
+
+    #[tokio::test]
+    async fn a_guest_call_ends_when_the_agent_stops_reading() {
+        let (agent, _guest) = UnixStream::pair().unwrap();
+        let (caller, input) = mpsc::channel(64);
+        let (tx, mut rx) = mpsc::channel(8);
+        let call = tokio::spawn(tunnel(
+            "vm".into(),
+            ReceiverStream::new(input),
+            agent,
+            Duration::from_millis(200),
+            tx,
+        ));
+        // Far more than the socket holds, which the agent never reads.
+        let chunk = vec![0u8; 64 * 1024];
+        for _ in 0..64 {
+            if caller.send(Ok(data(&chunk))).await.is_err() {
+                break;
+            }
+        }
+
+        let status = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+            .await
+            .expect("the call outlived its idle time")
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(status.code(), tonic::Code::DeadlineExceeded);
+        call.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_guest_call_ends_when_the_agent_goes_quiet() {
+        let (agent, _guest) = UnixStream::pair().unwrap();
+        let (_caller, input) = mpsc::channel(1);
+        let (tx, mut rx) = mpsc::channel(8);
+        tunnel(
+            "vm".into(),
+            ReceiverStream::new(input),
+            agent,
+            Duration::from_millis(200),
+            tx,
+        )
+        .await;
+
+        let status = rx.recv().await.unwrap().unwrap_err();
+        assert_eq!(status.code(), tonic::Code::DeadlineExceeded);
+        assert!(rx.recv().await.is_none());
+    }
 
     #[test]
     fn parse_version_output_takes_first_non_empty_line() {

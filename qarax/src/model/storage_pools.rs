@@ -1,24 +1,13 @@
 use std::net::SocketAddr;
 
-use serde::{Deserialize, Serialize};
-use sqlx::{PgPool, Type, types::Json};
-use strum_macros::{Display, EnumString};
-use utoipa::ToSchema;
+use serde::Deserialize;
+use sqlx::{PgPool, types::Json};
 use uuid::Uuid;
 
 use crate::pagination::PageRequest;
-
-/// Configuration for an OverlayBD storage pool, extracted from the JSONB `config` column.
-#[derive(Serialize, Deserialize, Debug, Clone)]
-pub struct OverlayBdPoolConfig {
-    pub url: String,
-}
-
-impl OverlayBdPoolConfig {
-    pub fn from_value(v: &serde_json::Value) -> Option<Self> {
-        serde_json::from_value(v.clone()).ok()
-    }
-}
+pub use qarax_api::storage_pools::{
+    NewStoragePool, PoolHost, StoragePool, StoragePoolStatus, StoragePoolType,
+};
 
 /// Configuration for a BLOCK (iSCSI) storage pool, extracted from the JSONB `config` column.
 ///
@@ -81,17 +70,6 @@ impl BlockPoolConfig {
 /// The iSCSI port, for a BLOCK pool portal given without one.
 const ISCSI_PORT: u16 = 3260;
 
-#[derive(Serialize, Deserialize, Debug, Clone, ToSchema)]
-pub struct StoragePool {
-    pub id: Uuid,
-    pub name: String,
-    pub pool_type: StoragePoolType,
-    pub status: StoragePoolStatus,
-    pub config: serde_json::Value,
-    pub capacity_bytes: Option<i64>,
-    pub allocated_bytes: Option<i64>,
-}
-
 pub struct StoragePoolRow {
     pub id: Uuid,
     pub name: String,
@@ -114,66 +92,6 @@ impl From<StoragePoolRow> for StoragePool {
             allocated_bytes: row.allocated_bytes,
         }
     }
-}
-
-#[derive(
-    Deserialize, Serialize, Debug, Clone, Eq, PartialEq, Type, EnumString, Display, ToSchema,
-)]
-#[sqlx(rename_all = "SCREAMING_SNAKE_CASE")]
-#[sqlx(type_name = "storage_pool_type")]
-#[serde(rename_all = "snake_case")]
-#[strum(serialize_all = "snake_case")]
-pub enum StoragePoolType {
-    Local,
-    Nfs,
-    #[sqlx(rename = "OVERLAYBD")]
-    #[serde(alias = "overlaybd")]
-    OverlayBd,
-    Block,
-}
-
-impl StoragePoolType {
-    /// Whether this pool type represents shared storage accessible from multiple hosts.
-    ///
-    /// NFS pools are accessible from multiple hosts at the same path.
-    /// OverlayBD pools are backed by a shared OCI registry.
-    /// BLOCK pools are iSCSI targets, reachable from any initiator on the network.
-    /// Local pools are host-specific and must be attached explicitly.
-    pub fn is_shared(&self) -> bool {
-        matches!(
-            self,
-            StoragePoolType::Nfs | StoragePoolType::OverlayBd | StoragePoolType::Block
-        )
-    }
-
-    /// Whether VMs using this pool type can be live-migrated.
-    pub fn supports_live_migration(&self) -> bool {
-        self.is_shared()
-    }
-}
-
-#[derive(
-    Deserialize, Serialize, Debug, Clone, Eq, PartialEq, Type, EnumString, Display, ToSchema,
-)]
-#[sqlx(rename_all = "SCREAMING_SNAKE_CASE")]
-#[sqlx(type_name = "storage_pool_status")]
-#[serde(rename_all = "snake_case")]
-#[strum(serialize_all = "snake_case")]
-pub enum StoragePoolStatus {
-    Active,
-    Inactive,
-    Error,
-}
-
-#[derive(Serialize, Deserialize, Debug, Clone, ToSchema)]
-pub struct NewStoragePool {
-    pub name: String,
-    pub pool_type: StoragePoolType,
-
-    #[serde(default)]
-    pub config: serde_json::Value,
-
-    pub capacity_bytes: Option<i64>,
 }
 
 /// Ordered by name.
@@ -267,16 +185,14 @@ pub async fn delete(pool: &PgPool, pool_id: Uuid) -> Result<(), sqlx::Error> {
     Ok(())
 }
 
-/// Return any active non-OverlayBD pool. If `prefer_pool_id` is given and it
-/// is active and not OverlayBD, it is returned directly; otherwise a random
-/// qualifying pool is chosen.
-pub async fn pick_active_non_overlaybd(
+/// Return `prefer_pool_id` if it is active, and any active pool otherwise.
+pub async fn pick_active_preferring(
     pool: &PgPool,
     prefer_pool_id: Option<Uuid>,
 ) -> Result<Option<Uuid>, sqlx::Error> {
     if let Some(id) = prefer_pool_id {
         let row = sqlx::query_scalar!(
-            "SELECT id FROM storage_pools WHERE id = $1 AND status = 'ACTIVE' AND pool_type != 'OVERLAYBD'",
+            "SELECT id FROM storage_pools WHERE id = $1 AND status = 'ACTIVE'",
             id,
         )
         .fetch_optional(pool)
@@ -285,12 +201,7 @@ pub async fn pick_active_non_overlaybd(
             return Ok(Some(found_id));
         }
     }
-    let row = sqlx::query_scalar!(
-        "SELECT id FROM storage_pools WHERE status = 'ACTIVE' AND pool_type != 'OVERLAYBD' LIMIT 1"
-    )
-    .fetch_optional(pool)
-    .await?;
-    Ok(row)
+    pick_active(pool).await
 }
 
 /// Return any active Local pool. Database backups are written by the control
@@ -449,13 +360,6 @@ pub async fn list_host_ids<'e>(
     Ok(rows)
 }
 
-/// A host a storage pool is attached to.
-#[derive(Serialize, Deserialize, Debug, Clone, ToSchema)]
-pub struct PoolHost {
-    pub host_id: Uuid,
-    pub host_name: String,
-}
-
 /// Hosts the storage pool is attached to, by host name.
 pub async fn list_hosts(pool: &PgPool, pool_id: Uuid) -> Result<Vec<PoolHost>, sqlx::Error> {
     sqlx::query_as!(
@@ -488,29 +392,4 @@ pub async fn host_has_pool<'e>(
     .await?;
 
     Ok(row > 0)
-}
-
-/// Return the first active OverlayBD storage pool that the given host is attached to, if any.
-pub async fn find_overlaybd_for_host<'e>(
-    executor: impl sqlx::PgExecutor<'e>,
-    host_id: Uuid,
-) -> Result<Option<StoragePool>, sqlx::Error> {
-    let row = sqlx::query_as!(
-        StoragePoolRow,
-        r#"
-SELECT sp.id, sp.name, sp.pool_type AS "pool_type: _", sp.status AS "status: _", sp.config, sp.capacity_bytes, sp.allocated_bytes
-FROM storage_pools sp
-JOIN host_storage_pools hsp ON hsp.storage_pool_id = sp.id
-WHERE hsp.host_id = $1
-  AND sp.pool_type = 'OVERLAYBD'
-  AND sp.status = 'ACTIVE'
-ORDER BY sp.name
-LIMIT 1
-        "#,
-        host_id,
-    )
-    .fetch_optional(executor)
-    .await?;
-
-    Ok(row.map(|r| r.into()))
 }

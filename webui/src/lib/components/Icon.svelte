@@ -13,7 +13,6 @@
 	import disconnected from '@patternfly/patternfly/icons/PfIcons/disconnected.svg?raw';
 	import storage from '@patternfly/patternfly/icons/PfIcons/storage-domain.svg?raw';
 	import network from '@patternfly/patternfly/icons/PfIcons/network.svg?raw';
-	import sandbox from '@patternfly/patternfly/icons/PfIcons/container-node.svg?raw';
 	import template from '@patternfly/patternfly/icons/PfIcons/pficon-template.svg?raw';
 
 	const glyph = (viewBox: string, d: string) =>
@@ -31,7 +30,6 @@
 		disconnected,
 		storage,
 		network,
-		sandbox,
 		template,
 		danger: glyph(
 			'0 0 32 32',

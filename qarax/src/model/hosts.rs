@@ -2,14 +2,17 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 use sqlx::{
-    PgPool, Postgres, QueryBuilder, Transaction, Type,
+    PgPool, Postgres, QueryBuilder, Transaction,
     types::{Json, Uuid},
 };
-use strum_macros::{Display, EnumString};
 use utoipa::ToSchema;
-use validator::{Validate, ValidationError, ValidationErrors};
+use validator::{ValidationError, ValidationErrors};
 
 use crate::{errors, pagination::PageRequest};
+pub use qarax_api::hosts::{
+    DeployHostRequest, Host, HostResourceCapacity, HostStatus, NewHost, UpdateHostPlacementRequest,
+    UpdateHostRequest,
+};
 
 /// The version of the control-plane binary, used to detect out-of-date nodes.
 pub const CONTROL_PLANE_VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -28,6 +31,7 @@ struct HostRow {
     firecracker_version: Option<String>,
     kernel_version: Option<String>,
     node_version: Option<String>,
+    erofs_image_boot: bool,
     last_deployed_image: Option<String>,
     reservation_class: Option<String>,
     placement_labels: Json<BTreeMap<String, String>>,
@@ -60,6 +64,7 @@ impl From<HostRow> for Host {
             firecracker_version: r.firecracker_version,
             kernel_version: r.kernel_version,
             node_version: r.node_version,
+            erofs_image_boot: r.erofs_image_boot,
             last_deployed_image: r.last_deployed_image,
             update_available,
             reservation_class: r.reservation_class,
@@ -77,251 +82,77 @@ impl From<HostRow> for Host {
     }
 }
 
-#[derive(Serialize, Deserialize, Clone, ToSchema)]
-pub struct Host {
-    pub id: Uuid,
-    pub name: String,
-    pub address: String,
-    pub port: i32,
-    pub status: HostStatus,
-    pub host_user: String,
-
-    #[serde(skip)]
-    #[schema(ignore)]
-    pub credential_ref: Option<String>,
-
-    pub cloud_hypervisor_version: Option<String>,
-    pub firecracker_version: Option<String>,
-    pub kernel_version: Option<String>,
-    /// Version of the qarax-node agent running on this host.
-    pub node_version: Option<String>,
-    /// Last bootc image deployed to this host via the `/deploy` endpoint.
-    pub last_deployed_image: Option<String>,
-    /// True when `node_version` differs from the control-plane version.
-    pub update_available: bool,
-    /// Optional reservation class used by policy-based placement.
-    pub reservation_class: Option<String>,
-    /// Arbitrary placement labels used by policy-based placement.
-    #[serde(default)]
-    pub placement_labels: BTreeMap<String, String>,
-    pub architecture: Option<String>,
-
-    // Resource metrics
-    pub total_cpus: Option<i32>,
-    pub total_memory_bytes: Option<i64>,
-    pub available_memory_bytes: Option<i64>,
-    pub load_average: Option<f64>,
-    pub disk_total_bytes: Option<i64>,
-    pub disk_available_bytes: Option<i64>,
-    pub resources_updated_at: Option<chrono::DateTime<chrono::Utc>>,
-    /// Why the last deploy or upgrade failed. Set only while the status is
-    /// `installation_failed`.
-    pub installation_error: Option<String>,
-}
-
-impl std::fmt::Debug for Host {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter
-            .debug_struct("Host")
-            .field("id", &self.id)
-            .field("name", &self.name)
-            .field("address", &self.address)
-            .field("status", &self.status)
-            .finish_non_exhaustive()
-    }
-}
-
-#[derive(
-    Deserialize, Serialize, Debug, Clone, Eq, PartialEq, Type, EnumString, Display, ToSchema,
-)]
-#[sqlx(rename_all = "SCREAMING_SNAKE_CASE")]
-#[sqlx(type_name = "host_status")]
-#[serde(rename_all = "snake_case")]
-#[strum(serialize_all = "snake_case")]
-pub enum HostStatus {
-    /// Not written by this version; kept for rows and clients that have it.
-    Unknown,
-    /// Registered but not probed yet, or a probe of an `Up` host failed.
-    Down,
-    /// A deploy or upgrade is running. Only that deploy moves the host on,
-    /// to `Up` or `InstallationFailed`.
-    Installing,
-    /// The last deploy or upgrade failed; `installation_error` says why.
-    InstallationFailed,
-    /// Not written by this version; kept for rows and clients that have it.
-    Initializing,
-    Maintenance,
-    Up,
-}
-
-impl HostStatus {
-    /// Every status but `Installing`: what any writer other than the running
-    /// deploy may move a host from.
-    pub const NOT_INSTALLING: &[HostStatus] = &[
-        HostStatus::Unknown,
-        HostStatus::Down,
-        HostStatus::InstallationFailed,
-        HostStatus::Initializing,
-        HostStatus::Maintenance,
-        HostStatus::Up,
-    ];
-
-    /// Whether an operator may set this status with `PATCH /hosts/{id}`.
-    /// The others record what qarax itself did to the host.
-    pub fn operator_settable(&self) -> bool {
-        match self {
-            HostStatus::Up | HostStatus::Down | HostStatus::Maintenance => true,
-            HostStatus::Unknown
-            | HostStatus::Installing
-            | HostStatus::InstallationFailed
-            | HostStatus::Initializing => false,
-        }
-    }
-}
-
-#[derive(Serialize, Deserialize, Debug, Clone, ToSchema)]
-pub struct UpdateHostRequest {
-    pub status: HostStatus,
-}
-
-#[derive(Serialize, Deserialize, Debug, Clone, Default, ToSchema)]
-pub struct UpdateHostPlacementRequest {
-    /// Optional reservation class this host belongs to.
-    pub reservation_class: Option<String>,
-    /// Arbitrary placement labels for scheduler filters and preferences.
-    #[serde(default)]
-    pub placement_labels: BTreeMap<String, String>,
-}
-
-#[derive(Serialize, Deserialize, Clone, ToSchema)]
-pub struct DeployHostRequest {
-    /// Fully-qualified bootc image reference to deploy on the host.
-    pub image: String,
-    /// SSH port used to reach the host. Defaults to 22.
-    pub ssh_port: Option<u16>,
-    /// SSH user override. Defaults to the host's registered `host_user`.
-    pub ssh_user: Option<String>,
-    /// Optional SSH password override for this deployment request.
-    pub ssh_password: Option<String>,
-    /// Optional SSH private key path on the qarax control-plane host.
-    pub ssh_private_key_path: Option<String>,
-    /// Install bootc before switching image. Defaults to true.
-    pub install_bootc: Option<bool>,
-    /// Reboot after `bootc switch`. Defaults to true.
-    pub reboot: Option<bool>,
-}
-
-impl std::fmt::Debug for DeployHostRequest {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter
-            .debug_struct("DeployHostRequest")
-            .field("image", &self.image)
-            .field("ssh_port", &self.ssh_port)
-            .field("install_bootc", &self.install_bootc)
-            .field("reboot", &self.reboot)
-            .finish_non_exhaustive()
-    }
-}
-
-impl DeployHostRequest {
-    pub fn validate(&self) -> Result<(), crate::errors::Error> {
-        if self.image.trim().is_empty() {
-            return Err(crate::errors::Error::UnprocessableEntity(
-                "image is required".to_string(),
-            ));
-        }
-
-        if self.ssh_password.is_some() && self.ssh_private_key_path.is_some() {
-            return Err(crate::errors::Error::UnprocessableEntity(
-                "provide either ssh_password or ssh_private_key_path, but not both".to_string(),
-            ));
-        }
-
-        if let Some(user) = &self.ssh_user
-            && user.trim().is_empty()
-        {
-            return Err(crate::errors::Error::UnprocessableEntity(
-                "ssh_user cannot be empty".to_string(),
-            ));
-        }
-
-        if let Some(path) = &self.ssh_private_key_path
-            && path.trim().is_empty()
-        {
-            return Err(crate::errors::Error::UnprocessableEntity(
-                "ssh_private_key_path cannot be empty".to_string(),
-            ));
-        }
-
-        if let Some(port) = self.ssh_port
-            && port == 0
-        {
-            return Err(crate::errors::Error::UnprocessableEntity(
-                "ssh_port must be greater than 0".to_string(),
-            ));
-        }
-
-        Ok(())
+/// Whether `request` asks for a deploy the deployer can run.
+pub fn validate_deploy_request(request: &DeployHostRequest) -> Result<(), crate::errors::Error> {
+    if request.image.trim().is_empty() {
+        return Err(crate::errors::Error::UnprocessableEntity(
+            "image is required".to_string(),
+        ));
     }
 
-    pub fn ssh_port(&self) -> u16 {
-        self.ssh_port.unwrap_or(22)
+    if request.ssh_password.is_some() && request.ssh_private_key_path.is_some() {
+        return Err(crate::errors::Error::UnprocessableEntity(
+            "provide either ssh_password or ssh_private_key_path, but not both".to_string(),
+        ));
     }
 
-    pub fn install_bootc(&self) -> bool {
-        self.install_bootc.unwrap_or(true)
+    if let Some(user) = &request.ssh_user
+        && user.trim().is_empty()
+    {
+        return Err(crate::errors::Error::UnprocessableEntity(
+            "ssh_user cannot be empty".to_string(),
+        ));
     }
 
-    pub fn reboot(&self) -> bool {
-        self.reboot.unwrap_or(true)
+    if let Some(path) = &request.ssh_private_key_path
+        && path.trim().is_empty()
+    {
+        return Err(crate::errors::Error::UnprocessableEntity(
+            "ssh_private_key_path cannot be empty".to_string(),
+        ));
     }
+
+    if let Some(port) = request.ssh_port
+        && port == 0
+    {
+        return Err(crate::errors::Error::UnprocessableEntity(
+            "ssh_port must be greater than 0".to_string(),
+        ));
+    }
+
+    Ok(())
 }
 
-#[derive(Serialize, Deserialize, Clone, Validate, ToSchema)]
-#[serde(deny_unknown_fields)]
-pub struct NewHost {
-    #[validate(length(min = 1, max = 255))]
-    pub name: String,
-    pub address: String,
-
-    #[validate(range(min = 1, max = 65535))]
-    pub port: i32,
-
-    pub host_user: String,
-    /// External SSH password reference (`env://NAME` or `file:///absolute/path`).
-    /// Accepted on input but never returned by host APIs.
-    pub credential_ref: Option<String>,
-    /// Optional reservation class this host belongs to.
-    pub reservation_class: Option<String>,
-    /// Arbitrary placement labels for scheduler filters and preferences.
-    #[serde(default)]
-    pub placement_labels: BTreeMap<String, String>,
-}
-
-impl std::fmt::Debug for NewHost {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter
-            .debug_struct("NewHost")
-            .field("name", &self.name)
-            .field("address", &self.address)
-            .field("port", &self.port)
-            .field("host_user", &self.host_user)
-            .finish_non_exhaustive()
-    }
+/// How a VM counts against its host's capacity.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub enum Charge {
+    /// Its memory size, and its vCPUs against the host's CPUs times
+    /// `scheduling.cpu_oversubscription_ratio`.
+    Reserved,
+    /// The memory its node measures it to hold (`vm_memory_charge` in SQL),
+    /// and none of the host's vCPUs: it is placed while the host's load
+    /// average is under its CPU count times `scheduling.cpu_load_ratio`. A
+    /// fork that shares its source's memory, or a VM with an idle timeout
+    /// (`vm_charged_by_use`).
+    ByUse,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 pub struct SchedulingRequest {
+    /// The VMs' memory size. VMs charged by use are charged
+    /// `scheduling.unmeasured_memory_ratio` of it until their node has
+    /// measured them.
     pub memory_bytes: i64,
     pub vcpus: i32,
+    pub charge: Charge,
     pub disk_bytes: i64,
     pub architecture: Option<String>,
     pub storage_pool_id: Option<Uuid>,
     pub required_network_ids: Vec<Uuid>,
-    /// The VM boots an OCI image: only hosts with an active OverlayBD pool
-    /// (and so an overlaybd-tcmu daemon) can run it.
+    /// Whether the VM boots an OCI image, which only hosts whose node makes
+    /// EROFS images can.
     #[serde(default)]
-    pub requires_overlaybd: bool,
+    pub boots_image: bool,
     pub gpu: Option<GpuRequest>,
     pub placement_policy: Option<crate::model::vms::PlacementPolicy>,
     #[serde(default)]
@@ -339,54 +170,38 @@ pub struct GpuRequest {
     pub min_vram_bytes: Option<i64>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
-pub struct HostResourceCapacity {
-    pub host_id: Uuid,
-    pub architecture: Option<String>,
-    pub total_cpus: Option<i32>,
-    pub allocated_vcpus: i64,
-    pub total_memory_bytes: Option<i64>,
-    /// The memory of the host's VMs that aren't shut down: each one's memory
-    /// size, a fork's the memory it holds of its own plus headroom (see
-    /// `scheduling.fork_memory_headroom_ratio`).
-    pub allocated_memory_bytes: i64,
-    pub available_memory_bytes: Option<i64>,
-    pub disk_total_bytes: Option<i64>,
-    pub disk_available_bytes: Option<i64>,
+/// That no host has `new`'s name yet.
+pub async fn validate_unique_name(new: &NewHost, pool: &PgPool) -> Result<(), errors::Error> {
+    let host = by_name(pool, &new.name)
+        .await
+        .map_err(errors::Error::Sqlx)?;
+
+    if host.is_some() {
+        let mut errors = ValidationErrors::new();
+        errors.add("name", ValidationError::new("unique_name"));
+        return Err(errors::Error::InvalidEntity(errors));
+    }
+
+    Ok(())
 }
 
-impl NewHost {
-    pub async fn validate_unique_name(&self, pool: &PgPool) -> Result<(), errors::Error> {
-        let host = by_name(pool, &self.name)
-            .await
-            .map_err(errors::Error::Sqlx)?;
-
-        if host.is_some() {
-            let mut errors = ValidationErrors::new();
-            errors.add("name", ValidationError::new("unique_name"));
-            return Err(errors::Error::InvalidEntity(errors));
-        }
-
-        Ok(())
-    }
-
-    pub fn validate_placement(&self) -> Result<(), errors::Error> {
-        validate_placement_fields(self.reservation_class.as_deref(), &self.placement_labels)
-    }
-
-    pub fn validate_credentials(&self) -> Result<(), errors::Error> {
-        if let Some(credential_ref) = self.credential_ref.as_deref() {
-            crate::secret_provider::validate_credential_ref(credential_ref)
-                .map_err(|error| errors::Error::UnprocessableEntity(error.to_string()))?;
-        }
-        Ok(())
-    }
+pub fn validate_new_host_placement(new: &NewHost) -> Result<(), errors::Error> {
+    validate_placement_fields(new.reservation_class.as_deref(), &new.placement_labels)
 }
 
-impl UpdateHostPlacementRequest {
-    pub fn validate(&self) -> Result<(), errors::Error> {
-        validate_placement_fields(self.reservation_class.as_deref(), &self.placement_labels)
+pub fn validate_credentials(new: &NewHost) -> Result<(), errors::Error> {
+    if let Some(credential_ref) = new.credential_ref.as_deref() {
+        crate::secret_provider::validate_credential_ref(credential_ref)
+            .map_err(|error| errors::Error::UnprocessableEntity(error.to_string()))?;
     }
+    Ok(())
+}
+
+pub fn validate_placement(request: &UpdateHostPlacementRequest) -> Result<(), errors::Error> {
+    validate_placement_fields(
+        request.reservation_class.as_deref(),
+        &request.placement_labels,
+    )
 }
 
 fn validate_placement_fields(
@@ -429,7 +244,7 @@ pub async fn list(
         HostRow,
         r#"
 SELECT id, name, address, port, host_user, credential_ref, status AS "status: _",
-       cloud_hypervisor_version, firecracker_version, kernel_version, node_version,
+       cloud_hypervisor_version, firecracker_version, kernel_version, node_version, erofs_image_boot,
        last_deployed_image, reservation_class, placement_labels AS "placement_labels: _",
        architecture, total_cpus, total_memory_bytes, available_memory_bytes, load_average,
        disk_total_bytes, disk_available_bytes, resources_updated_at, installation_error
@@ -588,7 +403,7 @@ pub async fn get_by_id<'e>(
         HostRow,
         r#"
 SELECT id, name, address, port, host_user, credential_ref, status AS "status: _",
-       cloud_hypervisor_version, firecracker_version, kernel_version, node_version,
+       cloud_hypervisor_version, firecracker_version, kernel_version, node_version, erofs_image_boot,
        last_deployed_image, reservation_class, placement_labels AS "placement_labels: _",
        architecture, total_cpus, total_memory_bytes, available_memory_bytes, load_average,
        disk_total_bytes, disk_available_bytes, resources_updated_at, installation_error
@@ -638,7 +453,7 @@ async fn pick_unlocked_host(
         r#"
 SELECT h.id, h.name, h.address, h.port, h.host_user, h.credential_ref,
         h.status, h.cloud_hypervisor_version, h.firecracker_version, h.kernel_version,
-       h.node_version, h.last_deployed_image, h.reservation_class, h.placement_labels,
+       h.node_version, h.erofs_image_boot, h.last_deployed_image, h.reservation_class, h.placement_labels,
        h.architecture,
        h.total_cpus, h.total_memory_bytes, h.available_memory_bytes,
        h.load_average, h.disk_total_bytes, h.disk_available_bytes,
@@ -700,14 +515,14 @@ fn push_candidate_hosts<'a>(
         r#"FROM hosts h
 LEFT JOIN (
     SELECT host_id,
-           SUM(vm_memory_charge(memory_size, memory_copy_on_write, memory_private_bytes, "#,
+           SUM(vm_memory_charge(vms, "#,
     );
-    qb.push_bind(config.fork_memory_headroom_ratio);
+    qb.push_bind(config.unmeasured_memory_ratio);
     qb.push(
         r#"))::bigint AS allocated_memory_bytes,
-           SUM(boot_vcpus)::bigint AS allocated_vcpus
+           SUM(boot_vcpus) FILTER (WHERE NOT vm_charged_by_use(vms))::bigint AS allocated_vcpus
     FROM vms
-    WHERE status NOT IN ('SHUTDOWN', 'UNKNOWN')
+    WHERE status NOT IN ('SHUTDOWN', 'UNKNOWN', 'SUSPENDED')
       AND host_id IS NOT NULL
     GROUP BY host_id
 ) alloc ON alloc.host_id = h.id
@@ -744,13 +559,8 @@ LEFT JOIN (
         qb.push(") ");
     }
 
-    if request.requires_overlaybd {
-        qb.push(
-            "AND EXISTS (SELECT 1 FROM host_storage_pools obd_hsp \
-             JOIN storage_pools obd_sp ON obd_sp.id = obd_hsp.storage_pool_id \
-             WHERE obd_hsp.host_id = h.id AND obd_sp.pool_type = 'OVERLAYBD' \
-             AND obd_sp.status = 'ACTIVE') ",
-        );
+    if request.boots_image {
+        qb.push("AND h.erofs_image_boot ");
     }
 
     if let Some(architecture) = request.architecture.as_deref() {
@@ -789,17 +599,35 @@ LEFT JOIN (
     qb.push("AND (h.total_memory_bytes IS NULL OR ((h.total_memory_bytes::double precision * ");
     qb.push_bind(config.memory_oversubscription_ratio);
     qb.push(") - COALESCE(alloc.allocated_memory_bytes, 0)::double precision) >= ");
-    qb.push_bind(request.memory_bytes as f64);
+    qb.push_bind(match request.charge {
+        Charge::Reserved => request.memory_bytes as f64,
+        Charge::ByUse => request.memory_bytes as f64 * config.unmeasured_memory_ratio,
+    });
     qb.push(") ");
 
-    qb.push("AND (h.total_cpus IS NULL OR ((h.total_cpus::double precision * ");
-    qb.push_bind(config.cpu_oversubscription_ratio);
-    qb.push(") - COALESCE(alloc.allocated_vcpus, 0)::double precision) >= ");
-    qb.push_bind(request.vcpus as f64);
-    qb.push(") ");
+    match request.charge {
+        Charge::Reserved => {
+            qb.push("AND (h.total_cpus IS NULL OR ((h.total_cpus::double precision * ");
+            qb.push_bind(config.cpu_oversubscription_ratio);
+            qb.push(") - COALESCE(alloc.allocated_vcpus, 0)::double precision) >= ");
+            qb.push_bind(request.vcpus as f64);
+            qb.push(") ");
+        }
+        Charge::ByUse => {
+            qb.push(
+                "AND (h.total_cpus IS NULL OR h.load_average IS NULL \
+                 OR h.load_average < h.total_cpus::double precision * ",
+            );
+            qb.push_bind(config.cpu_load_ratio);
+            qb.push(") ");
+        }
+    }
 
-    qb.push("AND (h.available_memory_bytes IS NULL OR h.available_memory_bytes > ");
-    qb.push_bind(config.memory_health_floor_bytes);
+    qb.push(
+        "AND (h.available_memory_bytes IS NULL OR h.total_memory_bytes IS NULL \
+         OR h.available_memory_bytes::double precision > h.total_memory_bytes::double precision * ",
+    );
+    qb.push_bind(config.memory_health_floor_ratio);
     qb.push(") ");
 
     qb.push("AND (h.disk_available_bytes IS NULL OR h.disk_available_bytes >= ");
@@ -837,7 +665,7 @@ pub async fn list_up(pool: &PgPool) -> Result<Vec<Host>, sqlx::Error> {
         HostRow,
         r#"
 SELECT id, name, address, port, host_user, credential_ref, status AS "status: _",
-       cloud_hypervisor_version, firecracker_version, kernel_version, node_version,
+       cloud_hypervisor_version, firecracker_version, kernel_version, node_version, erofs_image_boot,
        last_deployed_image, reservation_class, placement_labels AS "placement_labels: _",
        architecture, total_cpus, total_memory_bytes, available_memory_bytes, load_average,
        disk_total_bytes, disk_available_bytes, resources_updated_at, installation_error
@@ -857,7 +685,7 @@ pub async fn list_down(pool: &PgPool) -> Result<Vec<Host>, sqlx::Error> {
         HostRow,
         r#"
 SELECT id, name, address, port, host_user, credential_ref, status AS "status: _",
-       cloud_hypervisor_version, firecracker_version, kernel_version, node_version,
+       cloud_hypervisor_version, firecracker_version, kernel_version, node_version, erofs_image_boot,
        last_deployed_image, reservation_class, placement_labels AS "placement_labels: _",
        architecture, total_cpus, total_memory_bytes, available_memory_bytes, load_average,
        disk_total_bytes, disk_available_bytes, resources_updated_at, installation_error
@@ -877,7 +705,7 @@ pub async fn list_probeable(pool: &PgPool) -> Result<Vec<Host>, sqlx::Error> {
         HostRow,
         r#"
 SELECT id, name, address, port, host_user, credential_ref, status AS "status: _",
-       cloud_hypervisor_version, firecracker_version, kernel_version, node_version,
+       cloud_hypervisor_version, firecracker_version, kernel_version, node_version, erofs_image_boot,
        last_deployed_image, reservation_class, placement_labels AS "placement_labels: _",
        architecture, total_cpus, total_memory_bytes, available_memory_bytes, load_average,
        disk_total_bytes, disk_available_bytes, resources_updated_at, installation_error
@@ -891,21 +719,24 @@ WHERE status IN ('UP', 'MAINTENANCE')
     Ok(rows.into_iter().map(Host::from).collect())
 }
 
-/// Update version information for a host (called after GetNodeInfo).
-pub async fn update_versions(
+/// Record what a host's node runs, as GetNodeInfo reports it: its versions,
+/// and whether it boots OCI images from EROFS.
+pub async fn update_software(
     pool: &PgPool,
     id: Uuid,
     ch_version: &str,
     fc_version: Option<&str>,
     kernel_version: &str,
     node_version: &str,
+    erofs_image_boot: bool,
 ) -> Result<(), sqlx::Error> {
     sqlx::query!(
-        "UPDATE hosts SET cloud_hypervisor_version = $1, firecracker_version = $2, kernel_version = $3, node_version = $4 WHERE id = $5",
+        "UPDATE hosts SET cloud_hypervisor_version = $1, firecracker_version = $2, kernel_version = $3, node_version = $4, erofs_image_boot = $5 WHERE id = $6",
         ch_version,
         fc_version,
         kernel_version,
         node_version,
+        erofs_image_boot,
         id,
     )
     .execute(pool)
@@ -975,7 +806,7 @@ pub async fn by_name(pool: &PgPool, name: &str) -> Result<Option<Host>, sqlx::Er
         HostRow,
         r#"
 SELECT id, name, address, port, host_user, credential_ref, status AS "status: _",
-       cloud_hypervisor_version, firecracker_version, kernel_version, node_version,
+       cloud_hypervisor_version, firecracker_version, kernel_version, node_version, erofs_image_boot,
        last_deployed_image, reservation_class, placement_labels AS "placement_labels: _",
        architecture, total_cpus, total_memory_bytes, available_memory_bytes, load_average,
        disk_total_bytes, disk_available_bytes, resources_updated_at, installation_error
@@ -1010,18 +841,17 @@ SELECT h.id AS host_id,
 FROM hosts h
 LEFT JOIN (
     SELECT host_id,
-           SUM(vm_memory_charge(memory_size, memory_copy_on_write, memory_private_bytes, $2))::bigint
-               AS allocated_memory_bytes,
-           SUM(boot_vcpus)::bigint AS allocated_vcpus
+           SUM(vm_memory_charge(vms, $2))::bigint AS allocated_memory_bytes,
+           SUM(boot_vcpus) FILTER (WHERE NOT vm_charged_by_use(vms))::bigint AS allocated_vcpus
     FROM vms
-    WHERE status NOT IN ('SHUTDOWN', 'UNKNOWN')
+    WHERE status NOT IN ('SHUTDOWN', 'UNKNOWN', 'SUSPENDED')
       AND host_id IS NOT NULL
     GROUP BY host_id
 ) alloc ON alloc.host_id = h.id
 WHERE h.id = $1
         "#,
         host_id,
-        config.fork_memory_headroom_ratio
+        config.unmeasured_memory_ratio
     )
     .fetch_optional(pool)
     .await
@@ -1031,11 +861,70 @@ WHERE h.id = $1
 mod tests {
     use std::collections::BTreeMap;
 
+    use super::{
+        DeployHostRequest, UpdateHostPlacementRequest, validate_deploy_request, validate_placement,
+    };
+
+    #[test]
+    fn deploy_request_rejects_empty_image() {
+        let request = DeployHostRequest {
+            image: "   ".to_string(),
+            ssh_port: None,
+            ssh_user: None,
+            ssh_password: None,
+            ssh_private_key_path: None,
+            install_bootc: None,
+            reboot: None,
+        };
+
+        assert!(validate_deploy_request(&request).is_err());
+    }
+
+    #[test]
+    fn deploy_request_rejects_multiple_auth_methods() {
+        let request = DeployHostRequest {
+            image: "quay.io/example/qarax-vmm:v1".to_string(),
+            ssh_port: Some(22),
+            ssh_user: Some("root".to_string()),
+            ssh_password: Some("secret".to_string()),
+            ssh_private_key_path: Some("/tmp/id_rsa".to_string()),
+            install_bootc: Some(true),
+            reboot: Some(true),
+        };
+
+        assert!(validate_deploy_request(&request).is_err());
+    }
+
+    #[test]
+    fn placement_validation_rejects_empty_reservation_class() {
+        let request = UpdateHostPlacementRequest {
+            reservation_class: Some("   ".to_string()),
+            placement_labels: BTreeMap::new(),
+        };
+
+        assert!(validate_placement(&request).is_err());
+    }
+
+    #[test]
+    fn placement_validation_rejects_empty_label_values() {
+        let mut placement_labels = BTreeMap::new();
+        placement_labels.insert("zone".to_string(), " ".to_string());
+        let request = UpdateHostPlacementRequest {
+            reservation_class: Some("general".to_string()),
+            placement_labels,
+        };
+
+        assert!(validate_placement(&request).is_err());
+    }
+}
+
+#[cfg(test)]
+mod db_tests {
+    use std::collections::BTreeMap;
+
     use uuid::Uuid;
 
-    use super::{
-        DeployHostRequest, GpuRequest, HostStatus, SchedulingRequest, UpdateHostPlacementRequest,
-    };
+    use super::{Charge, GpuRequest, HostStatus, SchedulingRequest, UpdateHostPlacementRequest};
     use crate::{
         configuration::SchedulingSettings,
         model::{
@@ -1114,8 +1003,9 @@ mod tests {
             memory_oversubscription_ratio: 1.0,
             cpu_oversubscription_ratio: 1.0,
             disk_headroom_bytes: 10,
-            memory_health_floor_bytes: 0,
-            fork_memory_headroom_ratio: 0.25,
+            memory_health_floor_ratio: 0.0,
+            unmeasured_memory_ratio: 0.25,
+            cpu_load_ratio: 1.0,
         }
     }
 
@@ -1126,58 +1016,6 @@ mod tests {
             memory_size,
             ..crate::test_support::resolved_vm(name)
         }
-    }
-
-    #[test]
-    fn deploy_request_rejects_empty_image() {
-        let request = DeployHostRequest {
-            image: "   ".to_string(),
-            ssh_port: None,
-            ssh_user: None,
-            ssh_password: None,
-            ssh_private_key_path: None,
-            install_bootc: None,
-            reboot: None,
-        };
-
-        assert!(request.validate().is_err());
-    }
-
-    #[test]
-    fn deploy_request_rejects_multiple_auth_methods() {
-        let request = DeployHostRequest {
-            image: "quay.io/example/qarax-vmm:v1".to_string(),
-            ssh_port: Some(22),
-            ssh_user: Some("root".to_string()),
-            ssh_password: Some("secret".to_string()),
-            ssh_private_key_path: Some("/tmp/id_rsa".to_string()),
-            install_bootc: Some(true),
-            reboot: Some(true),
-        };
-
-        assert!(request.validate().is_err());
-    }
-
-    #[test]
-    fn placement_validation_rejects_empty_reservation_class() {
-        let request = UpdateHostPlacementRequest {
-            reservation_class: Some("   ".to_string()),
-            placement_labels: BTreeMap::new(),
-        };
-
-        assert!(request.validate().is_err());
-    }
-
-    #[test]
-    fn placement_validation_rejects_empty_label_values() {
-        let mut placement_labels = BTreeMap::new();
-        placement_labels.insert("zone".to_string(), " ".to_string());
-        let request = UpdateHostPlacementRequest {
-            reservation_class: Some("general".to_string()),
-            placement_labels,
-        };
-
-        assert!(request.validate().is_err());
     }
 
     #[tokio::test]
@@ -1196,11 +1034,12 @@ mod tests {
             &SchedulingRequest {
                 memory_bytes: 1024,
                 vcpus: 2,
+                charge: Charge::Reserved,
                 disk_bytes: 100,
                 architecture: Some("aarch64".to_string()),
                 storage_pool_id: None,
                 required_network_ids: vec![],
-                requires_overlaybd: false,
+                boots_image: false,
                 gpu: None,
                 placement_policy: None,
                 excluded_host_ids: vec![],
@@ -1232,11 +1071,12 @@ mod tests {
             &SchedulingRequest {
                 memory_bytes: 1024,
                 vcpus: 2,
+                charge: Charge::Reserved,
                 disk_bytes: 250,
                 architecture: Some("x86_64".to_string()),
                 storage_pool_id: None,
                 required_network_ids: vec![],
-                requires_overlaybd: false,
+                boots_image: false,
                 gpu: None,
                 placement_policy: None,
                 excluded_host_ids: vec![],
@@ -1261,11 +1101,12 @@ mod tests {
         let request = SchedulingRequest {
             memory_bytes: 800,
             vcpus: 2,
+            charge: Charge::Reserved,
             disk_bytes: 0,
             architecture: Some("x86_64".to_string()),
             storage_pool_id: None,
             required_network_ids: vec![],
-            requires_overlaybd: false,
+            boots_image: false,
             gpu: None,
             placement_policy: None,
             excluded_host_ids: vec![],
@@ -1349,11 +1190,12 @@ mod tests {
         let request = |memory_bytes| SchedulingRequest {
             memory_bytes,
             vcpus: 1,
+            charge: Charge::Reserved,
             disk_bytes: 0,
             architecture: None,
             storage_pool_id: None,
             required_network_ids: vec![],
-            requires_overlaybd: false,
+            boots_image: false,
             gpu: None,
             placement_policy: None,
             excluded_host_ids: vec![],
@@ -1425,11 +1267,12 @@ mod tests {
         let request = SchedulingRequest {
             memory_bytes: 512,
             vcpus: 1,
+            charge: Charge::Reserved,
             disk_bytes: 0,
             architecture: None,
             storage_pool_id: None,
             required_network_ids: vec![],
-            requires_overlaybd: false,
+            boots_image: false,
             gpu: None,
             placement_policy: None,
             excluded_host_ids: vec![],
@@ -1468,11 +1311,12 @@ mod tests {
         let request = SchedulingRequest {
             memory_bytes: 600,
             vcpus: 1,
+            charge: Charge::Reserved,
             disk_bytes: 0,
             architecture: None,
             storage_pool_id: None,
             required_network_ids: vec![],
-            requires_overlaybd: false,
+            boots_image: false,
             gpu: None,
             placement_policy: None,
             excluded_host_ids: vec![],
@@ -1512,19 +1356,56 @@ mod tests {
         assert_eq!(waiting.await.expect("join"), None);
     }
 
+    /// A request for VMs of `memory_bytes` and `vcpus` on `host_id` alone.
+    fn request_on(
+        host_id: Uuid,
+        memory_bytes: i64,
+        vcpus: i32,
+        charge: Charge,
+    ) -> SchedulingRequest {
+        SchedulingRequest {
+            memory_bytes,
+            vcpus,
+            charge,
+            disk_bytes: 0,
+            architecture: None,
+            storage_pool_id: None,
+            required_network_ids: vec![],
+            boots_image: false,
+            gpu: None,
+            placement_policy: None,
+            excluded_host_ids: vec![],
+            required_host_id: Some(host_id),
+        }
+    }
+
+    /// Whether the scheduler places `request` on a host.
+    async fn placed(
+        db: &TestDatabase,
+        request: &SchedulingRequest,
+        config: &SchedulingSettings,
+    ) -> bool {
+        let mut tx = db.pool.begin().await.expect("begin tx");
+        super::pick_host_tx(&mut tx, request, config)
+            .await
+            .expect("pick host")
+            .is_some()
+    }
+
     #[tokio::test]
-    async fn a_fork_is_charged_the_memory_it_holds_of_its_own_plus_headroom() {
-        async fn allocated(db: &TestDatabase, host_id: Uuid) -> i64 {
-            super::get_resource_capacity(&db.pool, host_id, &scheduling_config())
+    async fn a_vm_charged_by_use_is_charged_the_memory_it_holds() {
+        /// The host's allocated memory and vCPUs.
+        async fn allocated(db: &TestDatabase, host_id: Uuid) -> (i64, i64) {
+            let capacity = super::get_resource_capacity(&db.pool, host_id, &scheduling_config())
                 .await
                 .expect("get capacity")
-                .expect("expected capacity")
-                .allocated_memory_bytes
+                .expect("expected capacity");
+            (capacity.allocated_memory_bytes, capacity.allocated_vcpus)
         }
 
         let db = TestDatabase::new().await;
         let host_id = db
-            .insert_up_host("fork-host", Some("x86_64"), 8, 4096, 10_000, 0.1)
+            .insert_up_host("by-use-host", Some("x86_64"), 8, 4096, 10_000, 0.1)
             .await;
         let mut tx = db.pool.begin().await.expect("begin tx");
         let source = vms::create_tx(&mut tx, &resolved_vm("source", 1024, 1), Some(host_id))
@@ -1537,60 +1418,141 @@ mod tests {
         vms::create_fork_tx(&mut tx, source, "copy", false)
             .await
             .expect("insert copy");
+        let idle = vms::create_tx(&mut tx, &resolved_vm("idle", 1024, 1), Some(host_id))
+            .await
+            .expect("insert idle VM");
+        vms::set_idle_timeout(tx.as_mut(), idle, Some(60))
+            .await
+            .expect("set idle timeout");
         tx.commit().await.expect("commit tx");
 
-        // Before its node has measured it, the fork is charged its headroom.
-        assert_eq!(allocated(&db, host_id).await, 1024 + 256 + 1024);
-        vms::record_private_memory(&db.pool, host_id, &[(fork, 100)])
+        // Before their node has measured them, the fork and the VM with an
+        // idle timeout are charged a quarter of their memory, and neither
+        // counts a vCPU.
+        assert_eq!(allocated(&db, host_id).await, (1024 + 256 + 1024 + 256, 2));
+        // A VM charged its size stays charged its size.
+        vms::record_private_memory(&db.pool, host_id, &[(fork, 100), (idle, 300), (source, 5)])
             .await
             .expect("record memory");
-        assert_eq!(allocated(&db, host_id).await, 1024 + 356 + 1024);
+        assert_eq!(allocated(&db, host_id).await, (1024 + 100 + 1024 + 300, 2));
 
-        // The scheduler places by the same charge.
-        let room = 4096 - (1024 + 356 + 1024);
-        for (memory_bytes, fits) in [(room, true), (room + 1, false)] {
-            let mut tx = db.pool.begin().await.expect("begin tx");
-            let picked = super::pick_host_tx(
-                &mut tx,
-                &SchedulingRequest {
-                    memory_bytes,
-                    vcpus: 1,
-                    disk_bytes: 0,
-                    architecture: None,
-                    storage_pool_id: None,
-                    required_network_ids: vec![],
-                    requires_overlaybd: false,
-                    gpu: None,
-                    placement_policy: None,
-                    excluded_host_ids: vec![],
-                    required_host_id: Some(host_id),
-                },
-                &scheduling_config(),
-            )
-            .await
-            .expect("pick host");
-            assert_eq!(picked.is_some(), fits, "{memory_bytes} bytes");
+        // The scheduler places by the same charge, and charges a request by
+        // use a quarter of its memory.
+        let room = 4096 - (1024 + 100 + 1024 + 300);
+        for (charge, memory_bytes, fits) in [
+            (Charge::Reserved, room, true),
+            (Charge::Reserved, room + 1, false),
+            (Charge::ByUse, 4 * room, true),
+            (Charge::ByUse, 4 * room + 4, false),
+        ] {
+            let request = request_on(host_id, memory_bytes, 1, charge);
+            assert_eq!(
+                placed(&db, &request, &scheduling_config()).await,
+                fits,
+                "{charge:?} {memory_bytes} bytes"
+            );
         }
 
         // Never more than its memory size.
         vms::record_private_memory(&db.pool, host_id, &[(fork, 2000)])
             .await
             .expect("record memory");
-        assert_eq!(allocated(&db, host_id).await, 3 * 1024);
+        assert_eq!(allocated(&db, host_id).await, (3 * 1024 + 300, 2));
 
-        // Its memory stays its source's while it runs, until it moves on to a
-        // hypervisor process of its own.
+        // A measurement is of a hypervisor process: a VM that moves on to
+        // another is charged as unmeasured again, and a fork stops sharing its
+        // source's memory.
         vms::record_private_memory(&db.pool, host_id, &[(fork, 100)])
             .await
             .expect("record memory");
         vms::transition(&db.pool, fork, &[VmStatus::Pending], VmStatus::Running)
             .await
             .expect("start fork");
-        assert_eq!(allocated(&db, host_id).await, 1024 + 356 + 1024);
+        assert_eq!(allocated(&db, host_id).await, (1024 + 100 + 1024 + 300, 2));
         vms::transition(&db.pool, fork, &[VmStatus::Running], VmStatus::Migrating)
             .await
             .expect("migrate fork");
-        assert_eq!(allocated(&db, host_id).await, 3 * 1024);
+        vms::transition(&db.pool, idle, &[VmStatus::Created], VmStatus::Pending)
+            .await
+            .expect("start idle VM");
+        assert_eq!(allocated(&db, host_id).await, (3 * 1024 + 256, 3));
+
+        // A suspended VM holds nothing on its host.
+        vms::transition(&db.pool, idle, &[VmStatus::Pending], VmStatus::Suspended)
+            .await
+            .expect("suspend idle VM");
+        assert_eq!(allocated(&db, host_id).await, (3 * 1024, 3));
+    }
+
+    #[tokio::test]
+    async fn vms_charged_by_use_are_placed_by_host_load_not_by_vcpus() {
+        let db = TestDatabase::new().await;
+        let host_id = db
+            .insert_up_host("busy-host", Some("x86_64"), 2, 16 * 1024, 10_000, 1.5)
+            .await;
+        // The VM takes all of the host's vCPUs (cpu_oversubscription_ratio 1).
+        let mut tx = db.pool.begin().await.expect("begin tx");
+        vms::create_tx(&mut tx, &resolved_vm("big", 1024, 2), Some(host_id))
+            .await
+            .expect("insert VM");
+        tx.commit().await.expect("commit tx");
+
+        let config = scheduling_config();
+        let reserved = request_on(host_id, 1024, 1, Charge::Reserved);
+        let by_use = request_on(host_id, 1024, 1, Charge::ByUse);
+        assert!(!placed(&db, &reserved, &config).await);
+        assert!(placed(&db, &by_use, &config).await);
+
+        // A host whose load average is up to its CPU count takes none.
+        super::update_resources(
+            &db.pool,
+            host_id,
+            Some("x86_64"),
+            2,
+            16 * 1024,
+            16 * 1024,
+            2.0,
+            10_000,
+            10_000,
+        )
+        .await
+        .expect("update resources");
+        assert!(!placed(&db, &by_use, &config).await);
+    }
+
+    #[tokio::test]
+    async fn no_vm_is_placed_on_a_host_below_its_memory_floor() {
+        let db = TestDatabase::new().await;
+        let host_id = db
+            .insert_up_host("low-host", Some("x86_64"), 8, 4000, 10_000, 0.1)
+            .await;
+        let config = SchedulingSettings {
+            memory_health_floor_ratio: 0.1,
+            ..scheduling_config()
+        };
+        // The floor is a tenth of the host's 4000 bytes.
+        for (available_memory_bytes, fits) in [(400, false), (401, true)] {
+            super::update_resources(
+                &db.pool,
+                host_id,
+                Some("x86_64"),
+                8,
+                4000,
+                available_memory_bytes,
+                0.1,
+                10_000,
+                10_000,
+            )
+            .await
+            .expect("update resources");
+            for charge in [Charge::Reserved, Charge::ByUse] {
+                assert_eq!(
+                    placed(&db, &request_on(host_id, 1, 1, charge), &config).await,
+                    fits,
+                    "{charge:?} with {available_memory_bytes} bytes available"
+                );
+            }
+        }
     }
 
     #[tokio::test]
@@ -1638,11 +1600,12 @@ mod tests {
             &SchedulingRequest {
                 memory_bytes: 1024,
                 vcpus: 2,
+                charge: Charge::Reserved,
                 disk_bytes: 100,
                 architecture: Some("x86_64".to_string()),
                 storage_pool_id: None,
                 required_network_ids: vec![network_id],
-                requires_overlaybd: false,
+                boots_image: false,
                 gpu: None,
                 placement_policy: None,
                 excluded_host_ids: vec![],
@@ -1659,51 +1622,40 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn pick_host_requires_an_overlaybd_pool_for_image_vms() {
+    async fn pick_host_places_image_vms_on_hosts_that_can_boot_them() {
         let db = TestDatabase::new().await;
-        let with_pool = db
-            .insert_up_host("obd-host", Some("x86_64"), 8, 16 * 1024, 10_000, 1.0)
+        let with_erofs = db
+            .insert_up_host("erofs-host", Some("x86_64"), 8, 16 * 1024, 10_000, 1.0)
             .await;
         // Less loaded, so the scheduler would prefer it without the constraint.
-        let without_pool = db
+        let plain = db
             .insert_up_host("plain-host", Some("x86_64"), 8, 16 * 1024, 10_000, 0.1)
             .await;
-        let pool_id = crate::model::storage_pools::create(
-            &db.pool,
-            crate::model::storage_pools::NewStoragePool {
-                name: "obd-pool".into(),
-                pool_type: crate::model::storage_pools::StoragePoolType::OverlayBd,
-                config: serde_json::json!({"url": "http://registry:5000"}),
-                capacity_bytes: None,
-            },
-        )
-        .await
-        .expect("create pool");
-        crate::model::storage_pools::attach_host(&db.pool, pool_id, with_pool)
+        super::update_software(&db.pool, with_erofs, "48.0", None, "6.16.9", "0.1.0", true)
             .await
-            .expect("attach pool");
+            .expect("record the node's software");
 
-        let request = |requires_overlaybd| SchedulingRequest {
+        let request = |boots_image| SchedulingRequest {
             memory_bytes: 1024,
             vcpus: 1,
+            charge: Charge::Reserved,
             disk_bytes: 100,
             architecture: Some("x86_64".to_string()),
             storage_pool_id: None,
             required_network_ids: vec![],
-            requires_overlaybd,
+            boots_image,
             gpu: None,
             placement_policy: None,
             excluded_host_ids: vec![],
             required_host_id: None,
         };
-        for (requires_overlaybd, expected) in [(true, with_pool), (false, without_pool)] {
+        for (boots_image, expected) in [(true, with_erofs), (false, plain)] {
             let mut tx = db.pool.begin().await.expect("begin tx");
-            let host =
-                super::pick_host_tx(&mut tx, &request(requires_overlaybd), &scheduling_config())
-                    .await
-                    .expect("pick host")
-                    .expect("expected host");
-            assert_eq!(host.id, expected, "requires_overlaybd={requires_overlaybd}");
+            let host = super::pick_host_tx(&mut tx, &request(boots_image), &scheduling_config())
+                .await
+                .expect("pick host")
+                .expect("expected host");
+            assert_eq!(host.id, expected, "boots_image={boots_image}");
         }
     }
 
@@ -1723,11 +1675,12 @@ mod tests {
             &SchedulingRequest {
                 memory_bytes: 1024,
                 vcpus: 2,
+                charge: Charge::Reserved,
                 disk_bytes: 100,
                 architecture: Some("x86_64".to_string()),
                 storage_pool_id: None,
                 required_network_ids: vec![],
-                requires_overlaybd: false,
+                boots_image: false,
                 gpu: None,
                 placement_policy: None,
                 excluded_host_ids: vec![excluded_host_id],
@@ -1763,11 +1716,12 @@ mod tests {
             &SchedulingRequest {
                 memory_bytes: 1024,
                 vcpus: 1,
+                charge: Charge::Reserved,
                 disk_bytes: 100,
                 architecture: Some("x86_64".to_string()),
                 storage_pool_id: None,
                 required_network_ids: vec![],
-                requires_overlaybd: false,
+                boots_image: false,
                 gpu: None,
                 placement_policy: Some(PlacementPolicy {
                     reservation_class: Some("batch".to_string()),
@@ -1814,11 +1768,12 @@ mod tests {
             &SchedulingRequest {
                 memory_bytes: 1024,
                 vcpus: 1,
+                charge: Charge::Reserved,
                 disk_bytes: 100,
                 architecture: Some("x86_64".to_string()),
                 storage_pool_id: None,
                 required_network_ids: vec![],
-                requires_overlaybd: false,
+                boots_image: false,
                 gpu: None,
                 placement_policy: Some(PlacementPolicy {
                     reservation_class: None,
@@ -1865,11 +1820,12 @@ mod tests {
             &SchedulingRequest {
                 memory_bytes: 512,
                 vcpus: 1,
+                charge: Charge::Reserved,
                 disk_bytes: 100,
                 architecture: Some("x86_64".to_string()),
                 storage_pool_id: None,
                 required_network_ids: vec![],
-                requires_overlaybd: false,
+                boots_image: false,
                 gpu: None,
                 placement_policy: Some(PlacementPolicy {
                     reservation_class: None,
@@ -1916,11 +1872,12 @@ mod tests {
             &SchedulingRequest {
                 memory_bytes: 512,
                 vcpus: 1,
+                charge: Charge::Reserved,
                 disk_bytes: 100,
                 architecture: Some("x86_64".to_string()),
                 storage_pool_id: None,
                 required_network_ids: vec![],
-                requires_overlaybd: false,
+                boots_image: false,
                 gpu: None,
                 placement_policy: Some(PlacementPolicy {
                     reservation_class: None,
@@ -1969,11 +1926,12 @@ mod tests {
             &SchedulingRequest {
                 memory_bytes: 512,
                 vcpus: 1,
+                charge: Charge::Reserved,
                 disk_bytes: 100,
                 architecture: Some("x86_64".to_string()),
                 storage_pool_id: None,
                 required_network_ids: vec![],
-                requires_overlaybd: false,
+                boots_image: false,
                 gpu: None,
                 placement_policy: Some(PlacementPolicy {
                     reservation_class: None,
@@ -2028,11 +1986,12 @@ mod tests {
                     &SchedulingRequest {
                         memory_bytes: 1024,
                         vcpus: 1,
+                        charge: Charge::Reserved,
                         disk_bytes: 100,
                         architecture: None,
                         storage_pool_id: None,
                         required_network_ids: vec![],
-                        requires_overlaybd: false,
+                        boots_image: false,
                         gpu: Some(gpu),
                         placement_policy: None,
                         excluded_host_ids: vec![],

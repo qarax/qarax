@@ -1,26 +1,12 @@
-use serde::{Deserialize, Serialize};
-use sqlx::{PgConnection, PgPool, Postgres, Transaction, Type, types::Json};
-use strum_macros::{Display, EnumString};
-use utoipa::ToSchema;
+use sqlx::{PgConnection, PgPool, Postgres, Transaction, types::Json};
 use uuid::Uuid;
 
 use crate::{model::storage_pools, pagination::PageRequest};
+pub use qarax_api::storage_objects::{
+    ImageFormat, NewStorageObject, StorageObject, StorageObjectType,
+};
 
 pub type PgTransaction<'a> = Transaction<'a, Postgres>;
-
-#[derive(Serialize, Deserialize, Debug, Clone, ToSchema)]
-pub struct StorageObject {
-    pub id: Uuid,
-    pub name: String,
-    pub storage_pool_id: Uuid,
-    pub object_type: StorageObjectType,
-    pub size_bytes: i64,
-    pub config: serde_json::Value,
-    pub parent_id: Option<Uuid>,
-    /// The VM that made this object for itself, which it goes with: when the
-    /// VM is deleted, so is the object, unless something still refers to it.
-    pub owner_vm_id: Option<Uuid>,
-}
 
 pub struct StorageObjectRow {
     pub id: Uuid,
@@ -46,41 +32,6 @@ impl From<StorageObjectRow> for StorageObject {
             owner_vm_id: row.owner_vm_id,
         }
     }
-}
-
-#[derive(
-    Deserialize, Serialize, Debug, Clone, Eq, PartialEq, Type, EnumString, Display, ToSchema,
-)]
-#[sqlx(rename_all = "SCREAMING_SNAKE_CASE")]
-#[sqlx(type_name = "storage_object_type")]
-#[serde(rename_all = "snake_case")]
-#[strum(serialize_all = "snake_case")]
-pub enum StorageObjectType {
-    Disk,
-    Kernel,
-    Initrd,
-    Iso,
-    Snapshot,
-    DatabaseBackup,
-    OciImage,
-    /// Persistent writable upper layer (upper.data + upper.index) for a
-    /// linked-persistent OverlayBD VM. Stored on a Local or NFS pool.
-    /// Config JSON: {"upper_data": "/path/to/uuid.upper.data", "upper_index": "/path/to/uuid.upper.index"}
-    OverlaybdUpper,
-}
-
-#[derive(Serialize, Deserialize, Debug, Clone, ToSchema)]
-pub struct NewStorageObject {
-    pub name: String,
-    /// Storage pool to place this object in. If omitted, a random active pool is chosen.
-    pub storage_pool_id: Option<Uuid>,
-    pub object_type: StorageObjectType,
-    pub size_bytes: i64,
-
-    #[serde(default)]
-    pub config: serde_json::Value,
-
-    pub parent_id: Option<Uuid>,
 }
 
 /// Ordered by name.
@@ -222,34 +173,7 @@ async fn resolve_new_object(
     // pool layout rather than requiring the caller to know the node's
     // filesystem structure. The object UUID is used as the filename so the
     // path is always safe — no user-supplied name reaches the filesystem.
-    let config = if new_object.object_type == StorageObjectType::OverlaybdUpper
-        && new_object.config.get("upper_data").is_none()
-    {
-        // Derive upper.data / upper.index paths from pool layout.
-        if let Ok(storage_pool) = storage_pools::get(&mut *conn, pool_id).await {
-            let base_path = match storage_pool.pool_type {
-                storage_pools::StoragePoolType::Local => storage_pool
-                    .config
-                    .get("path")
-                    .and_then(|v| v.as_str())
-                    .map(|base| format!("{}/{}", base, id)),
-                storage_pools::StoragePoolType::Nfs => {
-                    Some(format!("/var/lib/qarax/pools/{}/{}", pool_id, id))
-                }
-                _ => None,
-            };
-            if let Some(base) = base_path {
-                serde_json::json!({
-                    "upper_data":  format!("{}.upper.data",  base),
-                    "upper_index": format!("{}.upper.index", base),
-                })
-            } else {
-                new_object.config.clone()
-            }
-        } else {
-            new_object.config.clone()
-        }
-    } else if (new_object.object_type == StorageObjectType::Disk
+    let config = if (new_object.object_type == StorageObjectType::Disk
         || new_object.object_type == StorageObjectType::Snapshot
         || new_object.object_type == StorageObjectType::DatabaseBackup)
         && new_object.config.get("path").is_none()
@@ -365,6 +289,17 @@ pub async fn create_managed_returning(
     insert_object(pool, new_object, Some(vec![host_id]), None).await
 }
 
+/// Register a managed storage object owned by `vm_id` on `host_id` so its
+/// on-disk files are cleaned up when the VM is deleted.
+pub async fn create_managed_owned_by_vm_returning(
+    pool: &PgPool,
+    new_object: NewStorageObject,
+    host_id: Uuid,
+    vm_id: Uuid,
+) -> Result<StorageObject, sqlx::Error> {
+    insert_object(pool, new_object, Some(vec![host_id]), Some(vm_id)).await
+}
+
 async fn insert_object(
     pool: &PgPool,
     new_object: NewStorageObject,
@@ -455,38 +390,6 @@ VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
     })
 }
 
-/// Give `fork_vm_id` its own copy of OCI image object `image_id`, which its
-/// source booted: the same image, owned by the fork. A copy of the row only:
-/// an image object has no files of its own.
-pub async fn copy_oci_image_for_fork_tx(
-    tx: &mut PgTransaction<'_>,
-    image_id: Uuid,
-    fork_vm_id: Uuid,
-) -> Result<Uuid, sqlx::Error> {
-    let id = Uuid::new_v4();
-    let inserted = sqlx::query!(
-        r#"
-INSERT INTO storage_objects (
-    id, name, storage_pool_id, object_type, size_bytes, config, parent_id, owner_vm_id
-)
-SELECT $1, 'overlaybd-' || $2::uuid::text, storage_pool_id, object_type, size_bytes, config,
-       parent_id, $2
-FROM storage_objects
-WHERE id = $3 AND object_type = 'OCI_IMAGE' AND managed_host_ids IS NULL
-        "#,
-        id,
-        fork_vm_id,
-        image_id
-    )
-    .execute(tx.as_mut())
-    .await?
-    .rows_affected();
-    if inserted == 0 {
-        return Err(sqlx::Error::RowNotFound);
-    }
-    Ok(id)
-}
-
 pub async fn delete(pool: &PgPool, object_id: Uuid) -> Result<(), sqlx::Error> {
     sqlx::query!(
         r#"
@@ -533,58 +436,10 @@ pub async fn update_size_bytes_tx(
     Ok(())
 }
 
-/// Extract the path from a storage object's config JSONB field.
-/// Expected format: {"path": "/var/lib/qarax/images/vmlinux"}
-/// How a disk object's image is read, recorded in its config as `format`.
-///
-/// A file-backed disk's format is recorded before any guest has used the
-/// image, either when it is created or the first time it is used, and never
-/// probed again: a guest can write the start of its raw disk, so probing on
-/// every use would let it turn the disk into a qcow2 one, claiming any size.
-#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, ToSchema)]
-#[serde(rename_all = "lowercase")]
-pub enum ImageFormat {
-    Raw,
-    Qcow2,
-}
-
-impl ImageFormat {
-    /// The format recorded in a storage object's `config`, if any.
-    pub fn recorded_in(config: &serde_json::Value) -> Result<Option<Self>, serde_json::Error> {
-        config.get("format").map(Self::deserialize).transpose()
-    }
-}
-
 pub fn get_path_from_config(config: &serde_json::Value) -> Option<String> {
     config
         .as_object()?
         .get("path")?
         .as_str()
         .map(|s| s.to_string())
-}
-
-/// Typed config for OciImage storage objects.
-#[derive(Debug, Clone, Deserialize)]
-pub struct OciImageConfig {
-    pub image_ref: String,
-    pub registry_url: String,
-}
-
-impl OciImageConfig {
-    pub fn from_value(config: &serde_json::Value) -> Option<Self> {
-        serde_json::from_value(config.clone()).ok()
-    }
-}
-
-/// Typed config for OverlaybdUpper storage objects.
-#[derive(Debug, Clone, Deserialize)]
-pub struct OverlaybdUpperConfig {
-    pub upper_data: String,
-    pub upper_index: String,
-}
-
-impl OverlaybdUpperConfig {
-    pub fn from_value(config: &serde_json::Value) -> Option<Self> {
-        serde_json::from_value(config.clone()).ok()
-    }
 }

@@ -1,30 +1,32 @@
-use std::collections::HashMap;
+mod agent;
+mod files;
+mod processes;
+
 use std::ffi::CString;
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::Read;
 use std::net::Ipv4Addr;
-use std::os::fd::{AsRawFd, OwnedFd, RawFd};
+use std::os::fd::{AsRawFd, RawFd};
 use std::os::unix::process::CommandExt;
-use std::process::{Command, Stdio};
-use std::sync::{
-    Arc, Mutex, OnceLock,
-    mpsc::{self, Receiver, Sender},
-};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::{Arc, OnceLock};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use nix::mount::{MsFlags, mount};
 use nix::sys::signal::{Signal, kill};
-use nix::sys::socket::{
-    AddressFamily, Backlog, SockFlag, SockType, VsockAddr, accept4, bind, listen, socket,
-};
-use nix::sys::wait::{WaitStatus, waitpid};
+use nix::sys::socket::{AddressFamily, SockFlag, SockType, socket};
+use nix::sys::wait::{Id, WaitPidFlag, waitid, waitpid};
 use nix::unistd::{ForkResult, Pid, fork};
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 
-const SANDBOX_EXEC_PORT: u32 = 7000;
-const MAX_EXEC_REQUEST_BYTES: u64 = 1024 * 1024;
-const MAX_COMPLETED_EXIT_RECORDS: usize = 128;
-const MAX_COMPLETED_EXIT_AGE: Duration = Duration::from_secs(30);
+use crate::agent::NicAddress;
+use crate::processes::Processes;
+
+/// Where the guest agent keeps its processes' output, on a tmpfs of its own.
+const PROCESSES_DIR: &str = "/run/qarax/processes";
+/// The most memory that output takes: an eighth of the guest's, up to this.
+const MAX_OUTPUT_SPACE: u64 = 64 << 20;
 
 /// How long processes get between SIGTERM and SIGKILL when the VM shuts down,
 /// as with `docker stop`. Below qarax-node's graceful stop timeout, so the
@@ -47,41 +49,6 @@ enum Ending {
 /// keeps reaping when the workload exits, and ends the VM once nothing is left.
 static SHUTDOWN: OnceLock<Ending> = OnceLock::new();
 
-/// A guest agent request other than running a command, on its own line:
-/// `{"shutdown": {"reboot": false}}`.
-#[derive(Deserialize)]
-#[serde(rename_all = "snake_case")]
-enum ControlRequest {
-    /// Stop every process, then power off or reboot, as the power button
-    /// does. qarax-node sends it to Firecracker guests, which have no power
-    /// button.
-    Shutdown {
-        #[serde(default)]
-        reboot: bool,
-    },
-    /// This guest is a fork: it resumed from another VM's snapshot, with
-    /// that VM's random generator state and clock. Mix in `entropy` (hex,
-    /// fresh from the node), reseed the kernel's generator, and set the clock
-    /// to `unix_time_ns`.
-    Forked { entropy: String, unix_time_ns: u64 },
-    /// qarax-node asks whether the agent is up, before it reports a sandbox
-    /// ready.
-    Ping {},
-    /// This guest is a fork with NICs of its own, which still have their
-    /// source's addresses: give each the fork's.
-    Readdress(Vec<NicAddress>),
-}
-
-/// A NIC of a fork's guest, found by its source's MAC (`from`), and the
-/// fork's MAC and IPv4 address for it.
-#[derive(Deserialize)]
-struct NicAddress {
-    from: String,
-    mac: String,
-    ip: Ipv4Addr,
-    mask: Ipv4Addr,
-}
-
 #[derive(Deserialize, Default)]
 struct Config {
     #[serde(default)]
@@ -90,98 +57,10 @@ struct Config {
     cmd: Vec<String>,
     #[serde(default)]
     env: Vec<String>,
-}
-
-#[derive(Deserialize)]
-struct ExecRequest {
-    command: Vec<String>,
-    timeout_secs: Option<u64>,
-}
-
-#[derive(Serialize)]
-struct ExecResponse {
-    exit_code: i32,
-    stdout: String,
-    stderr: String,
-    timed_out: bool,
-}
-
-struct CompletedExit {
-    exit_code: i32,
-    recorded_at: Instant,
-}
-
-#[derive(Default)]
-struct ExitRegistryState {
-    waiters: HashMap<Pid, Sender<i32>>,
-    completed: HashMap<Pid, CompletedExit>,
-    pending_registrations: usize,
-}
-
-type ExitRegistry = Arc<Mutex<ExitRegistryState>>;
-
-fn prune_completed_exits(registry: &mut ExitRegistryState) {
-    let now = Instant::now();
-    registry
-        .completed
-        .retain(|_, completed| now.duration_since(completed.recorded_at) <= MAX_COMPLETED_EXIT_AGE);
-
-    if registry.completed.len() <= MAX_COMPLETED_EXIT_RECORDS {
-        return;
-    }
-
-    let mut completed: Vec<_> = registry
-        .completed
-        .iter()
-        .map(|(pid, completed)| (*pid, completed.recorded_at))
-        .collect();
-    completed.sort_by_key(|(_, recorded_at)| *recorded_at);
-
-    let to_remove = completed.len() - MAX_COMPLETED_EXIT_RECORDS;
-    for (pid, _) in completed.into_iter().take(to_remove) {
-        registry.completed.remove(&pid);
-    }
-}
-
-fn begin_exec_registration(exit_registry: &ExitRegistry) {
-    let mut registry = exit_registry.lock().unwrap();
-    registry.pending_registrations += 1;
-    prune_completed_exits(&mut registry);
-}
-
-fn register_exec_waiter(exit_registry: &ExitRegistry, pid: Pid, tx: Sender<i32>) {
-    let mut registry = exit_registry.lock().unwrap();
-    registry.pending_registrations = registry.pending_registrations.saturating_sub(1);
-    prune_completed_exits(&mut registry);
-
-    if let Some(completed) = registry.completed.remove(&pid) {
-        let _ = tx.send(completed.exit_code);
-    } else {
-        registry.waiters.insert(pid, tx);
-    }
-}
-
-fn cancel_exec_registration(exit_registry: &ExitRegistry) {
-    let mut registry = exit_registry.lock().unwrap();
-    registry.pending_registrations = registry.pending_registrations.saturating_sub(1);
-    prune_completed_exits(&mut registry);
-}
-
-fn record_child_exit(exit_registry: &ExitRegistry, pid: Pid, exit_code: i32) {
-    let mut registry = exit_registry.lock().unwrap();
-    prune_completed_exits(&mut registry);
-
-    if let Some(tx) = registry.waiters.remove(&pid) {
-        let _ = tx.send(exit_code);
-    } else if registry.pending_registrations > 0 {
-        registry.completed.insert(
-            pid,
-            CompletedExit {
-                exit_code,
-                recorded_at: Instant::now(),
-            },
-        );
-    }
+    /// The image's working directory, where the entrypoint and the agent's
+    /// processes start.
+    #[serde(default)]
+    working_dir: Option<String>,
 }
 
 fn log(msg: impl AsRef<str>) {
@@ -260,11 +139,15 @@ fn setup_loopback() {
     log("loopback interface up");
 }
 
-fn parse_cmdline_param(key: &str) -> Option<String> {
-    let cmdline = std::fs::read_to_string("/proc/cmdline").ok()?;
+fn parse_cmdline_value(cmdline: &str, key: &str) -> Option<String> {
     cmdline
         .split_whitespace()
         .find_map(|param| param.strip_prefix(key).map(|value| value.to_string()))
+}
+
+fn parse_cmdline_param(key: &str) -> Option<String> {
+    let cmdline = std::fs::read_to_string("/proc/cmdline").ok()?;
+    parse_cmdline_value(&cmdline, key)
 }
 
 fn parse_root_device() -> Option<String> {
@@ -273,6 +156,116 @@ fn parse_root_device() -> Option<String> {
 
 fn parse_root_fstype() -> String {
     parse_cmdline_param("rootfstype=").unwrap_or_else(|| "ext4".to_string())
+}
+
+fn parse_upper_device() -> Option<String> {
+    parse_cmdline_param("qarax.upper=")
+}
+
+fn parse_upper_fstype() -> String {
+    parse_cmdline_param("qarax.upper_fstype=").unwrap_or_else(|| "ext4".to_string())
+}
+
+/// The config the node put in the VM's initramfs, read where the workload
+/// will find it once the root is switched.
+const CONFIG_PATH: &str = "/.qarax-config.json";
+
+/// Mount options for the root overlayfs. Disable `metacopy` explicitly so upper
+/// files always hold full data regardless of guest kernel Kconfig; directory
+/// renames (`redirect_dir`) are supported and followed natively by the host
+/// read-only overlay mount during VM commit.
+const OVERLAY_OPTS: &str = "lowerdir=/lower,upperdir=/upper/data,workdir=/upper/work,metacopy=off";
+
+/// Mount `root_dev`, an EROFS image, as the root: read-only at /lower, under
+/// an overlay whose upper is either `upper_dev` (an ext4 disk for persistent
+/// or large scratch writes) or a tmpfs in guest memory.
+///
+/// The initramfs, which holds the workload's config, is out of reach after
+/// the switch, so the config is copied into the overlay first.
+fn mount_overlay_root(
+    root_dev: &str,
+    root_flags: Option<&str>,
+    upper_dev: Option<&str>,
+    upper_fstype: &str,
+) -> Result<(), String> {
+    for dir in ["/lower", "/upper"] {
+        std::fs::create_dir_all(dir).map_err(|e| format!("mkdir {dir}: {e}"))?;
+    }
+    mount(
+        Some(root_dev),
+        "/lower",
+        Some("erofs"),
+        MsFlags::MS_RDONLY,
+        root_flags,
+    )
+    .map_err(|e| format!("mount {root_dev} (erofs) on /lower: {e}"))?;
+
+    if let Some(dev) = upper_dev {
+        wait_for_root_device(dev);
+        mount(
+            Some(dev),
+            "/upper",
+            Some(upper_fstype),
+            MsFlags::empty(),
+            None::<&str>,
+        )
+        .map_err(|e| format!("mount {dev} ({upper_fstype}) on /upper: {e}"))?;
+    } else {
+        mount(
+            Some("tmpfs"),
+            "/upper",
+            Some("tmpfs"),
+            MsFlags::empty(),
+            Some("mode=0755"),
+        )
+        .map_err(|e| format!("mount tmpfs on /upper: {e}"))?;
+    }
+
+    for dir in ["/upper/data", "/upper/work"] {
+        std::fs::create_dir_all(dir).map_err(|e| format!("mkdir {dir}: {e}"))?;
+    }
+
+    mount(
+        Some("overlay"),
+        "/newroot",
+        Some("overlay"),
+        MsFlags::empty(),
+        Some(OVERLAY_OPTS),
+    )
+    .map_err(|e| format!("mount overlay on /newroot: {e}"))?;
+
+    // An image need not have the mount points the switch moves /dev, /proc
+    // and /sys onto; the overlay can take them.
+    for dir in ["/newroot/dev", "/newroot/proc", "/newroot/sys"] {
+        std::fs::create_dir_all(dir).map_err(|e| format!("mkdir {dir}: {e}"))?;
+    }
+    if std::path::Path::new(CONFIG_PATH).exists() {
+        std::fs::copy(CONFIG_PATH, format!("/newroot{CONFIG_PATH}"))
+            .map_err(|e| format!("copy {CONFIG_PATH} into the overlay: {e}"))?;
+    }
+    Ok(())
+}
+
+/// Wait for `root_dev` to appear. The kernel can start /init before it
+/// does: libnvdimm adds its disks asynchronously, outside the work the kernel
+/// waits for before starting init, and a pmem disk is added only once the
+/// driver has read the start of its image, which takes as long as the host
+/// takes to serve those pages. As with the kernel's `rootwait`, there is no
+/// time limit.
+fn wait_for_root_device(root_dev: &str) {
+    let path = std::path::Path::new(root_dev);
+    if path.exists() {
+        return;
+    }
+    log(format!("waiting for {root_dev}"));
+    let started = std::time::Instant::now();
+    while !path.exists() {
+        thread::sleep(Duration::from_millis(10));
+    }
+    log(format!(
+        "{root_dev} appeared after {} ms",
+        started.elapsed().as_millis()
+    ));
 }
 
 fn maybe_switch_root() -> bool {
@@ -288,20 +281,34 @@ fn maybe_switch_root() -> bool {
         }
     };
     let root_fstype = parse_root_fstype();
+    let root_flags = parse_cmdline_param("rootflags=");
 
     log(format!("switching root to {root_dev} ({root_fstype})"));
+    wait_for_root_device(&root_dev);
 
     let _ = std::fs::create_dir_all("/newroot");
-    if let Err(e) = mount(
-        Some(root_dev.as_str()),
-        "/newroot",
-        Some(root_fstype.as_str()),
-        MsFlags::empty(),
-        None::<&str>,
-    ) {
-        log(format!(
-            "failed to mount {root_dev} ({root_fstype}) on /newroot: {e}"
-        ));
+    // EROFS is read-only, so it gets a writable overlay on top.
+    let mounted = if root_fstype == "erofs" {
+        let upper_dev = parse_upper_device();
+        let upper_fstype = parse_upper_fstype();
+        mount_overlay_root(
+            &root_dev,
+            root_flags.as_deref(),
+            upper_dev.as_deref(),
+            &upper_fstype,
+        )
+    } else {
+        mount(
+            Some(root_dev.as_str()),
+            "/newroot",
+            Some(root_fstype.as_str()),
+            MsFlags::empty(),
+            root_flags.as_deref(),
+        )
+        .map_err(|e| format!("failed to mount {root_dev} ({root_fstype}) on /newroot: {e}"))
+    };
+    if let Err(e) = mounted {
+        log(e);
         return false;
     }
 
@@ -339,213 +346,6 @@ fn maybe_switch_root() -> bool {
     let _ = std::env::set_current_dir("/");
     log("switch_root complete");
     true
-}
-
-fn spawn_reader<R: Read + Send + 'static>(mut reader: R) -> Receiver<String> {
-    let (tx, rx) = mpsc::channel();
-    thread::spawn(move || {
-        let mut buf = Vec::new();
-        let _ = reader.read_to_end(&mut buf);
-        let _ = tx.send(String::from_utf8_lossy_owned(buf));
-    });
-    rx
-}
-
-fn serve_exec_connection(stream_fd: OwnedFd, exit_registry: ExitRegistry) {
-    let mut stream = std::os::unix::net::UnixStream::from(stream_fd);
-
-    let mut request_line = String::new();
-    let request: ExecRequest = match BufReader::new((&mut stream).take(MAX_EXEC_REQUEST_BYTES + 1))
-        .read_line(&mut request_line)
-    {
-        Ok(0) => {
-            log("sandbox exec request stream closed before payload");
-            return;
-        }
-        Ok(_) if !request_line.ends_with('\n') => {
-            let body = serde_json::to_vec(&ExecResponse {
-                exit_code: 2,
-                stdout: String::new(),
-                stderr: format!(
-                    "invalid exec request: request exceeds {} bytes or is missing a newline terminator",
-                    MAX_EXEC_REQUEST_BYTES
-                ),
-                timed_out: false,
-            })
-            .unwrap_or_default();
-            let _ = stream.write_all(&body);
-            return;
-        }
-        Ok(_) => {
-            match serde_json::from_str(&request_line) {
-                Ok(ControlRequest::Shutdown { reboot }) => {
-                    let body = serde_json::to_vec(&ExecResponse {
-                        exit_code: 0,
-                        stdout: String::new(),
-                        stderr: String::new(),
-                        timed_out: false,
-                    })
-                    .unwrap_or_default();
-                    let _ = stream.write_all(&body);
-                    drop(stream);
-                    let ending = if reboot {
-                        Ending::Reboot
-                    } else {
-                        Ending::PowerOff
-                    };
-                    shut_down("qarax-node asked to shut down", ending);
-                    return;
-                }
-                Ok(ControlRequest::Ping {}) => {
-                    let body = serde_json::to_vec(&ExecResponse {
-                        exit_code: 0,
-                        stdout: String::new(),
-                        stderr: String::new(),
-                        timed_out: false,
-                    })
-                    .unwrap_or_default();
-                    let _ = stream.write_all(&body);
-                    return;
-                }
-                Ok(ControlRequest::Readdress(nics)) => {
-                    let (exit_code, stderr) = match readdress(&nics) {
-                        Ok(()) => {
-                            log("forked: took the fork's network addresses");
-                            (0, String::new())
-                        }
-                        Err(e) => {
-                            log(format!("taking the fork's network addresses failed: {e}"));
-                            (1, e)
-                        }
-                    };
-                    let body = serde_json::to_vec(&ExecResponse {
-                        exit_code,
-                        stdout: String::new(),
-                        stderr,
-                        timed_out: false,
-                    })
-                    .unwrap_or_default();
-                    let _ = stream.write_all(&body);
-                    return;
-                }
-                Ok(ControlRequest::Forked {
-                    entropy,
-                    unix_time_ns,
-                }) => {
-                    let (exit_code, stderr) = match resume_as_fork(&entropy, unix_time_ns) {
-                        Ok(()) => {
-                            log("forked: reseeded the random generator and set the clock");
-                            (0, String::new())
-                        }
-                        Err(e) => {
-                            log(format!("fork notice failed: {e}"));
-                            (1, e)
-                        }
-                    };
-                    let body = serde_json::to_vec(&ExecResponse {
-                        exit_code,
-                        stdout: String::new(),
-                        stderr,
-                        timed_out: false,
-                    })
-                    .unwrap_or_default();
-                    let _ = stream.write_all(&body);
-                    return;
-                }
-                Err(_) => {}
-            }
-            match serde_json::from_str(&request_line) {
-                Ok(req) => req,
-                Err(e) => {
-                    let body = serde_json::to_vec(&ExecResponse {
-                        exit_code: 2,
-                        stdout: String::new(),
-                        stderr: format!("invalid exec request: {e}"),
-                        timed_out: false,
-                    })
-                    .unwrap_or_default();
-                    let _ = stream.write_all(&body);
-                    return;
-                }
-            }
-        }
-        Err(e) => {
-            log(format!("sandbox exec read failed: {e}"));
-            return;
-        }
-    };
-
-    if request.command.is_empty() {
-        let body = serde_json::to_vec(&ExecResponse {
-            exit_code: 2,
-            stdout: String::new(),
-            stderr: "command must not be empty".to_string(),
-            timed_out: false,
-        })
-        .unwrap_or_default();
-        let _ = stream.write_all(&body);
-        return;
-    }
-
-    let mut command = Command::new(&request.command[0]);
-    command.args(&request.command[1..]);
-    command.stdin(Stdio::null());
-    command.stdout(Stdio::piped());
-    command.stderr(Stdio::piped());
-
-    begin_exec_registration(&exit_registry);
-    let mut child = match command.spawn() {
-        Ok(child) => child,
-        Err(e) => {
-            cancel_exec_registration(&exit_registry);
-            let body = serde_json::to_vec(&ExecResponse {
-                exit_code: 127,
-                stdout: String::new(),
-                stderr: format!("failed to spawn '{}': {e}", request.command[0]),
-                timed_out: false,
-            })
-            .unwrap_or_default();
-            let _ = stream.write_all(&body);
-            return;
-        }
-    };
-
-    let pid = Pid::from_raw(child.id() as i32);
-    let stdout_rx = spawn_reader(child.stdout.take().unwrap());
-    let stderr_rx = spawn_reader(child.stderr.take().unwrap());
-    let (exit_tx, exit_rx) = mpsc::channel();
-    register_exec_waiter(&exit_registry, pid, exit_tx);
-
-    let mut timed_out = false;
-    let exit_code = if let Some(timeout_secs) = request.timeout_secs {
-        match exit_rx.recv_timeout(std::time::Duration::from_secs(timeout_secs)) {
-            Ok(code) => code,
-            Err(mpsc::RecvTimeoutError::Timeout) => {
-                timed_out = true;
-                let _ = child.kill();
-                exit_rx
-                    .recv_timeout(std::time::Duration::from_secs(5))
-                    .unwrap_or(124)
-            }
-            Err(mpsc::RecvTimeoutError::Disconnected) => 1,
-        }
-    } else {
-        exit_rx.recv().unwrap_or(1)
-    };
-
-    let stdout = stdout_rx.recv().unwrap_or_default();
-    let stderr = stderr_rx.recv().unwrap_or_default();
-
-    let body = serde_json::to_vec(&ExecResponse {
-        exit_code,
-        stdout,
-        stderr,
-        timed_out,
-    })
-    .unwrap_or_default();
-    if let Err(e) = stream.write_all(&body) {
-        log(format!("sandbox exec write failed: {e}"));
-    }
 }
 
 /// See [`ControlRequest::Forked`].
@@ -790,51 +590,6 @@ fn ioctl<T>(fd: RawFd, request: libc::Ioctl, arg: &mut T) -> std::io::Result<()>
     Ok(())
 }
 
-fn spawn_exec_server(exit_registry: ExitRegistry) {
-    thread::spawn(move || {
-        let listener_fd = match socket(
-            AddressFamily::Vsock,
-            SockType::Stream,
-            SockFlag::empty(),
-            None,
-        ) {
-            Ok(fd) => fd,
-            Err(e) => {
-                log(format!("sandbox exec vsock socket failed: {e}"));
-                return;
-            }
-        };
-
-        let addr = VsockAddr::new(libc::VMADDR_CID_ANY, SANDBOX_EXEC_PORT);
-        if let Err(e) = bind(listener_fd.as_raw_fd(), &addr) {
-            log(format!("sandbox exec vsock bind failed: {e}"));
-            return;
-        }
-        if let Err(e) = listen(&listener_fd, Backlog::new(16).unwrap()) {
-            log(format!("sandbox exec vsock listen failed: {e}"));
-            return;
-        }
-
-        log(format!(
-            "sandbox exec agent listening on vsock port {}",
-            SANDBOX_EXEC_PORT
-        ));
-
-        loop {
-            let fd = match accept4(&listener_fd, SockFlag::SOCK_CLOEXEC) {
-                Ok(fd) => fd,
-                Err(e) => {
-                    log(format!("sandbox exec accept failed: {e}"));
-                    continue;
-                }
-            };
-
-            let registry = Arc::clone(&exit_registry);
-            thread::spawn(move || serve_exec_connection(fd, registry));
-        }
-    });
-}
-
 /// Watch the input devices for the power button. qarax-node stops a Cloud
 /// Hypervisor VM by pressing it (`vm.power-button`), and the kernel reports
 /// the ACPI button as a KEY_POWER press.
@@ -914,6 +669,175 @@ fn end_vm(ending: Ending) -> ! {
     }
 }
 
+/// The pid space is raised so that a process group's number, which the
+/// agent signals its processes by, takes millions of new processes to come
+/// back once the group is gone.
+fn raise_pid_max() {
+    // The kernel's limit on 64-bit targets.
+    if let Err(e) = std::fs::write("/proc/sys/kernel/pid_max", "4194304") {
+        log(format!("warning: raising pid_max: {e}"));
+    }
+}
+
+/// Where the kernel shows what it made of the VM's `ip=` parameters, in
+/// resolv.conf's syntax: a `nameserver` line for each DNS server.
+const KERNEL_IP_CONFIG: &str = "/proc/net/pnp";
+
+/// Point the guest's resolver at its network's DNS server, and make sure
+/// localhost resolves. An image's /etc/resolv.conf and /etc/hosts are what its
+/// build left there, since container runtimes replace both at run time: none
+/// (alpine), empty ones (ubuntu), or a public resolver (python:*-slim), which
+/// bypasses the network's server and the names only it knows.
+fn configure_name_resolution() {
+    // Scratch images have no /etc; a failure shows in the writes below.
+    let _ = std::fs::create_dir_all("/etc");
+
+    match std::fs::read_to_string(KERNEL_IP_CONFIG) {
+        Ok(ip_config) => match resolv_conf(&ip_config) {
+            Some(contents) => {
+                if let Err(e) = replace_file(Path::new("/etc/resolv.conf"), &contents) {
+                    log(format!("warning: writing /etc/resolv.conf: {e}"));
+                }
+            }
+            // A VM without a managed network has no ip= parameters, so no
+            // DNS server of its network to name.
+            None => {
+                log("no DNS server in the ip= parameters; keeping the image's /etc/resolv.conf")
+            }
+        },
+        Err(e) => log(format!("warning: reading {KERNEL_IP_CONFIG}: {e}")),
+    }
+
+    let hosts = Path::new("/etc/hosts");
+    let current = match std::fs::read_to_string(hosts) {
+        Ok(current) => current,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(e) => {
+            log(format!("warning: reading /etc/hosts: {e}"));
+            return;
+        }
+    };
+    if let Some(contents) = hosts_with_localhost(&current)
+        && let Err(e) = replace_file(hosts, &contents)
+    {
+        log(format!("warning: writing /etc/hosts: {e}"));
+    }
+}
+
+/// The /etc/resolv.conf naming the DNS servers in `ip_config` (what
+/// KERNEL_IP_CONFIG says), or None when it names none.
+fn resolv_conf(ip_config: &str) -> Option<String> {
+    let nameservers: String = ip_config
+        .lines()
+        .filter(|line| line.starts_with("nameserver "))
+        .map(|line| format!("{line}\n"))
+        .collect();
+    (!nameservers.is_empty()).then(|| {
+        format!(
+            "# The DNS servers of this VM's network, from its ip= kernel parameters.\n{nameservers}"
+        )
+    })
+}
+
+/// `hosts` with localhost added, or None when it names localhost already.
+/// The rest is kept: a VM with a persistent root disk can have entries of its
+/// own there. IPv4 only: the guest kernel has no IPv6, so a ::1 entry would
+/// hand programs that use localhost's first address one they can't use.
+fn hosts_with_localhost(hosts: &str) -> Option<String> {
+    let names_localhost = hosts.lines().any(|line| {
+        let entry = line.split_once('#').map_or(line, |(entry, _comment)| entry);
+        entry
+            .split_whitespace()
+            .skip(1)
+            .any(|name| name == "localhost")
+    });
+    if names_localhost {
+        return None;
+    }
+    let mut hosts = hosts.to_string();
+    if !hosts.is_empty() && !hosts.ends_with('\n') {
+        hosts.push('\n');
+    }
+    hosts.push_str("127.0.0.1\tlocalhost\n");
+    Some(hosts)
+}
+
+/// Replace `path` with a regular file holding `contents`. It is renamed into
+/// place, so a symlink at `path` is replaced rather than followed: an image's
+/// /etc/resolv.conf can link into /run, to a file that doesn't exist here.
+fn replace_file(path: &Path, contents: &str) -> std::io::Result<()> {
+    let mut staged = path.as_os_str().to_owned();
+    staged.push(".qarax-init");
+    std::fs::write(&staged, contents)?;
+    std::fs::rename(&staged, path)
+}
+
+/// Mount the tmpfs for the agent's processes' output, and return how much
+/// output it may hold: an eighth of the guest's memory, up to
+/// MAX_OUTPUT_SPACE. The tmpfs is a little larger, for the pages that the
+/// logs' ends and their dropped starts leave part empty.
+fn mount_output_space() -> u64 {
+    // SAFETY: an all-zero sysinfo is valid, and sysinfo only fails on a bad
+    // pointer.
+    let mut info: libc::sysinfo = unsafe { std::mem::zeroed() };
+    unsafe { libc::sysinfo(&mut info) };
+    let memory = info.totalram as u64 * u64::from(info.mem_unit);
+    let budget = (memory / 8).min(MAX_OUTPUT_SPACE);
+    let size = budget + budget / 4 + (8 << 20);
+    if let Err(e) = std::fs::create_dir_all(PROCESSES_DIR) {
+        log(format!("warning: creating {PROCESSES_DIR}: {e}"));
+    } else if let Err(e) = mount(
+        Some("tmpfs"),
+        PROCESSES_DIR,
+        Some("tmpfs"),
+        MsFlags::MS_NOSUID | MsFlags::MS_NODEV,
+        Some(format!("size={size},mode=0755").as_str()),
+    ) {
+        log(format!("warning: mounting a tmpfs on {PROCESSES_DIR}: {e}"));
+    }
+    budget
+}
+
+/// Reap every child: the entrypoint, the agent's processes and the
+/// orphans the kernel hands to init. An exit is looked at before it is
+/// reaped, and the agent's are reaped with its process table locked: one
+/// of its processes is in the table by the time its exit is recorded, and
+/// the agent starting a command, whose start can fail and be reaped inside
+/// Command::spawn, never loses that child to this loop.
+fn reap_children(entrypoint: Pid, processes: &Processes) -> ! {
+    let mut entrypoint = Some(entrypoint);
+    loop {
+        match waitid(Id::All, WaitPidFlag::WEXITED | WaitPidFlag::WNOWAIT) {
+            Ok(status) => {
+                let Some(pid) = status.pid() else {
+                    continue;
+                };
+                if Some(pid) != entrypoint {
+                    processes.reap(pid);
+                    continue;
+                }
+                entrypoint = None;
+                if let Ok(status) = waitpid(pid, None)
+                    && let Some((exit_code, _)) = processes::exit_status(status)
+                    && SHUTDOWN.get().is_none()
+                {
+                    std::process::exit(exit_code);
+                }
+            }
+            // Once shutting down, everything having exited means no need to
+            // wait out the rest of the grace period.
+            Err(nix::errno::Errno::ECHILD) => match SHUTDOWN.get() {
+                Some(&ending) => end_vm(ending),
+                None => std::process::exit(0),
+            },
+            Err(e) => {
+                log(format!("waitid: {e}"));
+                std::process::exit(1);
+            }
+        }
+    }
+}
+
 fn main() {
     try_mount("proc", "/proc", "proc");
     try_mount("sysfs", "/sys", "sysfs");
@@ -926,8 +850,10 @@ fn main() {
 
     maybe_switch_root();
     setup_loopback();
+    raise_pid_max();
+    configure_name_resolution();
 
-    let config: Config = std::fs::read_to_string("/.qarax-config.json")
+    let config: Config = std::fs::read_to_string(CONFIG_PATH)
         .ok()
         .and_then(|s| serde_json::from_str(&s).ok())
         .unwrap_or_default();
@@ -937,6 +863,10 @@ fn main() {
             unsafe { std::env::set_var(key, val) };
         }
     }
+
+    let working_dir = PathBuf::from(config.working_dir.as_deref().unwrap_or("/"));
+    // Made if missing, as container runtimes do.
+    let _ = std::fs::create_dir_all(&working_dir);
 
     let mut argv = config.entrypoint;
     argv.extend(config.cmd);
@@ -948,46 +878,23 @@ fn main() {
 
     match unsafe { fork() } {
         Ok(ForkResult::Child) => {
-            let err = Command::new(&argv[0]).args(&argv[1..]).exec();
+            let err = Command::new(&argv[0])
+                .args(&argv[1..])
+                .current_dir(&working_dir)
+                .exec();
             log(format!("failed to exec '{}': {}", argv[0], err));
             std::process::exit(1);
         }
         Ok(ForkResult::Parent { child }) => {
-            let exit_registry: ExitRegistry = Arc::new(Mutex::new(ExitRegistryState::default()));
-            spawn_exec_server(Arc::clone(&exit_registry));
+            let output_space = mount_output_space();
+            // epoll and eventfd, which can't fail at boot but for a kernel
+            // built without them.
+            let processes =
+                Processes::start(PathBuf::from(PROCESSES_DIR), output_space, working_dir)
+                    .expect("starting the guest agent's processes");
+            agent::spawn_server(Arc::clone(&processes));
             spawn_power_button_watchers();
-
-            loop {
-                match waitpid(Pid::from_raw(-1), None) {
-                    Ok(status) => {
-                        let Some(pid) = status.pid() else {
-                            continue;
-                        };
-
-                        let exit_code = match status {
-                            WaitStatus::Exited(_, code) => code,
-                            WaitStatus::Signaled(_, sig, _) => 128 + sig as i32,
-                            _ => continue,
-                        };
-
-                        if pid == child && SHUTDOWN.get().is_none() {
-                            std::process::exit(exit_code);
-                        }
-
-                        record_child_exit(&exit_registry, pid, exit_code);
-                    }
-                    // Once shutting down, everything having exited means no
-                    // need to wait out the rest of the grace period.
-                    Err(nix::errno::Errno::ECHILD) => match SHUTDOWN.get() {
-                        Some(&ending) => end_vm(ending),
-                        None => std::process::exit(0),
-                    },
-                    Err(e) => {
-                        log(format!("waitpid: {e}"));
-                        std::process::exit(1);
-                    }
-                }
-            }
+            reap_children(child, &processes);
         }
         Err(e) => {
             log(format!("fork failed: {e}"));
@@ -999,38 +906,6 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn a_fork_notice_is_a_control_request() {
-        let line = r#"{"forked":{"entropy":"00ff10","unix_time_ns":1763568000000000000}}"#;
-        let Ok(ControlRequest::Forked {
-            entropy,
-            unix_time_ns,
-        }) = serde_json::from_str(line)
-        else {
-            panic!("not a fork notice");
-        };
-        assert_eq!(decode_hex(&entropy), Some(vec![0x00, 0xff, 0x10]));
-        assert_eq!(unix_time_ns, 1_763_568_000_000_000_000);
-    }
-
-    #[test]
-    fn a_forks_addresses_are_a_control_request() {
-        let line = r#"{"readdress":[{"from":"02:00:00:00:00:01","mac":"02:00:00:00:00:02","ip":"10.97.0.3","mask":"255.255.255.0"}]}"#;
-        let Ok(ControlRequest::Readdress(nics)) = serde_json::from_str(line) else {
-            panic!("not a fork's addresses");
-        };
-        let [nic] = nics.as_slice() else {
-            panic!("{} NICs", nics.len());
-        };
-        assert_eq!(nic.from, "02:00:00:00:00:01");
-        assert_eq!(parse_mac(&nic.mac), Some([2, 0, 0, 0, 0, 2]));
-        assert_eq!(
-            (nic.ip, nic.mask),
-            (Ipv4Addr::new(10, 97, 0, 3), Ipv4Addr::new(255, 255, 255, 0))
-        );
-    }
-
     #[test]
     fn an_interfaces_default_routes_are_kept_by_their_gateways() {
         let hex = |ip: Ipv4Addr| format!("{:08X}", u32::from_ne_bytes(ip.octets()));
@@ -1066,11 +941,48 @@ mod tests {
     }
 
     #[test]
-    fn a_ping_is_a_control_request() {
-        assert!(matches!(
-            serde_json::from_str(r#"{"ping":{}}"#),
-            Ok(ControlRequest::Ping {})
-        ));
+    fn resolv_conf_names_the_dns_servers_of_the_ip_parameters() {
+        let conf = resolv_conf("#MANUAL\nnameserver 10.95.0.1\n").unwrap();
+        assert_eq!(
+            conf.lines()
+                .filter(|line| !line.starts_with('#'))
+                .collect::<Vec<_>>(),
+            ["nameserver 10.95.0.1"]
+        );
+        // No ip= parameters: nothing to replace the image's file with.
+        assert_eq!(resolv_conf("#MANUAL\n"), None);
+    }
+
+    #[test]
+    fn localhost_is_added_to_hosts_that_dont_name_it_and_the_rest_kept() {
+        assert_eq!(
+            hosts_with_localhost("").as_deref(),
+            Some("127.0.0.1\tlocalhost\n")
+        );
+        assert_eq!(
+            hosts_with_localhost("10.0.0.5 db\n# 127.0.0.1 localhost").as_deref(),
+            Some("10.0.0.5 db\n# 127.0.0.1 localhost\n127.0.0.1\tlocalhost\n")
+        );
+        assert_eq!(
+            hosts_with_localhost("127.0.0.1\tlocalhost localhost.localdomain\n"),
+            None
+        );
+    }
+
+    #[test]
+    fn replacing_a_dangling_symlink_writes_a_file_in_its_place() {
+        let dir = crate::processes::tests::tempdir::Dir::new();
+        let path = dir.path().join("resolv.conf");
+        // Like an image's link into /run, which is empty at boot.
+        std::os::unix::fs::symlink(dir.path().join("run/resolv.conf"), &path).unwrap();
+
+        replace_file(&path, "nameserver 10.95.0.1\n").unwrap();
+
+        assert!(std::fs::symlink_metadata(&path).unwrap().is_file());
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "nameserver 10.95.0.1\n"
+        );
     }
 
     #[test]
@@ -1078,5 +990,27 @@ mod tests {
         for bad in ["abc", "zz", "+f"] {
             assert_eq!(decode_hex(bad), None, "{bad:?}");
         }
+    }
+
+    #[test]
+    fn cmdline_parses_erofs_root_and_optional_upper_device() {
+        let cmdline = "console=ttyS0 root=/dev/vda rootfstype=erofs qarax.upper=/dev/vdb qarax.upper_fstype=ext4 net.ifnames=0";
+        assert_eq!(
+            parse_cmdline_value(cmdline, "root=").as_deref(),
+            Some("/dev/vda")
+        );
+        assert_eq!(
+            parse_cmdline_value(cmdline, "rootfstype=").as_deref(),
+            Some("erofs")
+        );
+        assert_eq!(parse_cmdline_value(cmdline, "rootflags="), None);
+        assert_eq!(
+            parse_cmdline_value(cmdline, "qarax.upper=").as_deref(),
+            Some("/dev/vdb")
+        );
+        assert_eq!(
+            parse_cmdline_value(cmdline, "qarax.upper_fstype=").as_deref(),
+            Some("ext4")
+        );
     }
 }

@@ -48,6 +48,7 @@ static NODE_TLS_DIR: LazyLock<tempfile::TempDir> = LazyLock::new(|| {
         ))
         .arg(dir.path())
         .arg("127.0.0.1")
+        .arg("127.0.0.2")
         .status()
         .expect("failed to run gen-node-tls.sh");
     assert!(status.success(), "gen-node-tls.sh failed");
@@ -67,18 +68,23 @@ static UI_DIR: LazyLock<tempfile::TempDir> = LazyLock::new(|| {
     dir
 });
 
-/// The TLS a fake node registered as 127.0.0.1 serves with, as qarax-node
+/// The TLS a fake node registered as `address` serves with, as qarax-node
 /// does: it accepts only the control plane's client certificate.
-pub fn node_server_tls() -> tonic::transport::ServerTlsConfig {
+pub fn node_server_tls_for(address: &str) -> tonic::transport::ServerTlsConfig {
     use tonic::transport::{Certificate, Identity, ServerTlsConfig};
-    let read =
-        |name: &str| std::fs::read(NODE_TLS_DIR.path().join("nodes/127.0.0.1").join(name)).unwrap();
+    let read = |name: &str| {
+        std::fs::read(NODE_TLS_DIR.path().join("nodes").join(address).join(name)).unwrap()
+    };
     ServerTlsConfig::new()
         .identity(Identity::from_pem(
             read("server-cert.pem"),
             read("server-key.pem"),
         ))
         .client_ca_root(Certificate::from_pem(read("ca-cert.pem")))
+}
+
+pub fn node_server_tls() -> tonic::transport::ServerTlsConfig {
+    node_server_tls_for("127.0.0.1")
 }
 
 pub struct TestApp {
@@ -161,7 +167,8 @@ async fn spawn(auth: AuthSettings, app_pool: PgPoolOptions) -> TestApp {
                 database,
                 configuration.vm_defaults,
                 configuration.scheduling,
-                configuration.sandbox,
+                configuration.vm_run,
+                configuration.images,
                 auth,
                 configuration.ha,
                 default_control_plane_architecture(),
@@ -286,6 +293,43 @@ pub async fn set_total_memory(app: &TestApp, host_id: Uuid, bytes: i64) {
         .unwrap();
 }
 
+/// Makes a host one whose node boots images from EROFS, as its node would
+/// report it.
+pub async fn set_erofs_image_boot(app: &TestApp, host_id: Uuid) {
+    sqlx::query("UPDATE hosts SET erofs_image_boot = TRUE WHERE id = $1")
+        .bind(host_id)
+        .execute(&app.pool)
+        .await
+        .unwrap();
+}
+
+/// A running 256 MiB Firecracker VM on `host_id`, with the guest agent when
+/// `guest_agent`.
+pub async fn running_vm(app: &TestApp, host_id: Uuid, guest_agent: bool) -> Uuid {
+    let vm_id = Uuid::new_v4();
+    sqlx::query(
+        r#"
+INSERT INTO vms (
+    id, name, tags, status, host_id, hypervisor, config,
+    boot_vcpus, max_vcpus, memory_size, boot_mode
+)
+VALUES (
+    $1, $2, ARRAY[]::TEXT[], 'RUNNING', $3, 'FIRECRACKER', $4,
+    1, 1, $5, 'KERNEL'
+)
+        "#,
+    )
+    .bind(vm_id)
+    .bind(format!("vm-{}", &vm_id.to_string()[..8]))
+    .bind(host_id)
+    .bind(serde_json::json!({ "guest_agent": guest_agent }))
+    .bind(256i64 << 20)
+    .execute(&app.pool)
+    .await
+    .unwrap();
+    vm_id
+}
+
 /// Forces a VM's status in the database, for guards that need a state only a
 /// real node could reach.
 pub async fn set_vm_status(pool: &PgPool, vm_id: Uuid, status: &str) {
@@ -295,4 +339,18 @@ pub async fn set_vm_status(pool: &PgPool, vm_id: Uuid, status: &str) {
         .execute(pool)
         .await
         .unwrap();
+}
+
+/// Gives a VM an idle timeout of five minutes and has it last active four
+/// minutes ago: within the timeout, so that the reaper leaves it, and long
+/// enough ago that a touch shows.
+pub async fn idle_for_four_minutes(app: &TestApp, vm_id: Uuid) {
+    sqlx::query(
+        "UPDATE vms SET idle_timeout_secs = 300, last_activity_at = NOW() - INTERVAL '4 minutes' \
+         WHERE id = $1",
+    )
+    .bind(vm_id)
+    .execute(&app.pool)
+    .await
+    .unwrap();
 }

@@ -25,6 +25,16 @@ impl FirecrackerManager {
         self.runtime_dir.join(format!("{}-fc-cidata.img", vm_id))
     }
 
+    /// The initramfs of a VM that boots an image from EROFS.
+    pub(super) fn initramfs_path(&self, vm_id: &str) -> PathBuf {
+        self.runtime_dir.join(format!("{vm_id}-fc-initramfs.cpio"))
+    }
+
+    /// The node-local ephemeral ext4 upper disk of an EROFS VM, when requested.
+    pub(super) fn ephemeral_upper_path(&self, vm_id: &str) -> PathBuf {
+        self.runtime_dir.join(format!("{vm_id}-fc-upper.raw"))
+    }
+
     pub(super) fn next_vsock_cid() -> i64 {
         NEXT_VSOCK_CID.fetch_add(1, Ordering::Relaxed)
     }

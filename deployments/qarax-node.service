@@ -1,13 +1,12 @@
 [Unit]
 Description=Qarax Node - Virtual Machine Manager
 Documentation=https://github.com/qarax/qarax
-After=network-online.target overlaybd-tcmu.service
+After=network-online.target
 Wants=network-online.target
-Wants=overlaybd-tcmu.service
 
 [Service]
 Type=simple
-ExecStart=/usr/local/bin/qarax-node --port 50051
+ExecStart=/usr/local/bin/qarax-node --port 50051 --mkfs-erofs-binary /usr/local/bin/mkfs.erofs
 Restart=always
 RestartSec=5
 TimeoutStartSec=0
@@ -27,7 +26,7 @@ Environment="RUST_BACKTRACE=1"
 NoNewPrivileges=false
 PrivateTmp=true
 ProtectHome=true
-ReadWritePaths=/var/lib/qarax /var/lib/qarax/overlaybd
+ReadWritePaths=/var/lib/qarax
 
 # Resource limits
 LimitNOFILE=65536

@@ -3,11 +3,9 @@ use std::{mem::DropGuard, path::Path as StdPath, sync::Arc, time::Duration};
 use axum::{Extension, Json, extract::Path};
 use http::StatusCode;
 use secrecy::ExposeSecret;
-use serde::{Deserialize, Serialize};
 use sqlx::{Connection, PgConnection, PgPool};
 use tokio::{fs, process::Command, time::sleep};
 use tracing::{error, instrument, warn};
-use utoipa::ToSchema;
 use uuid::Uuid;
 
 use crate::{
@@ -34,26 +32,9 @@ use crate::{
 };
 
 use super::{ApiResponse, Result};
-
-#[derive(Debug, Deserialize, ToSchema)]
-pub struct CreateBackupRequest {
-    /// Human-readable backup name. Defaults to a generated name when omitted.
-    pub name: Option<String>,
-    /// Preferred storage pool for the backup artifact.
-    pub storage_pool_id: Option<Uuid>,
-    /// Backup type to create.
-    pub backup_type: BackupType,
-    /// VM to back up when `backup_type=vm`.
-    pub vm_id: Option<Uuid>,
-}
-
-#[derive(Debug, Serialize, ToSchema)]
-pub struct RestoreBackupResponse {
-    pub backup_id: Uuid,
-    pub backup_type: BackupType,
-    pub vm_id: Option<Uuid>,
-    pub database_name: Option<String>,
-}
+pub use qarax_api::backups::{
+    CopyBackupRequest, CopyBackupResponse, CreateBackupRequest, RestoreBackupResponse,
+};
 
 fn database_backup_name(name: Option<&str>) -> String {
     name.map(ToOwned::to_owned)
@@ -524,22 +505,6 @@ pub async fn delete(
         resource_name: Some(backup.name),
         metadata: None,
     }))
-}
-
-#[derive(Debug, Deserialize, ToSchema)]
-pub struct CopyBackupRequest {
-    /// The storage pool to copy the backup to: a Local or NFS pool other than
-    /// the backup's, attached to an UP host.
-    pub storage_pool_id: Uuid,
-    /// The copy's name. Defaults to the backup's, with "-copy" after it.
-    pub name: Option<String>,
-}
-
-#[derive(Debug, Serialize, ToSchema)]
-pub struct CopyBackupResponse {
-    /// The job that copies the backup. Once it completes, its result holds
-    /// the copy's `backup_id`.
-    pub job_id: Uuid,
 }
 
 /// Copy a VM backup to another storage pool, typically one on another host,

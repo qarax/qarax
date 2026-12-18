@@ -1,6 +1,6 @@
 import { api, call, type VmStatus } from './api/client';
 
-export type VmAction = 'start' | 'stop' | 'pause' | 'resume' | 'force-stop';
+export type VmAction = 'start' | 'stop' | 'pause' | 'suspend' | 'resume' | 'force-stop';
 
 /**
  * The actions offered for a VM in each status: those the control plane
@@ -10,8 +10,9 @@ export type VmAction = 'start' | 'stop' | 'pause' | 'resume' | 'force-stop';
 export const VM_ACTIONS: Record<VmStatus, VmAction[]> = {
 	created: ['start'],
 	shutdown: ['start'],
-	running: ['stop', 'pause', 'force-stop'],
+	running: ['stop', 'pause', 'suspend', 'force-stop'],
 	paused: ['resume', 'stop', 'force-stop'],
+	suspended: ['resume'],
 	unknown: ['start', 'stop', 'force-stop'],
 	pending: ['force-stop'],
 	migrating: ['force-stop'],
@@ -22,6 +23,7 @@ export const ACTION_LABEL: Record<VmAction, string> = {
 	start: 'Start',
 	stop: 'Stop',
 	pause: 'Pause',
+	suspend: 'Suspend',
 	resume: 'Resume',
 	'force-stop': 'Force stop'
 };
@@ -30,6 +32,7 @@ export const ACTION_PROGRESS: Record<VmAction | 'delete', string> = {
 	start: 'Starting…',
 	stop: 'Stopping…',
 	pause: 'Pausing…',
+	suspend: 'Suspending…',
 	resume: 'Resuming…',
 	'force-stop': 'Force stopping…',
 	delete: 'Deleting…'
@@ -57,6 +60,9 @@ export async function runVmAction(vmId: string, action: VmAction): Promise<Accep
 			return DONE;
 		case 'pause':
 			await call(api.POST('/v1/vms/{vm_id}/pause', params));
+			return DONE;
+		case 'suspend':
+			await call(api.POST('/v1/vms/{vm_id}/suspend', params));
 			return DONE;
 		case 'resume':
 			await call(api.POST('/v1/vms/{vm_id}/resume', params));

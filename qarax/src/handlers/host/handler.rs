@@ -23,8 +23,8 @@ use crate::{
 };
 use axum::{Extension, Json, extract::Path};
 use http::StatusCode;
+pub use qarax_api::hosts::HostEvacuateResponse;
 use secrecy::ExposeSecret;
-use serde::Serialize;
 use sqlx::PgPool;
 use std::sync::Arc;
 use tracing::{error, info, instrument, warn};
@@ -81,11 +81,6 @@ fn spawn_deploy(
     });
 }
 
-#[derive(Serialize, utoipa::ToSchema)]
-pub struct HostEvacuateResponse {
-    pub job_id: Uuid,
-}
-
 fn persisted_vm_architecture(vm: &Vm) -> Option<String> {
     vm.config
         .get("architecture")
@@ -117,11 +112,18 @@ pub(crate) async fn evacuation_scheduling_request(
     Ok(hosts::SchedulingRequest {
         memory_bytes: vm.memory_size,
         vcpus: vm.boot_vcpus,
+        // On its new host the VM has a hypervisor process of its own: a fork
+        // no longer shares its source's memory there (`vms::transition_tx`).
+        charge: if vm.idle_timeout_secs.is_some() {
+            hosts::Charge::ByUse
+        } else {
+            hosts::Charge::Reserved
+        },
         disk_bytes: 0,
         architecture: persisted_vm_architecture(vm),
         storage_pool_id: None,
         required_network_ids,
-        requires_overlaybd: vm.image_ref.is_some(),
+        boots_image: vm.image_ref.is_some(),
         gpu,
         placement_policy: persisted_vm_placement_policy(vm),
         excluded_host_ids: vec![source_host_id],
@@ -297,9 +299,9 @@ pub async fn add(
     Extension(env): Extension<App>,
     Json(host): Json<NewHost>,
 ) -> Result<axum::response::Response> {
-    host.validate_unique_name(env.pool()).await?;
-    host.validate_placement()?;
-    host.validate_credentials()?;
+    hosts::validate_unique_name(&host, env.pool()).await?;
+    hosts::validate_new_host_placement(&host)?;
+    hosts::validate_credentials(&host)?;
     let host_name = host.name.clone();
     let id = hosts::add(env.pool(), &host).await?;
 
@@ -405,7 +407,7 @@ pub async fn update_placement(
     Path(host_id): Path<Uuid>,
     Json(body): Json<UpdateHostPlacementRequest>,
 ) -> Result<ApiResponse<()>> {
-    body.validate()?;
+    hosts::validate_placement(&body)?;
     hosts::require_by_id(env.pool(), host_id).await?;
     hosts::update_placement(env.pool(), host_id, &body).await?;
     Ok(ApiResponse {
@@ -616,7 +618,7 @@ pub async fn deploy(
     Path(host_id): Path<Uuid>,
     Json(mut body): Json<DeployHostRequest>,
 ) -> Result<axum::response::Response> {
-    body.validate()?;
+    hosts::validate_deploy_request(&body)?;
 
     let mut host = hosts::require_by_id(env.pool(), host_id).await?;
     if body.ssh_password.is_none() && body.ssh_private_key_path.is_none() {
@@ -690,13 +692,14 @@ pub async fn init(
         "Node info retrieved"
     );
 
-    hosts::update_versions(
+    hosts::update_software(
         env.pool(),
         host_id,
         &node_info.cloud_hypervisor_version,
         node_info.firecracker_version.as_deref(),
         &node_info.kernel_version,
         &node_info.node_version,
+        node_info.erofs_image_boot,
     )
     .await?;
 
@@ -750,7 +753,7 @@ pub async fn init(
     let updated_host = hosts::require_by_id(env.pool(), host_id).await?;
 
     // Background: re-attach pools this host already belongs to (including local pools),
-    // attach any shared pools (NFS, OverlayBD) that it hasn't joined yet, and
+    // attach any shared pools (NFS, iSCSI) that it hasn't joined yet, and
     // re-create its network attachments.
     let db_pool = env.pool_arc();
     let task_env = env.clone();
@@ -830,7 +833,7 @@ pub async fn init(
 }
 
 #[cfg(test)]
-mod tests {
+mod db_tests {
     use uuid::Uuid;
 
     use super::fail_host_evacuation;

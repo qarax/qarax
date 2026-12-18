@@ -1,7 +1,8 @@
 use super::*;
+use crate::vmm::VmmError;
 
 impl VmManager {
-    async fn load_persisted_vm_config(
+    pub(super) async fn load_persisted_vm_config(
         &self,
         vm_id: &str,
     ) -> Result<Option<ProtoVmConfig>, VmManagerError> {
@@ -133,21 +134,12 @@ impl VmManager {
 
             let vsock_socket_path = Self::vsock_socket_path_from_config(&proto_config.vsock);
 
-            // create_vm persists resolved /dev paths after clearing OCI fields.
-            // Recover ownership from the backend's durable state instead.
-            let storage_backend_kind = match self.storage_backends.get(StoragePoolKind::Overlaybd) {
-                Some(backend) if backend.has_mapping(&vm_id).await => {
-                    Some(StoragePoolKind::Overlaybd)
-                }
-                _ => None,
-            };
-
             let instance = VmInstance {
                 summary: watch::Sender::new(VmSummary {
                     config: proto_config,
                     status,
                 }),
-                process: None, // We don't have the child process handle for recovered VMs
+                vmm: Vmm::Found,
                 vm,
                 socket_path,
                 tap_devices,
@@ -155,8 +147,8 @@ impl VmManager {
                 serial_pty_path: None,
                 console_pty_path: None,
                 vsock_socket_path,
-                storage_backend_kind,
                 seed_snapshot: None,
+                woken: false,
             };
 
             self.vms.insert(vm_id.clone(), ManagedVm::new(instance));
@@ -229,18 +221,32 @@ impl VmManager {
             }
         }
 
-        // Resolve storage-backed disks: map each disk that has oci_image_ref set
-        // through the appropriate storage backend.
-        let storage_backend_kind = crate::storage::overlaybd::map_oci_disks(
-            self.storage_backends
-                .get(StoragePoolKind::Overlaybd)
-                .map(|backend| backend.as_ref()),
-            &vm_id,
-            &mut config.disks,
+        // Ensure runtime directory exists before creating per-VM initramfs,
+        // ephemeral upper disk, or cloud-init seed image inside it.
+        tokio::fs::create_dir_all(&self.runtime_dir)
+            .await
+            .map_err(VmManagerError::SpawnError)?;
+
+        let ephemeral_upper_path = self.ephemeral_upper_path(&vm_id);
+        let _image_pin = match crate::image_boot::prepare(
+            self.image_boot.as_deref(),
+            crate::image_boot::HypervisorCaps::CLOUD_HYPERVISOR,
+            &mut config,
+            &self.initramfs_path(&vm_id),
+            Some(&ephemeral_upper_path),
         )
         .await
-        .map_err(|e| VmManagerError::StorageError(e.to_string()))?
-        .then_some(StoragePoolKind::Overlaybd);
+        {
+            Ok(pin) => pin,
+            Err(e) => {
+                for tap in &tap_devices {
+                    Self::delete_tap_device(tap).await;
+                }
+                Self::cleanup_passt_processes(&mut passt_processes).await;
+                let _ = tokio::fs::remove_file(&ephemeral_upper_path).await;
+                return Err(VmManagerError::StorageError(e.to_string()));
+            }
+        };
 
         // Generate a cloud-init NoCloud seed image and attach it as a read-only
         // disk if the VM has cloud-init data configured.
@@ -269,60 +275,92 @@ impl VmManager {
             info!("Cloud-init seed disk attached for VM {}", vm_id);
         }
 
-        // Ensure runtime directory exists
-        tokio::fs::create_dir_all(&self.runtime_dir)
-            .await
-            .map_err(VmManagerError::SpawnError)?;
+        let (process, vm, serial_pty, console_pty) =
+            match self.define_on_new_vmm(&vm_id, &config).await {
+                Ok(defined) => defined,
+                Err(e) => {
+                    for tap in &tap_devices {
+                        Self::delete_tap_device(tap).await;
+                    }
+                    Self::cleanup_passt_processes(&mut passt_processes).await;
+                    return Err(e);
+                }
+            };
 
-        let socket_path = self.socket_path(&vm_id);
+        self.persist_config(&vm_id, &config).await;
         let vsock_socket_path = Self::vsock_socket_path_from_config(&config.vsock);
-        let log_path = self.log_path(&vm_id);
 
-        // Remove old socket if it exists
+        let instance = VmInstance {
+            summary: watch::Sender::new(VmSummary {
+                config,
+                status: VmStatus::Created,
+            }),
+            vmm: Vmm::Started(process),
+            vm,
+            socket_path: self.socket_path(&vm_id),
+            tap_devices,
+            passt_processes,
+            serial_pty_path: serial_pty,
+            console_pty_path: console_pty,
+            vsock_socket_path,
+            seed_snapshot: None,
+            woken: false,
+        };
+
+        let state = instance.summary.borrow().to_vm_state();
+
+        adding.finish([(vm_id.clone(), ManagedVm::new(instance))]);
+
+        info!("VM {} registered in manager", vm_id);
+        Ok(state)
+    }
+
+    /// Start a new Cloud Hypervisor for `vm_id`, with `config`'s VM defined in
+    /// it and not booted: for a VM being created, and for one whose Cloud
+    /// Hypervisor is gone. Its log is appended to, so that a VM keeps the log
+    /// of the VMM it had before, which says how that one ended. Returns the
+    /// process, an SDK handle on it and the VM's PTY paths. A step that fails
+    /// drops the process, which kills it.
+    async fn define_on_new_vmm(
+        &self,
+        vm_id: &str,
+        config: &ProtoVmConfig,
+    ) -> Result<(Child, VM<'static>, Option<String>, Option<String>), VmManagerError> {
+        let socket_path = self.socket_path(vm_id);
+
+        // Cloud Hypervisor won't listen on a path that exists, such as one a
+        // VMM before it left.
         if socket_path.exists() {
             let _ = tokio::fs::remove_file(&socket_path).await;
         }
-        if let Some(path) = &vsock_socket_path
+        if let Some(path) = Self::vsock_socket_path_from_config(&config.vsock)
             && path.exists()
         {
             let _ = tokio::fs::remove_file(path).await;
         }
 
-        // Spawn Cloud Hypervisor process directly
-        debug!(
-            "Spawning Cloud Hypervisor with socket: {}",
-            socket_path.display()
-        );
-
-        let log_file = tokio::fs::File::create(&log_path)
+        let log_file = tokio::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(self.log_path(vm_id))
             .await
             .map_err(VmManagerError::SpawnError)?
             .into_std()
             .await;
 
-        let process = match self.spawn_cloud_hypervisor(&vm_id, log_file) {
-            Ok(p) => p,
-            Err(e) => {
-                for tap in &tap_devices {
-                    Self::delete_tap_device(tap).await;
-                }
-                Self::cleanup_passt_processes(&mut passt_processes).await;
-                return Err(VmManagerError::SpawnError(e));
-            }
-        };
-
+        debug!(
+            "Spawning Cloud Hypervisor with socket: {}",
+            socket_path.display()
+        );
+        let process = self
+            .spawn_cloud_hypervisor(vm_id, log_file)
+            .map_err(VmManagerError::SpawnError)?;
         info!(
             "Cloud Hypervisor process started with PID: {:?}",
             process.id()
         );
 
-        if let Err(e) = Self::wait_for_api_socket(&socket_path).await {
-            for tap in &tap_devices {
-                Self::delete_tap_device(tap).await;
-            }
-            Self::cleanup_passt_processes(&mut passt_processes).await;
-            return Err(e);
-        }
+        Self::wait_for_api_socket(&socket_path).await?;
 
         // Validate kernel path before sending to CH
         if let Some(payload) = &config.payload {
@@ -347,79 +385,31 @@ impl VmManager {
         }
 
         // Convert proto config to SDK config
-        let sdk_config = self.proto_to_sdk_config(&config)?;
+        let sdk_config = self.proto_to_sdk_config(config)?;
         let json_config = serde_json::to_string(&sdk_config)
             .map_err(|e| VmManagerError::InvalidConfig(e.to_string()))?;
 
         info!("Creating VM with CH config: {}", json_config);
-
-        // Send create request via raw API
-        if let Err(e) =
-            Self::send_api_request(&socket_path, "PUT", "/api/v1/vm.create", Some(&json_config))
-                .await
-        {
-            for tap in &tap_devices {
-                Self::delete_tap_device(tap).await;
-            }
-            Self::cleanup_passt_processes(&mut passt_processes).await;
-            return Err(e);
-        }
-
+        Self::send_api_request(&socket_path, "PUT", "/api/v1/vm.create", Some(&json_config))
+            .await?;
         info!("VM {} created on Cloud Hypervisor", vm_id);
 
         // Query vm.info API to discover PTY paths.
         // Cloud Hypervisor exposes the allocated PTY device path in the
         // vm.info response (config.serial.file / config.console.file) after
         // vm.create completes.
-        let (serial_pty, console_pty) = self.query_pty_paths(&socket_path, &config).await;
+        let (serial_pty, console_pty) = self.query_pty_paths(&socket_path, config).await;
 
-        self.persist_config(&vm_id, &config).await;
-
-        // Parse VM ID as UUID for SDK
-        let vm_uuid = Uuid::parse_str(&vm_id)
-            .map_err(|e| VmManagerError::InvalidConfig(format!("Invalid VM ID: {}", e)))?;
-
-        // Connect to the CH instance via SDK
-        let machine_config = MachineConfig {
-            vm_id: vm_uuid,
-            socket_path: Cow::Owned(socket_path.clone()),
+        let vm = Machine::connect(MachineConfig {
+            vm_id: Uuid::parse_str(vm_id)
+                .map_err(|e| VmManagerError::InvalidConfig(format!("Invalid VM ID: {}", e)))?,
+            socket_path: Cow::Owned(socket_path),
             exec_path: Cow::Owned(self.ch_binary.clone()),
-        };
+        })
+        .await
+        .map_err(VmManagerError::SdkError)?;
 
-        let vm = match Machine::connect(machine_config).await {
-            Ok(vm) => vm,
-            Err(e) => {
-                for tap in &tap_devices {
-                    Self::delete_tap_device(tap).await;
-                }
-                Self::cleanup_passt_processes(&mut passt_processes).await;
-                return Err(e.into());
-            }
-        };
-
-        let instance = VmInstance {
-            summary: watch::Sender::new(VmSummary {
-                config,
-                status: VmStatus::Created,
-            }),
-            process: Some(process),
-            vm,
-            socket_path: socket_path.clone(),
-            tap_devices,
-            passt_processes,
-            serial_pty_path: serial_pty,
-            console_pty_path: console_pty,
-            vsock_socket_path,
-            storage_backend_kind,
-            seed_snapshot: None,
-        };
-
-        let state = instance.summary.borrow().to_vm_state();
-
-        adding.finish([(vm_id.clone(), ManagedVm::new(instance))]);
-
-        info!("VM {} registered in manager", vm_id);
-        Ok(state)
+        Ok((process, vm, serial_pty, console_pty))
     }
 
     /// Start a VM
@@ -429,12 +419,23 @@ impl VmManager {
         self.ensure_vm_registered(vm_id).await?;
 
         let (socket_path, proto_config) = {
-            let instance = self.lock_vm(vm_id).await?;
+            let mut instance = self.lock_vm(vm_id).await?;
+            // Its Cloud Hypervisor is gone, killed by a force stop or exited
+            // on its own: the VM is defined on a new one, as it was.
+            if matches!(instance.vmm, Vmm::Gone) {
+                let (process, vm, serial_pty, console_pty) =
+                    self.define_on_new_vmm(vm_id, &instance.config()).await?;
+                instance.vmm = Vmm::Started(process);
+                instance.vm = vm;
+                instance.serial_pty_path = serial_pty;
+                instance.console_pty_path = console_pty;
+            }
             (instance.socket_path.clone(), instance.config())
         };
 
         // Use raw API for boot so we get the full error response body
-        Self::send_api_request(&socket_path, "PUT", "/api/v1/vm.boot", None).await?;
+        Self::send_api_request_without_deadline(&socket_path, "PUT", "/api/v1/vm.boot", None)
+            .await?;
 
         if let Ok(instance) = self.lock_vm(vm_id).await {
             instance.set_status(VmStatus::Running);
@@ -475,9 +476,11 @@ impl VmManager {
         ) && Self::keeps_vm_after_guest_power_off(&socket_path).await;
         if !(takes_power_button && self.power_off_guest(vm_id, &socket_path).await) {
             // Best-effort: if CH is already gone (socket missing, connection refused),
-            // log a warning and continue — the VM is effectively stopped.
+            // log a warning and continue — the VM is effectively stopped. One
+            // that doesn't answer may still run the guest, which a force stop ends.
             match Self::send_api_request(&socket_path, "PUT", "/api/v1/vm.shutdown", None).await {
                 Ok(_) => {}
+                Err(e @ VmManagerError::NoAnswer(_)) => return Err(e),
                 Err(e) => {
                     warn!(
                         "VM {} CH shutdown request failed (treating as already stopped): {}",
@@ -555,19 +558,16 @@ impl VmManager {
     /// Force stop (hard power-off) a VM by killing the Cloud Hypervisor process.
     ///
     /// Unlike `stop_vm` (graceful shutdown), this immediately kills the CH process.
-    /// Unlike `delete_vm`, this preserves all VM resources (TAP devices, sockets,
-    /// configs) so the VM can be deleted or recreated later.
+    /// Unlike `delete_vm`, this preserves all VM resources (TAP devices,
+    /// configs), so that the VM can be deleted, or started again on a new
+    /// Cloud Hypervisor.
     pub async fn force_stop_vm(&self, vm_id: &str) -> Result<(), VmManagerError> {
         info!("Force stopping VM: {}", vm_id);
 
         let mut instance = self.lock_vm(vm_id).await?;
 
-        if let Some(mut process) = instance.process.take()
-            && let Err(e) = process.kill().await
-        {
-            warn!("Failed to kill CH process for VM {}: {}", vm_id, e);
-        }
-
+        let vmm = instance.vmm.take();
+        vmm.kill(&instance.socket_path).await;
         instance.stopped();
 
         info!("VM {} force stopped successfully", vm_id);
@@ -606,33 +606,86 @@ impl VmManager {
         Ok(())
     }
 
-    /// Delete a VM
+    /// Run `work` with the guest of `vm`, whose lock the caller holds,
+    /// paused. A running VM is paused for as long as `work` takes and resumed
+    /// even when it fails; a paused one stays paused. No status query reports
+    /// this pause: the lock keeps them from asking the VMM, and the VM's
+    /// published status stays as it was, unless the VM isn't resumed.
+    pub(super) async fn while_paused<T>(
+        vm: &VmInstance,
+        work: impl AsyncFnOnce() -> Result<T, VmmError>,
+    ) -> Result<T, VmmError> {
+        let was_running = match vm.status() {
+            VmStatus::Running => true,
+            VmStatus::Paused => false,
+            _ => return Err(VmmError::ProcessError("VM is not running".into())),
+        };
+        if was_running {
+            Self::send_api_request(&vm.socket_path, "PUT", "/api/v1/vm.pause", None).await?;
+        }
+        let done = work().await;
+        if was_running {
+            Self::send_api_request(&vm.socket_path, "PUT", "/api/v1/vm.resume", None)
+                .await
+                .inspect_err(|_| vm.set_status(VmStatus::Paused))?;
+        }
+        done
+    }
+
+    /// Delete a VM, a suspended one too.
     pub async fn delete_vm(&self, vm_id: &str) -> Result<(), VmManagerError> {
         info!("Deleting VM: {}", vm_id);
 
-        let mut instance = self
-            .remove_vm(vm_id)
-            .await
-            .ok_or_else(|| VmManagerError::VmNotFound(vm_id.to_string()))?;
+        match self.remove_vm(vm_id).await {
+            Some(instance) => self.release(vm_id, instance).await,
+            // A suspended VM is its files.
+            None if self.is_suspended(vm_id) => {}
+            None => return Err(VmManagerError::VmNotFound(vm_id.to_string())),
+        }
 
+        // Clean up persisted config
+        let config_path = self.config_path(vm_id);
+        if config_path.exists() {
+            let _ = tokio::fs::remove_file(&config_path).await;
+        }
+
+        // Clean up cloud-init seed image if present
+        let seed_path = self.cloud_init_seed_path(vm_id);
+        if tokio::fs::try_exists(&seed_path).await.unwrap_or(false) {
+            let _ = tokio::fs::remove_file(&seed_path).await;
+        }
+        let _ = tokio::fs::remove_file(self.initramfs_path(vm_id)).await;
+        let _ = tokio::fs::remove_file(self.ephemeral_upper_path(vm_id)).await;
+
+        if let Err(e) = crate::vmm::suspend::remove(&self.suspended_dir(vm_id)).await {
+            warn!("{e}");
+        }
+
+        info!("VM {} deleted successfully", vm_id);
+        Ok(())
+    }
+
+    /// Stop `instance`'s Cloud Hypervisor, and let go of what its run held:
+    /// its sockets, TAPs, passt backends, events, and the snapshot it was
+    /// restored from (a fork's, or a woken VM's own). Its files stay.
+    pub(super) async fn release(&self, vm_id: &str, mut instance: VmInstance) {
         // Try to shutdown via SDK first, without waiting on a VMM that has
-        // stopped answering.
-        match tokio::time::timeout(VMM_ANSWER_TIMEOUT, instance.vm.shutdown()).await {
-            Ok(Ok(())) => {}
-            Ok(Err(e)) => warn!("Failed to shutdown VM via SDK: {}", e),
-            Err(_) => warn!(
-                "VM {} Cloud Hypervisor did not answer vm.shutdown within {}s",
-                vm_id,
-                VMM_ANSWER_TIMEOUT.as_secs()
-            ),
+        // stopped answering. One that is gone has nothing to shut down.
+        if !matches!(instance.vmm, Vmm::Gone) {
+            match tokio::time::timeout(VMM_ANSWER_TIMEOUT, instance.vm.shutdown()).await {
+                Ok(Ok(())) => {}
+                Ok(Err(e)) => warn!("Failed to shutdown VM via SDK: {}", e),
+                Err(_) => warn!(
+                    "VM {} Cloud Hypervisor did not answer vm.shutdown within {}s",
+                    vm_id,
+                    VMM_ANSWER_TIMEOUT.as_secs()
+                ),
+            }
         }
 
-        // Kill the process if we have it
-        if let Some(mut process) = instance.process.take()
-            && let Err(e) = process.kill().await
-        {
-            warn!("Failed to kill CH process: {}", e);
-        }
+        // The process this node started, or the one it found at startup.
+        let vmm = instance.vmm.take();
+        vmm.kill(&instance.socket_path).await;
 
         // Clean up socket
         if instance.socket_path.exists() {
@@ -644,24 +697,17 @@ impl VmManager {
             let _ = tokio::fs::remove_file(vsock_socket_path).await;
         }
 
-        // Clean up persisted config and Cloud Hypervisor's events
-        for path in [self.config_path(vm_id), self.events_path(vm_id)] {
-            if path.exists() {
-                let _ = tokio::fs::remove_file(&path).await;
-            }
+        // Cloud Hypervisor's events
+        let events_path = self.events_path(vm_id);
+        if events_path.exists() {
+            let _ = tokio::fs::remove_file(&events_path).await;
         }
 
-        // A fork's snapshot, which its memory mapped.
+        // The snapshot it was restored from, which its memory mapped.
         if let Err(e) = tokio::fs::remove_dir_all(self.fork_dir(vm_id)).await
             && e.kind() != std::io::ErrorKind::NotFound
         {
             warn!("Failed to remove the fork snapshot of VM {}: {}", vm_id, e);
-        }
-
-        // Clean up cloud-init seed image if present
-        let seed_path = self.cloud_init_seed_path(vm_id);
-        if tokio::fs::try_exists(&seed_path).await.unwrap_or(false) {
-            let _ = tokio::fs::remove_file(&seed_path).await;
         }
 
         // Clean up TAP devices created by qarax-node
@@ -671,26 +717,39 @@ impl VmManager {
 
         // Stop passt backends created by qarax-node
         Self::cleanup_passt_processes(&mut instance.passt_processes).await;
-
-        // Unmap storage backend device if this VM used one
-        if let Some(kind) = instance.storage_backend_kind
-            && let Some(backend) = self.storage_backends.get(kind)
-            && let Err(e) = backend.unmap(vm_id).await
-        {
-            warn!("Failed to unmap storage for VM {}: {}", vm_id, e);
-        }
-
-        info!("VM {} deleted successfully", vm_id);
-        Ok(())
     }
 
     /// Get VM info
     pub async fn get_vm_info(&self, vm_id: &str) -> Result<VmState, VmManagerError> {
-        let instance = self.lock_vm(vm_id).await?;
+        // An operation that holds the VM for longer, such as a snapshot
+        // copying its disks, isn't waited for: the VM is as it last was.
+        let Ok(instance) = tokio::time::timeout(VMM_ANSWER_TIMEOUT, self.lock_vm(vm_id)).await
+        else {
+            return self
+                .vms
+                .get(vm_id, |vm| vm.summary.borrow().to_vm_state())
+                .ok_or_else(|| VmManagerError::VmNotFound(vm_id.to_string()));
+        };
+        let mut instance = instance?;
 
-        // Live status from CH; the last known one if it can't be had.
+        // A VMM that exited on its own, as one does when KVM fails to enter
+        // its guest, leaves its VM stopped, as a force stop does.
+        if let Some(status) = instance.vmm.exited() {
+            warn!(
+                "VM {}'s Cloud Hypervisor exited ({}), so the VM is stopped; its log: {}",
+                vm_id,
+                status,
+                self.log_path(vm_id).display()
+            );
+            instance.stopped();
+        }
+
+        // Live status from CH; the last known one if it can't be had. One
+        // that is gone has none.
         let mut memory_actual_size = None;
-        if let Ok(info) = Self::query_vm_info(&instance.socket_path).await {
+        if !matches!(instance.vmm, Vmm::Gone)
+            && let Ok(info) = Self::query_vm_info(&instance.socket_path).await
+        {
             instance.set_status(vm_status_from_sdk(info.state));
             memory_actual_size = Some(info.memory_actual_size);
         }
@@ -729,20 +788,30 @@ impl VmManager {
         self.vms.list(|vm| vm.summary.borrow().to_vm_state())
     }
 
+    /// Manifest digests (`sha256:<hex>`) of EROFS images currently referenced by
+    /// VMs managed on this node (protected from cache GC eviction).
+    pub async fn active_erofs_digests(&self) -> std::collections::HashSet<String> {
+        self.list_vms()
+            .await
+            .into_iter()
+            .filter_map(|state| state.config)
+            .filter_map(|config| crate::image_boot::active_erofs_digest(&config))
+            .collect()
+    }
+
     /// Check whether the Cloud Hypervisor process for a VM is still alive.
     ///
-    /// Returns `false` if the process has exited, is a zombie, or was never
-    /// tracked (e.g. a recovered VM).
+    /// Returns `false` once it has exited or was killed. One found at startup
+    /// counts as alive while its socket is there.
     pub async fn is_vm_process_alive(&self, vm_id: &str) -> bool {
         let Ok(mut instance) = self.lock_vm(vm_id).await else {
             return false;
         };
-        match &mut instance.process {
-            Some(child) => child.try_wait().ok().flatten().is_none(),
-            None => {
-                // No process handle (recovered VM) — check socket reachability
-                instance.socket_path.exists()
-            }
+        match &mut instance.vmm {
+            Vmm::Started(child) => child.try_wait().ok().flatten().is_none(),
+            // Not this node's child: check socket reachability
+            Vmm::Found => instance.socket_path.exists(),
+            Vmm::Gone => false,
         }
     }
 }

@@ -1,15 +1,13 @@
 use clap::{Args, Subcommand};
-use tabled::{Table, Tabled, settings::Style};
-
-use crate::{
-    api::{
-        self,
-        models::{NewLifecycleHook, UpdateLifecycleHook},
-    },
-    client::Client,
+use qarax_api::lifecycle_hooks::{
+    HookExecution, HookScope, LifecycleHook, NewLifecycleHook, UpdateLifecycleHook,
 };
 
-use super::{OutputFormat, print_output, resolve_hook_id};
+use super::Change;
+use crate::{
+    client::{Call, Client, NO_QUERY, create, delete, get, list, resolve},
+    output::{OutputFormat, created, emit, emit_list, or_dash, row},
+};
 
 #[derive(Args)]
 pub struct HookArgs {
@@ -34,15 +32,15 @@ enum HookCommand {
         /// Webhook URL to POST events to
         #[arg(long)]
         url: String,
-        /// Hook scope: global, vm, or tag
-        #[arg(long, default_value = "global")]
-        scope: String,
+        /// Hook scope
+        #[arg(long, value_enum, default_value = "global")]
+        scope: HookScope,
         /// Scope value (VM ID for vm scope, tag name for tag scope)
         #[arg(long)]
         scope_value: Option<String>,
-        /// Comma-separated list of events to trigger on (empty = all)
-        #[arg(long)]
-        events: Option<String>,
+        /// Comma-separated list of events to trigger on (none: all)
+        #[arg(long, value_delimiter = ',')]
+        events: Vec<String>,
         /// HMAC secret for payload signing
         #[arg(long)]
         secret: Option<String>,
@@ -57,9 +55,9 @@ enum HookCommand {
         /// Enable or disable the hook
         #[arg(long)]
         active: Option<bool>,
-        /// New scope: global, vm, or tag
-        #[arg(long)]
-        scope: Option<String>,
+        /// New scope
+        #[arg(long, value_enum)]
+        scope: Option<HookScope>,
         /// New scope value
         #[arg(long)]
         scope_value: Option<String>,
@@ -67,8 +65,8 @@ enum HookCommand {
         #[arg(long, conflicts_with = "scope_value")]
         clear_scope_value: bool,
         /// New comma-separated events list
-        #[arg(long)]
-        events: Option<String>,
+        #[arg(long, value_delimiter = ',')]
+        events: Option<Vec<String>>,
         /// New HMAC secret
         #[arg(long)]
         secret: Option<String>,
@@ -88,98 +86,39 @@ enum HookCommand {
     },
 }
 
-#[derive(Tabled)]
-struct HookRow {
-    #[tabled(rename = "ID")]
-    id: String,
-    #[tabled(rename = "Name")]
-    name: String,
-    #[tabled(rename = "URL")]
-    url: String,
-    #[tabled(rename = "Scope")]
-    scope: String,
-    #[tabled(rename = "Events")]
-    events: String,
-    #[tabled(rename = "Active")]
-    active: String,
-}
+row!(LifecycleHook, |hook| {
+    "ID": hook.id,
+    "Name": hook.name,
+    "URL": hook.url,
+    "Scope": match &hook.scope_value {
+        Some(value) => format!("{}:{value}", hook.scope),
+        None => hook.scope.to_string(),
+    },
+    "Events": match hook.events.is_empty() {
+        true => "*".to_string(),
+        false => hook.events.join(","),
+    },
+    "Active": hook.active,
+});
 
-#[derive(Tabled)]
-struct ExecutionRow {
-    #[tabled(rename = "ID")]
-    id: String,
-    #[tabled(rename = "VM")]
-    vm_id: String,
-    #[tabled(rename = "Prev Status")]
-    previous_status: String,
-    #[tabled(rename = "New Status")]
-    new_status: String,
-    #[tabled(rename = "Status")]
-    status: String,
-    #[tabled(rename = "Attempts")]
-    attempts: String,
-    #[tabled(rename = "Created")]
-    created_at: String,
-}
+row!(HookExecution, |execution| {
+    "ID": execution.id,
+    "VM": execution.vm_id,
+    "Transition": format!("{} -> {}", execution.previous_status, execution.new_status),
+    "Status": execution.status,
+    "Attempts": format!("{}/{}", execution.attempt_count, execution.max_attempts),
+    "Response": or_dash(execution.response_status),
+    "Created": execution.created_at,
+});
 
 pub async fn run(args: HookArgs, client: &Client, output: OutputFormat) -> anyhow::Result<()> {
+    let hook_id = |hook: String| async move { resolve::<LifecycleHook>(client, &hook).await };
     match args.command {
-        HookCommand::List => {
-            let hooks = api::hooks::list(client, None).await?;
-            if !matches!(output, OutputFormat::Table) {
-                print_output(&hooks, output)?;
-            } else {
-                let rows: Vec<HookRow> = hooks
-                    .iter()
-                    .map(|h| {
-                        let scope_display = match h.scope_value.as_deref() {
-                            Some(v) => format!("{}:{}", h.scope, v),
-                            None => h.scope.clone(),
-                        };
-                        let events_display = if h.events.is_empty() {
-                            "*".to_string()
-                        } else {
-                            h.events.join(",")
-                        };
-                        HookRow {
-                            id: h.id.to_string(),
-                            name: h.name.clone(),
-                            url: h.url.clone(),
-                            scope: scope_display,
-                            events: events_display,
-                            active: h.active.to_string(),
-                        }
-                    })
-                    .collect();
-                println!("{}", Table::new(rows).with(Style::psql()));
-            }
-        }
-
-        HookCommand::Get { hook } => {
-            let id = resolve_hook_id(client, &hook).await?;
-            let h = api::hooks::get(client, id).await?;
-            if !matches!(output, OutputFormat::Table) {
-                print_output(&h, output)?;
-            } else {
-                println!("ID:          {}", h.id);
-                println!("Name:        {}", h.name);
-                println!("URL:         {}", h.url);
-                println!("Scope:       {}", h.scope);
-                if let Some(ref sv) = h.scope_value {
-                    println!("Scope Value: {sv}");
-                }
-                let events_display = if h.events.is_empty() {
-                    "* (all)".to_string()
-                } else {
-                    h.events.join(", ")
-                };
-                println!("Events:      {events_display}");
-                println!("Active:      {}", h.active);
-                println!("Created:     {}", h.created_at);
-                println!("Updated:     {}", h.updated_at);
-            }
-        }
-
+        HookCommand::List => emit_list(&list::<LifecycleHook>(client, &NO_QUERY).await?, output),
+        HookCommand::Get { hook } => emit(
+            &get::<LifecycleHook>(client, hook_id(hook).await?).await?,
+            output,
+        ),
         HookCommand::Create {
             name,
             url,
@@ -188,25 +127,16 @@ pub async fn run(args: HookArgs, client: &Client, output: OutputFormat) -> anyho
             events,
             secret,
         } => {
-            let events_vec = events
-                .map(|e| e.split(',').map(|s| s.trim().to_string()).collect())
-                .unwrap_or_default();
-            let new_hook = NewLifecycleHook {
+            let new = NewLifecycleHook {
                 name,
                 url,
                 secret,
                 scope,
                 scope_value,
-                events: events_vec,
+                events,
             };
-            let id = api::hooks::create(client, &new_hook).await?;
-            if !matches!(output, OutputFormat::Table) {
-                print_output(&serde_json::json!({ "hook_id": id }), output)?;
-            } else {
-                println!("Created hook: {id}");
-            }
+            created("hook", create::<LifecycleHook>(client, &new).await?, output)
         }
-
         HookCommand::Update {
             hook,
             url,
@@ -218,60 +148,34 @@ pub async fn run(args: HookArgs, client: &Client, output: OutputFormat) -> anyho
             secret,
             clear_secret,
         } => {
-            let id = resolve_hook_id(client, &hook).await?;
-            let events_vec = events.map(|e| e.split(',').map(|s| s.trim().to_string()).collect());
-            let req = UpdateLifecycleHook {
+            let id = hook_id(hook).await?;
+            let update = UpdateLifecycleHook {
                 url,
-                secret: if clear_secret {
-                    Some(None)
-                } else {
-                    secret.map(Some)
-                },
+                secret: Change::from_flags(secret, clear_secret).patch(),
                 scope,
-                scope_value: if clear_scope_value {
-                    Some(None)
-                } else {
-                    scope_value.map(Some)
-                },
-                events: events_vec,
+                scope_value: Change::from_flags(scope_value, clear_scope_value).patch(),
+                events,
                 active,
             };
-            let updated = api::hooks::update(client, id, &req).await?;
-            if !matches!(output, OutputFormat::Table) {
-                print_output(&updated, output)?;
-            } else {
-                println!("Updated hook: {}", updated.name);
-            }
+            let hook: LifecycleHook = client
+                .patch(&format!("/hooks/{id}"))
+                .json(&update)
+                .fetch()
+                .await?;
+            emit(&hook, output)
         }
-
         HookCommand::Delete { hook } => {
-            let id = resolve_hook_id(client, &hook).await?;
-            api::hooks::delete(client, id).await?;
+            let id = hook_id(hook).await?;
+            delete::<LifecycleHook>(client, id).await?;
             println!("Deleted hook: {id}");
+            Ok(())
         }
-
         HookCommand::Executions { hook } => {
-            let id = resolve_hook_id(client, &hook).await?;
-            let executions = api::hooks::list_executions(client, id).await?;
-            if !matches!(output, OutputFormat::Table) {
-                print_output(&executions, output)?;
-            } else {
-                let rows: Vec<ExecutionRow> = executions
-                    .iter()
-                    .map(|e| ExecutionRow {
-                        id: e.id.to_string(),
-                        vm_id: e.vm_id.to_string(),
-                        previous_status: e.previous_status.clone(),
-                        new_status: e.new_status.clone(),
-                        status: e.status.clone(),
-                        attempts: format!("{}/{}", e.attempt_count, e.max_attempts),
-                        created_at: e.created_at.clone(),
-                    })
-                    .collect();
-                println!("{}", Table::new(rows).with(Style::psql()));
-            }
+            let id = hook_id(hook).await?;
+            let executions: Vec<HookExecution> = client
+                .list(&format!("/hooks/{id}/executions"), &NO_QUERY, usize::MAX)
+                .await?;
+            emit_list(&executions, output)
         }
     }
-
-    Ok(())
 }

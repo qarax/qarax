@@ -16,8 +16,13 @@ scheduling:
   memory_oversubscription_ratio: 1.0
   cpu_oversubscription_ratio: 4.0
   disk_headroom_bytes: 10737418240
-  memory_health_floor_bytes: 1073741824
-  fork_memory_headroom_ratio: 0.25
+  memory_health_floor_ratio: 0.1
+  unmeasured_memory_ratio: 0.25
+  cpu_load_ratio: 1.0
+# images:
+#   # A registry where hosts share the EROFS images they build, so each image
+#   # is built once (docs/OCI_IMAGES.md). Overridden by IMAGES_REGISTRY_URL.
+#   registry_url: "http://registry.example.com:5000"
 ha:
   enabled: true
   failover_grace_seconds: 60

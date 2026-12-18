@@ -9,9 +9,6 @@ dependencies = [
     "httpx2>=2.13.1",
     "protobuf>=5.29.3",
     "opentelemetry-proto>=1.31.0",
-    "python-dateutil>=2.9.0",
-    "attrs>=25.4.0",
-    "qarax-api-client",
     "asyncssh>=2.22.0",
     "pytest-timeout>=2.2.0",
     "websockets>=15.0",
@@ -23,8 +20,10 @@ dev = [
     "pytest-xdist>=3.5.0",
 ]
 
-[tool.uv.sources]
-qarax-api-client = { path = "../python-sdk/qarax-api-client", editable = true }
+[dependency-groups]
+dev = [
+    "ruff==0.17.6",
+]
 
 # Pyflakes only (undefined names, unused imports). E2E runs on master and
 # labelled PRs only, so `make check-e2e-lint` catches these on every PR.

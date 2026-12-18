@@ -6,8 +6,8 @@ use sqlx::PgPool;
 use crate::{
     App,
     configuration::{
-        AuthSettings, DatabaseSettings, HaSettings, SandboxSettings, SchedulingSettings,
-        VmDefaultsSettings,
+        AuthSettings, DatabaseSettings, HaSettings, ImageSettings, SchedulingSettings,
+        VmDefaultsSettings, VmRunSettings,
     },
     handlers::app,
 };
@@ -19,7 +19,8 @@ pub async fn run(
     database: DatabaseSettings,
     vm_defaults: VmDefaultsSettings,
     scheduling: SchedulingSettings,
-    sandbox: SandboxSettings,
+    vm_run: VmRunSettings,
+    images: ImageSettings,
     auth: AuthSettings,
     ha: HaSettings,
     control_plane_architecture: String,
@@ -37,7 +38,8 @@ pub async fn run(
         database,
         vm_defaults,
         scheduling,
-        sandbox,
+        vm_run,
+        images,
         auth,
         control_plane_architecture,
     );
@@ -55,11 +57,11 @@ pub async fn run(
     // Spawn background task to deliver lifecycle hook webhooks
     tokio::spawn(crate::hook_executor::start_hook_executor(a.clone()));
 
-    // Spawn background task to reap idle sandboxes
-    tokio::spawn(crate::sandbox_reaper::start_sandbox_reaper(a.clone()));
+    // Spawn background task to delete idle VMs
+    tokio::spawn(crate::idle_reaper::start_idle_reaper(a.clone()));
 
-    // Spawn background task to keep configured sandbox pools prewarmed
-    tokio::spawn(crate::sandbox_pool_manager::start_sandbox_pool_manager(
+    // Spawn background task to keep the templates' pools filled
+    tokio::spawn(crate::template_pool_manager::start_template_pool_manager(
         a.clone(),
     ));
 

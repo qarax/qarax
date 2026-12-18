@@ -1,22 +1,27 @@
+// Tests set up rows with ad hoc SQL. Production code uses the checked query
+// macros (clippy.toml), which the build without cfg(test) still enforces.
+#![cfg_attr(test, allow(clippy::disallowed_methods))]
+
 pub mod auth;
 pub mod configuration;
 pub mod database;
 pub mod errors;
 pub mod grpc_client;
+pub mod guest;
 pub mod ha_monitor;
 pub mod handlers;
 pub mod hook_executor;
 pub mod host_deployer;
+pub mod idle_reaper;
 pub mod model;
 pub mod network_policy;
 pub mod pagination;
 pub mod resource_monitor;
-pub mod sandbox_pool_manager;
-pub mod sandbox_reaper;
-pub mod sandbox_runtime;
 pub mod secret_provider;
 pub mod startup;
 pub mod storage_cleanup;
+pub mod template_pool_manager;
+pub mod template_vms;
 #[cfg(test)]
 mod test_support;
 pub mod transfer_executor;
@@ -29,7 +34,8 @@ use std::sync::{
 };
 
 use crate::configuration::{
-    AuthSettings, DatabaseSettings, SandboxSettings, SchedulingSettings, VmDefaultsSettings,
+    AuthSettings, DatabaseSettings, ImageSettings, SchedulingSettings, VmDefaultsSettings,
+    VmRunSettings,
 };
 use crate::secret_provider::{ExternalSecretProvider, SecretProvider};
 
@@ -42,7 +48,8 @@ pub struct App {
     database: DatabaseSettings,
     vm_defaults: VmDefaultsSettings,
     scheduling: SchedulingSettings,
-    sandbox: SandboxSettings,
+    vm_run: VmRunSettings,
+    images: ImageSettings,
     auth: AuthSettings,
     control_plane_architecture: Arc<str>,
     maintenance_mode: Arc<AtomicBool>,
@@ -56,7 +63,7 @@ impl std::fmt::Debug for App {
         f.debug_struct("App")
             .field("vm_defaults", &self.vm_defaults)
             .field("scheduling", &self.scheduling)
-            .field("sandbox", &self.sandbox)
+            .field("vm_run", &self.vm_run)
             .field(
                 "control_plane_architecture",
                 &self.control_plane_architecture,
@@ -73,7 +80,8 @@ impl App {
         database: DatabaseSettings,
         vm_defaults: VmDefaultsSettings,
         scheduling: SchedulingSettings,
-        sandbox: SandboxSettings,
+        vm_run: VmRunSettings,
+        images: ImageSettings,
         auth: AuthSettings,
         control_plane_architecture: String,
     ) -> Self {
@@ -82,7 +90,8 @@ impl App {
             database,
             vm_defaults,
             scheduling,
-            sandbox,
+            vm_run,
+            images,
             auth,
             control_plane_architecture: Arc::from(control_plane_architecture),
             maintenance_mode: Arc::new(AtomicBool::new(false)),
@@ -97,7 +106,8 @@ impl App {
         database: DatabaseSettings,
         vm_defaults: VmDefaultsSettings,
         scheduling: SchedulingSettings,
-        sandbox: SandboxSettings,
+        vm_run: VmRunSettings,
+        images: ImageSettings,
         auth: AuthSettings,
         control_plane_architecture: String,
     ) -> Self {
@@ -107,7 +117,8 @@ impl App {
             database,
             vm_defaults,
             scheduling,
-            sandbox,
+            vm_run,
+            images,
             auth,
             control_plane_architecture: Arc::from(control_plane_architecture),
             maintenance_mode: Arc::new(AtomicBool::new(false)),
@@ -136,8 +147,12 @@ impl App {
         &self.scheduling
     }
 
-    pub fn sandbox(&self) -> &SandboxSettings {
-        &self.sandbox
+    pub fn vm_run(&self) -> &VmRunSettings {
+        &self.vm_run
+    }
+
+    pub fn images(&self) -> &ImageSettings {
+        &self.images
     }
 
     pub fn auth(&self) -> &AuthSettings {

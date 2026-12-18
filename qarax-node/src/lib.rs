@@ -1,11 +1,13 @@
 pub mod cloud_hypervisor;
 pub mod cloud_init;
 pub mod disk_image;
+pub mod erofs;
 pub mod firecracker;
+pub mod image_boot;
 pub mod image_preflight;
 pub mod networking;
 pub mod oci_config;
-pub mod overlaybd;
+pub mod registry;
 pub mod rpc;
 pub mod services;
 pub mod snapshot;

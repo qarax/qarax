@@ -1,8 +1,9 @@
 """
 E2E tests for the web UI: the control-plane image serves its build at /ui, the
-console connection the UI makes reaches a VM's serial console, and in a real
+console connection the UI makes reaches a VM's console, on the serial port or
+on the virtio console, and in a real
 browser (headless Chromium) the UI signs in, creates, starts and deletes a VM,
-takes a VM's snapshot and restores it from it, creates a sandbox, runs a
+takes a VM's snapshot and restores it from it, runs a VM of a template, runs a
 command in it and deletes it, makes a VM from a VM template and deletes the
 template, and creates a network and a storage pool, attaches each to a host,
 detaches it and deletes it.
@@ -14,22 +15,23 @@ import uuid
 
 import httpx2
 import pytest
-from qarax_api_client import Client
-from qarax_api_client.api.vms import create as create_vm
-from qarax_api_client.api.vms import delete as delete_vm
-from qarax_api_client.api.vms import force_stop as force_stop_vm
-from qarax_api_client.api.vms import start as start_vm
-from qarax_api_client.models import Hypervisor, NewVm, VmStatus
 from playwright.async_api import Page, async_playwright, expect
 from websockets.asyncio.client import connect
 
 from helpers import (
-    AUTH_HEADERS,
+    MIB,
     QARAX_TEST_TOKEN,
     QARAX_URL,
-    call_api,
-    call_api_detailed,
-    wait_for_status,
+    create_vm,
+    local_pool,
+    start_vm,
+    up_hosts,
+)
+from test_vm_run import (
+    bootable_template,
+    run_vm,
+    vm_cleanup,
+    wait_until_ready,
 )
 
 CONSOLE_DEADLINE_SECONDS = 90
@@ -51,53 +53,64 @@ def test_ui_is_served():
     assert "immutable" in asset.headers["cache-control"]
 
 
-@pytest.mark.asyncio
-async def test_console_with_token_subprotocol():
+async def test_console_with_token_subprotocol(client):
     """The console as the UI attaches to it: a browser can't set the
     Authorization header on a WebSocket, so the token goes as a subprotocol.
     What is typed reaches the guest and comes back: the guest's serial tty
     echoes it (qarax-node keeps its end of the PTY raw, so only the guest
     echoes). The test guest's console runs a script, not a shell, so echo is
     what it answers with."""
-    async with Client(base_url=QARAX_URL, headers=AUTH_HEADERS) as c:
-        new_vm = NewVm(
-            name="test-webui-console",
-            hypervisor=Hypervisor.CLOUD_HV,
-            boot_vcpus=1,
-            max_vcpus=1,
-            memory_size=256 * 1024 * 1024,
-        )
-        vm_id = str(await call_api(create_vm, client=c, body=new_vm))
-        try:
-            await call_api(start_vm, client=c, vm_id=vm_id)
-            await wait_for_status(c, vm_id, VmStatus.RUNNING)
+    vm_id = await create_vm(client, "test-webui-console")
+    try:
+        await start_vm(client, vm_id)
+        await assert_console_echoes(vm_id)
+    finally:
+        await client.post(f"/vms/{vm_id}/force-stop")
+        await client.delete(f"/vms/{vm_id}")
 
-            url = QARAX_URL.replace("http", "ws", 1) + f"/v1/vms/{vm_id}/console/attach"
-            token = QARAX_TEST_TOKEN.encode().hex()
-            async with connect(
-                url, subprotocols=["qarax.console", f"qarax.bearer.{token}"]
-            ) as ws:
-                assert ws.subprotocol == "qarax.console"
-                marker = f"qarax-ui-{uuid.uuid4().hex[:12]}".encode()
-                output = b""
-                deadline = asyncio.get_running_loop().time() + CONSOLE_DEADLINE_SECONDS
+
+async def assert_console_echoes(vm_id):
+    """What is typed on the VM's console, as the UI attaches to it, reaches
+    the guest and comes back."""
+    url = QARAX_URL.replace("http", "ws", 1) + f"/v1/vms/{vm_id}/console/attach"
+    token = QARAX_TEST_TOKEN.encode().hex()
+    async with connect(
+        url, subprotocols=["qarax.console", f"qarax.bearer.{token}"]
+    ) as ws:
+        assert ws.subprotocol == "qarax.console"
+        marker = f"qarax-ui-{uuid.uuid4().hex[:12]}".encode()
+        output = b""
+        deadline = asyncio.get_running_loop().time() + CONSOLE_DEADLINE_SECONDS
+        while marker not in output:
+            assert asyncio.get_running_loop().time() < deadline, (
+                f"the guest didn't echo what was typed; the console said: {output[-800:]!r}"
+            )
+            # Again until the guest's console is open to take it.
+            await ws.send(marker + b"\r")
+            try:
                 while marker not in output:
-                    assert asyncio.get_running_loop().time() < deadline, (
-                        f"the guest didn't echo what was typed; the console said: {output[-800:]!r}"
-                    )
-                    # Again until the guest's console is open to take it.
-                    await ws.send(marker + b"\r")
-                    try:
-                        while marker not in output:
-                            frame = await asyncio.wait_for(ws.recv(), timeout=3)
-                            # A text frame is the server's: it couldn't attach.
-                            assert isinstance(frame, bytes), frame
-                            output += frame
-                    except TimeoutError:
-                        pass
-        finally:
-            await call_api_detailed(force_stop_vm, client=c, vm_id=vm_id)
-            await call_api(delete_vm, client=c, vm_id=vm_id)
+                    frame = await asyncio.wait_for(ws.recv(), timeout=3)
+                    # A text frame is the server's: it couldn't attach.
+                    assert isinstance(frame, bytes), frame
+                    output += frame
+            except TimeoutError:
+                pass
+
+
+async def test_console_on_the_virtio_console(client):
+    """A Cloud Hypervisor guest whose kernel console is the virtio console
+    (console=hvc0), as one booting an image has, has its serial port off:
+    attaching reaches the virtio console instead."""
+    async with (
+        bootable_template(
+            client, "cloud_hv", kernel_params="console=hvc0"
+        ) as template_id,
+        vm_cleanup(client) as made,
+    ):
+        created = await run_vm(client, f"test-hvc0-{uuid.uuid4().hex[:8]}", template_id)
+        made.append(f"/vms/{created['vm_id']}")
+        await wait_until_ready(client, created)
+        await assert_console_echoes(created["vm_id"])
 
 
 @pytest.fixture
@@ -122,7 +135,6 @@ async def test_browser_pages_load(page: Page):
     from the API, in the browser, without an error."""
     sections = [
         "Virtual machines",
-        "Sandboxes",
         "VM templates",
         "Hosts",
         "Networks",
@@ -156,7 +168,7 @@ async def test_browser_pages_load(page: Page):
     ).to_have_count(0)
 
 
-async def test_browser_create_start_delete_vm(page: Page):
+async def test_browser_create_start_delete_vm(page: Page, client):
     """A VM's life through the UI: the create form makes it, its page starts
     it and follows it to running, and Delete, once confirmed, removes it."""
     name = f"test-webui-browser-{uuid.uuid4().hex[:8]}"
@@ -188,182 +200,152 @@ async def test_browser_create_start_delete_vm(page: Page):
         await dialog.get_by_role("button", name="Delete", exact=True).click()
         await expect(page).to_have_url(re.compile(r"/ui/vms$"))
         await expect(page.get_by_role("link", name=name, exact=True)).to_have_count(0)
-        assert not vms_named(name), f"{name} is still there after Delete"
+        assert not await named(client, "vms", name), (
+            f"{name} is still there after Delete"
+        )
     finally:
-        for vm in vms_named(name):
-            httpx2.delete(f"{QARAX_URL}/v1/vms/{vm['id']}", headers=AUTH_HEADERS)
+        for vm in await named(client, "vms", name):
+            await client.delete(f"/vms/{vm['id']}")
 
 
-async def test_browser_vm_snapshot_restore(page: Page):
+async def test_browser_vm_snapshot_restore(page: Page, client):
     """A VM's Storage tab: it lists the VM's disks (none, for a VM booted
     from a kernel), takes a snapshot of the running VM, restores the stopped
     VM from it to running, and deletes it once confirmed."""
     suffix = uuid.uuid4().hex[:8]
     name = f"test-webui-snapshot-{suffix}"
     snapshot = f"before-{suffix}"
-    hosts = httpx2.get(f"{QARAX_URL}/v1/hosts", headers=AUTH_HEADERS).json()["items"]
-    up = [host for host in hosts if host["status"] == "up"]
+    up = await up_hosts(client)
     assert up, "Expected at least one UP host"
-    # Snapshots go to an active pool that isn't OverlayBD.
-    pool = httpx2.post(
-        f"{QARAX_URL}/v1/storage-pools",
-        json={
-            "name": f"test-webui-snapshots-{suffix}",
-            "pool_type": "local",
-            "config": {"path": "/var/lib/qarax/snapshots"},
-        },
-        headers=AUTH_HEADERS,
+    # Snapshots go to an active pool.
+    pool_id = await local_pool(
+        client,
+        f"test-webui-snapshots-{suffix}",
+        "/var/lib/qarax/snapshots",
+        [up[0]["id"]],
     )
-    pool.raise_for_status()
-    pool_id = pool.text.strip('"')
-    async with Client(base_url=QARAX_URL, headers=AUTH_HEADERS) as c:
-        try:
-            httpx2.post(
-                f"{QARAX_URL}/v1/storage-pools/{pool_id}/hosts",
-                json={"host_id": up[0]["id"]},
-                headers=AUTH_HEADERS,
-            ).raise_for_status()
-            new_vm = NewVm(
-                name=name,
-                hypervisor=Hypervisor.CLOUD_HV,
-                boot_vcpus=1,
-                max_vcpus=1,
-                memory_size=256 * 1024 * 1024,
-            )
-            vm_id = str(await call_api(create_vm, client=c, body=new_vm))
-            await call_api(start_vm, client=c, vm_id=vm_id)
-            await wait_for_status(c, vm_id, VmStatus.RUNNING)
-
-            nav = page.get_by_role("navigation", name="Global")
-            await nav.get_by_role("link", name="Virtual machines").click()
-            # In the VM list: until the page changes, the overview's recent
-            # changes link the VM once per status change.
-            await (
-                page.get_by_role("table", name="Virtual machines")
-                .get_by_role("link", name=name, exact=True)
-                .click()
-            )
-            await page.get_by_role("tab", name="Storage").click()
-            await expect(
-                page.get_by_text("None: it boots from a kernel")
-            ).to_be_visible()
-            await expect(
-                page.get_by_role("alert").filter(has_text="Couldn't load")
-            ).to_have_count(0)
-
-            await page.get_by_role("textbox", name="Snapshot name").fill(snapshot)
-            await page.get_by_role("button", name="Take snapshot").click()
-            snapshots = page.get_by_role("table", name="Snapshots")
-            await expect(
-                snapshots.get_by_role("row", name=re.compile(snapshot))
-            ).to_contain_text("Ready", timeout=START_DEADLINE_MS)
-
-            await page.get_by_role("button", name="Stop", exact=True).click()
-            restore = page.get_by_role("button", name=f"Restore from {snapshot}")
-            await expect(restore).to_be_visible(timeout=START_DEADLINE_MS)
-            await restore.click()
-            dialog = page.get_by_role("dialog", name=f"Restore {name} from {snapshot}?")
-            await dialog.get_by_role("button", name="Restore", exact=True).click()
-            await expect(page.get_by_text("Running", exact=True)).to_be_visible(
-                timeout=START_DEADLINE_MS
-            )
-            await expect(page.get_by_role("alert")).to_have_count(0)
-
-            await page.get_by_role("button", name=f"Delete {snapshot}").click()
-            dialog = page.get_by_role("dialog", name=f"Delete {snapshot}?")
-            await dialog.get_by_role("button", name="Delete", exact=True).click()
-            await expect(page.get_by_text("None yet.")).to_be_visible()
-        finally:
-            for vm in vms_named(name):
-                await call_api_detailed(force_stop_vm, client=c, vm_id=vm["id"])
-                await call_api(delete_vm, client=c, vm_id=vm["id"])
-            httpx2.delete(
-                f"{QARAX_URL}/v1/storage-pools/{pool_id}", headers=AUTH_HEADERS
-            )
-
-
-async def test_browser_sandbox_runs_a_command(page: Page):
-    """A sandbox's life through the UI: the create form makes it from a
-    template, its page follows it to ready and runs a command in it, showing
-    what the command printed, and Delete, once confirmed, removes it."""
-    suffix = uuid.uuid4().hex[:8]
-    name = f"test-webui-sandbox-{suffix}"
-    # The control plane's default kernel and initramfs, whose init answers as
-    # the guest agent.
-    template = httpx2.post(
-        f"{QARAX_URL}/v1/vm-templates",
-        json={
-            "name": f"test-webui-sandbox-template-{suffix}",
-            "hypervisor": "cloud_hv",
-            "boot_vcpus": 1,
-            "memory_size": 256 * 1024 * 1024,
-        },
-        headers=AUTH_HEADERS,
-    )
-    template.raise_for_status()
-    # The new template's id, as text.
-    template_id = template.text.strip('"')
     try:
+        await start_vm(client, await create_vm(client, name))
+
         nav = page.get_by_role("navigation", name="Global")
-        await nav.get_by_role("link", name="Sandboxes").click()
-        await page.get_by_role("link", name="Create sandbox").click()
-
-        await page.get_by_role("combobox", name="Template").select_option(
-            label=f"test-webui-sandbox-template-{suffix}"
+        await nav.get_by_role("link", name="Virtual machines").click()
+        # In the VM list: until the page changes, the overview's recent
+        # changes link the VM once per status change.
+        await (
+            page.get_by_role("table", name="Virtual machines")
+            .get_by_role("link", name=name, exact=True)
+            .click()
         )
-        await page.get_by_role("textbox", name="Name", exact=True).fill(name)
-        await page.get_by_role("button", name="Create", exact=True).click()
+        await page.get_by_role("tab", name="Storage").click()
+        await expect(page.get_by_text("None: it boots from a kernel")).to_be_visible()
+        await expect(
+            page.get_by_role("alert").filter(has_text="Couldn't load")
+        ).to_have_count(0)
 
-        await expect(page).to_have_url(re.compile(r"/ui/sandboxes/[0-9a-f-]{36}$"))
-        await expect(page.get_by_role("heading", level=1, name=name)).to_be_visible()
-        await expect(page.get_by_text("Ready", exact=True)).to_be_visible(
+        await page.get_by_role("textbox", name="Snapshot name").fill(snapshot)
+        await page.get_by_role("button", name="Take snapshot").click()
+        snapshots = page.get_by_role("table", name="Snapshots")
+        await expect(
+            snapshots.get_by_role("row", name=re.compile(snapshot))
+        ).to_contain_text("Ready", timeout=START_DEADLINE_MS)
+
+        await page.get_by_role("button", name="Stop", exact=True).click()
+        restore = page.get_by_role("button", name=f"Restore from {snapshot}")
+        await expect(restore).to_be_visible(timeout=START_DEADLINE_MS)
+        await restore.click()
+        dialog = page.get_by_role("dialog", name=f"Restore {name} from {snapshot}?")
+        await dialog.get_by_role("button", name="Restore", exact=True).click()
+        await expect(page.get_by_text("Running", exact=True)).to_be_visible(
             timeout=START_DEADLINE_MS
         )
+        await expect(page.get_by_role("alert")).to_have_count(0)
 
+        await page.get_by_role("button", name=f"Delete {snapshot}").click()
+        dialog = page.get_by_role("dialog", name=f"Delete {snapshot}?")
+        await dialog.get_by_role("button", name="Delete", exact=True).click()
+        await expect(page.get_by_text("None yet.")).to_be_visible()
+    finally:
+        for vm in await named(client, "vms", name):
+            await client.post(f"/vms/{vm['id']}/force-stop")
+            await client.delete(f"/vms/{vm['id']}")
+        await client.delete(f"/storage-pools/{pool_id}")
+
+
+async def test_browser_runs_a_vm_of_a_template_and_a_command_in_it(page: Page, client):
+    """A VM run from a template, through the UI: the run form makes it, its
+    page follows it until it takes commands and runs one in it, showing what
+    the command printed, and Delete, once confirmed, removes it."""
+    suffix = uuid.uuid4().hex[:8]
+    name = f"test-webui-run-{suffix}"
+    # The control plane's default kernel and initramfs, whose init answers as
+    # the guest agent.
+    template_id = await client.post(
+        "/vm-templates",
+        json={
+            "name": f"test-webui-run-template-{suffix}",
+            "hypervisor": "cloud_hv",
+            "boot_vcpus": 1,
+            "memory_size": 256 * MIB,
+        },
+        expect=201,
+    )
+    try:
+        nav = page.get_by_role("navigation", name="Global")
+        await nav.get_by_role("link", name="Virtual machines").click()
+        await page.get_by_role("link", name="Run from a template").click()
+
+        await page.get_by_role("combobox", name="Template").select_option(
+            label=f"test-webui-run-template-{suffix}"
+        )
+        await page.get_by_role("textbox", name="Name", exact=True).fill(name)
+        await page.get_by_role("button", name="Run", exact=True).click()
+
+        await expect(page).to_have_url(re.compile(r"/ui/vms/[0-9a-f-]{36}\?run="))
+        await expect(page.get_by_role("heading", level=1, name=name)).to_be_visible()
+        await page.get_by_role("tab", name="Commands").click()
+
+        # The box is there once the VM's guest agent answers.
         command = page.get_by_role("textbox", name="Command")
+        await expect(command).to_be_visible(timeout=START_DEADLINE_MS)
         await command.fill("echo ui-$((6 * 7)); echo to-stderr >&2; exit 3")
         await page.get_by_role("button", name="Run", exact=True).click()
-        # The shell ran it: the arithmetic is done, each stream is shown, and
-        # so is the exit code.
+        # The shell ran it: the arithmetic is done, its output has what it
+        # wrote to stdout and to stderr, in the order it wrote them (the
+        # match reads the line break as a space), and the exit code shows.
         await expect(page.get_by_text("Exit code 3", exact=True)).to_be_visible()
-        await expect(page.get_by_text("ui-42", exact=True)).to_be_visible()
-        await expect(page.get_by_text("to-stderr", exact=True)).to_be_visible()
+        await expect(page.get_by_text("ui-42 to-stderr", exact=True)).to_be_visible()
 
         await page.get_by_role("button", name="Delete", exact=True).click()
         dialog = page.get_by_role("dialog", name=f"Delete {name}?")
         await dialog.get_by_role("button", name="Delete", exact=True).click()
-        await expect(page).to_have_url(re.compile(r"/ui/sandboxes$"))
+        await expect(page).to_have_url(re.compile(r"/ui/vms$"))
         await expect(page.get_by_role("link", name=name, exact=True)).to_have_count(0)
-        assert not sandboxes_named(name), f"{name} is still there after Delete"
-    finally:
-        for sandbox in sandboxes_named(name):
-            httpx2.delete(
-                f"{QARAX_URL}/v1/sandboxes/{sandbox['id']}", headers=AUTH_HEADERS
-            )
-        httpx2.delete(
-            f"{QARAX_URL}/v1/vm-templates/{template_id}", headers=AUTH_HEADERS
+        assert not await named(client, "vms", name), (
+            f"{name} is still there after Delete"
         )
+    finally:
+        for vm in await named(client, "vms", name):
+            await client.delete(f"/vms/{vm['id']}")
+        await client.delete(f"/vm-templates/{template_id}")
 
 
-async def test_browser_vm_from_template(page: Page):
+async def test_browser_vm_from_template(page: Page, client):
     """A template's page leads to the create form with the template picked;
     the VM gets the template's size and hypervisor without the form setting
     them, and Delete, once confirmed, removes the template."""
     suffix = uuid.uuid4().hex[:8]
     template_name = f"test-webui-template-{suffix}"
     vm_name = f"test-webui-from-template-{suffix}"
-    template = httpx2.post(
-        f"{QARAX_URL}/v1/vm-templates",
+    template_id = await client.post(
+        "/vm-templates",
         json={
             "name": template_name,
             "hypervisor": "cloud_hv",
             "boot_vcpus": 2,
-            "memory_size": 384 * 1024 * 1024,
+            "memory_size": 384 * MIB,
         },
-        headers=AUTH_HEADERS,
+        expect=201,
     )
-    template.raise_for_status()
-    template_id = template.text.strip('"')
     try:
         nav = page.get_by_role("navigation", name="Global")
         await nav.get_by_role("link", name="VM templates").click()
@@ -381,11 +363,11 @@ async def test_browser_vm_from_template(page: Page):
         await page.get_by_role("button", name="Create", exact=True).click()
         await expect(page.get_by_role("heading", level=1, name=vm_name)).to_be_visible()
 
-        [vm] = vms_named(vm_name)
+        [vm] = await named(client, "vms", vm_name)
         assert (vm["hypervisor"], vm["boot_vcpus"], vm["memory_size"]) == (
             "cloud_hv",
             2,
-            384 * 1024 * 1024,
+            384 * MIB,
         ), vm
 
         await nav.get_by_role("link", name="VM templates").click()
@@ -401,19 +383,18 @@ async def test_browser_vm_from_template(page: Page):
             page.get_by_role("link", name=template_name, exact=True)
         ).to_have_count(0)
     finally:
-        for vm in vms_named(vm_name):
-            httpx2.delete(f"{QARAX_URL}/v1/vms/{vm['id']}", headers=AUTH_HEADERS)
-        httpx2.delete(
-            f"{QARAX_URL}/v1/vm-templates/{template_id}", headers=AUTH_HEADERS
-        )
+        for vm in await named(client, "vms", vm_name):
+            await client.delete(f"/vms/{vm['id']}")
+        # 404 once the test has deleted it through the UI.
+        response = await client.http.delete(f"/vm-templates/{template_id}")
+        assert response.status_code in (204, 404), response.text
 
 
-async def test_browser_network_and_storage_pool(page: Page):
+async def test_browser_network_and_storage_pool(page: Page, client):
     """A network and a local storage pool made from their forms, attached to
     a host from their pages, detached and deleted once confirmed."""
     suffix = uuid.uuid4().hex[:6]
-    hosts = httpx2.get(f"{QARAX_URL}/v1/hosts", headers=AUTH_HEADERS).json()["items"]
-    host = next(host["name"] for host in hosts if host["status"] == "up")
+    host = (await up_hosts(client))[0]["name"]
     network = f"test-webui-net-{suffix}"
     pool = f"test-webui-pool-{suffix}"
     third_octet = int(suffix, 16) % 250
@@ -451,7 +432,9 @@ async def test_browser_network_and_storage_pool(page: Page):
             .click()
         )
         await expect(page).to_have_url(re.compile(r"/ui/networks$"))
-        assert not named("networks", network), f"{network} is still there after Delete"
+        assert not await named(client, "networks", network), (
+            f"{network} is still there after Delete"
+        )
 
         await nav.get_by_role("link", name="Storage pools").click()
         await page.get_by_role("link", name="Create storage pool").click()
@@ -483,38 +466,18 @@ async def test_browser_network_and_storage_pool(page: Page):
             .click()
         )
         await expect(page).to_have_url(re.compile(r"/ui/storage$"))
-        assert not named("storage-pools", pool), f"{pool} is still there after Delete"
+        assert not await named(client, "storage-pools", pool), (
+            f"{pool} is still there after Delete"
+        )
     finally:
-        for leftover in named("networks", network):
-            httpx2.delete(
-                f"{QARAX_URL}/v1/networks/{leftover['id']}", headers=AUTH_HEADERS
-            )
-        for leftover in named("storage-pools", pool):
-            httpx2.delete(
-                f"{QARAX_URL}/v1/storage-pools/{leftover['id']}", headers=AUTH_HEADERS
-            )
+        for leftover in await named(client, "networks", network):
+            await client.delete(f"/networks/{leftover['id']}")
+        for leftover in await named(client, "storage-pools", pool):
+            await client.delete(f"/storage-pools/{leftover['id']}")
 
 
-def named(collection: str, name: str) -> list[dict]:
-    """The networks or storage pools of a name: their lists filter by it."""
-    response = httpx2.get(
-        f"{QARAX_URL}/v1/{collection}", params={"name": name}, headers=AUTH_HEADERS
-    )
-    response.raise_for_status()
-    return [item for item in response.json()["items"] if item["name"] == name]
-
-
-def sandboxes_named(name: str) -> list[dict]:
-    response = httpx2.get(
-        f"{QARAX_URL}/v1/sandboxes", params={"limit": 1000}, headers=AUTH_HEADERS
-    )
-    response.raise_for_status()
-    return [s for s in response.json()["items"] if s["name"] == name]
-
-
-def vms_named(name: str) -> list[dict]:
-    response = httpx2.get(
-        f"{QARAX_URL}/v1/vms", params={"name": name}, headers=AUTH_HEADERS
-    )
-    response.raise_for_status()
-    return [vm for vm in response.json()["items"] if vm["name"] == name]
+async def named(client, collection, name):
+    """The VMs, networks or storage pools of a name, in the first
+    1000 of their list."""
+    items = (await client.get(f"/{collection}?limit=1000"))["items"]
+    return [item for item in items if item["name"] == name]

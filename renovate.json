@@ -5,9 +5,6 @@
     "customManagers:githubActionsVersions"
   ],
   "minimumReleaseAge": "7 days",
-  "ignorePaths": [
-    "python-sdk/qarax-api-client/**"
-  ],
   "lockFileMaintenance": {
     "enabled": true,
     "minimumReleaseAge": null,
@@ -101,7 +98,7 @@
       "groupName": "rust-netlink crates"
     },
     {
-      "description": "sqlx and the sqlx-cli CI builds (SQLX_CLI_VERSION in rust-ci.yml) for the offline query cache",
+      "description": "sqlx and the sqlx-cli CI builds (SQLX_CLI_VERSION in versions/verify.env) for the offline query cache",
       "matchDatasources": [
         "crate"
       ],
@@ -177,38 +174,35 @@
     },
     {
       "customType": "regex",
-      "description": "OverlayBD and the ACI snapshotter: the release under each '# https://github.com/<repo>/releases' comment, and as its digest the build suffix of the release's RPM names",
+      "description": "The guest kernel: a release of CH_KERNEL_REPO, tagged ch-release-v<kernel>-<date> (Cloud Hypervisor's kernel) or with a suffix naming what our fork adds (-erofs); only releases with the same suffix are compared",
       "managerFilePatterns": [
         "/^versions/node-artifacts\\.env$/"
       ],
       "matchStrings": [
-        "# https://github\\.com/(?<packageName>[\\w.-]+/[\\w.-]+)/releases\\n\\w+_VERSION=(?<currentValue>\\S+)\\n\\w+_RPM_SUFFIX=(?<currentDigest>\\S+)"
+        "CH_KERNEL_REPO=(?<depName>\\S+)\\nCH_KERNEL_TAG=(?<currentValue>\\S+)"
       ],
-      "depNameTemplate": "{{{packageName}}}",
-      "datasourceTemplate": "custom.github-rpm-release",
-      "versioningTemplate": "semver"
+      "datasourceTemplate": "github-releases",
+      "versioningTemplate": "regex:^ch-release-v(?<major>\\d+)\\.(?<minor>\\d+)\\.(?<patch>\\d+)-(?<build>\\d+)(-(?<compatibility>[a-z]+))?$"
     },
     {
       "customType": "regex",
-      "description": "The guest kernel: Cloud Hypervisor tags its builds ch-release-v<kernel>-<date>",
+      "description": "What the node images build from source: the version under each '# renovate:' comment",
       "managerFilePatterns": [
         "/^versions/node-artifacts\\.env$/"
       ],
       "matchStrings": [
-        "CH_KERNEL_TAG=(?<currentValue>\\S+)"
+        "# renovate: datasource=(?<datasource>\\S+) depName=(?<depName>\\S+) packageName=(?<packageName>\\S+) extractVersion=(?<extractVersion>\\S+)\\n\\w+_VERSION=(?<currentValue>\\S+)"
+      ]
+    },
+    {
+      "customType": "regex",
+      "description": "Pinned verification tools in versions/verify.env under '# renovate:' comments",
+      "managerFilePatterns": [
+        "/^versions/verify\\.env$/"
       ],
-      "depNameTemplate": "cloud-hypervisor/linux",
-      "datasourceTemplate": "github-releases",
-      "versioningTemplate": "regex:^ch-release-v(?<major>\\d+)\\.(?<minor>\\d+)\\.(?<patch>\\d+)-(?<build>\\d+)$"
-    }
-  ],
-  "customDatasources": {
-    "github-rpm-release": {
-      "description": "A GitHub repository's releases, with the build suffix of their x86_64 RPM names (<name>-<version>-<suffix>.[<dist>.]x86_64.rpm) as the digest",
-      "defaultRegistryUrlTemplate": "https://api.github.com/repos/{{packageName}}/releases?per_page=100",
-      "transformTemplates": [
-        "{\"releases\": [$[prerelease = false and draft = false and $count(assets[$contains(name, \".x86_64.rpm\")]) > 0].{\"version\": $replace(tag_name, /^v/, \"\"), \"releaseTimestamp\": published_at, \"digest\": $match(assets[$contains(name, \".x86_64.rpm\")][0].name, /^[a-z-]+-[0-9.]+-([0-9]+\\.[0-9a-f]+)\\./).groups[0]}], \"sourceUrl\": $substringBefore($[0].html_url, \"/releases/\")}"
+      "matchStrings": [
+        "# renovate: datasource=(?<datasource>\\S+) depName=(?<depName>\\S+) versioning=(?<versioning>\\S+)\\n\\w+_VERSION=(?<currentValue>\\S+)"
       ]
     }
-  }
+  ]
 }

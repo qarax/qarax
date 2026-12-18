@@ -1,31 +1,21 @@
-use std::path::PathBuf;
-use std::time::Duration;
-
 use tokio::process::Command;
-use tracing::{debug, warn};
+use tracing::warn;
 
-use super::{MappedDisk, StorageBackend};
+use super::StorageBackend;
 
 /// Block (iSCSI) storage backend.
 ///
 /// Pool config JSON: `{"portal": "host:port", "iqn": "iqn.2024-01.qarax:target0"}`.
-/// Disk object config JSON: `{"lun": <u32>}`.
 ///
 /// `attach` runs `iscsiadm` discovery + login so that the kernel creates
 /// `/dev/disk/by-path/ip-<portal>-iscsi-<iqn>-lun-<lun>` for every LUN
-/// exported by the target. `map` resolves that symlink for a given disk.
+/// exported by the target; the control plane names a VM's disk by that path.
 pub struct BlockBackend;
 
 #[derive(serde::Deserialize, Debug)]
 struct BlockPoolConfig {
     portal: String,
     iqn: String,
-}
-
-#[derive(serde::Deserialize, Debug)]
-struct BlockDiskConfig {
-    #[serde(default)]
-    lun: u32,
 }
 
 fn validate_portal(portal: &str) -> anyhow::Result<()> {
@@ -64,12 +54,6 @@ async fn run_iscsiadm(args: &[&str]) -> anyhow::Result<String> {
         let stderr = String::from_utf8_lossy(&output.stderr);
         anyhow::bail!("iscsiadm {args:?} failed: {}", stderr.trim());
     }
-}
-
-fn by_path_symlink(portal: &str, iqn: &str, lun: u32) -> PathBuf {
-    PathBuf::from(format!(
-        "/dev/disk/by-path/ip-{portal}-iscsi-{iqn}-lun-{lun}"
-    ))
 }
 
 #[tonic::async_trait]
@@ -122,51 +106,6 @@ impl StorageBackend for BlockBackend {
             run_iscsiadm(&["-m", "node", "-T", &cfg.iqn, "-p", &cfg.portal, "--logout"]).await?;
         }
 
-        Ok(())
-    }
-
-    async fn map(&self, _vm_id: &str, config: &serde_json::Value) -> anyhow::Result<MappedDisk> {
-        let portal = config
-            .get("portal")
-            .and_then(|v| v.as_str())
-            .ok_or_else(|| anyhow::anyhow!("block disk config missing 'portal'"))?;
-        let iqn = config
-            .get("iqn")
-            .and_then(|v| v.as_str())
-            .ok_or_else(|| anyhow::anyhow!("block disk config missing 'iqn'"))?;
-        let disk: BlockDiskConfig = serde_json::from_value(config.clone())
-            .map_err(|e| anyhow::anyhow!("Invalid BLOCK disk config: {e}"))?;
-
-        validate_portal(portal)?;
-        validate_iqn(iqn)?;
-
-        let symlink = by_path_symlink(portal, iqn, disk.lun);
-
-        // The udev symlink may appear a moment after login; retry briefly.
-        for _ in 0..20 {
-            if tokio::fs::metadata(&symlink).await.is_ok() {
-                let resolved = tokio::fs::canonicalize(&symlink).await?;
-                debug!(
-                    "BLOCK map resolved {} -> {}",
-                    symlink.display(),
-                    resolved.display()
-                );
-                return Ok(MappedDisk {
-                    device_path: resolved.to_string_lossy().into_owned(),
-                });
-            }
-            tokio::time::sleep(Duration::from_millis(250)).await;
-        }
-
-        anyhow::bail!("iSCSI device {} did not appear in time", symlink.display());
-    }
-
-    async fn unmap(&self, _vm_id: &str) -> anyhow::Result<()> {
-        Ok(())
-    }
-
-    async fn recover(&self) -> anyhow::Result<()> {
-        // Kernel restores sessions from node.startup=automatic records on boot.
         Ok(())
     }
 }

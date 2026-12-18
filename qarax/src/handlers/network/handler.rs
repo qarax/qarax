@@ -13,9 +13,8 @@ use crate::{
 use anyhow::Context;
 use axum::{Extension, Json, extract::Path};
 use http::StatusCode;
-use serde::Deserialize;
+pub use qarax_api::networks::AttachHostRequest;
 use tracing::{instrument, warn};
-use utoipa::ToSchema;
 use uuid::Uuid;
 
 #[utoipa::path(
@@ -185,14 +184,6 @@ async fn detach_on_node(host: &hosts::Host, network: &Network, bridge_name: &str
                 "Failed to detach network from node: {e}"
             ))
         })
-}
-
-#[derive(Debug, Deserialize, ToSchema)]
-pub struct AttachHostRequest {
-    pub host_id: Uuid,
-    pub bridge_name: String,
-    #[serde(default)]
-    pub parent_interface: Option<String>,
 }
 
 #[utoipa::path(

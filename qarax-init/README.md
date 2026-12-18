@@ -10,9 +10,10 @@ When the kernel starts qarax-init as PID 1 inside a VM:
 2. Creates `/dev/fd`, `/dev/stdin`, `/dev/stdout`, `/dev/stderr` symlinks
 3. If running from an initramfs, mounts the real root device (from the `root=` kernel param) and performs switch_root
 4. Brings up the loopback interface (raw ioctls, no `ip` binary needed)
-5. Reads `/.qarax-config.json` for entrypoint, cmd, and env from the OCI image config
-6. Forks, execs the workload in the child, and reaps zombies in the parent
-7. Watches `/dev/input` for the power button, and shuts the VM down when it is pressed
+5. Writes `/etc/resolv.conf` naming the DNS server from the `ip=` kernel parameters (`/proc/net/pnp`), and adds `localhost` to `/etc/hosts` when it doesn't name it, as a container runtime would ([docs/OCI_IMAGES.md](../docs/OCI_IMAGES.md#name-resolution-in-the-guest))
+6. Reads `/.qarax-config.json` for entrypoint, cmd, and env from the OCI image config
+7. Forks, execs the workload in the child, and reaps zombies in the parent
+8. Watches `/dev/input` for the power button, and shuts the VM down when it is pressed
 
 Logs to both `/dev/kmsg` and stderr.
 
@@ -36,7 +37,7 @@ Must be a static musl binary since it runs in minimal VM environments.
 
 qarax-init reads two sources:
 
-**`/.qarax-config.json`** -- placed by qarax-node when preparing the VM rootfs:
+**`/.qarax-config.json`** -- placed by qarax-node in the VM's initramfs:
 
 ```json
 {
@@ -55,10 +56,6 @@ All fields are optional. Defaults to `/bin/sh` if both entrypoint and cmd are em
 
 ## How it gets into a VM
 
-qarax-node injects qarax-init into each OCI-booted VM's filesystem before boot:
+qarax-node boots each OCI-booted VM's kernel with an initramfs of its own: qarax-init as `/init`, which the kernel runs as PID 1, and the image's `/.qarax-config.json`. qarax-init mounts the image's EROFS root (`root=`), stacks the VM's writable upper layer over it, and switches to the overlay ([docs/OCI_IMAGES.md](../docs/OCI_IMAGES.md#start)).
 
-- Temporarily mounts the OverlayBD block device, copies the binary to `/.qarax-init`, unmounts
-
-The control plane sets `init=/.qarax-init` on the kernel command line so the kernel runs it as PID 1.
-
-The qarax-node `--qarax-init-binary` flag controls where the binary is read from (default: `/usr/local/bin/qarax-init`). If absent, OCI init injection is disabled.
+The qarax-node `--qarax-init-binary` flag controls where the binary is read from (default: `/usr/local/bin/qarax-init`). Without it, the node boots no OCI images.

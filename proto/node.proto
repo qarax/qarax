@@ -11,10 +11,6 @@ message VmID {
   string id = 1;
 }
 
-message VmList {
-  repeated VmState vms = 1;
-}
-
 // Cloud-init NoCloud seed data. When present the node generates a VFAT "cidata"
 // seed image and attaches it as a read-only disk to the VM.
 message CloudInitConfig {
@@ -68,6 +64,51 @@ message VmConfig {
 
   // Hypervisor type (default CLOUD_HV for backward compatibility)
   HypervisorType hypervisor = 16;
+
+  // Files the guest maps read-only through virtio-pmem, /dev/pmem0 first.
+  // The node adds the one `image` boots from.
+  repeated PmemConfig pmem = 17;
+
+  // Boot this OCI image from its EROFS image on this node (ImportErofsImage
+  // makes it): the node maps it as /dev/pmem0 and boots an initramfs of the
+  // VM's own, holding qarax-init and the image's config, which mounts it under
+  // an overlay. The cmdline, which names the root, is the control plane's.
+  optional ImageBoot image = 18;
+}
+
+// A file mapped into the guest read-only, through virtio-pmem.
+message PmemConfig {
+  string id = 1;
+  string path = 2;
+}
+
+// How an EROFS image is attached to a VM.
+enum ErofsTransport {
+  // Use virtio-pmem with DAX when the host and hypervisor support it, and fall
+  // back to read-only virtio-blk otherwise (e.g., Firecracker on <40-bit PA
+  // CPUs or Firecracker booting a lazy ublk image).
+  EROFS_TRANSPORT_AUTO = 0;
+  // Require virtio-pmem with DAX.
+  EROFS_TRANSPORT_PMEM = 1;
+  // Attach the EROFS image read-only over virtio-blk (no shared host page
+  // cache across VMs; clean guest I/O errors on lazy read timeout).
+  EROFS_TRANSPORT_VIRTIO_BLK = 2;
+}
+
+message ImageBoot {
+  string image_ref = 1;   // pinned to its manifest digest, as ImportErofsImage answers
+  ErofsTransport transport = 2;
+  // Logical id of a writable ext4 disk in VmConfig.disks to mount as the
+  // overlayfs upper layer (persistent upper). When unset, ephemeral writes go
+  // to tmpfs unless ephemeral_upper_size_bytes is set.
+  optional string upper_disk_id = 3;
+  // When set (and upper_disk_id is unset), create a node-local sparse ext4
+  // upper disk of this size in bytes instead of using guest-RAM tmpfs.
+  optional int64 ephemeral_upper_size_bytes = 4;
+  // Cluster EROFS cache registry, if configured, so cold starts on another host
+  // (e.g. HA failover) or migration destination preparation can pull cached
+  // EROFS artifacts instead of rebuilding from the origin registry.
+  optional string cache_registry = 5;
 }
 
 message VsockConfig {
@@ -153,16 +194,6 @@ message DiskConfig {
   // Device metadata
   optional int32 pci_segment = 11;
   optional string serial = 12;         // Disk serial number
-
-  // OverlayBD lazy-loading support
-  optional string oci_image_ref = 13;  // OCI image ref in local registry
-  optional string registry_url  = 14;  // e.g. "http://my-registry:5000"
-
-  // Persistent upper layer paths (linked-persistent OverlayBD VMs).
-  // When set, the overlaybd manager uses these paths instead of deriving
-  // ephemeral paths inside the cache directory (which would be deleted on stop).
-  optional string upper_data_path  = 15;
-  optional string upper_index_path = 16;
 
   // How to read the image at path. Recorded on the storage object before any
   // guest could write to the image: probing it on every boot would let a guest
@@ -323,22 +354,29 @@ message ConsoleOutput {
   string error_message = 3; // Error description (if error=true)
 }
 
-message ConsolePtyPathResponse {
-  string pty_path = 1;    // Path to PTY device
-  bool available = 2;     // Whether PTY console is available
+// A call to a VM's guest agent. The first message opens it; the others
+// carry the call's bytes, which qarax-node passes to the agent, and the
+// agent's back, without reading them.
+message GuestCallInput {
+  oneof input {
+    GuestCallOpen open = 1;
+    bytes data = 2;
+  }
 }
 
-message ExecVmRequest {
+message GuestCallOpen {
   string vm_id = 1;
-  repeated string command = 2;
-  optional uint64 timeout_secs = 3;
+  // How long the agent may send nothing before the node ends the call.
+  uint32 idle_timeout_secs = 2;
 }
 
-message ExecVmResponse {
-  int32 exit_code = 1;
-  string stdout = 2;
-  string stderr = 3;
-  bool timed_out = 4;
+message GuestCallOutput {
+  bytes data = 1;
+}
+
+message GuestAgentInfo {
+  // The guest agent protocol the agent speaks; 0 for one that predates them.
+  uint32 protocol = 1;
 }
 
 message WaitForGuestAgentRequest {
@@ -370,6 +408,9 @@ message NodeInfo {
   bool migration_tls = 15;
   // The memory each of the node's VMs holds of its own.
   repeated VmMemory vm_memory = 16;
+  // Whether the node boots OCI images from EROFS (VmConfig.image): it has
+  // mkfs.erofs from erofs-utils 1.9.4 or later, and qarax-init.
+  bool erofs_image_boot = 17;
 }
 
 // The memory a VM's hypervisor process holds of its own: its anonymous,
@@ -427,11 +468,12 @@ message NumaPlacement {
 // gRPC Service Definition
 // ============================================================================
 
-// SnapshotVM writes a paused VM's memory and device state to snapshot_url, a
-// directory, and copies its writable disks there. It refuses a VM with a
-// writable disk it can't copy whole (qcow2, an OCI image's, a block device),
-// before writing anything. RestoreVM puts the copies back over the disks
-// before it restores the VM.
+// SnapshotVM writes a VM's memory and device state to snapshot_url, a
+// directory, and copies its writable disks there. It pauses a running VM for
+// as long as that takes, and GetVmInfo doesn't report that pause; a paused VM
+// stays paused. It refuses a VM with a writable disk it can't copy whole
+// (qcow2, an OCI image's, a block device), before writing anything. RestoreVM
+// puts the copies back over the disks before it restores the VM.
 message SnapshotVmRequest {
   string vm_id        = 1;
   string snapshot_url = 2;
@@ -453,7 +495,7 @@ message RestoreVmRequest {
 // with its own NICs. VMs with the guest agent, and no writable disk but their
 // OCI image's and copied data disks, only.
 //
-// ForkSeed takes the same request for a seed, a VM forked as a sandbox
+// ForkSeed takes the same request for a seed, a VM forked as a template
 // pool's: its forks continue from the snapshot of it the node keeps, not from
 // its current state (see ForkSeed).
 message ForkVmRequest {
@@ -470,6 +512,14 @@ message Fork {
   repeated NetConfig networks           = 2;
   repeated VmFirewallInterface firewall = 3;
   repeated DiskCopy disks               = 4;
+}
+
+// WakeVmRequest wakes a VM SuspendVM suspended, on its hypervisor, with its
+// security groups.
+message WakeVmRequest {
+  string vm_id                          = 1;
+  HypervisorType hypervisor             = 2;
+  repeated VmFirewallInterface firewall = 3;
 }
 
 // A fork's copy of the source's data disk drive_id: a new file at path, which
@@ -554,6 +604,18 @@ service VmService {
   // takes a new one, as it does once the seed's config has changed (a resize,
   // a device added).
   rpc ForkSeed(ForkVmRequest) returns (google.protobuf.Empty) {}
+
+  // SuspendVM writes a running VM's memory and device state to the node's
+  // disk and stops its hypervisor process, which frees the memory it held.
+  // Its config, disks, cloud-init seed and initramfs stay, and it is none of
+  // the node's VMs (GetVmInfo doesn't find it) until WakeVM restores it,
+  // copy-on-write from that snapshot as a fork is restored, onto TAPs of its
+  // own, with its security groups in place before it runs. Its guest agent
+  // then gets the notice a fork's does, and sets the clock. A VM that fails to
+  // suspend runs on, and one that fails to wake stays suspended. DeleteVM
+  // deletes a suspended VM's snapshot and files. VMs with the guest agent only.
+  rpc SuspendVM(VmID) returns (google.protobuf.Empty) {}
+  rpc WakeVM(WakeVmRequest) returns (google.protobuf.Empty) {}
   // Remove a snapshot directory written by SnapshotVM. Missing is not an error.
   rpc DeleteSnapshot(DeleteSnapshotRequest) returns (google.protobuf.Empty) {}
   rpc DeleteVM(VmID) returns (google.protobuf.Empty) {}
@@ -564,27 +626,24 @@ service VmService {
 
   // VM information
   rpc GetVmInfo(VmID) returns (VmState) {}
-  rpc ListVms(google.protobuf.Empty) returns (VmList) {}
   rpc GetVmCounters(VmID) returns (VmCounters) {}
   rpc ReadConsoleLog(VmID) returns (ConsoleLogResponse) {}
-  rpc ExecVM(ExecVmRequest) returns (ExecVmResponse) {}
   // Returns once the VM's guest agent answers. Fails if it hasn't within
   // timeout_secs, or as soon as the VM stops running.
-  rpc WaitForGuestAgent(WaitForGuestAgentRequest) returns (google.protobuf.Empty) {}
+  rpc WaitForGuestAgent(WaitForGuestAgentRequest) returns (GuestAgentInfo) {}
+  // A call to the VM's guest agent (see the guest-protocol crate). Fails
+  // with NOT_FOUND for a VM the node doesn't run, or UNAVAILABLE when the
+  // agent doesn't answer, before any bytes flow.
+  rpc GuestCall(stream GuestCallInput) returns (stream GuestCallOutput) {}
 
   // Console streaming (for PTY/interactive console access)
   rpc AttachConsole(stream ConsoleInput) returns (stream ConsoleOutput) {}
-  rpc GetConsolePtyPath(VmID) returns (ConsolePtyPathResponse) {}
 
   // Hot-attach operations (for future use)
   rpc AddNetworkDevice(AddNetworkDeviceRequest) returns (google.protobuf.Empty) {}
   rpc RemoveNetworkDevice(RemoveDeviceRequest) returns (google.protobuf.Empty) {}
   rpc AddDiskDevice(AddDiskDeviceRequest) returns (google.protobuf.Empty) {}
   rpc RemoveDiskDevice(RemoveDeviceRequest) returns (google.protobuf.Empty) {}
-
-  // VFIO device hot-attach operations (GPU passthrough)
-  rpc AddDevice(AddDeviceRequest) returns (google.protobuf.Empty) {}
-  rpc RemoveVfioDevice(RemoveDeviceRequest) returns (google.protobuf.Empty) {}
 
   // CPU and memory hotplug (resize running VM)
   rpc ResizeVm(ResizeVmRequest) returns (google.protobuf.Empty) {}
@@ -598,10 +657,11 @@ service VmService {
   // OCI image management
   rpc PreflightImage(PreflightImageRequest) returns (PreflightImageResponse) {}
 
-  // OverlayBD image import (convert OCI image for lazy block loading)
-  rpc ImportOverlayBdImage(ImportOverlayBdRequest) returns (ImportOverlayBdResponse) {}
+  // Flatten an OCI image into an EROFS image on this node, which a VM boots
+  // through VmConfig.image.
+  rpc ImportErofsImage(ImportErofsImageRequest) returns (ImportErofsImageResponse) {}
 
-  // Storage pool lifecycle (mount NFS, verify OverlayBD registry, create local dir, etc.)
+  // Storage pool lifecycle (mount NFS, log in to an iSCSI target, create a local dir)
   rpc AttachStoragePool(AttachStoragePoolRequest) returns (AttachStoragePoolResponse) {}
   rpc DetachStoragePool(DetachStoragePoolRequest) returns (google.protobuf.Empty) {}
 
@@ -642,25 +702,25 @@ message CreateDiskRequest {
   int64  size_bytes  = 2;  // Logical size of the disk in bytes
   reserved 3, 4, 5, 6, 7, 8;  // previously flat optional fields, replaced by oneof
   oneof source {
-    BlankDiskSource    blank    = 9;
-    UrlDiskSource      url      = 10;
-    OverlayBdDiskSource overlaybd = 11;
+    BlankDiskSource blank = 9;
+    UrlDiskSource   url   = 10;
+    ErofsDiskSource erofs = 12;
   }
 }
 
 message BlankDiskSource {
   bool preallocate = 1;  // If true, use fallocate to reserve blocks; default sparse
+  bool format_ext4 = 2;  // If true, format the new file as an empty ext4 filesystem
 }
 
 message UrlDiskSource {
   string url = 1;  // HTTP(S) URL to download disk contents from
 }
 
-message OverlayBdDiskSource {
-  string image_ref    = 1;  // OCI image ref in local registry
-  string registry_url = 2;  // e.g. "http://my-registry:5000"
-  optional string upper_data  = 3;  // persistent upper data path (optional)
-  optional string upper_index = 4;  // persistent upper index path (optional)
+message ErofsDiskSource {
+  string image_ref = 1;               // pinned manifest ref for the EROFS image
+  optional string upper_disk_path = 2; // persistent ext4 upper disk to merge, if any
+  optional string cache_registry = 3;  // optional EROFS cache registry URL
 }
 
 message DeleteStorageFilesRequest {
@@ -668,7 +728,6 @@ message DeleteStorageFilesRequest {
   StoragePoolKind pool_kind = 2;
   string config_json = 3;
   string object_id = 4;
-  bool upper_layer = 5;
 }
 
 message DeleteStorageFilesResponse {}
@@ -678,8 +737,8 @@ service FileTransferService {
   rpc DeleteStorageFiles(DeleteStorageFilesRequest) returns (DeleteStorageFilesResponse) {}
   rpc DownloadFile(DownloadFileRequest) returns (TransferResponse) {}
   rpc CopyFile(CopyFileRequest) returns (TransferResponse) {}
-  // Create a disk file: blank, downloaded from a URL, or copied from an OverlayBD
-  // block device (determined by the oneof source in CreateDiskRequest).
+  // Create a disk file: blank, downloaded from a URL, or flattened from an
+  // EROFS image and its upper (determined by the oneof source in CreateDiskRequest).
   // Server-streaming: intermediate messages (is_final=false) carry bytes_written
   // progress; the terminal message (is_final=true) has success and/or error.
   rpc CreateDisk(CreateDiskRequest) returns (stream TransferResponse) {}
@@ -697,11 +756,6 @@ message AddNetworkDeviceRequest {
 message AddDiskDeviceRequest {
   string vm_id = 1;
   DiskConfig config = 2;
-}
-
-message AddDeviceRequest {
-  string vm_id = 1;
-  VfioDeviceConfig config = 2;
 }
 
 message RemoveDeviceRequest {
@@ -730,9 +784,10 @@ message ResizeDiskRequest {
 
 message PreflightImageRequest {
   string image_ref = 1;    // OCI image reference to validate
-  string registry_url = 2; // registry URL for OverlayBD imports
   string architecture = 3; // normalized target arch (e.g. "x86_64")
   string boot_mode = 4;    // "kernel" or "firmware"
+  // Optional EROFS cache registry URL.
+  optional string cache_registry = 6;
 }
 
 message PreflightCheck {
@@ -741,20 +796,19 @@ message PreflightCheck {
   string detail = 3;
 }
 
-// ============================================================================
-// OverlayBD Image Import
-// ============================================================================
-
-message ImportOverlayBdRequest {
-  string image_ref    = 1;   // source: e.g. "docker.io/library/ubuntu:22.04"
-  string registry_url = 2;   // target registry URL, e.g. "http://my-registry:5000"
+message ImportErofsImageRequest {
+  string image_ref = 1;   // e.g. "docker.io/library/python:3.13-slim"
+  // A registry that keeps the EROFS images the cluster's nodes build, as
+  // http://host[:port] or https://host[:port]. The node downloads the image
+  // from it when it has one, and pushes the image it builds otherwise.
+  optional string cache_registry = 2;
 }
 
-message ImportOverlayBdResponse {
-  string image_ref = 1;   // converted ref in target registry
-  string digest    = 2;   // sha256:...
-  bool available   = 3;
-  int64 size_bytes = 4;   // virtual block device size in bytes
+message ImportErofsImageResponse {
+  string image_ref = 1;     // image_ref pinned to its manifest digest (repo@sha256:...)
+  string digest    = 2;     // the manifest digest, sha256:...
+  int64 size_bytes = 3;     // size of the EROFS image
+  string image_sha256 = 4;  // SHA-256 of the EROFS image bytes ("sha256:...")
 }
 
 // ============================================================================
@@ -762,17 +816,15 @@ message ImportOverlayBdResponse {
 // ============================================================================
 
 enum StoragePoolKind {
-  STORAGE_POOL_KIND_LOCAL    = 0;
-  STORAGE_POOL_KIND_NFS      = 1;
-  STORAGE_POOL_KIND_OVERLAYBD = 2;
-  STORAGE_POOL_KIND_BLOCK    = 3;
+  STORAGE_POOL_KIND_LOCAL = 0;
+  STORAGE_POOL_KIND_NFS   = 1;
+  STORAGE_POOL_KIND_BLOCK = 3;
 }
 
 // Request to physically attach a storage pool on a node.
 // The config_json field carries pool-type-specific configuration:
 //   LOCAL:     {"path": "/var/lib/qarax/storage/..."}
 //   NFS:       {"url": "nfs-server:/export/path"}
-//   OVERLAYBD: {"url": "http://registry:5000"}
 //   BLOCK:     {"portal": "10.0.0.5:3260", "iqn": "iqn.2024-01.qarax:target0"}
 message AttachStoragePoolRequest {
   string pool_id    = 1;   // UUID of the storage pool

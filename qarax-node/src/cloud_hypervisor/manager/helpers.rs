@@ -13,6 +13,16 @@ impl VmManager {
         self.runtime_dir.join(format!("{}-cidata.img", vm_id))
     }
 
+    /// The initramfs of a VM that boots an image from EROFS.
+    pub(super) fn initramfs_path(&self, vm_id: &str) -> PathBuf {
+        self.runtime_dir.join(format!("{vm_id}-initramfs.cpio"))
+    }
+
+    /// The node-local ephemeral ext4 upper disk of an EROFS VM, when requested.
+    pub(super) fn ephemeral_upper_path(&self, vm_id: &str) -> PathBuf {
+        self.runtime_dir.join(format!("{vm_id}-upper.raw"))
+    }
+
     pub(super) fn vsock_socket_path(&self, vm_id: &str) -> PathBuf {
         self.runtime_dir.join(format!("{}.vsock", vm_id))
     }
@@ -144,6 +154,34 @@ impl VmManager {
                 }
                 Err(e) => return Err(VmManagerError::SpawnError(e)),
             }
+        }
+    }
+
+    /// Wait until something listens on TCP `port`: Cloud Hypervisor, once it
+    /// handles the `vm.receive-migration` that `receiving` sent it. Fails if
+    /// `receiving` ends first, or nothing listens within
+    /// [`VMM_ANSWER_TIMEOUT`].
+    pub(super) async fn wait_for_migration_listener(
+        port: u16,
+        receiving: &tokio::task::JoinHandle<()>,
+    ) -> Result<(), VmManagerError> {
+        let deadline = tokio::time::Instant::now() + VMM_ANSWER_TIMEOUT;
+        loop {
+            if listening_on(port).await {
+                return Ok(());
+            }
+            if receiving.is_finished() {
+                return Err(VmManagerError::MigrationError(format!(
+                    "Cloud Hypervisor answered vm.receive-migration without listening on port {port}"
+                )));
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return Err(VmManagerError::MigrationError(format!(
+                    "Cloud Hypervisor did not listen on port {port} within {}s of vm.receive-migration",
+                    VMM_ANSWER_TIMEOUT.as_secs()
+                )));
+            }
+            sleep(SOCKET_POLL_INTERVAL).await;
         }
     }
 
@@ -301,26 +339,12 @@ impl VmManager {
         Ok(info.state)
     }
 
-    /// Cloud Hypervisor's `vm.info`, given up on if it doesn't answer within
-    /// [`VMM_ANSWER_TIMEOUT`]. A request dropped unanswered closes the
-    /// connection it went on, so this one has its own: the SDK handle's would
-    /// fail every request after it.
+    /// Cloud Hypervisor's `vm.info`.
     pub(super) async fn query_vm_info(
         socket_path: &PathBuf,
     ) -> Result<models::VmInfo, VmManagerError> {
-        let request = Self::send_api_request(socket_path, "GET", "/api/v1/vm.info", None);
-        let Ok(body) = tokio::time::timeout(VMM_ANSWER_TIMEOUT, request).await else {
-            warn!(
-                "Cloud Hypervisor at {} did not answer vm.info within {}s",
-                socket_path.display(),
-                VMM_ANSWER_TIMEOUT.as_secs()
-            );
-            return Err(VmManagerError::ProcessError(format!(
-                "no answer to vm.info within {}s",
-                VMM_ANSWER_TIMEOUT.as_secs()
-            )));
-        };
-        serde_json::from_str(&body?)
+        let body = Self::send_api_request(socket_path, "GET", "/api/v1/vm.info", None).await?;
+        serde_json::from_str(&body)
             .map_err(|e| VmManagerError::ProcessError(format!("unexpected vm.info: {e}")))
     }
 
@@ -356,4 +380,34 @@ impl VmManager {
             }
         }
     }
+}
+
+/// Whether a TCP socket listens on `port`, per /proc/net/tcp and, on a
+/// kernel with IPv6, /proc/net/tcp6.
+pub(super) async fn listening_on(port: u16) -> bool {
+    for table in ["/proc/net/tcp", "/proc/net/tcp6"] {
+        let Ok(sockets) = tokio::fs::read_to_string(table).await else {
+            continue;
+        };
+        if sockets.lines().skip(1).any(|line| listens_on(line, port)) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Whether a line of /proc/net/tcp is a socket listening on `port`: its
+/// fields are `sl local_address rem_address st ...`, with the local port and
+/// the state (0A for LISTEN) in hex.
+fn listens_on(line: &str, port: u16) -> bool {
+    let mut fields = line.split_whitespace();
+    let (Some(local), Some(_remote), Some(state)) = (fields.nth(1), fields.next(), fields.next())
+    else {
+        return false;
+    };
+    state == "0A"
+        && local
+            .rsplit_once(':')
+            .and_then(|(_, port)| u16::from_str_radix(port, 16).ok())
+            == Some(port)
 }

@@ -1,20 +1,9 @@
-use serde::{Deserialize, Serialize};
 use sqlx::{PgConnection, PgPool};
-use utoipa::ToSchema;
 use uuid::Uuid;
 
 use super::storage_objects;
 use crate::pagination::PageRequest;
-
-#[derive(Serialize, Deserialize, Debug, Clone, ToSchema)]
-pub struct BootSource {
-    pub id: Uuid,
-    pub name: String,
-    pub description: Option<String>,
-    pub kernel_image_id: Uuid,
-    pub kernel_params: Option<String>,
-    pub initrd_image_id: Option<Uuid>,
-}
+pub use qarax_api::boot_sources::{BootSource, NewBootSource};
 
 pub struct BootSourceRow {
     pub id: Uuid,
@@ -36,15 +25,6 @@ impl From<BootSourceRow> for BootSource {
             initrd_image_id: row.initrd_image_id,
         }
     }
-}
-
-#[derive(Serialize, Deserialize, Debug, Clone, ToSchema)]
-pub struct NewBootSource {
-    pub name: String,
-    pub description: Option<String>,
-    pub kernel_image_id: Uuid,
-    pub kernel_params: Option<String>,
-    pub initrd_image_id: Option<Uuid>,
 }
 
 /// Ordered by name.

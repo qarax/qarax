@@ -15,7 +15,8 @@ HOST_NAME="${4:-e2e-node}"
 REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 # find_qarax_bin prefers the newest repo build over a `qarax` on PATH, which can
 # be older than the server it talks to.
-source "${REPO_ROOT}/demos/lib.sh"
+# shellcheck source=hack/lib.sh
+source "${REPO_ROOT}/hack/lib.sh"
 
 QARAX_BIN="$(find_qarax_bin)"
 [[ -n "$QARAX_BIN" ]] || die "qarax CLI binary not found. Build it with: cargo build -p cli"

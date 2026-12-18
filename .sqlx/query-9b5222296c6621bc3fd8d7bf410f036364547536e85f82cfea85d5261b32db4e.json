@@ -1,0 +1,16 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\nUPDATE vms SET memory_private_bytes = usage.bytes\nFROM UNNEST($2::uuid[], $3::bigint[]) AS usage(id, bytes)\nWHERE vms.id = usage.id AND vms.host_id = $1\n  AND vm_charged_by_use(vms)\n  AND vms.memory_private_bytes IS DISTINCT FROM usage.bytes\n        ",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "UuidArray",
+        "Int8Array"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "9b5222296c6621bc3fd8d7bf410f036364547536e85f82cfea85d5261b32db4e"
+}

@@ -1,49 +1,14 @@
-use serde::{Deserialize, Serialize};
 use sqlx::{PgPool, types::Json};
-use utoipa::ToSchema;
 use uuid::Uuid;
 
 use crate::{
     model::{
         network_interfaces, vm_disks,
-        vms::{self, BootMode, Hypervisor, NewVmNetwork},
+        vms::{self, BootMode, CpuTopology, Hypervisor, NewVmNetwork},
     },
     pagination::PageRequest,
 };
-
-fn empty_json_object() -> serde_json::Value {
-    serde_json::json!({})
-}
-
-#[derive(Serialize, Deserialize, Debug, Clone, ToSchema)]
-pub struct VmTemplate {
-    pub id: Uuid,
-    pub name: String,
-    pub description: Option<String>,
-    pub hypervisor: Option<Hypervisor>,
-    pub boot_vcpus: Option<i32>,
-    pub max_vcpus: Option<i32>,
-    pub cpu_topology: Option<serde_json::Value>,
-    pub kvm_hyperv: Option<bool>,
-    pub memory_size: Option<i64>,
-    pub memory_hotplug_size: Option<i64>,
-    pub memory_mergeable: Option<bool>,
-    pub memory_shared: Option<bool>,
-    pub memory_hugepages: Option<bool>,
-    pub memory_hugepage_size: Option<i64>,
-    pub memory_prefault: Option<bool>,
-    pub memory_thp: Option<bool>,
-    pub boot_source_id: Option<Uuid>,
-    pub root_disk_object_id: Option<Uuid>,
-    pub boot_mode: Option<BootMode>,
-    pub image_ref: Option<String>,
-    pub cloud_init_user_data: Option<String>,
-    pub cloud_init_meta_data: Option<String>,
-    pub cloud_init_network_config: Option<String>,
-    pub network_id: Option<Uuid>,
-    pub networks: Option<Vec<NewVmNetwork>>,
-    pub config: serde_json::Value,
-}
+pub use qarax_api::vm_templates::{CreateVmTemplateFromVmRequest, NewVmTemplate, VmTemplate};
 
 struct VmTemplateRow {
     pub id: Uuid,
@@ -52,7 +17,7 @@ struct VmTemplateRow {
     pub hypervisor: Option<Hypervisor>,
     pub boot_vcpus: Option<i32>,
     pub max_vcpus: Option<i32>,
-    pub cpu_topology: Option<Json<serde_json::Value>>,
+    pub cpu_topology: Option<Json<CpuTopology>>,
     pub kvm_hyperv: Option<bool>,
     pub memory_size: Option<i64>,
     pub memory_hotplug_size: Option<i64>,
@@ -105,42 +70,6 @@ impl From<VmTemplateRow> for VmTemplate {
             config: row.config.0,
         }
     }
-}
-
-#[derive(Serialize, Deserialize, Debug, Clone, ToSchema)]
-pub struct NewVmTemplate {
-    pub name: String,
-    pub description: Option<String>,
-    pub hypervisor: Option<Hypervisor>,
-    pub boot_vcpus: Option<i32>,
-    pub max_vcpus: Option<i32>,
-    pub cpu_topology: Option<serde_json::Value>,
-    pub kvm_hyperv: Option<bool>,
-    pub memory_size: Option<i64>,
-    pub memory_hotplug_size: Option<i64>,
-    pub memory_mergeable: Option<bool>,
-    pub memory_shared: Option<bool>,
-    pub memory_hugepages: Option<bool>,
-    pub memory_hugepage_size: Option<i64>,
-    pub memory_prefault: Option<bool>,
-    pub memory_thp: Option<bool>,
-    pub boot_source_id: Option<Uuid>,
-    pub root_disk_object_id: Option<Uuid>,
-    pub boot_mode: Option<BootMode>,
-    pub image_ref: Option<String>,
-    pub cloud_init_user_data: Option<String>,
-    pub cloud_init_meta_data: Option<String>,
-    pub cloud_init_network_config: Option<String>,
-    pub network_id: Option<Uuid>,
-    pub networks: Option<Vec<NewVmNetwork>>,
-    #[serde(default = "empty_json_object")]
-    pub config: serde_json::Value,
-}
-
-#[derive(Serialize, Deserialize, Debug, Clone, ToSchema)]
-pub struct CreateVmTemplateFromVmRequest {
-    pub name: String,
-    pub description: Option<String>,
 }
 
 /// Ordered by name.
@@ -283,7 +212,7 @@ VALUES (
         new_vm_template.hypervisor as Option<Hypervisor>,
         new_vm_template.boot_vcpus,
         new_vm_template.max_vcpus,
-        new_vm_template.cpu_topology,
+        new_vm_template.cpu_topology.map(Json) as Option<Json<CpuTopology>>,
         new_vm_template.kvm_hyperv,
         new_vm_template.memory_size,
         new_vm_template.memory_hotplug_size,
@@ -334,7 +263,7 @@ pub async fn create_from_vm(
         hypervisor: Some(vm.hypervisor),
         boot_vcpus: Some(vm.boot_vcpus),
         max_vcpus: Some(vm.max_vcpus),
-        cpu_topology: vm.cpu_topology.clone(),
+        cpu_topology: vm.cpu_topology,
         kvm_hyperv: Some(vm.kvm_hyperv),
         memory_size: Some(vm.memory_size),
         memory_hotplug_size: vm.memory_hotplug_size,

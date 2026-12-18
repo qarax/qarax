@@ -54,7 +54,6 @@ RUN dnf install -y \
     nmap-ncat \
     curl \
     xz \
-    cpio \
     gzip \
     e2fsprogs \
     nfs-utils \
@@ -63,9 +62,9 @@ RUN dnf install -y \
     dropbear \
     # For e2e/gen-migration-tls.sh and scripts/gen-node-tls.sh
     openssl \
-    # overlaybd-tcmu comes from an Azure Linux 3.0 RPM built against OpenSSL 3,
-    # and Fedora 45's openssl-libs is OpenSSL 4 (libssl.so.4).
-    openssl3-libs \
+    # mkfs.erofs, for booting OCI images from EROFS over virtio-pmem; its
+    # layer merge needs 1.9.4 (Fedora 45 has it).
+    erofs-utils \
     && dnf clean all
 
 # Install Cloud Hypervisor (static binary)
@@ -102,34 +101,11 @@ RUN --mount=type=bind,source=versions/node-artifacts.env,target=/tmp/node-artifa
     -o /usr/share/cloud-hypervisor/CLOUDHV.fd && \
     chmod 644 /usr/share/cloud-hypervisor/CLOUDHV.fd
 
-# Install overlaybd-tcmu (provides the TCMU block-device backend for OverlayBD images).
-# The el8 RPM is used because it matches the overlaybd build environment; files are
-# extracted manually to avoid running RPM scriptlets in the container.
-RUN --mount=type=bind,source=versions/node-artifacts.env,target=/tmp/node-artifacts.env \
-    . /tmp/node-artifacts.env && \
-    curl ${CURL_RETRY_ARGS} \
-    "https://github.com/containerd/overlaybd/releases/download/v${OVERLAYBD_VERSION}/overlaybd-${OVERLAYBD_VERSION}-${OVERLAYBD_RPM_SUFFIX}.${OVERLAYBD_RPM_DIST}.x86_64.rpm" \
-    -o /tmp/overlaybd.rpm && \
-    cd / && rpm2cpio /tmp/overlaybd.rpm | cpio -idm --no-absolute-filenames && \
-    mkdir -p /opt/overlaybd/registry_cache /opt/overlaybd/gzip_cache && \
-    rm /tmp/overlaybd.rpm
-
-# Install the overlaybd-snapshotter convertor (statically-linked Go binary).
-# Used to convert OCI images to OverlayBD format.
-RUN --mount=type=bind,source=versions/node-artifacts.env,target=/tmp/node-artifacts.env \
-    . /tmp/node-artifacts.env && \
-    curl ${CURL_RETRY_ARGS} \
-    "https://github.com/containerd/accelerated-container-image/releases/download/v${ACI_VERSION}/overlaybd-snapshotter-${ACI_VERSION}-${ACI_RPM_SUFFIX}.x86_64.rpm" \
-    -o /tmp/aci.rpm && \
-    cd / && rpm2cpio /tmp/aci.rpm | cpio -idm --no-absolute-filenames && \
-    rm /tmp/aci.rpm
-
 # Create directories for VM data
 # (kept before binary COPY so this layer stays cached across binary rebuilds)
 RUN mkdir -p /var/lib/qarax/vms \
     /var/lib/qarax/images \
     /var/lib/qarax/disks \
-    /var/lib/qarax/overlaybd \
     /etc/qarax-node
 
 # Download Cloud Hypervisor kernel (vmlinux)
@@ -138,7 +114,7 @@ RUN mkdir -p /var/lib/qarax/vms \
 RUN --mount=type=bind,source=versions/node-artifacts.env,target=/tmp/node-artifacts.env \
     . /tmp/node-artifacts.env && \
     curl ${CURL_RETRY_ARGS} \
-    "https://github.com/cloud-hypervisor/linux/releases/download/${CH_KERNEL_TAG}/vmlinux-x86_64" \
+    "https://github.com/${CH_KERNEL_REPO}/releases/download/${CH_KERNEL_TAG}/vmlinux-x86_64" \
     -o /var/lib/qarax/images/vmlinux && \
     chmod 644 /var/lib/qarax/images/vmlinux && \
     ls -la /var/lib/qarax/images/
@@ -148,8 +124,8 @@ COPY target/x86_64-unknown-linux-musl/release/qarax-node /usr/local/bin/qarax-no
 COPY target/x86_64-unknown-linux-musl/release/qarax-init /usr/local/bin/qarax-init
 RUN chmod +x /usr/local/bin/qarax-node /usr/local/bin/qarax-init
 
-# The test initramfs and the key its dropbear trusts (e2e tests and demos SSH
-# into guests from here). guest-ssh is the same command on the bootc test node.
+# The test initramfs and the key its dropbear trusts (e2e tests SSH into
+# guests from here). guest-ssh is the same command on the bootc test node.
 COPY --from=test-initramfs /test-initramfs.gz /var/lib/qarax/images/test-initramfs.gz
 COPY --from=test-initramfs /root/.ssh/id_rsa /root/.ssh/id_rsa
 COPY <<'EOF' /usr/local/bin/guest-ssh

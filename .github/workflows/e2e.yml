@@ -1,0 +1,108 @@
+name: E2E
+
+# The E2E suite, on the release binaries (artifact "binaries") the calling
+# workflow's build job uploaded: Rust CI calls it on pushes to master and on
+# updates to PRs labeled run-e2e, PR E2E when a PR gets the label.
+on:
+  workflow_call:
+
+jobs:
+  e2e:
+    name: E2E (${{ matrix.shard }})
+    runs-on: ubuntu-latest
+    # A shard takes about 6 minutes; a hung VM or wait must not hold the
+    # runner for 6 hours.
+    timeout-minutes: 30
+    strategy:
+      # A failing shard says nothing about the others' tests.
+      fail-fast: false
+      matrix:
+        # Each shard runs on a stack of its own (E2E_SHARD in e2e/conftest.py):
+        # bootc runs the tests on the bootc node VM, the only shard that builds
+        # it, and k/n the k-th of n groups of the other tests, balanced by how
+        # long they take. bench runs no test: it measures both hypervisors
+        # (e2e/bench_hypervisors.py) and puts the numbers in its summary.
+        shard: [bootc, bench, 1/5, 2/5, 3/5, 4/5, 5/5]
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Download binaries
+        uses: actions/download-artifact@v8
+        with:
+          name: binaries
+          path: target/x86_64-unknown-linux-musl/release/
+
+      - name: Make binaries executable
+        run: chmod +x target/x86_64-unknown-linux-musl/release/*
+
+      - name: Enable KVM
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+
+      - name: Check KVM availability
+        run: |
+          if [ -e /dev/kvm ]; then
+            echo "KVM is available"
+            ls -la /dev/kvm
+          else
+            echo "KVM is NOT available - E2E tests will be skipped"
+            exit 1
+          fi
+
+      # Images build with the Docker daemon's own builder, not a buildx
+      # container: the runner's Docker keeps images in containerd, so that
+      # builder can use the GHA cache, and builds land in the image store
+      # without exporting a tarball and loading it.
+      - name: Expose GitHub runtime for BuildKit cache
+        uses: crazy-max/ghaction-github-runtime@v4
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v10.4.2
+        with:
+          version: "latest"
+          enable-cache: true
+          cache-dependency-glob: |
+            e2e/pyproject.toml
+            e2e/uv.lock
+
+      # Only the bootc VM build runs qemu-img on the runner; the tests run it
+      # in the node containers.
+      - name: Install e2e dependencies
+        if: matrix.shard == 'bootc'
+        run: sudo apt-get update && sudo apt-get install -y qemu-utils
+
+      - name: Compute shard artifact name
+        id: shard-meta
+        run: echo "slug=$(printf '%s' "${{ matrix.shard }}" | tr '/' '-')" >> "$GITHUB_OUTPUT"
+
+      - name: Run E2E tests
+        run: >-
+          ./target/x86_64-unknown-linux-musl/release/xtask verify
+          --tier kvm
+          --skip-build
+          --enable-otel
+          --shard "${{ matrix.shard }}"
+          --log-dir e2e-logs
+        env:
+          COMPOSE_FILE: docker-compose.yml:docker-compose.ci.yml
+          DOCKER_BUILDX: 1
+          DOCKER_BUILD_CACHE_FROM: type=gha
+          DOCKER_BUILD_CACHE_TO: type=gha,mode=max
+
+      - name: Upload failure logs
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: e2e-logs-${{ steps.shard-meta.outputs.slug }}
+          path: e2e-logs
+          if-no-files-found: ignore
+          retention-days: 7
+
+      - name: Cleanup
+        if: always()
+        working-directory: e2e
+        run: docker compose --profile '*' down -v
+        env:
+          COMPOSE_FILE: docker-compose.yml:docker-compose.ci.yml

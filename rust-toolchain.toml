@@ -1,0 +1,8 @@
+# The toolchain CI builds and lints with (dtolnay/rust-toolchain@stable), so a
+# plain `cargo clippy` reports what CI reports: nightly clippy has lints stable
+# lacks (large_unopt_stack_frames fires on the CLI's clap derives). Formatting
+# is nightly rustfmt's: `make fmt`, `make check-fmt` (cargo +nightly fmt).
+[toolchain]
+channel = "stable"
+components = ["clippy"]
+targets = ["x86_64-unknown-linux-musl"]

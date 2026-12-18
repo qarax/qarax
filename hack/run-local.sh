@@ -13,8 +13,7 @@
 #
 # Requires Docker with Compose, /dev/kvm and a Rust toolchain. Afterwards the
 # API is on http://localhost:8000 (token: $QARAX_TOKEN, default e2e-test-token),
-# host "local-node" is UP and the shared OverlayBD pool "overlaybd-pool" exists,
-# so the demos under demos/ run as is.
+# and host "local-node" is UP.
 #
 # --vm runs the node the way a real host does instead: the appliance image
 # installed with bootc, booted as a Cloud Hypervisor microVM (compose service
@@ -27,14 +26,15 @@ set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 # Colors, die, QARAX_TOKEN, version exports and the CLI helpers.
-source "${REPO_ROOT}/demos/lib.sh"
+# shellcheck source=hack/lib.sh
+source "${REPO_ROOT}/hack/lib.sh"
 
 E2E_DIR="${REPO_ROOT}/e2e"
 COMPOSE=(docker compose -f "${E2E_DIR}/docker-compose.yml")
 RELEASE_DIR="${REPO_ROOT}/target/${MUSL_TARGET}/release"
 
 usage() {
-	sed -n '3,17p' "$0" | sed 's/^# \{0,1\}//'
+	sed -n '3,16p' "$0" | sed 's/^# \{0,1\}//'
 }
 
 # ── Cleanup ──────────────────────────────────────────────────────────────────
@@ -100,8 +100,8 @@ cleanup_stack() {
 		warn "docker compose down reported an error; removing leftovers directly"
 	force_remove_nfs_container
 
-	# Demos can add services and volumes to the project from compose files of
-	# their own (demos/block-storage), which the down above doesn't know about.
+	# Other compose files can add containers, volumes and networks to the
+	# project, which the down above doesn't know about.
 	local label="label=com.docker.compose.project=e2e" leftovers
 	leftovers=$(docker ps -aq --filter "$label")
 	if [[ -n "$leftovers" ]]; then
@@ -139,8 +139,9 @@ preflight() {
 	fi
 }
 
-# Build the binaries the images package, plus the CLI the demos use. Cargo is
-# a fast no-op when nothing changed.
+# Build the binaries the images package, plus the CLI this script and
+# setup_host.sh drive the stack with. Cargo is a fast no-op when nothing
+# changed.
 build_binaries() {
 	local packages=(-p qarax -p qarax-node -p qarax-init -p cli)
 	if [[ -n "${SKIP_BUILD:-}" ]]; then
@@ -180,21 +181,6 @@ start_services() {
 	fi
 }
 
-# Create the shared OverlayBD pool the demos import images into, and attach
-# every UP host. Attaching is idempotent, so re-runs pick up new hosts.
-ensure_overlaybd_pool() {
-	local registry_url="$1" existing_url
-	existing_url=$(qarax storage-pool list -o json |
-		jq -r '.[] | select(.name == "overlaybd-pool") | .config.url')
-	if [[ -z "$existing_url" ]]; then
-		qarax storage-pool create --name overlaybd-pool --pool-type overlaybd --url "$registry_url" >/dev/null
-	elif [[ "$existing_url" != "$registry_url" ]]; then
-		warn "overlaybd-pool points at ${existing_url}, not ${registry_url}."
-		warn "It was created for the other node mode; run 'make stop-local' to start fresh."
-	fi
-	qarax storage-pool attach-host overlaybd-pool --all >/dev/null
-}
-
 # Each mode has one node: stop the other mode's node (SERVICE) if an earlier
 # run left it up, and mark its host down so nothing gets scheduled there.
 stop_other_node() {
@@ -223,7 +209,7 @@ Try it:
   qarax host list
   qarax vm create --name alpine --image-ref public.ecr.aws/docker/library/alpine:latest
   qarax vm start alpine
-  ./demos/oci/run.sh            # more in demos/README.md
+  qarax --help                  # more in cli/README.md
 
 Logs:   docker compose -f e2e/docker-compose.yml logs -f qarax ${NODE_SERVICE}
 Stop:   make stop-local
@@ -244,7 +230,7 @@ for arg in "$@"; do
 		cleanup_stack
 		exit 0
 		;;
-	--with-vm) die "--with-vm was removed: ./demos/boot-source/run.sh or ./demos/cloud-image/run.sh boot an example VM on the running stack." ;;
+	--with-vm) die "--with-vm was removed: run without it, then boot a VM with the qarax CLI (the summary at the end shows how)." ;;
 	-h | --help)
 		usage
 		exit 0
@@ -268,14 +254,11 @@ if [[ "$VM_MODE" -eq 1 ]]; then
 	"${COMPOSE[@]}" up -d --build --force-recreate --wait --wait-timeout 300 bootc-vm
 	stop_other_node qarax-node
 	bash "${E2E_DIR}/setup_host.sh" "$SERVER" bootc-vm 50051 local-node-vm
-	# The node resolves "registry" to its gateway, which proxies the
-	# registry, so the pool URL is the same as in container mode.
-	ensure_overlaybd_pool "http://registry:5000"
 else
 	NODE_SERVICE=qarax-node
 	services=(registry postgres qarax-node qarax)
-	# A two-host demo may have started qarax-node-2 (profile multi-node); keep
-	# it on the same images as the first node.
+	# An e2e run (KEEP=1) may have left qarax-node-2 (profile multi-node) up;
+	# keep it on the same images as the first node.
 	if [[ -n "$("${COMPOSE[@]}" --profile multi-node ps -q qarax-node-2 2>/dev/null)" ]]; then
 		COMPOSE+=(--profile multi-node)
 		services+=(qarax-node-2)
@@ -287,7 +270,6 @@ else
 		# Init re-creates the networks and pools a recreated container lost.
 		bash "${E2E_DIR}/setup_host.sh" "$SERVER" qarax-node-2 50051 local-node-2
 	fi
-	ensure_overlaybd_pool "http://registry:5000"
 fi
 
 print_summary

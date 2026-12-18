@@ -1,47 +1,11 @@
 use serde::{Deserialize, Serialize};
 use sqlx::{PgPool, Postgres, Transaction, types::Json};
-use utoipa::ToSchema;
 use uuid::Uuid;
 
 use crate::model::network_interfaces::RateLimiterConfig;
+pub use qarax_api::vm_disks::VmDisk;
 
 type PgTransaction<'a> = Transaction<'a, Postgres>;
-
-#[derive(Serialize, Deserialize, Debug, Clone, ToSchema)]
-pub struct VmDisk {
-    pub id: Uuid,
-    pub vm_id: Uuid,
-    pub storage_object_id: Option<Uuid>, // Optional for vhost-user
-    pub logical_name: String,            // Device name for Cloud Hypervisor (e.g. "vda", "rootfs")
-    pub device_path: String,             // Device path in guest
-    pub boot_order: Option<i32>,
-    pub read_only: bool,
-
-    // Direct I/O
-    pub direct: bool,
-
-    // vhost-user configuration
-    pub vhost_user: bool,
-    pub vhost_socket: Option<String>,
-
-    // Performance
-    pub num_queues: i32,
-    pub queue_size: i32,
-    pub rate_limiter: Option<RateLimiterConfig>,
-    pub rate_limit_group: Option<String>,
-
-    // PCI configuration
-    pub pci_segment: i32,
-    pub serial_number: Option<String>,
-
-    // Legacy config
-    pub config: serde_json::Value,
-
-    /// For OverlayBD disks: ID of the OverlaybdUpper StorageObject holding the
-    /// persistent upper layer (upper.data + upper.index) on a Local or NFS pool.
-    /// None = ephemeral (deleted on VM stop); Some = persistent across VM delete.
-    pub upper_storage_object_id: Option<Uuid>,
-}
 
 pub struct VmDiskRow {
     pub id: Uuid,
@@ -61,7 +25,6 @@ pub struct VmDiskRow {
     pub pci_segment: i32,
     pub serial_number: Option<String>,
     pub config: Json<serde_json::Value>,
-    pub upper_storage_object_id: Option<Uuid>,
 }
 
 impl From<VmDiskRow> for VmDisk {
@@ -84,7 +47,6 @@ impl From<VmDiskRow> for VmDisk {
             pci_segment: row.pci_segment,
             serial_number: row.serial_number,
             config: row.config.0,
-            upper_storage_object_id: row.upper_storage_object_id,
         }
     }
 }
@@ -109,8 +71,6 @@ pub struct NewVmDisk {
 
     #[serde(default)]
     pub config: serde_json::Value,
-
-    pub upper_storage_object_id: Option<Uuid>,
 }
 
 pub async fn list(pool: &PgPool) -> Result<Vec<VmDisk>, sqlx::Error> {
@@ -133,8 +93,7 @@ SELECT id,
         rate_limit_group as "rate_limit_group?",
         pci_segment as "pci_segment!",
         serial_number as "serial_number?",
-        config as "config: _",
-        upper_storage_object_id as "upper_storage_object_id?"
+        config as "config: _"
 FROM vm_disks
         "#
     )
@@ -168,8 +127,7 @@ SELECT id,
         rate_limit_group as "rate_limit_group?",
         pci_segment as "pci_segment!",
         serial_number as "serial_number?",
-        config as "config: _",
-        upper_storage_object_id as "upper_storage_object_id?"
+        config as "config: _"
 FROM vm_disks
 WHERE id = $1
         "#,
@@ -204,8 +162,7 @@ SELECT id,
         rate_limit_group as "rate_limit_group?",
         pci_segment as "pci_segment!",
         serial_number as "serial_number?",
-        config as "config: _",
-        upper_storage_object_id as "upper_storage_object_id?"
+        config as "config: _"
 FROM vm_disks
 WHERE vm_id = $1
 ORDER BY boot_order NULLS LAST, device_path
@@ -245,8 +202,7 @@ SELECT id,
         rate_limit_group,
         pci_segment AS "pci_segment!",
         serial_number,
-        config AS "config: _",
-        upper_storage_object_id
+        config AS "config: _"
 FROM vm_disks
 WHERE storage_object_id = $1
 ORDER BY vm_id, boot_order NULLS LAST, device_path
@@ -282,8 +238,7 @@ SELECT id,
        rate_limit_group,
        pci_segment AS "pci_segment!",
        serial_number,
-       config AS "config: _",
-       upper_storage_object_id
+       config AS "config: _"
 FROM vm_disks
 WHERE storage_object_id = $1
 ORDER BY vm_id, boot_order NULLS LAST, device_path
@@ -319,13 +274,13 @@ INSERT INTO vm_disks (
     id, vm_id, storage_object_id, logical_name, device_path, boot_order,
     read_only, direct, vhost_user, vhost_socket,
     num_queues, queue_size, rate_limiter, rate_limit_group,
-    pci_segment, serial_number, config, upper_storage_object_id
+    pci_segment, serial_number, config
 )
 SELECT
     $1, $2, $3, logical_name, device_path, boot_order,
     read_only, direct, vhost_user, vhost_socket,
     num_queues, queue_size, rate_limiter, rate_limit_group,
-    pci_segment, serial_number, config, upper_storage_object_id
+    pci_segment, serial_number, config
 FROM vm_disks
 WHERE id = $4
         "#,
@@ -377,9 +332,9 @@ INSERT INTO vm_disks (
     id, vm_id, storage_object_id, logical_name, device_path, boot_order,
     read_only, direct, vhost_user, vhost_socket,
     num_queues, queue_size, rate_limiter, rate_limit_group,
-    pci_segment, serial_number, config, upper_storage_object_id
+    pci_segment, serial_number, config
 )
-VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18)
+VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17)
         "#,
         id,
         disk.vm_id,
@@ -397,8 +352,7 @@ VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $
         disk.rate_limit_group.as_deref(),
         disk.pci_segment.unwrap_or(0),
         disk.serial_number.as_deref(),
-        &disk.config,
-        disk.upper_storage_object_id
+        &disk.config
     )
 }
 
@@ -407,48 +361,6 @@ pub async fn delete(pool: &PgPool, disk_id: Uuid) -> Result<(), sqlx::Error> {
         .execute(pool)
         .await?;
     Ok(())
-}
-
-/// Row type for the OCI disk join query (find_oci_disk_for_vm).
-pub struct OciDiskRow {
-    pub disk_id: Uuid,
-    pub oci_storage_object_id: Uuid,
-    pub oci_config: sqlx::types::Json<serde_json::Value>,
-    pub upper_storage_object_id: Option<Uuid>,
-    pub upper_config: Option<sqlx::types::Json<serde_json::Value>>,
-}
-
-/// Find the OCI image disk on a VM in a single SQL join.
-/// Joins vm_disks → storage_objects → storage_pools, filtering for
-/// OCI_IMAGE objects on OVERLAYBD pools. Also left-joins the upper
-/// storage object to get its config in the same query.
-pub async fn find_oci_disk_for_vm(
-    pool: &PgPool,
-    vm_id: Uuid,
-) -> Result<Option<OciDiskRow>, sqlx::Error> {
-    let row = sqlx::query_as!(
-        OciDiskRow,
-        r#"
-        SELECT
-            vd.id                       AS disk_id,
-            so.id                       AS oci_storage_object_id,
-            so.config AS "oci_config: _",
-            vd.upper_storage_object_id,
-            upper_so.config AS "upper_config: _"
-        FROM vm_disks vd
-        JOIN storage_objects so ON vd.storage_object_id = so.id
-        JOIN storage_pools sp ON so.storage_pool_id = sp.id
-        LEFT JOIN storage_objects upper_so ON vd.upper_storage_object_id = upper_so.id
-        WHERE vd.vm_id = $1
-          AND so.object_type = 'OCI_IMAGE'
-          AND sp.pool_type = 'OVERLAYBD'
-        LIMIT 1
-        "#,
-        vm_id
-    )
-    .fetch_optional(pool)
-    .await?;
-    Ok(row)
 }
 
 pub async fn get_by_logical_name(
@@ -475,8 +387,7 @@ SELECT id,
         rate_limit_group as "rate_limit_group?",
         pci_segment as "pci_segment!",
         serial_number as "serial_number?",
-        config as "config: _",
-        upper_storage_object_id as "upper_storage_object_id?"
+        config as "config: _"
 FROM vm_disks
 WHERE vm_id = $1 AND logical_name = $2
         "#,
@@ -489,7 +400,7 @@ WHERE vm_id = $1 AND logical_name = $2
 }
 
 #[cfg(test)]
-mod tests {
+mod db_tests {
     use serde_json::json;
 
     use super::*;
@@ -506,9 +417,9 @@ mod tests {
         let pool_id = storage_pools::create(
             &db.pool,
             NewStoragePool {
-                name: "overlaybd".into(),
-                pool_type: StoragePoolType::OverlayBd,
-                config: json!({"url": "http://registry:5000"}),
+                name: "local".into(),
+                pool_type: StoragePoolType::Local,
+                config: json!({"path": "/var/lib/qarax/storage"}),
                 capacity_bytes: None,
             },
         )
@@ -519,9 +430,9 @@ mod tests {
             NewStorageObject {
                 name: "image".into(),
                 storage_pool_id: Some(pool_id),
-                object_type: StorageObjectType::OciImage,
+                object_type: StorageObjectType::Disk,
                 size_bytes: 1,
-                config: json!({"image_ref": "registry:5000/test/alpine:latest_overlaybd"}),
+                config: json!({}),
                 parent_id: None,
             },
         )
@@ -542,27 +453,14 @@ mod tests {
                 logical_name: "rootfs".into(),
                 device_path: "/dev/vda".into(),
                 boot_order: Some(0),
-                read_only: None,
-                direct: None,
-                vhost_user: None,
-                vhost_socket: None,
-                num_queues: None,
-                queue_size: None,
-                rate_limiter: None,
-                rate_limit_group: None,
-                pci_segment: None,
-                serial_number: None,
-                config: json!({}),
-                upper_storage_object_id: None,
+                read_only: Some(true),
+                ..Default::default()
             },
         )
         .await
         .unwrap();
 
-        let forks_image = storage_objects::copy_oci_image_for_fork_tx(&mut tx, image, fork)
-            .await
-            .unwrap();
-        copy_for_fork_tx(&mut tx, source_disk, fork, forks_image)
+        copy_for_fork_tx(&mut tx, source_disk, fork, image)
             .await
             .unwrap();
         tx.commit().await.unwrap();
@@ -572,25 +470,12 @@ mod tests {
         let disk = &disks[0];
         assert_ne!(disk.id, source_disk);
         assert_eq!(disk.vm_id, fork);
-        assert_eq!(disk.storage_object_id, Some(forks_image));
-        // The fork's own copy of the image, which goes with it.
-        let copy = storage_objects::get(&db.pool, forks_image).await.unwrap();
-        let original = storage_objects::get(&db.pool, image).await.unwrap();
-        assert_eq!(copy.name, format!("overlaybd-{fork}"));
-        assert_eq!(copy.owner_vm_id, Some(fork));
-        assert_eq!(
-            (copy.storage_pool_id, copy.object_type, copy.config),
-            (
-                original.storage_pool_id,
-                original.object_type,
-                original.config
-            )
-        );
+        assert_eq!(disk.storage_object_id, Some(image));
         assert_eq!(
             (disk.logical_name.as_str(), disk.device_path.as_str()),
             ("rootfs", "/dev/vda")
         );
-        assert_eq!(disk.boot_order, Some(0));
+        assert_eq!((disk.boot_order, disk.read_only), (Some(0), true));
         assert_eq!(list_by_vm(&db.pool, source).await.unwrap().len(), 1);
     }
 }

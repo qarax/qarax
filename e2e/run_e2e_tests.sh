@@ -18,6 +18,11 @@ cd "$(dirname "$0")"
 #   KEEP=1          - Keep services running after tests (for debugging)
 #   SKIP_BUILD=1    - Use the existing release binaries (CI downloads them)
 #   ENABLE_OTEL=1   - Build with `otel` features and point services at a host OTLP receiver
+#   E2E_SHARD=...   - Run one CI shard (conftest.py): `bootc` for the tests on the
+#                     bootc node VM (and build it), `k/n` for the k-th of n
+#                     groups of the other test modules
+#   E2E_LOG_DIR=... - Directory to save Compose ps and service logs on failure
+#                     before teardown (used by `cargo xtask verify --tier kvm`)
 #
 # A stack that was already up when this started (e.g. from `make run-local`,
 # which shares the compose project) is left running afterwards, as with KEEP=1.
@@ -55,7 +60,7 @@ is_truthy() {
 }
 
 needs_bootc_vm() {
-	if is_truthy "${ENABLE_BOOTC_UPGRADE_E2E:-}"; then
+	if is_truthy "${ENABLE_BOOTC_UPGRADE_E2E:-}" || [ "${E2E_SHARD:-}" = bootc ]; then
 		return 0
 	fi
 
@@ -93,7 +98,39 @@ if curl -sf --max-time 3 http://localhost:8000/ >/dev/null 2>&1; then
 	echo -e "${YELLOW}A stack is already running on :8000; it will be left up afterwards.${NC}"
 fi
 
+# Steps that run while the script goes on: run_in_background NAME CMD... runs
+# CMD with its output in a file, and join_background NAME waits for it, prints
+# that output and fails the script if the step failed.
+BACKGROUND_DIR=$(mktemp -d)
+
+run_in_background() {
+	local name=$1
+	shift
+	"$@" >"${BACKGROUND_DIR}/${name}.log" 2>&1 &
+	echo "$!" >"${BACKGROUND_DIR}/${name}.pid"
+}
+
+join_background() {
+	local name=$1 status=0
+	wait "$(cat "${BACKGROUND_DIR}/${name}.pid")" || status=$?
+	rm "${BACKGROUND_DIR}/${name}.pid"
+	cat "${BACKGROUND_DIR}/${name}.log"
+	if [ "$status" -ne 0 ]; then
+		echo -e "${RED}${name} failed${NC}"
+		exit 1
+	fi
+}
+
 cleanup() {
+	# Background steps the script failed before joining.
+	local pidfile
+	for pidfile in "$BACKGROUND_DIR"/*.pid; do
+		if [ -e "$pidfile" ]; then
+			kill "$(cat "$pidfile")" 2>/dev/null || true
+		fi
+	done
+	rm -rf "$BACKGROUND_DIR"
+
 	if [ -n "$KEEP" ] || [ -n "${PREEXISTING_STACK:-}" ]; then
 		echo ""
 		echo -e "${GREEN}Services kept running${NC}"
@@ -168,40 +205,61 @@ build_bootc_vm() {
 	docker compose up -d --wait registry
 	bash build-bootc-node.sh
 
-	# Thin versioned images the tests bootc switch between, built by the
-	# daemon's builder, which sees the base image build-bootc-node.sh loaded.
-	echo -e "${YELLOW}Pushing versioned bootc node images...${NC}"
+	# The versioned images build while the stack starts: each spends ~20 s in
+	# Docker's image store, and only test_node_upgrade.py uses them.
 	local version
-	for version in 0.1.0 0.2.0-test; do
-		printf 'FROM localhost:5001/qarax-node-bootc:base\nRUN mkdir -p /etc/qarax-node && printf "QARAX_NODE_VERSION=%s\\n" > /etc/qarax-node/version.env\n' "$version" |
-			docker buildx build --builder default -q -t "localhost:5001/qarax-node-test:${version}" - >/dev/null
-		docker push -q "localhost:5001/qarax-node-test:${version}"
+	for version in "${BOOTC_TEST_VERSIONS[@]}"; do
+		run_in_background "versioned-image-${version}" build_versioned_image "$version"
 	done
 }
 
+# Thin versioned images the tests bootc switch between, built by the daemon's
+# builder, which sees the base image build-bootc-node.sh loaded, and pushed by
+# BuildKit (see build-bootc-node.sh).
+BOOTC_TEST_VERSIONS=(0.1.0 0.2.0-test)
+build_versioned_image() {
+	printf 'FROM localhost:5001/qarax-node-bootc:base\nRUN mkdir -p /etc/qarax-node && printf "QARAX_NODE_VERSION=%s\\n" > /etc/qarax-node/version.env\n' "$1" |
+		docker buildx build --builder default --push -q -t "localhost:5001/qarax-node-test:$1" -
+}
+
 BOOTC_VM_ENABLED=0
+SERVICES=(postgres nfs-server registry qarax-node qarax-node-2 qarax)
 if needs_bootc_vm "$@"; then
 	BOOTC_VM_ENABLED=1
 	# The tests that need bootc-vm skip without it.
 	export ENABLE_BOOTC_UPGRADE_E2E=1
-	build_bootc_vm
-fi
-
-SERVICES=(postgres nfs-server registry qarax-node qarax-node-2 qarax)
-if [ "$BOOTC_VM_ENABLED" -eq 1 ]; then
 	# iscsi-target: BLOCK pools, which only bootc-vm can log in to.
 	SERVICES+=(bootc-vm iscsi-target)
 fi
 
-# Build and start services
-echo -e "${YELLOW}Starting services...${NC}"
+# The stack's images build in the background while the bootc node VM builds:
+# neither needs the other. Naming the services also enables their compose
+# profiles (nfs-server, qarax-node-2, bootc-vm); --with-dependencies adds certs.
+COMPOSE_BUILD_ARGS=(--with-dependencies)
 if [ -n "$REBUILD" ]; then
-	docker compose build --no-cache "${SERVICES[@]}"
+	COMPOSE_BUILD_ARGS+=(--no-cache)
 fi
-# --wait returns once every service's healthcheck passes. Naming the services
-# also enables their compose profiles (nfs-server, qarax-node-2, bootc-vm).
-if ! docker compose up -d --build --wait --wait-timeout 600 "${SERVICES[@]}"; then
+run_in_background stack-images docker compose build "${COMPOSE_BUILD_ARGS[@]}" "${SERVICES[@]}"
+
+if [ "$BOOTC_VM_ENABLED" -eq 1 ]; then
+	build_bootc_vm
+fi
+
+echo -e "${YELLOW}Building the stack's images...${NC}"
+join_background stack-images
+
+save_failure_logs() {
+	[ -n "${E2E_LOG_DIR:-}" ] || return 0
+	mkdir -p "${E2E_LOG_DIR}"
+	docker compose ps -a >"${E2E_LOG_DIR}/compose-ps.txt" 2>&1 || true
+	docker compose logs --no-color >"${E2E_LOG_DIR}/compose-logs.txt" 2>&1 || true
+}
+
+echo -e "${YELLOW}Starting services...${NC}"
+# --wait returns once every service's healthcheck passes.
+if ! docker compose up -d --no-build --wait --wait-timeout 600 "${SERVICES[@]}"; then
 	echo -e "${RED}Services did not become healthy${NC}"
+	save_failure_logs
 	docker compose ps
 	docker compose logs
 	exit 1
@@ -223,6 +281,13 @@ uv sync --frozen
 # The browser test_webui.py drives (headless Chromium); a no-op once installed.
 uv run playwright install chromium
 
+if [ "$BOOTC_VM_ENABLED" -eq 1 ]; then
+	echo -e "${YELLOW}Pushing versioned bootc node images...${NC}"
+	for version in "${BOOTC_TEST_VERSIONS[@]}"; do
+		join_background "versioned-image-${version}"
+	done
+fi
+
 # Run the tests
 export WEBHOOK_HOST="${WEBHOOK_HOST:-$(default_webhook_host)}"
 echo -e "${YELLOW}Using webhook host:${NC} ${WEBHOOK_HOST}"
@@ -235,6 +300,7 @@ else
 	echo ""
 	echo -e "${RED}Tests failed!${NC}"
 	echo ""
+	save_failure_logs
 	echo -e "${YELLOW}Service logs:${NC}"
 	docker compose logs --tail=50
 	echo ""

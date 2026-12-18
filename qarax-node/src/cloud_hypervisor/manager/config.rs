@@ -43,6 +43,10 @@ impl VmManager {
             );
         }
 
+        if !config.pmem.is_empty() {
+            sdk_config.pmem = Some(config.pmem.iter().map(Self::proto_pmem_to_sdk).collect());
+        }
+
         if !config.rate_limit_groups.is_empty() {
             sdk_config.rate_limit_groups = Some(
                 config
@@ -106,6 +110,14 @@ impl VmManager {
             sdk_config.vsock = Some(Box::new(Self::proto_vsock_to_sdk(vsock)?));
         }
 
+        // A balloon that never inflates, for its free page reporting: the
+        // guest reports the pages it frees and Cloud Hypervisor drops them, so
+        // a VM holds the memory it uses, not the most it has ever used.
+        sdk_config.balloon = Some(Box::new(models::BalloonConfig {
+            free_page_reporting: Some(true),
+            ..models::BalloonConfig::new(0)
+        }));
+
         // NUMA placement (optional)
         if let Some(placement) = &config.numa_placement {
             Self::apply_numa_placement(&mut sdk_config, placement);
@@ -163,6 +175,8 @@ impl VmManager {
             let shared = memory.shared;
             let hugepages = memory.hugepages;
             let hugepage_size = memory.hugepage_size;
+            let mergeable = memory.mergeable;
+            let prefault = memory.prefault;
 
             let zones: Vec<MemoryZoneConfig> = placement
                 .host_numa_node_ids
@@ -179,6 +193,8 @@ impl VmManager {
                     shared,
                     hugepages,
                     hugepage_size,
+                    mergeable,
+                    prefault,
                     ..Default::default()
                 })
                 .collect();
@@ -313,6 +329,17 @@ impl VmManager {
             )),
             ..Default::default()
         })
+    }
+
+    /// A file the guest maps read-only: Cloud Hypervisor maps it private
+    /// (`discard_writes`), so the guest's writes stay in its own copy and the
+    /// file, which other VMs may map too, is never written.
+    fn proto_pmem_to_sdk(pmem: &crate::rpc::node::PmemConfig) -> models::PmemConfig {
+        models::PmemConfig {
+            id: Some(pmem.id.clone()),
+            discard_writes: Some(true),
+            ..models::PmemConfig::new(pmem.path.clone())
+        }
     }
 
     pub(super) fn proto_net_to_sdk(

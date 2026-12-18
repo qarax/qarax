@@ -32,16 +32,19 @@ mod audit_log;
 mod backup;
 mod boot_source;
 mod events;
+mod files;
+mod guest;
 pub(crate) mod host;
 mod instance_type;
 mod job;
 mod lifecycle_hook;
 mod network;
-pub(crate) mod sandbox;
+mod processes;
 mod scheduling;
 mod security_group;
 mod storage_object;
 mod storage_pool;
+pub(crate) mod template_pool;
 mod transfer;
 mod ui;
 pub(crate) mod vm;
@@ -122,10 +125,14 @@ pub struct BackupListQuery {
         vm::handler::preflight_image,
         vm::handler::create_template_from_vm,
         vm::handler::start,
+        vm::handler::keepalive,
+        vm::run::run,
         vm::handler::stop,
         vm::handler::force_stop,
         vm::handler::pause,
+        vm::fork::fork,
         vm::handler::resume,
+        vm::suspend::suspend,
         vm::handler::list_snapshots,
         vm::handler::create_snapshot,
         vm::handler::delete_snapshot,
@@ -135,7 +142,14 @@ pub struct BackupListQuery {
         vm::handler::metrics,
         vm::handler::console_log,
         vm::handler::console_attach,
-        vm::handler::exec,
+        processes::vm_exec,
+        processes::vm_list_processes,
+        processes::vm_get_process,
+        processes::vm_process_output,
+        processes::vm_signal_process,
+        files::vm_read_file,
+        files::vm_stat_file,
+        files::vm_write_file,
         vm::handler::list_disks,
         vm::handler::attach_disk,
         vm::handler::remove_disk,
@@ -159,7 +173,6 @@ pub struct BackupListQuery {
         storage_pool::handler::list_hosts,
         storage_pool::handler::attach_host,
         storage_pool::handler::detach_host,
-        storage_pool::handler::import_to_pool,
         storage_pool::handler::create_disk,
         storage_pool::handler::register_lun,
         boot_source::handler::list,
@@ -195,17 +208,10 @@ pub struct BackupListQuery {
         lifecycle_hook::handler::update,
         lifecycle_hook::handler::delete,
         lifecycle_hook::handler::list_executions,
-        sandbox::handler::create,
-        sandbox::handler::list,
-        sandbox::handler::get,
-        sandbox::handler::exec,
-        sandbox::handler::fork,
-        sandbox::handler::keepalive,
-        sandbox::handler::delete,
-        sandbox::pool_handler::list,
-        sandbox::pool_handler::get,
-        sandbox::pool_handler::put,
-        sandbox::pool_handler::delete,
+        template_pool::handler::list,
+        template_pool::handler::get,
+        template_pool::handler::put,
+        template_pool::handler::delete,
         scheduling::handler::config,
     ),
     components(
@@ -227,10 +233,18 @@ pub struct BackupListQuery {
             crate::model::vms::NewVm,
             crate::model::vms::PlacementPolicy,
             crate::model::vms::NewVmNetwork,
-            crate::model::vms::ExecVmRequest,
-            crate::model::vms::ExecVmResponse,
+            crate::model::processes::ExecRequest,
+            crate::model::processes::Process,
+            crate::model::processes::ProcessState,
+            crate::model::processes::ProcessOutput,
+            crate::model::processes::ProcessPage,
+            crate::model::processes::SignalProcessRequest,
+            crate::model::processes::ProcessSignal,
+            crate::model::files::FileInfo,
+            crate::model::files::FileKind,
             crate::model::vms::VmStatus,
             crate::model::vms::Hypervisor,
+            crate::model::vms::ErofsTransport,
             crate::model::vm_templates::CreateVmTemplateFromVmRequest,
             crate::model::storage_objects::StorageObject,
             crate::model::storage_objects::NewStorageObject,
@@ -281,8 +295,6 @@ pub struct BackupListQuery {
             crate::handlers::vm::handler::DiskResizeRequest,
             crate::handlers::vm::handler::CommitVmRequest,
             crate::handlers::vm::handler::CommitVmResponse,
-            crate::handlers::storage_pool::handler::ImportToPoolRequest,
-            crate::handlers::storage_pool::handler::ImportToPoolResponse,
             crate::handlers::storage_pool::handler::CreateDiskRequest,
             crate::handlers::storage_pool::handler::CreateDiskResponse,
             crate::handlers::storage_pool::handler::RegisterLunRequest,
@@ -305,16 +317,9 @@ pub struct BackupListQuery {
             crate::model::lifecycle_hooks::HookExecution,
             crate::model::lifecycle_hooks::HookScope,
             crate::model::lifecycle_hooks::HookExecutionStatus,
-            crate::model::sandboxes::Sandbox,
-            crate::model::sandboxes::NewSandbox,
-            crate::model::sandboxes::SandboxStatus,
-            crate::model::sandboxes::CreateSandboxResponse,
-            crate::model::sandboxes::ExecSandboxRequest,
-            crate::model::sandboxes::ExecSandboxResponse,
-            crate::model::sandboxes::ForkSandboxRequest,
-            crate::model::sandbox_pools::SandboxPool,
-            crate::model::sandbox_pools::SandboxPoolSeed,
-            crate::model::sandbox_pools::ConfigureSandboxPoolRequest,
+            crate::model::template_pools::TemplatePool,
+            crate::model::template_pools::TemplatePoolSeed,
+            crate::model::template_pools::ConfigureTemplatePoolRequest,
             crate::configuration::SchedulingSettings,
         crate::model::audit_log::AuditLog,
         crate::model::audit_log::AuditAction,
@@ -335,8 +340,7 @@ pub struct BackupListQuery {
         (name = "networks", description = "Network management endpoints"),
         (name = "security-groups", description = "Security group management endpoints"),
         (name = "hooks", description = "Lifecycle hook management endpoints"),
-        (name = "sandboxes", description = "Ephemeral sandbox environments for AI agents"),
-        (name = "sandbox-pools", description = "Prewarmed sandbox pool management endpoints"),
+        (name = "template-pools", description = "The pools of VMs kept ready for VM templates"),
         (name = "scheduling", description = "Scheduling observability endpoints"),
         (name = "audit-logs", description = "Audit log endpoints")
     ),
@@ -425,7 +429,7 @@ pub fn app(env: App, ui_dir: &std::path::Path) -> Router {
         .merge(jobs())
         .merge(networks())
         .merge(hooks())
-        .merge(sandboxes())
+        .merge(template_pools())
         .merge(scheduling())
         .merge(security_groups())
         .merge(audit_logs())
@@ -525,6 +529,7 @@ fn vms() -> Router {
             get(vm::handler::get).delete(vm::handler::delete),
         )
         .route("/vms/{vm_id}/start", post(vm::handler::start))
+        .route("/vms/{vm_id}/keepalive", post(vm::handler::keepalive))
         .route(
             "/vms/{vm_id}/template",
             post(vm::handler::create_template_from_vm),
@@ -532,14 +537,35 @@ fn vms() -> Router {
         .route("/vms/{vm_id}/stop", post(vm::handler::stop))
         .route("/vms/{vm_id}/force-stop", post(vm::handler::force_stop))
         .route("/vms/{vm_id}/pause", post(vm::handler::pause))
+        .route("/vms/{vm_id}/fork", post(vm::fork::fork))
         .route("/vms/{vm_id}/resume", post(vm::handler::resume))
+        .route("/vms/{vm_id}/suspend", post(vm::suspend::suspend))
         .route("/vms/{vm_id}/metrics", get(vm::handler::metrics))
         .route("/vms/{vm_id}/console", get(vm::handler::console_log))
         .route(
             "/vms/{vm_id}/console/attach",
             get(vm::handler::console_attach),
         )
-        .route("/vms/{vm_id}/exec", post(vm::handler::exec))
+        .route("/vms/{vm_id}/exec", post(processes::vm_exec))
+        .route("/vms/{vm_id}/processes", get(processes::vm_list_processes))
+        .route(
+            "/vms/{vm_id}/processes/{process_id}",
+            get(processes::vm_get_process),
+        )
+        .route(
+            "/vms/{vm_id}/processes/{process_id}/output",
+            get(processes::vm_process_output),
+        )
+        .route(
+            "/vms/{vm_id}/processes/{process_id}/signal",
+            post(processes::vm_signal_process),
+        )
+        .route(
+            "/vms/{vm_id}/files",
+            get(files::vm_read_file)
+                .head(files::vm_stat_file)
+                .put(files::vm_write_file),
+        )
         .route(
             "/vms/{vm_id}/disks",
             get(vm::handler::list_disks).post(vm::handler::attach_disk),
@@ -638,10 +664,6 @@ fn storage_pools() -> Router {
         .route(
             "/storage-pools/{pool_id}/hosts/{host_id}",
             axum::routing::delete(storage_pool::handler::detach_host),
-        )
-        .route(
-            "/storage-pools/{pool_id}/import",
-            post(storage_pool::handler::import_to_pool),
         )
         .route(
             "/storage-pools/{pool_id}/disks",
@@ -743,28 +765,15 @@ fn boot_sources() -> Router {
         )
 }
 
-fn sandboxes() -> Router {
+fn template_pools() -> Router {
     Router::new()
-        .route("/sandbox-pools", get(sandbox::pool_handler::list))
+        .route("/template-pools", get(template_pool::handler::list))
+        .route("/vm-templates/{vm_template_id}/run", post(vm::run::run))
         .route(
-            "/sandboxes",
-            get(sandbox::handler::list).post(sandbox::handler::create),
-        )
-        .route(
-            "/sandboxes/{sandbox_id}",
-            get(sandbox::handler::get).delete(sandbox::handler::delete),
-        )
-        .route("/sandboxes/{sandbox_id}/exec", post(sandbox::handler::exec))
-        .route("/sandboxes/{sandbox_id}/fork", post(sandbox::handler::fork))
-        .route(
-            "/sandboxes/{sandbox_id}/keepalive",
-            post(sandbox::handler::keepalive),
-        )
-        .route(
-            "/vm-templates/{vm_template_id}/sandbox-pool",
-            get(sandbox::pool_handler::get)
-                .put(sandbox::pool_handler::put)
-                .delete(sandbox::pool_handler::delete),
+            "/vm-templates/{vm_template_id}/pool",
+            get(template_pool::handler::get)
+                .put(template_pool::handler::put)
+                .delete(template_pool::handler::delete),
         )
 }
 
@@ -838,6 +847,11 @@ impl Error {
             InvalidEntity(_) | UnprocessableEntity(_) => StatusCode::UNPROCESSABLE_ENTITY,
             Conflict(_) => StatusCode::CONFLICT,
             NotFound => StatusCode::NOT_FOUND,
+            Gone(_) => StatusCode::GONE,
+            TooManyRequests(_) => StatusCode::TOO_MANY_REQUESTS,
+            BadGateway(_) => StatusCode::BAD_GATEWAY,
+            ServiceUnavailable(_) => StatusCode::SERVICE_UNAVAILABLE,
+            GatewayTimeout(_) => StatusCode::GATEWAY_TIMEOUT,
             Unauthorized => StatusCode::UNAUTHORIZED,
         }
     }

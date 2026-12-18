@@ -14,7 +14,6 @@
               "Enum": [
                 "LOCAL",
                 "NFS",
-                "OVERLAYBD",
                 "BLOCK"
               ]
             }

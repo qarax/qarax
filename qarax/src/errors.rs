@@ -20,8 +20,36 @@ pub enum Error {
     #[error("not found")]
     NotFound,
 
+    /// What was asked for existed, but was deleted.
+    #[error("{0}")]
+    Gone(String),
+
+    #[error("{0}")]
+    TooManyRequests(String),
+
+    /// Something qarax relies on, such as a node or a guest agent, failed.
+    #[error("{0}")]
+    BadGateway(String),
+
+    /// Something qarax relies on, such as a guest agent whose VM is still
+    /// booting, can't take the request yet: it may be made again.
+    #[error("{0}")]
+    ServiceUnavailable(String),
+
+    /// Something qarax relies on, such as a node or a guest agent, didn't
+    /// answer in time.
+    #[error("{0}")]
+    GatewayTimeout(String),
+
     #[error("missing or invalid API token")]
     Unauthorized,
+}
+
+/// A delete or update refused because another row's foreign key refers to the
+/// row: foreign_key_violation (23503), or restrict_violation (23001), which
+/// PostgreSQL 18 reports instead for a key declared ON DELETE RESTRICT.
+fn is_foreign_key_violation(db_err: &dyn sqlx::error::DatabaseError) -> bool {
+    matches!(db_err.code().as_deref(), Some("23503" | "23001"))
 }
 
 fn unique_violation_message(db_err: &dyn sqlx::error::DatabaseError) -> String {
@@ -64,21 +92,13 @@ impl From<sqlx::Error> for Error {
                 Error::Conflict(msg)
             }
             sqlx::Error::Database(ref db_err)
-                if db_err.code().as_deref() == Some("23503")
-                    && db_err.constraint() == Some("vm_disks_upper_storage_object_id_fkey") =>
-            {
-                Error::Conflict(
-                    "Storage object is still used as a persistent VM write layer".into(),
-                )
-            }
-            sqlx::Error::Database(ref db_err)
-                if db_err.code().as_deref() == Some("23503")
+                if is_foreign_key_violation(db_err.as_ref())
                     && db_err.constraint() == Some("storage_objects_storage_pool_id_fkey") =>
             {
                 Error::Conflict("Storage pool still has storage objects; delete them first".into())
             }
             sqlx::Error::Database(ref db_err)
-                if db_err.code().as_deref() == Some("23503")
+                if is_foreign_key_violation(db_err.as_ref())
                     && matches!(
                         db_err.constraint(),
                         Some("vm_disks_storage_object_id_fkey" | "storage_cleanup_pool_id_fkey")

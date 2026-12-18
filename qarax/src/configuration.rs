@@ -19,14 +19,21 @@ pub struct SchedulingSettings {
     pub cpu_oversubscription_ratio: f64,
     #[serde(default = "default_disk_headroom_bytes")]
     pub disk_headroom_bytes: i64,
-    #[serde(default = "default_memory_health_floor_bytes")]
-    pub memory_health_floor_bytes: i64,
-    /// A fork's memory is its source's, copy-on-write: it is charged the
-    /// memory it was last measured to hold of its own plus this fraction of
-    /// its memory size, room for what it writes before the next measurement,
-    /// and never more than its size. 1 charges forks in full, as other VMs.
-    #[serde(default = "default_fork_memory_headroom_ratio")]
-    pub fork_memory_headroom_ratio: f64,
+    /// No VM is placed on a host whose available memory is at or below this
+    /// fraction of its memory: the reserve that covers what the VMs charged
+    /// by use grow by between measurements.
+    #[serde(default = "default_memory_health_floor_ratio")]
+    pub memory_health_floor_ratio: f64,
+    /// A VM charged by use (a fork that shares its source's memory, or a VM
+    /// with an idle timeout) is charged the memory its node measures it to
+    /// hold, every 30 seconds. Until its node has, it is charged this fraction
+    /// of its memory size.
+    #[serde(default = "default_unmeasured_memory_ratio")]
+    pub unmeasured_memory_ratio: f64,
+    /// A VM charged by use counts none of its host's vCPUs: it is placed on a
+    /// host while the host's load average is under its CPU count times this.
+    #[serde(default = "default_cpu_load_ratio")]
+    pub cpu_load_ratio: f64,
 }
 
 impl Default for SchedulingSettings {
@@ -35,8 +42,9 @@ impl Default for SchedulingSettings {
             memory_oversubscription_ratio: default_memory_oversubscription_ratio(),
             cpu_oversubscription_ratio: default_cpu_oversubscription_ratio(),
             disk_headroom_bytes: default_disk_headroom_bytes(),
-            memory_health_floor_bytes: default_memory_health_floor_bytes(),
-            fork_memory_headroom_ratio: default_fork_memory_headroom_ratio(),
+            memory_health_floor_ratio: default_memory_health_floor_ratio(),
+            unmeasured_memory_ratio: default_unmeasured_memory_ratio(),
+            cpu_load_ratio: default_cpu_load_ratio(),
         }
     }
 }
@@ -53,12 +61,16 @@ fn default_disk_headroom_bytes() -> i64 {
     10 * 1024 * 1024 * 1024
 }
 
-fn default_memory_health_floor_bytes() -> i64 {
-    1024 * 1024 * 1024
+fn default_memory_health_floor_ratio() -> f64 {
+    0.1
 }
 
-fn default_fork_memory_headroom_ratio() -> f64 {
+fn default_unmeasured_memory_ratio() -> f64 {
     0.25
+}
+
+fn default_cpu_load_ratio() -> f64 {
+    1.0
 }
 
 #[derive(Debug, Clone, serde::Deserialize, serde::Serialize, utoipa::ToSchema)]
@@ -107,57 +119,54 @@ fn default_ha_retry_cooldown_seconds() -> u64 {
     120
 }
 
-#[derive(Debug, Clone, serde::Deserialize, serde::Serialize, utoipa::ToSchema)]
-pub struct SandboxSettings {
-    #[serde(default = "default_sandbox_idle_timeout_secs")]
-    pub default_idle_timeout_secs: i32,
-    #[serde(default = "default_sandbox_reaper_interval_secs")]
-    pub reaper_interval_secs: u64,
-    #[serde(default = "default_sandbox_pool_manager_interval_secs")]
-    pub pool_manager_interval_secs: u64,
-    #[serde(default = "default_sandbox_ready_watcher_interval_secs")]
-    pub ready_watcher_interval_secs: u64,
-    #[serde(default = "default_sandbox_ready_watcher_max_attempts")]
-    pub ready_watcher_max_attempts: u32,
-    #[serde(default = "default_sandbox_pool_member_idle_timeout_secs")]
-    pub pool_member_idle_timeout_secs: i32,
+/// Where hosts share the images they make of OCI images.
+#[derive(Debug, Clone, Default, serde::Deserialize)]
+pub struct ImageSettings {
+    /// A registry that keeps the EROFS images hosts build, as
+    /// `http://host[:port]` or `https://host[:port]`: a host downloads an
+    /// image another host built instead of building it again. Unset, every
+    /// host builds its own. Overridden by IMAGES_REGISTRY_URL.
+    #[serde(default)]
+    pub registry_url: Option<String>,
 }
 
-impl Default for SandboxSettings {
+#[derive(Debug, Clone, serde::Deserialize, serde::Serialize, utoipa::ToSchema)]
+pub struct VmRunSettings {
+    #[serde(default = "default_reaper_interval_secs")]
+    pub reaper_interval_secs: u64,
+    #[serde(default = "default_pool_manager_interval_secs")]
+    pub pool_manager_interval_secs: u64,
+    #[serde(default = "default_ready_watcher_interval_secs")]
+    pub ready_watcher_interval_secs: u64,
+    #[serde(default = "default_ready_watcher_max_attempts")]
+    pub ready_watcher_max_attempts: u32,
+}
+
+impl Default for VmRunSettings {
     fn default() -> Self {
         Self {
-            default_idle_timeout_secs: default_sandbox_idle_timeout_secs(),
-            reaper_interval_secs: default_sandbox_reaper_interval_secs(),
-            pool_manager_interval_secs: default_sandbox_pool_manager_interval_secs(),
-            ready_watcher_interval_secs: default_sandbox_ready_watcher_interval_secs(),
-            ready_watcher_max_attempts: default_sandbox_ready_watcher_max_attempts(),
-            pool_member_idle_timeout_secs: default_sandbox_pool_member_idle_timeout_secs(),
+            reaper_interval_secs: default_reaper_interval_secs(),
+            pool_manager_interval_secs: default_pool_manager_interval_secs(),
+            ready_watcher_interval_secs: default_ready_watcher_interval_secs(),
+            ready_watcher_max_attempts: default_ready_watcher_max_attempts(),
         }
     }
 }
 
-fn default_sandbox_idle_timeout_secs() -> i32 {
-    300
-}
-
-fn default_sandbox_reaper_interval_secs() -> u64 {
+fn default_reaper_interval_secs() -> u64 {
     10
 }
 
-fn default_sandbox_pool_manager_interval_secs() -> u64 {
+fn default_pool_manager_interval_secs() -> u64 {
     10
 }
 
-fn default_sandbox_ready_watcher_interval_secs() -> u64 {
+fn default_ready_watcher_interval_secs() -> u64 {
     2
 }
 
-fn default_sandbox_ready_watcher_max_attempts() -> u32 {
+fn default_ready_watcher_max_attempts() -> u32 {
     150
-}
-
-fn default_sandbox_pool_member_idle_timeout_secs() -> i32 {
-    300
 }
 
 #[derive(serde::Deserialize, Debug)]
@@ -221,7 +230,9 @@ pub struct Settings {
     #[serde(default)]
     pub scheduling: SchedulingSettings,
     #[serde(default)]
-    pub sandbox: SandboxSettings,
+    pub vm_run: VmRunSettings,
+    #[serde(default)]
+    pub images: ImageSettings,
     #[serde(default)]
     pub ha: HaSettings,
     #[serde(default)]
@@ -340,8 +351,14 @@ pub fn get_configuration() -> Result<Settings, config::ConfigError> {
                 .filter(|s| !s.is_empty()),
         )?
         .set_override_option(
-            "scheduling.memory_health_floor_bytes",
-            std::env::var("SCHEDULING_MEMORY_HEALTH_FLOOR_BYTES")
+            "scheduling.memory_health_floor_ratio",
+            std::env::var("SCHEDULING_MEMORY_HEALTH_FLOOR_RATIO")
+                .ok()
+                .filter(|s| !s.is_empty()),
+        )?
+        .set_override_option(
+            "images.registry_url",
+            std::env::var("IMAGES_REGISTRY_URL")
                 .ok()
                 .filter(|s| !s.is_empty()),
         )?
@@ -400,11 +417,32 @@ pub fn get_configuration() -> Result<Settings, config::ConfigError> {
         )?
         .build()?;
     let settings = settings.try_deserialize::<Settings>()?;
-    let ratio = settings.scheduling.fork_memory_headroom_ratio;
-    if !(0.0..=1.0).contains(&ratio) {
-        return Err(config::ConfigError::Message(format!(
-            "scheduling.fork_memory_headroom_ratio must be between 0 and 1, not {ratio}"
-        )));
+    for (key, ratio) in [
+        (
+            "memory_health_floor_ratio",
+            settings.scheduling.memory_health_floor_ratio,
+        ),
+        (
+            "unmeasured_memory_ratio",
+            settings.scheduling.unmeasured_memory_ratio,
+        ),
+    ] {
+        if !(0.0..=1.0).contains(&ratio) {
+            return Err(config::ConfigError::Message(format!(
+                "scheduling.{key} must be between 0 and 1, not {ratio}"
+            )));
+        }
+    }
+    if let Some(url) = &settings.images.registry_url {
+        let host = url
+            .strip_prefix("http://")
+            .or_else(|| url.strip_prefix("https://"))
+            .map(|host| host.trim_end_matches('/'));
+        if !host.is_some_and(|host| !host.is_empty() && !host.contains('/')) {
+            return Err(config::ConfigError::Message(format!(
+                "images.registry_url must be http://host[:port] or https://host[:port], not {url}"
+            )));
+        }
     }
     Ok(settings)
 }

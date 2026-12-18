@@ -1,12 +1,13 @@
 use clap::{Args, Subcommand};
-use tabled::{Table, Tabled, settings::Style};
-
-use crate::{
-    api::{self, models::NewNetwork},
-    client::Client,
+use qarax_api::{
+    hosts::Host,
+    networks::{AttachHostRequest, IpAllocation, Network, NetworkHost, NewNetwork},
 };
 
-use super::{OutputFormat, print_output, resolve_host_id, resolve_network_id};
+use crate::{
+    client::{Call, Client, NO_QUERY, create, delete, get, list, resolve},
+    output::{OutputFormat, created, emit, emit_list, or_dash, row},
+};
 
 #[derive(Args)]
 pub struct NetworkArgs {
@@ -40,9 +41,10 @@ enum NetworkCommand {
         /// Optional VPC name. Networks with the same VPC name can route between subnets across attached hosts.
         #[arg(long)]
         vpc: Option<String>,
-        /// Network type: bridge, isolated (same-VPC traffic between hosts is routed without NAT) or passt
-        #[arg(long, value_name = "TYPE", default_value = "bridge")]
-        network_type: String,
+        /// Network type: bridge (default), isolated (same-VPC traffic between
+        /// hosts is routed without NAT) or passt
+        #[arg(long, value_name = "TYPE", value_parser = ["bridge", "isolated", "passt"])]
+        network_type: Option<String>,
     },
     /// Delete a network
     Delete {
@@ -87,93 +89,36 @@ enum NetworkCommand {
     },
 }
 
-#[derive(Tabled)]
-struct NetworkHostRow {
-    #[tabled(rename = "Host")]
-    host: String,
-    #[tabled(rename = "Host ID")]
-    host_id: String,
-    #[tabled(rename = "Bridge")]
-    bridge: String,
-}
+row!(Network, |network| {
+    "ID": network.id,
+    "Name": network.name,
+    "Subnet": network.subnet,
+    "Gateway": or_dash(network.gateway.as_ref()),
+    "VPC": or_dash(network.vpc_name.as_ref()),
+    "Type": or_dash(network.network_type.as_ref()),
+    "Status": network.status,
+});
 
-#[derive(Tabled)]
-struct NetworkRow {
-    #[tabled(rename = "ID")]
-    id: String,
-    #[tabled(rename = "Name")]
-    name: String,
-    #[tabled(rename = "Subnet")]
-    subnet: String,
-    #[tabled(rename = "Gateway")]
-    gateway: String,
-    #[tabled(rename = "VPC")]
-    vpc_name: String,
-    #[tabled(rename = "Type")]
-    network_type: String,
-    #[tabled(rename = "Status")]
-    status: String,
-}
+row!(NetworkHost, |host| {
+    "Host ID": host.host_id,
+    "Name": host.host_name,
+    "Bridge": host.bridge_name,
+});
 
-#[derive(Tabled)]
-struct IpRow {
-    #[tabled(rename = "IP")]
-    ip: String,
-    #[tabled(rename = "VM")]
-    vm_id: String,
-    #[tabled(rename = "Allocated")]
-    allocated_at: String,
-}
+row!(IpAllocation, |ip| {
+    "IP": ip.ip_address,
+    "VM": or_dash(ip.vm_id),
+    "Allocated": ip.allocated_at,
+});
 
 pub async fn run(args: NetworkArgs, client: &Client, output: OutputFormat) -> anyhow::Result<()> {
+    let network_id = |network: String| async move { resolve::<Network>(client, &network).await };
     match args.command {
-        NetworkCommand::List => {
-            let networks = api::networks::list(client, None).await?;
-            if !matches!(output, OutputFormat::Table) {
-                print_output(&networks, output)?;
-            } else {
-                let rows: Vec<NetworkRow> = networks
-                    .iter()
-                    .map(|n| NetworkRow {
-                        id: n.id.to_string(),
-                        name: n.name.clone(),
-                        subnet: n.subnet.clone(),
-                        gateway: n.gateway.clone().unwrap_or_else(|| "-".to_string()),
-                        vpc_name: n.vpc_name.clone().unwrap_or_else(|| "-".to_string()),
-                        network_type: n.network_type.clone().unwrap_or_else(|| "-".to_string()),
-                        status: n.status.clone(),
-                    })
-                    .collect();
-                println!("{}", Table::new(rows).with(Style::psql()));
-            }
-        }
-
-        NetworkCommand::Get { network } => {
-            let id = resolve_network_id(client, &network).await?;
-            let net = api::networks::get(client, id).await?;
-            if !matches!(output, OutputFormat::Table) {
-                print_output(&net, output)?;
-            } else {
-                println!("ID:      {}", net.id);
-                println!("Name:    {}", net.name);
-                println!("Subnet:  {}", net.subnet);
-                println!(
-                    "Gateway: {}",
-                    net.gateway.unwrap_or_else(|| "-".to_string())
-                );
-                println!("DNS:     {}", net.dns.unwrap_or_else(|| "-".to_string()));
-                println!(
-                    "VPC:     {}",
-                    net.vpc_name.unwrap_or_else(|| "-".to_string())
-                );
-                println!(
-                    "Type:    {}",
-                    net.network_type.unwrap_or_else(|| "-".to_string())
-                );
-                println!("Status:  {}", net.status);
-            }
-        }
-
+        NetworkCommand::List => emit_list(&list::<Network>(client, &NO_QUERY).await?, output),
+        NetworkCommand::Get { network } => emit(
+            &get::<Network>(client, network_id(network).await?).await?,
+            output,
+        ),
         NetworkCommand::Create {
             name,
             subnet,
@@ -182,107 +127,62 @@ pub async fn run(args: NetworkArgs, client: &Client, output: OutputFormat) -> an
             vpc,
             network_type,
         } => {
-            let new_net = NewNetwork {
+            let new = NewNetwork {
                 name,
                 subnet,
                 gateway,
                 dns,
                 vpc_name: vpc,
-                network_type: Some(network_type),
+                network_type,
             };
-            let id = api::networks::create(client, &new_net).await?;
-            if !matches!(output, OutputFormat::Table) {
-                print_output(&serde_json::json!({ "network_id": id }), output)?;
-            } else {
-                println!("Created network: {id}");
-            }
+            created("network", create::<Network>(client, &new).await?, output)
         }
-
         NetworkCommand::Delete { network } => {
-            let id = resolve_network_id(client, &network).await?;
-            api::networks::delete(client, id).await?;
-            println!("Deleted network: {network}");
+            let id = network_id(network).await?;
+            delete::<Network>(client, id).await?;
+            println!("Deleted network: {id}");
+            Ok(())
         }
-
         NetworkCommand::AttachHost {
             network,
             host,
             bridge_name,
             parent_interface,
         } => {
-            let network_id = resolve_network_id(client, &network).await?;
-            let host_id = resolve_host_id(client, &host).await?;
-            api::networks::attach_host(
-                client,
-                network_id,
-                host_id,
-                &bridge_name,
-                parent_interface.as_deref(),
-            )
-            .await?;
-            if !matches!(output, OutputFormat::Table) {
-                print_output(
-                    &serde_json::json!({ "network_id": network_id, "host_id": host_id }),
-                    output,
-                )?;
-            } else {
-                println!("Attached host {host} to network {network} (bridge: {bridge_name})");
-            }
+            let id = network_id(network.clone()).await?;
+            let request = AttachHostRequest {
+                host_id: resolve::<Host>(client, &host).await?,
+                bridge_name,
+                parent_interface,
+            };
+            client
+                .post(&format!("/networks/{id}/hosts"))
+                .json(&request)
+                .call()
+                .await?;
+            println!("Attached network {network} to host {host}");
+            Ok(())
         }
-
         NetworkCommand::DetachHost { network, host } => {
-            let network_id = resolve_network_id(client, &network).await?;
-            let host_id = resolve_host_id(client, &host).await?;
-            api::networks::detach_host(client, network_id, host_id).await?;
-            if !matches!(output, OutputFormat::Table) {
-                print_output(
-                    &serde_json::json!({ "network_id": network_id, "host_id": host_id }),
-                    output,
-                )?;
-            } else {
-                println!("Detached host {host} from network {network}");
-            }
+            let id = network_id(network.clone()).await?;
+            let host_id = resolve::<Host>(client, &host).await?;
+            client
+                .delete(&format!("/networks/{id}/hosts/{host_id}"))
+                .call()
+                .await?;
+            println!("Detached network {network} from host {host}");
+            Ok(())
         }
-
         NetworkCommand::Hosts { network } => {
-            let id = resolve_network_id(client, &network).await?;
-            let hosts = api::networks::list_hosts(client, id).await?;
-            if !matches!(output, OutputFormat::Table) {
-                print_output(&hosts, output)?;
-            } else {
-                let rows: Vec<NetworkHostRow> = hosts
-                    .into_iter()
-                    .map(|h| NetworkHostRow {
-                        host: h.host_name,
-                        host_id: h.host_id.to_string(),
-                        bridge: h.bridge_name,
-                    })
-                    .collect();
-                println!("{}", Table::new(rows).with(Style::psql()));
-            }
+            let id = network_id(network).await?;
+            let hosts: Vec<NetworkHost> =
+                client.get(&format!("/networks/{id}/hosts")).fetch().await?;
+            emit_list(&hosts, output)
         }
-
         NetworkCommand::ListIps { network } => {
-            let id = resolve_network_id(client, &network).await?;
-            let ips = api::networks::list_ips(client, id).await?;
-            if !matches!(output, OutputFormat::Table) {
-                print_output(&ips, output)?;
-            } else {
-                let rows: Vec<IpRow> = ips
-                    .iter()
-                    .map(|a| IpRow {
-                        ip: a.ip_address.clone(),
-                        vm_id: a
-                            .vm_id
-                            .map(|v| v.to_string())
-                            .unwrap_or_else(|| "-".to_string()),
-                        allocated_at: a.allocated_at.clone(),
-                    })
-                    .collect();
-                println!("{}", Table::new(rows).with(Style::psql()));
-            }
+            let id = network_id(network).await?;
+            let ips: Vec<IpAllocation> = client.get(&format!("/networks/{id}/ips")).fetch().await?;
+            emit_list(&ips, output)
         }
     }
-
-    Ok(())
 }

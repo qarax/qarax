@@ -7,7 +7,7 @@ stack the e2e tests use (`e2e/docker-compose.yml`, project `e2e`).
 ## Quick Start
 
 ```bash
-make run-local        # build, start, register host local-node, create overlaybd-pool
+make run-local        # build, start, register host local-node
 make run-local VM=1   # same, but the node is a bootc microVM (see below)
 make stop-local       # remove the stack and its volumes
 ```
@@ -16,17 +16,16 @@ Re-running `make run-local` is cheap: cargo and the image builds are no-ops when
 nothing changed, and Compose only recreates containers whose image or config
 changed, so running VMs survive.
 
-Then try the CLI or a demo (`demos/README.md`):
+Then try the CLI (`cli/README.md`):
 
 ```bash
 export QARAX_TOKEN=e2e-test-token
 qarax vm create --name alpine --image-ref public.ecr.aws/docker/library/alpine:latest
 qarax vm start alpine
-./demos/vm-exec/run.sh
 ```
 
-The default stack runs one node. Two-host demos start the second node
-container (`qarax-node-2`, compose profile `multi-node`) themselves.
+The default stack runs one node. The e2e runner adds the second node container
+(`qarax-node-2`, compose profile `multi-node`) for the two-host tests.
 
 ## Environment Variables
 
@@ -69,8 +68,7 @@ Then recreate the node: `make stop-local && make run-local`.
 
 ### Kernel modules fail to load
 
-qarax-node loads host modules such as `target_core_user` and `tcm_loop` on
-demand. If `uname -r` has no matching `/lib/modules/` directory (the kernel was
+qarax-node loads host modules such as `ublk_drv` and `iscsi_tcp` at start. If `uname -r` has no matching `/lib/modules/` directory (the kernel was
 upgraded without a reboot), anything not already loaded fails. Reboot.
 
 ### VM won't start
