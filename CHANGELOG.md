@@ -77,7 +77,8 @@ The first release.
   takes commands. With an idle timeout (`idle_timeout_secs`), a running VM is
   suspended once nothing has called its guest for that long (`POST
   /v1/vms/{id}/keepalive`, `qarax vm keepalive`, counts as a call): saved to
-  its host's disk, it holds none of the host's memory or vCPUs, and the next
+  its host's disk (the memory its guest uses, not all of its memory), it holds
+  none of the host's memory or vCPUs, and the next
   call wakes it where it left off (`POST /v1/vms/{id}/suspend` and `.../resume`,
   `qarax vm suspend|resume`, do it by hand; see "Suspended VMs" in
   [docs/VM_FORKING.md](docs/VM_FORKING.md)). A
