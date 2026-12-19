@@ -118,9 +118,9 @@
 				</li>
 				<li class="pf-v6-c-breadcrumb__item">
 					<span class="pf-v6-c-breadcrumb__item-divider"><Icon name="chevronRight" /></span>
-					<span class="pf-v6-c-breadcrumb__link pf-m-current" aria-current="page"
-						>Create storage pool</span
-					>
+					<span class="pf-v6-c-breadcrumb__link pf-m-current" aria-current="page">
+						Create storage pool
+					</span>
 				</li>
 			</ol>
 		</nav>
@@ -166,9 +166,9 @@
 							aria-describedby="pool-type-{type}-description"
 						/>
 						<label class="pf-v6-c-radio__label" for="pool-type-{type}">{POOL_TYPE[type]}</label>
-						<span class="pf-v6-c-radio__description" id="pool-type-{type}-description"
-							>{POOL_ABOUT[type]}</span
-						>
+						<span class="pf-v6-c-radio__description" id="pool-type-{type}-description">
+							{POOL_ABOUT[type]}
+						</span>
 					</div>
 				{/each}
 			</FormGroup>
@@ -289,9 +289,9 @@
 									type="submit"
 									disabled={submit.kind === 'creating'}
 								>
-									<span class="pf-v6-c-button__text"
-										>{submit.kind === 'creating' ? 'Creating…' : 'Create'}</span
-									>
+									<span class="pf-v6-c-button__text">
+										{submit.kind === 'creating' ? 'Creating…' : 'Create'}
+									</span>
 								</button>
 							</div>
 							<div class="pf-v6-c-action-list__item">

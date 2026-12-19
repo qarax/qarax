@@ -149,9 +149,9 @@
 					{/if}
 				</div>
 				{#if run.state.kind === 'failed'}
-					<Notice tone="danger" title="It didn't run" plain
-						><span class="message">{run.state.error}</span></Notice
-					>
+					<Notice tone="danger" title="It didn't run" plain>
+						<span class="message">{run.state.error}</span>
+					</Notice>
 				{:else if run.state.kind === 'done'}
 					<!-- Signal replies have no output; exec replies always do. -->
 					{@const output = withoutLastNewline(run.state.result.output?.text ?? '')}

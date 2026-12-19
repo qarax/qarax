@@ -79,9 +79,9 @@
 												? rate(Math.max(...readings.map((point) => point.values[i])))
 												: '–'}
 										</td>
-										<td class="pf-v6-c-table__td" data-label="Since it booted"
-											>{bytes(totals[i])}</td
-										>
+										<td class="pf-v6-c-table__td" data-label="Since it booted">
+											{bytes(totals[i])}
+										</td>
 									</tr>
 								{/each}
 							</tbody>

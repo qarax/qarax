@@ -21,6 +21,7 @@ use crate::{
     },
     model::{
         audit_log::{AuditAction, AuditResourceType},
+        hosts::Charge,
         jobs::{self, JobType, NewJob},
         template_pool_members,
         vms::{self, RunVmRequest},
@@ -213,11 +214,20 @@ async fn boot(env: &App, vm_template_id: Uuid, req: &RunVmRequest) -> Result<Cre
         req.network_id,
     )
     .await?;
+    // Placed as it will be charged once it is ready and has its idle
+    // timeout: by use, as the pool's forks are, so that a host too loaded to
+    // fork one of them is no more given a booted VM instead. Until then its
+    // row is charged its memory size, which errs toward refusing others.
+    let charge = if req.idle_timeout_secs.is_some() {
+        Charge::ByUse
+    } else {
+        Charge::Reserved
+    };
     let (vm_id, image_pull_job) = if resolved_vm.image_ref.is_some() {
-        let (vm_id, job_id) = create_vm_with_image_internal(env, resolved_vm).await?;
+        let (vm_id, job_id) = create_vm_with_image_internal(env, resolved_vm, charge).await?;
         (vm_id, Some(job_id))
     } else {
-        (create_vm_internal(env, resolved_vm).await?, None)
+        (create_vm_internal(env, resolved_vm, charge).await?, None)
     };
 
     // A VM that couldn't be started, or that no job follows, is of no use to

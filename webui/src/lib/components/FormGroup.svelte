@@ -42,8 +42,10 @@
 			<label class="pf-v6-c-form__label" for={id}>
 				<span class="pf-v6-c-form__label-text">{label}</span>{#if required}&nbsp;<span
 						class="pf-v6-c-form__label-required"
-						aria-hidden="true">&#42;</span
-					>{/if}
+						aria-hidden="true"
+					>
+						&#42;
+					</span>{/if}
 			</label>
 		{/if}
 	</div>

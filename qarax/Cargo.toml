@@ -26,8 +26,8 @@ serde_yaml = "0.9"
 utoipa = { version = "6.0.0", features = ["axum_extras", "uuid", "chrono"] }
 utoipa-swagger-ui = { version = "10.0.2", features = ["axum"] }
 chrono = { version = "0.4", features = ["serde"] }
-sqlx = { version = "0.8.6", features = ["postgres", "uuid", "json", "chrono", "ipnetwork", "macros", "runtime-tokio-rustls", "mac_address"] }
-thiserror = "1.0.50"
+sqlx = { version = "0.9.0", features = ["postgres", "uuid", "json", "chrono", "ipnetwork", "macros", "runtime-tokio", "tls-rustls-aws-lc-rs", "mac_address"] }
+thiserror = "2.0.0"
 tokio = { version = "1.34.0", features = ["full", "tracing"] }
 tower-http = { version = "0.7.1", features = ["trace", "uuid", "cors", "request-id", "fs"] }
 common = { path = "../common" }
@@ -49,11 +49,12 @@ reqwest = { version = "0.13", default-features = false, features = ["blocking", 
 hmac = "0.13"
 sha2 = "0.11"
 hex = "0.4"
-tonic = { version = "0.12.3", features = ["tls"] }
+tonic = { version = "0.14.0", features = ["tls-aws-lc"] }
 # tonic builds its TLS configs from rustls' process-wide crypto provider (see
-# grpc_client::NodeTls).
-rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
-prost = "0.13.5"
+# grpc_client::NodeTls): aws-lc-rs's, as ring's has no post-quantum key exchange.
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std"] }
+prost = "0.14.0"
+tonic-prost = "0.14.0"
 russh = "0.66.0"
 async-stream = "0.3"
 futures = "0.3"
@@ -70,4 +71,4 @@ dhat = { version = "0.3", optional = true }
 tempfile = "3"
 
 [build-dependencies]
-tonic-build = "0.12.3"
+tonic-prost-build = "0.14.0"

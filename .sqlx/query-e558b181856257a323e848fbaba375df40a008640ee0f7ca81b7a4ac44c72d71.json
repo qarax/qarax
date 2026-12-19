@@ -6,32 +6,68 @@
       {
         "ordinal": 0,
         "name": "id",
-        "type_info": "Uuid"
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "hosts",
+            "name": "id"
+          }
+        }
       },
       {
         "ordinal": 1,
         "name": "name",
-        "type_info": "Varchar"
+        "type_info": "Varchar",
+        "origin": {
+          "Table": {
+            "table": "hosts",
+            "name": "name"
+          }
+        }
       },
       {
         "ordinal": 2,
         "name": "address",
-        "type_info": "Varchar"
+        "type_info": "Varchar",
+        "origin": {
+          "Table": {
+            "table": "hosts",
+            "name": "address"
+          }
+        }
       },
       {
         "ordinal": 3,
         "name": "port",
-        "type_info": "Int4"
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "hosts",
+            "name": "port"
+          }
+        }
       },
       {
         "ordinal": 4,
         "name": "host_user",
-        "type_info": "Varchar"
+        "type_info": "Varchar",
+        "origin": {
+          "Table": {
+            "table": "hosts",
+            "name": "host_user"
+          }
+        }
       },
       {
         "ordinal": 5,
         "name": "credential_ref",
-        "type_info": "Text"
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "hosts",
+            "name": "credential_ref"
+          }
+        }
       },
       {
         "ordinal": 6,
@@ -51,92 +87,200 @@
               ]
             }
           }
+        },
+        "origin": {
+          "Table": {
+            "table": "hosts",
+            "name": "status"
+          }
         }
       },
       {
         "ordinal": 7,
         "name": "cloud_hypervisor_version",
-        "type_info": "Text"
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "hosts",
+            "name": "cloud_hypervisor_version"
+          }
+        }
       },
       {
         "ordinal": 8,
         "name": "firecracker_version",
-        "type_info": "Text"
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "hosts",
+            "name": "firecracker_version"
+          }
+        }
       },
       {
         "ordinal": 9,
         "name": "kernel_version",
-        "type_info": "Text"
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "hosts",
+            "name": "kernel_version"
+          }
+        }
       },
       {
         "ordinal": 10,
         "name": "node_version",
-        "type_info": "Text"
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "hosts",
+            "name": "node_version"
+          }
+        }
       },
       {
         "ordinal": 11,
         "name": "erofs_image_boot",
-        "type_info": "Bool"
+        "type_info": "Bool",
+        "origin": {
+          "Table": {
+            "table": "hosts",
+            "name": "erofs_image_boot"
+          }
+        }
       },
       {
         "ordinal": 12,
         "name": "last_deployed_image",
-        "type_info": "Text"
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "hosts",
+            "name": "last_deployed_image"
+          }
+        }
       },
       {
         "ordinal": 13,
         "name": "reservation_class",
-        "type_info": "Text"
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "hosts",
+            "name": "reservation_class"
+          }
+        }
       },
       {
         "ordinal": 14,
         "name": "placement_labels: _",
-        "type_info": "Jsonb"
+        "type_info": "Jsonb",
+        "origin": {
+          "Table": {
+            "table": "hosts",
+            "name": "placement_labels"
+          }
+        }
       },
       {
         "ordinal": 15,
         "name": "architecture",
-        "type_info": "Varchar"
+        "type_info": "Varchar",
+        "origin": {
+          "Table": {
+            "table": "hosts",
+            "name": "architecture"
+          }
+        }
       },
       {
         "ordinal": 16,
         "name": "total_cpus",
-        "type_info": "Int4"
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "hosts",
+            "name": "total_cpus"
+          }
+        }
       },
       {
         "ordinal": 17,
         "name": "total_memory_bytes",
-        "type_info": "Int8"
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "hosts",
+            "name": "total_memory_bytes"
+          }
+        }
       },
       {
         "ordinal": 18,
         "name": "available_memory_bytes",
-        "type_info": "Int8"
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "hosts",
+            "name": "available_memory_bytes"
+          }
+        }
       },
       {
         "ordinal": 19,
         "name": "load_average",
-        "type_info": "Float8"
+        "type_info": "Float8",
+        "origin": {
+          "Table": {
+            "table": "hosts",
+            "name": "load_average"
+          }
+        }
       },
       {
         "ordinal": 20,
         "name": "disk_total_bytes",
-        "type_info": "Int8"
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "hosts",
+            "name": "disk_total_bytes"
+          }
+        }
       },
       {
         "ordinal": 21,
         "name": "disk_available_bytes",
-        "type_info": "Int8"
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "hosts",
+            "name": "disk_available_bytes"
+          }
+        }
       },
       {
         "ordinal": 22,
         "name": "resources_updated_at",
-        "type_info": "Timestamptz"
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "hosts",
+            "name": "resources_updated_at"
+          }
+        }
       },
       {
         "ordinal": 23,
         "name": "installation_error",
-        "type_info": "Text"
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "hosts",
+            "name": "installation_error"
+          }
+        }
       }
     ],
     "parameters": {

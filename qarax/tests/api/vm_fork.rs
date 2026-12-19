@@ -63,7 +63,7 @@ async fn assert_refused(app: &TestApp, client: &reqwest::Client, vm_id: Uuid, be
 }
 
 async fn count(app: &TestApp, table: &str) -> i64 {
-    sqlx::query_scalar(&format!("SELECT COUNT(*) FROM {table}"))
+    sqlx::query_scalar(sqlx::AssertSqlSafe(format!("SELECT COUNT(*) FROM {table}")))
         .fetch_one(&app.pool)
         .await
         .unwrap()
@@ -122,13 +122,24 @@ async fn forks_share_one_connection_to_their_node() {
     let app = spawn_app().await;
     let client = reqwest::Client::new();
     let (_, node) = add_forking_node(&app, "fork-node").await;
-    let vm_id = forkable_vm(&app, &client, "source", "firecracker", json!({})).await;
+    let mut sources = Vec::new();
+    for name in ["a", "b", "c"] {
+        sources.push(forkable_vm(&app, &client, name, "firecracker", json!({})).await);
+    }
 
-    for _ in 0..3 {
-        let (status, body) = fork(&app, &client, vm_id, json!({})).await;
+    // At once, so each call to the node finds no connection open yet.
+    let forks = futures::future::join_all(
+        sources
+            .iter()
+            .map(|&vm_id| fork(&app, &client, vm_id, json!({}))),
+    )
+    .await;
+    for (status, body) in forks {
         assert_eq!(status, StatusCode::CREATED, "{body}");
     }
-    assert_eq!(node.forks().len(), 3);
+    let (status, body) = fork(&app, &client, sources[0], json!({})).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    assert_eq!(node.forks().len(), 4);
     // The monitors' calls to the node, if any came, on it too.
     assert_eq!(node.connections(), 1);
 }

@@ -6,12 +6,19 @@
       {
         "ordinal": 0,
         "name": "vm_id",
-        "type_info": "Uuid"
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "template_pool_members",
+            "name": "vm_id"
+          }
+        }
       },
       {
         "ordinal": 1,
         "name": "members!",
-        "type_info": "Int8"
+        "type_info": "Int8",
+        "origin": "Expression"
       }
     ],
     "parameters": {

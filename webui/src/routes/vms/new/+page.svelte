@@ -151,17 +151,19 @@
 				hostsUp
 			})}
 				{#snippet noDisks()}
-					There are no disks yet. Make one from a cloud image with <code
-						>qarax storage-pool create-disk --pool &lt;pool&gt; --name &lt;disk&gt; --source
-						&lt;image URL&gt;</code
-					>.
+					There are no disks yet. Make one from a cloud image with <code>
+						qarax storage-pool create-disk --pool &lt;pool&gt; --name &lt;disk&gt; --source
+						&lt;image URL&gt;
+					</code>.
 				{/snippet}
 				{#if hostsUp === 0}
 					<div class="notice">
 						<Notice tone="warning" title="No host is up">
 							qarax places a VM on a host that is up when it creates it, and none is right now. <a
-								href={resolve('/hosts')}>See the hosts</a
+								href={resolve('/hosts')}
 							>
+								See the hosts
+							</a>
 						</Notice>
 					</div>
 				{/if}
@@ -336,9 +338,9 @@
 									</FormControl>
 									{#snippet helper()}
 										A boot source is a kernel, an optional initramfs and kernel parameters. The
-										default is the kernel the control plane is configured with (<code
-											>vm_defaults</code
-										>).
+										default is the kernel the control plane is configured with (<code>
+											vm_defaults
+										</code>).
 									{/snippet}
 								</FormGroup>
 							{:else}
@@ -389,9 +391,9 @@
 										bind:group={form.hypervisor}
 										aria-describedby="vm-hypervisor-cloud_hv-description"
 									/>
-									<label class="pf-v6-c-radio__label" for="vm-hypervisor-cloud_hv"
-										>Cloud Hypervisor</label
-									>
+									<label class="pf-v6-c-radio__label" for="vm-hypervisor-cloud_hv">
+										Cloud Hypervisor
+									</label>
 									<span class="pf-v6-c-radio__description" id="vm-hypervisor-cloud_hv-description">
 										Boots kernels, and disks through UEFI firmware.
 									</span>
@@ -407,9 +409,9 @@
 											? 'vm-hypervisor-helper'
 											: 'vm-hypervisor-firecracker-description'}
 									/>
-									<label class="pf-v6-c-radio__label" for="vm-hypervisor-firecracker"
-										>Firecracker</label
-									>
+									<label class="pf-v6-c-radio__label" for="vm-hypervisor-firecracker">
+										Firecracker
+									</label>
 									<span
 										class="pf-v6-c-radio__description"
 										id="vm-hypervisor-firecracker-description"
@@ -461,9 +463,9 @@
 											bind:group={form.size}
 											aria-describedby="vm-size-instance-type-description"
 										/>
-										<label class="pf-v6-c-radio__label" for="vm-size-instance-type"
-											>An instance type</label
-										>
+										<label class="pf-v6-c-radio__label" for="vm-size-instance-type">
+											An instance type
+										</label>
 										<span class="pf-v6-c-radio__description" id="vm-size-instance-type-description">
 											A named size your fleet defines, so VMs of a kind are sized alike.
 										</span>
@@ -550,11 +552,9 @@
 									bind:value={form.networkId}
 									aria-describedby="vm-network-helper"
 								>
-									<option value=""
-										>{templateNetwork
-											? `${templateNetwork.name} (the template's)`
-											: 'No network'}</option
-									>
+									<option value="">
+										{templateNetwork ? `${templateNetwork.name} (the template's)` : 'No network'}
+									</option>
 									{#each networks.filter((network) => network.id !== templateNetwork?.id) as network (network.id)}
 										<option value={network.id}>{network.name} ({network.subnet})</option>
 									{/each}
@@ -562,9 +562,9 @@
 							</FormControl>
 							{#snippet helper()}
 								{#if networks.length === 0}
-									There are no networks yet. Create one with <code
-										>qarax network create --name &lt;name&gt; --subnet 10.0.0.0/24</code
-									>.
+									There are no networks yet. Create one with <code>
+										qarax network create --name &lt;name&gt; --subnet 10.0.0.0/24
+									</code>.
 								{:else}
 									It gets a network interface on it, with an address qarax hands out from its
 									subnet.
@@ -585,14 +585,16 @@
 												? `vm-security-group-${group.id}-description`
 												: undefined}
 										/>
-										<label class="pf-v6-c-check__label" for="vm-security-group-{group.id}"
-											>{group.name}</label
-										>
+										<label class="pf-v6-c-check__label" for="vm-security-group-{group.id}">
+											{group.name}
+										</label>
 										{#if group.description}
 											<span
 												class="pf-v6-c-check__description"
-												id="vm-security-group-{group.id}-description">{group.description}</span
+												id="vm-security-group-{group.id}-description"
 											>
+												{group.description}
+											</span>
 										{/if}
 									</div>
 								{/each}
@@ -669,9 +671,9 @@
 											type="submit"
 											disabled={submit.kind === 'creating'}
 										>
-											<span class="pf-v6-c-button__text"
-												>{submit.kind === 'creating' ? 'Creating…' : 'Create'}</span
-											>
+											<span class="pf-v6-c-button__text">
+												{submit.kind === 'creating' ? 'Creating…' : 'Create'}
+											</span>
 										</button>
 									</div>
 									<div class="pf-v6-c-action-list__item">

@@ -200,7 +200,10 @@ async fn configure_database(config: &DatabaseSettings) -> PgPool {
         .await
         .expect("Failed to connect to Postgres");
     connection
-        .execute(format!(r#"CREATE DATABASE "{}";"#, config.name).as_str())
+        .execute(sqlx::AssertSqlSafe(format!(
+            r#"CREATE DATABASE "{}";"#,
+            config.name
+        )))
         .await
         .expect("Failed to create database");
     let pool = PgPool::connect(&config.connection_string())
@@ -226,9 +229,11 @@ impl Drop for TestApp {
                 let mut conn = PgConnection::connect_with(&config.database.without_db())
                     .await
                     .expect("Failed to connect to Postgres");
-                conn.execute(format!(r#"DROP DATABASE "{db_name}" WITH (FORCE)"#).as_str())
-                    .await
-                    .expect("Failed to drop database");
+                conn.execute(sqlx::AssertSqlSafe(format!(
+                    r#"DROP DATABASE "{db_name}" WITH (FORCE)"#
+                )))
+                .await
+                .expect("Failed to drop database");
             })
         })
         .join();

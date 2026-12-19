@@ -6,17 +6,35 @@
       {
         "ordinal": 0,
         "name": "id",
-        "type_info": "Uuid"
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "vms",
+            "name": "id"
+          }
+        }
       },
       {
         "ordinal": 1,
         "name": "name",
-        "type_info": "Varchar"
+        "type_info": "Varchar",
+        "origin": {
+          "Table": {
+            "table": "vms",
+            "name": "name"
+          }
+        }
       },
       {
         "ordinal": 2,
         "name": "tags!",
-        "type_info": "TextArray"
+        "type_info": "TextArray",
+        "origin": {
+          "Table": {
+            "table": "vms",
+            "name": "tags"
+          }
+        }
       },
       {
         "ordinal": 3,
@@ -38,12 +56,24 @@
               ]
             }
           }
+        },
+        "origin": {
+          "Table": {
+            "table": "vms",
+            "name": "status"
+          }
         }
       },
       {
         "ordinal": 4,
         "name": "host_id?",
-        "type_info": "Uuid"
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "vms",
+            "name": "host_id"
+          }
+        }
       },
       {
         "ordinal": 5,
@@ -59,12 +89,24 @@
               ]
             }
           }
+        },
+        "origin": {
+          "Table": {
+            "table": "vms",
+            "name": "hypervisor"
+          }
         }
       },
       {
         "ordinal": 6,
         "name": "boot_source_id?",
-        "type_info": "Uuid"
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "vms",
+            "name": "boot_source_id"
+          }
+        }
       },
       {
         "ordinal": 7,
@@ -79,112 +121,244 @@
               ]
             }
           }
+        },
+        "origin": {
+          "Table": {
+            "table": "vms",
+            "name": "boot_mode"
+          }
         }
       },
       {
         "ordinal": 8,
         "name": "description?",
-        "type_info": "Text"
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "vms",
+            "name": "description"
+          }
+        }
       },
       {
         "ordinal": 9,
         "name": "boot_vcpus",
-        "type_info": "Int4"
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "vms",
+            "name": "boot_vcpus"
+          }
+        }
       },
       {
         "ordinal": 10,
         "name": "max_vcpus",
-        "type_info": "Int4"
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "vms",
+            "name": "max_vcpus"
+          }
+        }
       },
       {
         "ordinal": 11,
         "name": "cpu_topology: _",
-        "type_info": "Jsonb"
+        "type_info": "Jsonb",
+        "origin": {
+          "Table": {
+            "table": "vms",
+            "name": "cpu_topology"
+          }
+        }
       },
       {
         "ordinal": 12,
         "name": "kvm_hyperv!",
-        "type_info": "Bool"
+        "type_info": "Bool",
+        "origin": {
+          "Table": {
+            "table": "vms",
+            "name": "kvm_hyperv"
+          }
+        }
       },
       {
         "ordinal": 13,
         "name": "memory_size",
-        "type_info": "Int8"
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "vms",
+            "name": "memory_size"
+          }
+        }
       },
       {
         "ordinal": 14,
         "name": "memory_hotplug_size?",
-        "type_info": "Int8"
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "vms",
+            "name": "memory_hotplug_size"
+          }
+        }
       },
       {
         "ordinal": 15,
         "name": "memory_mergeable!",
-        "type_info": "Bool"
+        "type_info": "Bool",
+        "origin": {
+          "Table": {
+            "table": "vms",
+            "name": "memory_mergeable"
+          }
+        }
       },
       {
         "ordinal": 16,
         "name": "memory_shared!",
-        "type_info": "Bool"
+        "type_info": "Bool",
+        "origin": {
+          "Table": {
+            "table": "vms",
+            "name": "memory_shared"
+          }
+        }
       },
       {
         "ordinal": 17,
         "name": "memory_hugepages!",
-        "type_info": "Bool"
+        "type_info": "Bool",
+        "origin": {
+          "Table": {
+            "table": "vms",
+            "name": "memory_hugepages"
+          }
+        }
       },
       {
         "ordinal": 18,
         "name": "memory_hugepage_size?",
-        "type_info": "Int8"
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "vms",
+            "name": "memory_hugepage_size"
+          }
+        }
       },
       {
         "ordinal": 19,
         "name": "memory_prefault!",
-        "type_info": "Bool"
+        "type_info": "Bool",
+        "origin": {
+          "Table": {
+            "table": "vms",
+            "name": "memory_prefault"
+          }
+        }
       },
       {
         "ordinal": 20,
         "name": "memory_thp!",
-        "type_info": "Bool"
+        "type_info": "Bool",
+        "origin": {
+          "Table": {
+            "table": "vms",
+            "name": "memory_thp"
+          }
+        }
       },
       {
         "ordinal": 21,
         "name": "idle_timeout_secs?",
-        "type_info": "Int4"
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "vms",
+            "name": "idle_timeout_secs"
+          }
+        }
       },
       {
         "ordinal": 22,
         "name": "last_activity_at",
-        "type_info": "Timestamptz"
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "vms",
+            "name": "last_activity_at"
+          }
+        }
       },
       {
         "ordinal": 23,
         "name": "image_ref?",
-        "type_info": "Varchar"
+        "type_info": "Varchar",
+        "origin": {
+          "Table": {
+            "table": "vms",
+            "name": "image_ref"
+          }
+        }
       },
       {
         "ordinal": 24,
         "name": "image_resolved_ref?",
-        "type_info": "Text"
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "vms",
+            "name": "image_resolved_ref"
+          }
+        }
       },
       {
         "ordinal": 25,
         "name": "cloud_init_user_data?",
-        "type_info": "Text"
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "vms",
+            "name": "cloud_init_user_data"
+          }
+        }
       },
       {
         "ordinal": 26,
         "name": "cloud_init_meta_data?",
-        "type_info": "Text"
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "vms",
+            "name": "cloud_init_meta_data"
+          }
+        }
       },
       {
         "ordinal": 27,
         "name": "cloud_init_network_config?",
-        "type_info": "Text"
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "vms",
+            "name": "cloud_init_network_config"
+          }
+        }
       },
       {
         "ordinal": 28,
         "name": "config: _",
-        "type_info": "Jsonb"
+        "type_info": "Jsonb",
+        "origin": {
+          "Table": {
+            "table": "vms",
+            "name": "config"
+          }
+        }
       }
     ],
     "parameters": {

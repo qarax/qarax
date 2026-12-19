@@ -114,7 +114,7 @@ jobs:
           cache-key: xtask
           install-sys-deps: "false"
       # Installs the pnpm that webui/package.json pins (packageManager).
-      - uses: pnpm/action-setup@v4
+      - uses: pnpm/action-setup@v6
         with:
           package_json_file: webui/package.json
       - uses: actions/setup-node@v7

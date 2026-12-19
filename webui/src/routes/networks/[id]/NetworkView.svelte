@@ -164,19 +164,17 @@
 							disabled={busy}
 							onclick={() => (action = { kind: 'confirming-delete' })}
 						>
-							<span class="pf-v6-c-button__text"
-								>{action.kind === 'running' && action.action === 'delete'
-									? 'Deleting…'
-									: 'Delete'}</span
-							>
+							<span class="pf-v6-c-button__text">
+								{action.kind === 'running' && action.action === 'delete' ? 'Deleting…' : 'Delete'}
+							</span>
 						</button>
 					</div>
 				</div>
 				{#if action.kind === 'failed'}
 					<div class="failed">
-						<Notice tone="danger" title="That didn't work"
-							><span class="message">{action.message}</span></Notice
-						>
+						<Notice tone="danger" title="That didn't work">
+							<span class="message">{action.message}</span>
+						</Notice>
 					</div>
 				{/if}
 			</div>
@@ -195,22 +193,27 @@
 									<Fact term="Subnet"><span class="qx-mono">{network.subnet}</span></Fact>
 									<Fact term="Gateway">
 										{#if network.gateway}<span class="qx-mono">{network.gateway}</span>{:else}<span
-												class="qx-subtle">None</span
-											>{/if}
+												class="qx-subtle"
+											>
+												None
+											</span>{/if}
 									</Fact>
 									<Fact term="DNS server">
 										{#if network.dns}<span class="qx-mono">{network.dns}</span>{:else}<span
-												class="qx-subtle">None</span
-											>{/if}
+												class="qx-subtle"
+											>
+												None
+											</span>{/if}
 									</Fact>
 									<Fact term="Type">
-										{#if network.type}{network.type}{:else}<span class="qx-subtle">Not set</span
-											>{/if}
+										{#if network.type}{network.type}{:else}<span class="qx-subtle">
+												Not set
+											</span>{/if}
 									</Fact>
 									<Fact term="VPC">
-										{#if network.vpc_name}{network.vpc_name}{:else}<span class="qx-subtle"
-												>None</span
-											>{/if}
+										{#if network.vpc_name}{network.vpc_name}{:else}<span class="qx-subtle">
+												None
+											</span>{/if}
 									</Fact>
 									<Fact term="ID"><span class="qx-mono">{network.id}</span></Fact>
 								</dl>
@@ -239,13 +242,13 @@
 											{#each hosts as host (host.host_id)}
 												<tr class="pf-v6-c-table__tr">
 													<td class="pf-v6-c-table__td" data-label="Host">
-														<a href={resolve('/hosts/[id]', { id: host.host_id })}
-															>{host.host_name}</a
-														>
+														<a href={resolve('/hosts/[id]', { id: host.host_id })}>
+															{host.host_name}
+														</a>
 													</td>
-													<td class="pf-v6-c-table__td qx-mono" data-label="Bridge"
-														>{host.bridge_name}</td
-													>
+													<td class="pf-v6-c-table__td qx-mono" data-label="Bridge">
+														{host.bridge_name}
+													</td>
 													<td class="pf-v6-c-table__td pf-v6-c-table__action">
 														<button
 															class="pf-v6-c-button pf-m-link pf-m-danger pf-m-small"
@@ -326,11 +329,11 @@
 										<div class="pf-v6-c-form__group pf-m-action">
 											<div class="pf-v6-c-form__group-control">
 												<button class="pf-v6-c-button pf-m-secondary" type="submit" disabled={busy}>
-													<span class="pf-v6-c-button__text"
-														>{action.kind === 'running' && action.action === 'attach'
+													<span class="pf-v6-c-button__text">
+														{action.kind === 'running' && action.action === 'attach'
 															? 'Attaching…'
-															: 'Attach'}</span
-													>
+															: 'Attach'}
+													</span>
 												</button>
 											</div>
 										</div>
@@ -364,14 +367,14 @@
 										<tbody class="pf-v6-c-table__tbody">
 											{#each addresses as address (address.id)}
 												<tr class="pf-v6-c-table__tr">
-													<td class="pf-v6-c-table__td qx-mono" data-label="Address"
-														>{address.ip_address}</td
-													>
+													<td class="pf-v6-c-table__td qx-mono" data-label="Address">
+														{address.ip_address}
+													</td>
 													<td class="pf-v6-c-table__td" data-label="VM">
 														{#if address.vm_id}
-															<a href={resolve('/vms/[id]', { id: address.vm_id })}
-																>{vmNames.get(address.vm_id) ?? address.vm_id}</a
-															>
+															<a href={resolve('/vms/[id]', { id: address.vm_id })}>
+																{vmNames.get(address.vm_id) ?? address.vm_id}
+															</a>
 														{:else}
 															<span class="qx-subtle">Reserved, not on a VM</span>
 														{/if}

@@ -140,9 +140,9 @@
 						<div class="pf-v6-c-card pf-m-full-height">
 							<div class="pf-v6-c-card__title">
 								<h2 class="pf-v6-c-card__title-text">
-									<a href={resolve('/vms')}
-										>{plural(vms.length, 'Virtual machine', 'Virtual machines')}</a
-									>
+									<a href={resolve('/vms')}>
+										{plural(vms.length, 'Virtual machine', 'Virtual machines')}
+									</a>
 								</h2>
 							</div>
 							<div class="pf-v6-c-card__body">
@@ -181,9 +181,9 @@
 										<code>qarax host deploy</code>. docs/INSTALL.md walks through it.
 									</p>
 								{:else}
-									<span class="qx-status"
-										><StatusIcon tone="run" />Nothing needs your attention.</span
-									>
+									<span class="qx-status">
+										<StatusIcon tone="run" />Nothing needs your attention.
+									</span>
 								{/if}
 							</div>
 						</div>
@@ -212,13 +212,12 @@
 											{#each units as { host, capacity } (host.id)}
 												<tr class="pf-v6-c-table__tr">
 													<td class="pf-v6-c-table__td" data-label="Host">
-														<span class="qx-status"
-															><StatusIcon
+														<span class="qx-status">
+															<StatusIcon
 																tone={HOST_STATUS[host.status].tone}
 																label={HOST_STATUS[host.status].text}
-															/><a href={resolve('/hosts/[id]', { id: host.id })}>{host.name}</a
-															></span
-														>
+															/><a href={resolve('/hosts/[id]', { id: host.id })}>{host.name}</a>
+														</span>
 													</td>
 													<td class="pf-v6-c-table__td" data-label="vCPUs allocated">
 														<CapacityBar
@@ -269,9 +268,9 @@
 													went from {vmStatusLook(change.previous_status).text.toLowerCase()} to
 													{to.text.toLowerCase()}
 												</span>
-												<time class="qx-subtle" datetime={change.timestamp}
-													>{clock(change.timestamp)}</time
-												>
+												<time class="qx-subtle" datetime={change.timestamp}>
+													{clock(change.timestamp)}
+												</time>
 											</li>
 										{/each}
 									</ul>

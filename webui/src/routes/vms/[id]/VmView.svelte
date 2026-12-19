@@ -331,23 +331,23 @@
 					</div>
 					{#if creationError !== null}
 						<div class="failed">
-							<Notice tone="danger" title="Its image couldn't be prepared"
-								><span class="message">{creationError}</span></Notice
-							>
+							<Notice tone="danger" title="Its image couldn't be prepared">
+								<span class="message">{creationError}</span>
+							</Notice>
 						</div>
 					{/if}
 					{#if runWait.kind === 'failed'}
 						<div class="failed">
-							<Notice tone="danger" title="It didn't get ready"
-								><span class="message">{runWait.error}</span></Notice
-							>
+							<Notice tone="danger" title="It didn't get ready">
+								<span class="message">{runWait.error}</span>
+							</Notice>
 						</div>
 					{/if}
 					{#if action.kind === 'failed'}
 						<div class="failed">
-							<Notice tone="danger" title="That didn't work"
-								><span class="message">{action.message}</span></Notice
-							>
+							<Notice tone="danger" title="That didn't work">
+								<span class="message">{action.message}</span>
+							</Notice>
 						</div>
 					{/if}
 				</div>
@@ -395,36 +395,39 @@
 											<dl class="pf-v6-c-description-list pf-m-horizontal">
 												<Fact term="vCPUs">
 													{vm.boot_vcpus}
-													{#if vm.max_vcpus > vm.boot_vcpus}<span class="qx-subtle"
-															>, can grow to {vm.max_vcpus}</span
-														>{/if}
+													{#if vm.max_vcpus > vm.boot_vcpus}<span class="qx-subtle">
+															, can grow to {vm.max_vcpus}
+														</span>{/if}
 												</Fact>
 												<Fact term="Memory">
 													{bytes(vm.memory_size)}
-													{#if vm.memory_hotplug_size}<span class="qx-subtle"
-															>, can grow by {bytes(vm.memory_hotplug_size)}</span
-														>{/if}
+													{#if vm.memory_hotplug_size}<span class="qx-subtle">
+															, can grow by {bytes(vm.memory_hotplug_size)}
+														</span>{/if}
 												</Fact>
 												<Fact term="Hypervisor">{HYPERVISOR[vm.hypervisor]}</Fact>
 												<Fact term="Boots from">
-													{#if vm.image_ref}<span class="qx-mono">{vm.image_ref}</span
-														>{:else}{vm.boot_mode === 'firmware' ? 'Firmware' : 'A kernel'}{/if}
+													{#if vm.image_ref}<span class="qx-mono">
+															{vm.image_ref}
+														</span>{:else}{vm.boot_mode === 'firmware'
+															? 'Firmware'
+															: 'A kernel'}{/if}
 												</Fact>
 												<Fact term="Guest agent">
-													{#if vm.guest_agent}On <span class="qx-subtle"
-															>(qarax can run commands in it)</span
-														>{:else}Off{/if}
+													{#if vm.guest_agent}On <span class="qx-subtle">
+															(qarax can run commands in it)
+														</span>{:else}Off{/if}
 												</Fact>
 												<Fact term="High availability">
-													{#if vm.ha_enabled}On <span class="qx-subtle"
-															>(restarted on another host if its host fails)</span
-														>{:else}Off{/if}
+													{#if vm.ha_enabled}On <span class="qx-subtle">
+															(restarted on another host if its host fails)
+														</span>{:else}Off{/if}
 												</Fact>
 												{#if vm.idle_timeout_secs != null}
 													<Fact term="Idle timeout">
-														{seconds(vm.idle_timeout_secs)}{#if expires}<span class="qx-subtle"
-																>, deleted {expires} unless it's used</span
-															>{/if}
+														{seconds(vm.idle_timeout_secs)}{#if expires}<span class="qx-subtle">
+																, deleted {expires} unless it's used
+															</span>{/if}
 													</Fact>
 													<Fact term="Last used">{ago(vm.last_activity_at)}</Fact>
 												{/if}
@@ -484,27 +487,27 @@
 													<tbody class="pf-v6-c-table__tbody">
 														{#each nics as nic (nic.id)}
 															<tr class="pf-v6-c-table__tr">
-																<td class="pf-v6-c-table__td qx-mono" data-label="Device"
-																	>{nic.device_id}</td
-																>
-																<td class="pf-v6-c-table__td qx-mono" data-label="MAC address"
-																	>{nic.mac_address ?? ''}</td
-																>
-																<td class="pf-v6-c-table__td qx-mono" data-label="IP address"
-																	>{nic.ip_address ?? ''}</td
-																>
+																<td class="pf-v6-c-table__td qx-mono" data-label="Device">
+																	{nic.device_id}
+																</td>
+																<td class="pf-v6-c-table__td qx-mono" data-label="MAC address">
+																	{nic.mac_address ?? ''}
+																</td>
+																<td class="pf-v6-c-table__td qx-mono" data-label="IP address">
+																	{nic.ip_address ?? ''}
+																</td>
 																<td class="pf-v6-c-table__td" data-label="Network">
 																	{#if nic.network_id}
-																		<a href={resolve('/networks/[id]', { id: nic.network_id })}
-																			>{networkNames.get(nic.network_id) ?? nic.network_id}</a
-																		>
+																		<a href={resolve('/networks/[id]', { id: nic.network_id })}>
+																			{networkNames.get(nic.network_id) ?? nic.network_id}
+																		</a>
 																	{:else}
 																		<span class="qx-subtle">None</span>
 																	{/if}
 																</td>
-																<td class="pf-v6-c-table__td" data-label="Type"
-																	>{nic.interface_type}</td
-																>
+																<td class="pf-v6-c-table__td" data-label="Type">
+																	{nic.interface_type}
+																</td>
 															</tr>
 														{/each}
 													</tbody>

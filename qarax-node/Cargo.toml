@@ -4,7 +4,7 @@ version = "0.1.0"
 edition = "2024"
 
 [build-dependencies]
-tonic-build = "0.12.3"
+tonic-prost-build = "0.14.0"
 
 [[bin]]
 name = "qarax-node"
@@ -16,7 +16,8 @@ otel = ["common/otel", "dep:opentelemetry", "dep:tracing-opentelemetry", "dep:to
 dhat-heap = ["dep:dhat"]
 
 [dependencies]
-prost = "0.13.5"
+prost = "0.14.0"
+tonic-prost = "0.14.0"
 tokio = { version = "1.34.0", features = ["full", "process"] }
 tokio-stream = { version = "0.1.14", features = ["sync"] }
 common = { path = "../common" }
@@ -24,10 +25,10 @@ guest-protocol = { path = "../guest-protocol" }
 clap = { version = "4.4.8", features = ["derive", "env"] }
 tracing = { version = "0.1.40", features = ["log"] }
 tracing-subscriber = "0.3.18"
-tonic = { version = "0.12.3", features = ["tls"] }
+tonic = { version = "0.14.0", features = ["tls-aws-lc"] }
 # tonic builds its TLS configs from rustls' process-wide crypto provider (see
-# qarax_node::tls).
-rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
+# qarax_node::tls): aws-lc-rs's, as ring's has no post-quantum key exchange.
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std"] }
 
 anyhow = "1.0.75"
 async-trait = "0.1"
@@ -38,11 +39,8 @@ cloud-hypervisor-sdk = { git = "https://github.com/qarax/cloud-hypervisor-sdk.gi
 nbdwire = { git = "https://github.com/qarax/nbdwire.git", tag = "v0.1.0" }
 
 # Firecracker SDK
-# v1.18.0 plus a fix its tag doesn't have (attaching to a new Firecracker no
-# longer waits 100 ms). The SDK's tags are Firecracker's releases, so go back
-# to `tag = "..."` with the next one.
-firecracker-rust-sdk = { git = "https://github.com/qarax/firecracker-rust-sdk.git", rev = "cbc55f9bbb2120d059b07dba0092418d3a5707e2" }
-gethostname = "0.5"
+firecracker-rust-sdk = { git = "https://github.com/qarax/firecracker-rust-sdk.git", tag = "v1.19.0" }
+gethostname = "1.0"
 
 # HTTP client dependencies (same as SDK uses)
 bytes = "1.5.0"
@@ -52,7 +50,7 @@ hyper = { version = "1.2.0", features = ["client", "http1"] }
 
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
-thiserror = "1.0"
+thiserror = "2.0"
 reqwest = { version = "0.13", default-features = false, features = ["rustls", "stream"] }
 oci-client = { version = "0.18", default-features = false, features = ["rustls-tls"] }
 ruzstd = "0.9"

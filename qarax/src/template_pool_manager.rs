@@ -15,6 +15,7 @@ use crate::{
         vm::handler::{create_vm_internal, start_vm_internal},
     },
     model::{
+        hosts::Charge,
         template_pool_members::{self, TemplatePoolMember, TemplatePoolMemberStatus},
         template_pools::{self, TemplatePool},
         vms::{self, VmStatus},
@@ -383,12 +384,20 @@ async fn provision_pool_vm(
     if let PoolVm::Seed { other_seed_hosts } = pool_vm {
         resolved_vm.excluded_host_ids = other_seed_hosts.to_vec();
     }
+    // A pool's VM has no idle timeout until a run is handed it.
     let (vm_id, image_pull_job) = if resolved_vm.image_ref.is_some() {
-        let (vm_id, job_id) =
-            crate::handlers::vm::handler::create_vm_with_image_internal(env, resolved_vm).await?;
+        let (vm_id, job_id) = crate::handlers::vm::handler::create_vm_with_image_internal(
+            env,
+            resolved_vm,
+            Charge::Reserved,
+        )
+        .await?;
         (vm_id, Some(job_id))
     } else {
-        (create_vm_internal(env, resolved_vm).await?, None)
+        (
+            create_vm_internal(env, resolved_vm, Charge::Reserved).await?,
+            None,
+        )
     };
     // A VM the pool has no row for would be no one's.
     let member = match template_pool_members::create(env.pool(), pool.id, vm_id, seed).await {
