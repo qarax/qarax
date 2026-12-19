@@ -25,6 +25,10 @@ services:
 
   qarax-node-2:
     image: qarax/e2e-qarax-node:ci
+    # The tests reach it over the compose network. Publishing 50052 on the
+    # runner sometimes failed with "address already in use" before any test
+    # ran (the port is in the runner's ephemeral range).
+    ports: !reset []
     build:
       cache_from:
         - type=gha,scope=e2e-qarax-node
