@@ -35,6 +35,12 @@ pub struct VmTemplate {
     pub cloud_init_network_config: Option<String>,
     pub network_id: Option<Uuid>,
     pub networks: Option<Vec<NewVmNetwork>>,
+    /// Whether the template's workload marks its fork point, by running
+    /// `/run/qarax/bin/qarax-fork-point`: the template's VMs, other than
+    /// forks, are ready once their workload waits there, and stay there; each
+    /// fork goes on from it, with its identity in `QARAX_VM_ID`,
+    /// `QARAX_FORK_INDEX` and `QARAX_FORK_COUNT`.
+    pub fork_point: bool,
     pub config: serde_json::Value,
 }
 
@@ -64,6 +70,9 @@ pub struct NewVmTemplate {
     pub cloud_init_network_config: Option<String>,
     pub network_id: Option<Uuid>,
     pub networks: Option<Vec<NewVmNetwork>>,
+    /// See [`VmTemplate::fork_point`].
+    #[serde(default)]
+    pub fork_point: bool,
     #[serde(
         default = "empty_json_object",
         skip_serializing_if = "serde_json::Value::is_null"

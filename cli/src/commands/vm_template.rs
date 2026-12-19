@@ -121,6 +121,11 @@ struct TemplateSpec {
     /// Network name or ID to attach the VM to
     #[arg(long)]
     network: Option<String>,
+    /// The workload marks its fork point, by running
+    /// /run/qarax/bin/qarax-fork-point: the template's VMs are ready once it
+    /// waits there, and its forks go on from it
+    #[arg(long)]
+    fork_point: bool,
 }
 
 row!(TemplatePool, |pool| {
@@ -140,6 +145,7 @@ row!(VmTemplate, |template| {
     "vCPUs": or_dash(template.boot_vcpus),
     "Memory": or_dash(template.memory_size.map(bytes)),
     "Image": or_dash(template.image_ref.as_ref()),
+    "Fork Point": template.fork_point,
 });
 
 pub async fn run(
@@ -191,6 +197,7 @@ pub async fn run(
                 boot_mode: spec.boot_mode,
                 image_ref: spec.image_ref,
                 network_id: resolve_opt::<Network>(client, spec.network.as_deref()).await?,
+                fork_point: spec.fork_point,
                 ..NewVmTemplate::default()
             };
             created(

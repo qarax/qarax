@@ -25,7 +25,8 @@ use crate::rpc::node::Fork;
 use crate::vmm::VmmError;
 use crate::vmm::fork::{
     ForkDisks, check_fork_disks, check_forkable, data_disks, fork_config, give_fork_its_initramfs,
-    give_fork_its_seed, readdress_request, tell_fork, with_ephemeral_upper_copies,
+    give_fork_its_seed, identity_request, readdress_request, tell_fork,
+    with_ephemeral_upper_copies,
 };
 use crate::vmm::seed::{SeedDir, SeedSnapshot};
 use crate::vmm::vms::Adding;
@@ -263,12 +264,13 @@ impl VmManager {
         info!("VM {} forked into {} VMs, paused", source_id, count);
     }
 
-    /// Resume forks [`Self::fork`] restored, and tell each one's guest that it
-    /// is a fork and, if it has NICs, their addresses.
+    /// Resume `forks`, which [`Self::fork`] restored, and tell each one's
+    /// guest that it is a fork, its NICs' addresses if it has NICs, and its
+    /// identity.
     pub(super) async fn resume_forks(
         &self,
         source_id: &str,
-        fork_ids: &[String],
+        forks: &[Fork],
     ) -> Result<(), VmmError> {
         let config = |vm_id: &str| {
             self.vms
@@ -276,22 +278,24 @@ impl VmManager {
                 .ok_or_else(|| VmmError::VmNotFound(vm_id.to_string()))
         };
         let source = config(source_id)?;
-        let forks = fork_ids
+        let guests = forks
             .iter()
-            .map(|fork_id| {
+            .enumerate()
+            .map(|(index, fork)| {
                 Ok((
-                    fork_id.as_str(),
-                    self.vsock_socket_path(fork_id),
-                    readdress_request(&source, &config(fork_id)?)?,
+                    fork.vm_id.as_str(),
+                    self.vsock_socket_path(&fork.vm_id),
+                    readdress_request(&source, &config(&fork.vm_id)?)?,
+                    identity_request(fork, index, forks.len())?,
                 ))
             })
             .collect::<Result<Vec<_>, VmmError>>()?;
         join_all(
-            forks
+            guests
                 .into_iter()
-                .map(|(fork_id, vsock_path, readdress)| async move {
+                .map(|(fork_id, vsock_path, readdress, identity)| async move {
                     VmManager::resume_vm(self, fork_id).await?;
-                    tell_fork(&vsock_path, readdress.as_deref()).await
+                    tell_fork(&vsock_path, readdress.as_deref(), &identity).await
                 }),
         )
         .await

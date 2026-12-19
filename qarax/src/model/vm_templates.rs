@@ -36,6 +36,7 @@ struct VmTemplateRow {
     pub cloud_init_network_config: Option<String>,
     pub network_id: Option<Uuid>,
     pub networks: Option<Json<Vec<NewVmNetwork>>>,
+    pub fork_point: bool,
     pub config: Json<serde_json::Value>,
 }
 
@@ -67,6 +68,7 @@ impl From<VmTemplateRow> for VmTemplate {
             cloud_init_network_config: row.cloud_init_network_config,
             network_id: row.network_id,
             networks: row.networks.map(|value| value.0),
+            fork_point: row.fork_point,
             config: row.config.0,
         }
     }
@@ -106,6 +108,7 @@ SELECT id,
        cloud_init_network_config,
        network_id,
        networks AS "networks: _",
+       fork_point,
        config AS "config: _"
 FROM vm_templates
 WHERE ($1::text IS NULL OR name = $1)
@@ -153,6 +156,7 @@ SELECT id,
        cloud_init_network_config,
        network_id,
        networks AS "networks: _",
+       fork_point,
        config AS "config: _"
 FROM vm_templates
 WHERE id = $1
@@ -197,13 +201,14 @@ INSERT INTO vm_templates (
     cloud_init_network_config,
     network_id,
     networks,
+    fork_point,
     config
 )
 VALUES (
     $1, $2, $3, $4, $5, $6, $7, $8,
     $9, $10, $11, $12, $13, $14, $15, $16,
     $17, $18, $19, $20, $21, $22, $23, $24, $25,
-    $26
+    $26, $27
 )
         "#,
         id,
@@ -231,6 +236,7 @@ VALUES (
         new_vm_template.cloud_init_network_config,
         new_vm_template.network_id,
         networks as _,
+        new_vm_template.fork_point,
         new_vm_template.config
     )
     .execute(pool)
@@ -282,6 +288,7 @@ pub async fn create_from_vm(
         cloud_init_network_config: vm.cloud_init_network_config.clone(),
         network_id: inferred_network_id,
         networks: None,
+        fork_point: false,
         config: vm.config.clone(),
     };
 

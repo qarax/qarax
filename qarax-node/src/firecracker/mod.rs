@@ -1087,8 +1087,8 @@ impl VmmManager for FirecrackerManager {
         FirecrackerManager::fork_seed(self, seed_id, forks).await
     }
 
-    async fn resume_forks(&self, source_id: &str, fork_ids: &[String]) -> Result<(), VmmError> {
-        FirecrackerManager::resume_forks(self, source_id, fork_ids).await
+    async fn resume_forks(&self, source_id: &str, forks: &[Fork]) -> Result<(), VmmError> {
+        FirecrackerManager::resume_forks(self, source_id, forks).await
     }
 
     async fn suspend_vm(&self, vm_id: &str) -> Result<(), VmmError> {

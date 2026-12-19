@@ -2154,7 +2154,7 @@ paths:
         required: true
       responses:
         '202':
-          description: 'The VM, and the job that completes once it runs and its guest agent answers: already, when the VM came from the template''s pool'
+          description: 'The VM, and the job that completes once it runs and its guest agent answers, and for a template with a fork point once its workload waits there: already, when the VM came from the template''s pool'
           content:
             application/json:
               schema:
@@ -2745,6 +2745,11 @@ paths:
         disks are shared. Each of a fork's network interfaces is on its source's
         network with an address of its own, and the fork has its source's security
         groups and idle timeout; a VM's cloud-init seed disk is each fork's own.
+        Each fork's guest takes a hostname from the fork's name and, where its
+        source has them, a machine ID and SSH host keys of its own; then a
+        workload waiting at its fork point (`/run/qarax/bin/qarax-fork-point`)
+        goes on, with `QARAX_VM_ID`, `QARAX_FORK_INDEX` (from 0, in the order
+        of the forks returned) and `QARAX_FORK_COUNT` in its environment.
         Only VMs with the guest agent, no network interface outside a managed
         bridge or isolated network (nor one whose network config comes from
         cloud-init) and no writable disk on another kind of pool fork.
@@ -5752,6 +5757,9 @@ components:
           type:
           - string
           - 'null'
+        fork_point:
+          type: boolean
+          description: See [`VmTemplate::fork_point`].
         hypervisor:
           oneOf:
           - $ref: '#/components/schemas/Hypervisor'
@@ -7019,6 +7027,7 @@ components:
       required:
       - id
       - name
+      - fork_point
       - config
       properties:
         boot_mode:
@@ -7056,6 +7065,14 @@ components:
           type:
           - string
           - 'null'
+        fork_point:
+          type: boolean
+          description: |-
+            Whether the template's workload marks its fork point, by running
+            `/run/qarax/bin/qarax-fork-point`: the template's VMs, other than
+            forks, are ready once their workload waits there, and stay there; each
+            fork goes on from it, with its identity in `QARAX_VM_ID`,
+            `QARAX_FORK_INDEX` and `QARAX_FORK_COUNT`.
         hypervisor:
           oneOf:
           - $ref: '#/components/schemas/Hypervisor'

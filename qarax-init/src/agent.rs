@@ -20,6 +20,8 @@ use nix::sys::socket::{
 use serde::{Deserialize, Serialize};
 
 use crate::files;
+use crate::fork_point::ForkPoint;
+use crate::identity::{self, ForkIdentity};
 use crate::processes::{LogRead, LogWindow, Processes};
 use crate::{Ending, log, readdress, resume_as_fork, shut_down};
 
@@ -54,6 +56,10 @@ pub(crate) enum ControlRequest {
     /// This guest is a fork with NICs of its own, which still have their
     /// source's addresses: give each the fork's.
     Readdress(Vec<NicAddress>),
+    /// This guest is a fork, told it is one and given its addresses: take
+    /// its identity ([`identity::take`]), then release the workload waiting
+    /// at its fork point, if one is ([`crate::fork_point`]).
+    Identity(ForkIdentity),
 }
 
 /// A NIC of a fork's guest, found by its source's MAC (`from`), and the
@@ -78,6 +84,9 @@ struct ControlAnswer {
     /// The protocol version, in the answer to a ping.
     #[serde(skip_serializing_if = "Option::is_none")]
     protocol: Option<u32>,
+    /// Whether the workload waits at its fork point, in the answer to a ping.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    fork_point: Option<bool>,
 }
 
 impl ControlAnswer {
@@ -92,11 +101,12 @@ impl ControlAnswer {
             stderr,
             timed_out: false,
             protocol: None,
+            fork_point: None,
         }
     }
 }
 
-pub(crate) fn spawn_server(processes: Arc<Processes>) {
+pub(crate) fn spawn_server(processes: Arc<Processes>, fork_point: Arc<ForkPoint>) {
     thread::spawn(move || {
         // CLOEXEC, or every process started would hold the listening socket.
         let listener = match socket(
@@ -130,8 +140,9 @@ pub(crate) fn spawn_server(processes: Arc<Processes>) {
             match accept4(&listener, SockFlag::SOCK_CLOEXEC) {
                 Ok(fd) => {
                     let processes = Arc::clone(&processes);
+                    let fork_point = Arc::clone(&fork_point);
                     let calls = Arc::clone(&calls);
-                    thread::spawn(move || serve(fd, &processes, &calls));
+                    thread::spawn(move || serve(fd, &processes, &fork_point, &calls));
                 }
                 Err(e) => log(format!("guest agent: accept failed: {e}")),
             }
@@ -139,7 +150,7 @@ pub(crate) fn spawn_server(processes: Arc<Processes>) {
     });
 }
 
-fn serve(fd: OwnedFd, processes: &Processes, calls: &AtomicUsize) {
+fn serve(fd: OwnedFd, processes: &Processes, fork_point: &ForkPoint, calls: &AtomicUsize) {
     let stream = UnixStream::from(fd);
     let _ = stream.set_read_timeout(Some(REQUEST_TIMEOUT));
     // For the whole call: reading the request line may read on into the
@@ -179,7 +190,7 @@ fn serve(fd: OwnedFd, processes: &Processes, calls: &AtomicUsize) {
         }
     };
     if request.get("v").is_none() {
-        control(&stream, request);
+        control(&stream, request, processes, fork_point);
         return;
     }
 
@@ -380,7 +391,12 @@ fn stream_output(
     Ok(())
 }
 
-fn control(mut stream: &UnixStream, request: serde_json::Value) {
+fn control(
+    mut stream: &UnixStream,
+    request: serde_json::Value,
+    processes: &Processes,
+    fork_point: &ForkPoint,
+) {
     let request = match serde_json::from_value::<ControlRequest>(request) {
         Ok(request) => request,
         Err(e) => {
@@ -408,6 +424,7 @@ fn control(mut stream: &UnixStream, request: serde_json::Value) {
         }
         ControlRequest::Ping {} => ControlAnswer {
             protocol: Some(proto::VERSION),
+            fork_point: Some(fork_point.reached()),
             ..ControlAnswer::of(Ok(()))
         },
         ControlRequest::Readdress(nics) => {
@@ -426,6 +443,17 @@ fn control(mut stream: &UnixStream, request: serde_json::Value) {
             match &result {
                 Ok(()) => log("forked: reseeded the random generator and set the clock"),
                 Err(e) => log(format!("fork notice failed: {e}")),
+            }
+            ControlAnswer::of(result)
+        }
+        ControlRequest::Identity(fork) => {
+            let result = identity::take(&fork, processes);
+            match &result {
+                Ok(()) => {
+                    log(format!("forked: took the identity of VM {}", fork.vm_id));
+                    fork_point.release(fork.env());
+                }
+                Err(e) => log(format!("taking the fork's identity failed: {e}")),
             }
             ControlAnswer::of(result)
         }
@@ -457,6 +485,24 @@ mod tests {
     }
 
     #[test]
+    fn a_forks_identity_is_a_control_request() {
+        let line =
+            r#"{"identity":{"vm_id":"5f0c","hostname":"worker-1","fork_index":1,"fork_count":2}}"#;
+        let Ok(ControlRequest::Identity(fork)) = serde_json::from_str(line) else {
+            panic!("not a fork's identity");
+        };
+        assert_eq!(
+            fork.env().into_iter().collect::<Vec<_>>(),
+            [
+                ("QARAX_FORK_COUNT".to_string(), "2".to_string()),
+                ("QARAX_FORK_INDEX".to_string(), "1".to_string()),
+                ("QARAX_VM_ID".to_string(), "5f0c".to_string()),
+            ]
+        );
+        assert_eq!(fork.hostname, "worker-1");
+    }
+
+    #[test]
     fn a_forks_addresses_are_a_control_request() {
         let line = r#"{"readdress":[{"from":"02:00:00:00:00:01","mac":"02:00:00:00:00:02","ip":"10.97.0.3","mask":"255.255.255.0"}]}"#;
         let Ok(ControlRequest::Readdress(nics)) = serde_json::from_str(line) else {
@@ -480,7 +526,12 @@ mod tests {
         let calls = AtomicUsize::new(0);
         let mut client = client;
         client.write_all(line).unwrap();
-        serve(OwnedFd::from(agent), processes, &calls);
+        serve(
+            OwnedFd::from(agent),
+            processes,
+            &ForkPoint::default(),
+            &calls,
+        );
         let mut answer = Vec::new();
         client.read_to_end(&mut answer).unwrap();
         answer
@@ -501,6 +552,7 @@ mod tests {
             serde_json::from_slice(&exchange(&processes, b"{\"ping\":{}}\n")).unwrap();
         assert_eq!(answer["exit_code"], 0);
         assert_eq!(answer["protocol"], proto::VERSION);
+        assert_eq!(answer["fork_point"], false);
     }
 
     #[test]

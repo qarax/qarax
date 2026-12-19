@@ -295,10 +295,10 @@ pub trait VmmManager: Send + Sync + 'static {
         Err(VmmError::Unsupported("fork_seed"))
     }
 
-    /// Resume forks of `source_id` that [`VmmManager::fork_vm`] or
-    /// [`VmmManager::fork_seed`] loaded, and
-    /// tell each one's guest that it is a fork, and its NICs' addresses.
-    async fn resume_forks(&self, _source_id: &str, _fork_ids: &[String]) -> Result<(), VmmError> {
+    /// Resume `forks` of `source_id`, which [`VmmManager::fork_vm`] or
+    /// [`VmmManager::fork_seed`] loaded, and tell each one's guest that it
+    /// is a fork, its NICs' addresses and its identity.
+    async fn resume_forks(&self, _source_id: &str, _forks: &[Fork]) -> Result<(), VmmError> {
         Err(VmmError::Unsupported("resume_forks"))
     }
 

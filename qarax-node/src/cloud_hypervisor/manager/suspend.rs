@@ -5,7 +5,7 @@
 
 use super::*;
 use crate::vmm::VmmError;
-use crate::vmm::fork::{check_forkable, tell_fork};
+use crate::vmm::fork::{check_forkable, send_fork_notice};
 use crate::vmm::suspend::{self, Taking};
 
 impl VmManager {
@@ -116,6 +116,6 @@ impl VmManager {
             vm.woken = false;
         }
         VmManager::resume_vm(self, vm_id).await?;
-        tell_fork(&self.vsock_socket_path(vm_id), None).await
+        send_fork_notice(&self.vsock_socket_path(vm_id)).await
     }
 }

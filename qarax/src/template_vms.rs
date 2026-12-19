@@ -8,7 +8,8 @@ use crate::{
     grpc_client::NodeClient,
     handlers::vm::handler::start_vm_internal,
     model::{
-        events, hosts, jobs, vm_templates,
+        events, hosts, jobs,
+        vm_templates::VmTemplate,
         vms::{self, Hypervisor, NewVm, ResolvedNewVm, VmStatus},
     },
 };
@@ -17,20 +18,20 @@ use crate::{
 /// and on Firecracker unless the template says otherwise.
 pub(crate) async fn resolve_template_vm(
     env: &App,
-    vm_template_id: Uuid,
+    template: &VmTemplate,
     name: String,
     instance_type_id: Option<Uuid>,
     network_id: Option<Uuid>,
 ) -> Result<ResolvedNewVm, Error> {
-    let hypervisor = vm_templates::get(env.pool(), vm_template_id)
-        .await?
+    let hypervisor = template
         .hypervisor
+        .clone()
         .unwrap_or(Hypervisor::Firecracker);
 
     let new_vm = NewVm {
         name,
         tags: None,
-        vm_template_id: Some(vm_template_id),
+        vm_template_id: Some(template.id),
         instance_type_id,
         hypervisor: Some(hypervisor),
         architecture: None,
@@ -100,15 +101,21 @@ impl ReadyWait {
     }
 }
 
-/// Event-driven wait until the VM runs and its guest agent answers,
-/// so `exec` works, or it fails.
+/// Event-driven wait until the VM runs and its guest agent answers, so
+/// `exec` works, and with `at_fork_point` until its workload waits at its
+/// fork point too, or it fails.
 ///
 /// Listens on the broadcast event bus emitted by `vms::transition`, with a
 /// low-cadence job-status poll as a backstop for failures that don't transition
 /// the VM (e.g. `start_vm` failing reverts the VM to its previous state and only
 /// marks the job as failed). For a VM pulling its image, transitioning to `Created`
 /// triggers `start_vm_internal` exactly once.
-pub(crate) async fn watch_for_ready(env: &App, vm_id: Uuid, mut wait: ReadyWait) -> ReadyOutcome {
+pub(crate) async fn watch_for_ready(
+    env: &App,
+    vm_id: Uuid,
+    mut wait: ReadyWait,
+    at_fork_point: bool,
+) -> ReadyOutcome {
     // Subscribe first so we don't miss events between the initial poll and the loop.
     let mut events_rx = events::subscribe();
 
@@ -127,7 +134,7 @@ pub(crate) async fn watch_for_ready(env: &App, vm_id: Uuid, mut wait: ReadyWait)
     match vms::get(env.pool(), vm_id).await {
         Ok(vm) => {
             if let Some(outcome) =
-                handle_vm_status(env, vm.status, &mut wait, vm_id, deadline).await
+                handle_vm_status(env, vm.status, &mut wait, vm_id, at_fork_point, deadline).await
             {
                 return outcome;
             }
@@ -149,7 +156,7 @@ pub(crate) async fn watch_for_ready(env: &App, vm_id: Uuid, mut wait: ReadyWait)
                     Ok(evt) if evt.vm_id == vm_id => {
                         let parsed: Option<VmStatus> = evt.new_status.parse().ok();
                         if let Some(status) = parsed
-                            && let Some(outcome) = handle_vm_status(env, status, &mut wait, vm_id, deadline).await
+                            && let Some(outcome) = handle_vm_status(env, status, &mut wait, vm_id, at_fork_point, deadline).await
                         {
                             return outcome;
                         }
@@ -159,7 +166,7 @@ pub(crate) async fn watch_for_ready(env: &App, vm_id: Uuid, mut wait: ReadyWait)
                         // We may have missed events; re-sync from the DB.
                         match vms::get(env.pool(), vm_id).await {
                             Ok(vm) => {
-                                if let Some(outcome) = handle_vm_status(env, vm.status, &mut wait, vm_id, deadline)
+                                if let Some(outcome) = handle_vm_status(env, vm.status, &mut wait, vm_id, at_fork_point, deadline)
                                 .await
                                 {
                                     return outcome;
@@ -196,10 +203,11 @@ async fn handle_vm_status(
     status: VmStatus,
     wait: &mut ReadyWait,
     vm_id: Uuid,
+    at_fork_point: bool,
     deadline: Instant,
 ) -> Option<ReadyOutcome> {
     match status {
-        VmStatus::Running => Some(wait_for_guest_agent(env, vm_id, deadline).await),
+        VmStatus::Running => Some(wait_for_guest_agent(env, vm_id, at_fork_point, deadline).await),
         VmStatus::Shutdown | VmStatus::Unknown => {
             Some(ReadyOutcome::Failed("VM failed to start".to_string()))
         }
@@ -227,9 +235,15 @@ async fn handle_vm_status(
 }
 
 /// Wait, until `deadline`, for the guest agent of a running VM to answer:
-/// for an image, a while after the VM runs. An agent older than qarax's
-/// protocol fails the wait, since calls to it wouldn't work.
-async fn wait_for_guest_agent(env: &App, vm_id: Uuid, deadline: Instant) -> ReadyOutcome {
+/// for an image, a while after the VM runs; with `at_fork_point`, until its
+/// workload waits at its fork point too. An agent older than qarax's protocol
+/// fails the wait, since calls to it wouldn't work.
+async fn wait_for_guest_agent(
+    env: &App,
+    vm_id: Uuid,
+    at_fork_point: bool,
+    deadline: Instant,
+) -> ReadyOutcome {
     let vm = match vms::get(env.pool(), vm_id).await {
         Ok(vm) => vm,
         Err(sqlx::Error::RowNotFound) => return ReadyOutcome::Gone,
@@ -247,7 +261,11 @@ async fn wait_for_guest_agent(env: &App, vm_id: Uuid, deadline: Instant) -> Read
 
     let client = NodeClient::new(&host.address, host.port as u16);
     match client
-        .wait_for_guest_agent(vm_id, deadline.saturating_duration_since(Instant::now()))
+        .wait_for_guest_agent(
+            vm_id,
+            deadline.saturating_duration_since(Instant::now()),
+            at_fork_point,
+        )
         .await
     {
         Ok(protocol) if protocol >= guest_protocol::VERSION => ReadyOutcome::Ready,

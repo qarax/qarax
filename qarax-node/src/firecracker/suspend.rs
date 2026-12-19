@@ -6,7 +6,7 @@
 use firecracker_rust_sdk::models::snapshot_create_params::SnapshotType;
 
 use super::*;
-use crate::vmm::fork::{check_forkable, tell_fork};
+use crate::vmm::fork::{check_forkable, send_fork_notice};
 use crate::vmm::suspend::{self, Taking};
 
 impl FirecrackerManager {
@@ -145,7 +145,7 @@ impl FirecrackerManager {
             vm.woken = false;
         }
         self.resume_vm(vm_id).await?;
-        tell_fork(&self.vsock_socket_path(vm_id), None).await
+        send_fork_notice(&self.vsock_socket_path(vm_id)).await
     }
 
     /// Stop `instance`'s Firecracker, and remove its sockets and TAPs. Its

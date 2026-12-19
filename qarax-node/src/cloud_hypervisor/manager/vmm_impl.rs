@@ -194,9 +194,9 @@ impl crate::vmm::VmmManager for VmManager {
     async fn resume_forks(
         &self,
         source_id: &str,
-        fork_ids: &[String],
+        forks: &[crate::rpc::node::Fork],
     ) -> Result<(), crate::vmm::VmmError> {
-        VmManager::resume_forks(self, source_id, fork_ids).await
+        VmManager::resume_forks(self, source_id, forks).await
     }
 
     async fn guest_agent_socket(&self, vm_id: &str) -> Result<PathBuf, crate::vmm::VmmError> {

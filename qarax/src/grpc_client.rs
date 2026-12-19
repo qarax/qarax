@@ -1630,15 +1630,22 @@ impl NodeClient {
         Ok(client.guest_call(input).await?.into_inner())
     }
 
-    /// Wait until the guest agent of a VM answers, at most `timeout`, and
-    /// return the protocol it speaks: 0 for an agent that predates them.
+    /// Wait until the guest agent of a VM answers, and with `fork_point`
+    /// until its workload waits at its fork point too, at most `timeout`, and
+    /// return the protocol the agent speaks: 0 for one that predates them.
     #[instrument(skip(self))]
-    pub async fn wait_for_guest_agent(&self, vm_id: Uuid, timeout: Duration) -> Result<u32> {
+    pub async fn wait_for_guest_agent(
+        &self,
+        vm_id: Uuid,
+        timeout: Duration,
+        fork_point: bool,
+    ) -> Result<u32> {
         let mut client = self.connect_vm_service().await?;
         let info = client
             .wait_for_guest_agent(WaitForGuestAgentRequest {
                 vm_id: vm_id.to_string(),
                 timeout_secs: timeout.as_secs().max(1),
+                fork_point,
             })
             .await
             .map_err(|status| anyhow::anyhow!("{}", status.message()))?;

@@ -367,6 +367,8 @@ async fn a_run_forks_the_seed_of_a_pool_with_no_member_ready() {
     assert_eq!(forks[0].source_vm_id, seed_vm.to_string());
     let fork_ids: Vec<&str> = forks[0].forks.iter().map(|f| f.vm_id.as_str()).collect();
     assert_eq!(fork_ids, [vm_id.as_str()]);
+    // Its guest is to take the name asked for as its hostname.
+    assert_eq!(forks[0].forks[0].hostname, "forked");
 
     // Running when the request returns, as the request asked for it.
     let vm = get_json(&client, format!("{}/vms/{vm_id}", app.address)).await;
