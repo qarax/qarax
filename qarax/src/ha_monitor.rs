@@ -36,12 +36,77 @@ use crate::model::{
     vms::{self, Vm, VmOp, VmStatus},
 };
 
-#[derive(Default)]
+/// What the monitor remembers between ticks, and the decisions it makes from
+/// that alone: when a down host has been unreachable long enough to fail over
+/// from, and when to try a VM again. It does no I/O; the caller probes the
+/// hosts and reads the clock.
 struct MonitorState {
+    grace: Duration,
+    cooldown: Duration,
     /// When the monitor itself first confirmed each down host unreachable.
     unreachable_since: HashMap<Uuid, Instant>,
     /// Last failover attempt per VM, for retry cooldown.
     last_attempt: HashMap<Uuid, Instant>,
+}
+
+/// What to do about a host marked Down, given a fresh probe of it.
+#[derive(Debug, PartialEq, Eq)]
+enum HostAction {
+    /// It answered. Never fail over from a live host (it may have recovered
+    /// before an operator re-enabled it); remove the stale copies of VMs
+    /// already failed over from it instead.
+    CleanUp,
+    /// It didn't answer, but hasn't been unreachable for the grace period.
+    Wait,
+    /// It hasn't answered for the whole grace period: fail its HA VMs over.
+    FailOver,
+}
+
+impl MonitorState {
+    fn new(settings: &HaSettings) -> Self {
+        Self {
+            grace: Duration::from_secs(settings.failover_grace_seconds),
+            cooldown: Duration::from_secs(settings.retry_cooldown_seconds),
+            unreachable_since: HashMap::new(),
+            last_attempt: HashMap::new(),
+        }
+    }
+
+    /// Forget the hosts no longer marked Down, so that one marked Down again
+    /// starts a new grace period.
+    fn retain_down_hosts(&mut self, down: impl IntoIterator<Item = Uuid>) {
+        let down: HashSet<Uuid> = down.into_iter().collect();
+        self.unreachable_since
+            .retain(|host_id, _| down.contains(host_id));
+    }
+
+    /// What to do about down host `host_id`, given whether it answered a
+    /// probe that ended at `now`.
+    fn observe(&mut self, host_id: Uuid, reachable: bool, now: Instant) -> HostAction {
+        if reachable {
+            self.unreachable_since.remove(&host_id);
+            return HostAction::CleanUp;
+        }
+        let since = *self.unreachable_since.entry(host_id).or_insert(now);
+        if now.duration_since(since) < self.grace {
+            HostAction::Wait
+        } else {
+            HostAction::FailOver
+        }
+    }
+
+    /// Start a failover attempt of VM `vm_id` at `now`, unless its last one
+    /// was within the cooldown. Returns whether it started.
+    fn begin_attempt(&mut self, vm_id: Uuid, now: Instant) -> bool {
+        let cooling_down = self
+            .last_attempt
+            .get(&vm_id)
+            .is_some_and(|last| now.duration_since(*last) < self.cooldown);
+        if !cooling_down {
+            self.last_attempt.insert(vm_id, now);
+        }
+        !cooling_down
+    }
 }
 
 pub async fn start_ha_monitor(env: App, settings: HaSettings) {
@@ -52,7 +117,7 @@ pub async fn start_ha_monitor(env: App, settings: HaSettings) {
 
     let period = Duration::from_secs(settings.check_interval_seconds.max(1));
     let mut ticker = interval_at(Instant::now() + period, period);
-    let mut state = MonitorState::default();
+    let mut state = MonitorState::new(&settings);
 
     loop {
         ticker.tick().await;
@@ -64,14 +129,14 @@ pub async fn start_ha_monitor(env: App, settings: HaSettings) {
         #[cfg(feature = "otel")]
         let _cycle_start = std::time::Instant::now();
 
-        run_cycle(&env, &settings, &mut state).await;
+        run_cycle(&env, &mut state).await;
 
         #[cfg(feature = "otel")]
         crate::vm_monitor::record_monitor_cycle("ha", _cycle_start);
     }
 }
 
-async fn run_cycle(env: &App, settings: &HaSettings, state: &mut MonitorState) {
+async fn run_cycle(env: &App, state: &mut MonitorState) {
     let down_hosts = match hosts::list_down(env.pool()).await {
         Ok(hosts) => hosts,
         Err(e) => {
@@ -80,10 +145,7 @@ async fn run_cycle(env: &App, settings: &HaSettings, state: &mut MonitorState) {
         }
     };
 
-    let down_ids: HashSet<Uuid> = down_hosts.iter().map(|h| h.id).collect();
-    state
-        .unreachable_since
-        .retain(|host_id, _| down_ids.contains(host_id));
+    state.retain_down_hosts(down_hosts.iter().map(|h| h.id));
 
     for host in down_hosts {
         let client = NodeClient::new(&host.address, host.port as u16);
@@ -91,25 +153,11 @@ async fn run_cycle(env: &App, settings: &HaSettings, state: &mut MonitorState) {
             .await
             .map(|res| res.is_ok())
             .unwrap_or(false);
-        if is_reachable {
-            // The host is reachable despite being marked Down (e.g. it
-            // recovered before an operator re-enabled it). Never fail over
-            // from a live host; instead remove stale copies of VMs that were
-            // already failed over from it.
-            state.unreachable_since.remove(&host.id);
-            cleanup_stale_copies(env, &host).await;
-            continue;
+        match state.observe(host.id, is_reachable, Instant::now()) {
+            HostAction::CleanUp => cleanup_stale_copies(env, &host).await,
+            HostAction::Wait => {}
+            HostAction::FailOver => failover_host(env, state, &host).await,
         }
-
-        let first_unreachable = *state
-            .unreachable_since
-            .entry(host.id)
-            .or_insert_with(Instant::now);
-        if first_unreachable.elapsed() < Duration::from_secs(settings.failover_grace_seconds) {
-            continue;
-        }
-
-        failover_host(env, settings, state, &host).await;
     }
 }
 
@@ -172,7 +220,7 @@ async fn collect_failover_candidates(env: &App, host_id: Uuid) -> Result<Vec<Vm>
         .collect())
 }
 
-async fn failover_host(env: &App, settings: &HaSettings, state: &mut MonitorState, host: &Host) {
+async fn failover_host(env: &App, state: &mut MonitorState, host: &Host) {
     let candidates = match collect_failover_candidates(env, host.id).await {
         Ok(vms) => vms,
         Err(e) => {
@@ -184,17 +232,10 @@ async fn failover_host(env: &App, settings: &HaSettings, state: &mut MonitorStat
         }
     };
 
-    let cooldown = Duration::from_secs(settings.retry_cooldown_seconds);
     for vm in candidates {
-        if state
-            .last_attempt
-            .get(&vm.id)
-            .is_some_and(|attempted| attempted.elapsed() < cooldown)
-        {
-            continue;
+        if state.begin_attempt(vm.id, Instant::now()) {
+            failover_vm(env, &vm, host).await;
         }
-        state.last_attempt.insert(vm.id, Instant::now());
-        failover_vm(env, &vm, host).await;
     }
 }
 
@@ -492,6 +533,76 @@ async fn pick_failover_host(
             return Ok(candidate);
         }
         excluded_host_ids.push(candidate.id);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use tokio::time::{Duration, Instant};
+    use uuid::Uuid;
+
+    use super::{HostAction, MonitorState};
+    use crate::configuration::HaSettings;
+
+    const GRACE: Duration = Duration::from_secs(60);
+    const COOLDOWN: Duration = Duration::from_secs(30);
+    const SECOND: Duration = Duration::from_secs(1);
+
+    fn state() -> MonitorState {
+        MonitorState::new(&HaSettings {
+            failover_grace_seconds: GRACE.as_secs(),
+            retry_cooldown_seconds: COOLDOWN.as_secs(),
+            ..HaSettings::default()
+        })
+    }
+
+    #[test]
+    fn a_host_is_failed_over_once_unreachable_for_the_grace_period() {
+        let mut state = state();
+        let host = Uuid::new_v4();
+        let t0 = Instant::now();
+        assert_eq!(state.observe(host, false, t0), HostAction::Wait);
+        assert_eq!(
+            state.observe(host, false, t0 + GRACE - SECOND),
+            HostAction::Wait
+        );
+        assert_eq!(state.observe(host, false, t0 + GRACE), HostAction::FailOver);
+    }
+
+    #[test]
+    fn a_host_that_answers_starts_a_new_grace_period() {
+        let mut state = state();
+        let host = Uuid::new_v4();
+        let t0 = Instant::now();
+        state.observe(host, false, t0);
+        assert_eq!(
+            state.observe(host, true, t0 + GRACE / 2),
+            HostAction::CleanUp
+        );
+        let t1 = t0 + GRACE;
+        assert_eq!(state.observe(host, false, t1), HostAction::Wait);
+        assert_eq!(state.observe(host, false, t1 + GRACE), HostAction::FailOver);
+    }
+
+    #[test]
+    fn a_host_marked_down_again_starts_a_new_grace_period() {
+        let mut state = state();
+        let host = Uuid::new_v4();
+        let t0 = Instant::now();
+        state.observe(host, false, t0);
+        // Marked Up, then Down again, between two ticks.
+        state.retain_down_hosts([]);
+        assert_eq!(state.observe(host, false, t0 + GRACE), HostAction::Wait);
+    }
+
+    #[test]
+    fn a_vm_is_tried_again_only_after_the_cooldown() {
+        let mut state = state();
+        let vm = Uuid::new_v4();
+        let t0 = Instant::now();
+        assert!(state.begin_attempt(vm, t0));
+        assert!(!state.begin_attempt(vm, t0 + COOLDOWN - SECOND));
+        assert!(state.begin_attempt(vm, t0 + COOLDOWN));
     }
 }
 
