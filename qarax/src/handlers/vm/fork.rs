@@ -7,7 +7,7 @@ use sqlx::{Postgres, Transaction};
 use tracing::instrument;
 use uuid::Uuid;
 
-use super::handler::net_configs_on_host;
+use super::handler::{guest_hostname, net_configs_on_host};
 use crate::{
     App,
     errors::Error,
@@ -44,6 +44,11 @@ const MAX_VM_NAME_CHARS: usize = 50;
 /// disks are shared. Each of a fork's network interfaces is on its source's
 /// network with an address of its own, and the fork has its source's security
 /// groups and idle timeout; a VM's cloud-init seed disk is each fork's own.
+/// Each fork's guest takes a hostname from the fork's name and, where its
+/// source has them, a machine ID and SSH host keys of its own; then a
+/// workload waiting at its fork point (`/run/qarax/bin/qarax-fork-point`)
+/// goes on, with `QARAX_VM_ID`, `QARAX_FORK_INDEX` (from 0, in the order
+/// of the forks returned) and `QARAX_FORK_COUNT` in its environment.
 /// Only VMs with the guest agent, no network interface outside a managed
 /// bridge or isolated network (nor one whose network config comes from
 /// cloud-init) and no writable disk on another kind of pool fork.
@@ -103,6 +108,8 @@ pub(crate) struct PendingForks {
     /// The forks' VMs, in the order of the names they were made with.
     pub(crate) vm_ids: Vec<Uuid>,
     copies: Vec<Vec<DiskCopy>>,
+    /// Their guests' hostnames, from their names.
+    hostnames: Vec<String>,
 }
 
 /// The rows of forks of `vm`, one with each of `names`, made in `tx` with the
@@ -210,6 +217,7 @@ pub(crate) async fn create_forks_tx(
         source_vm_id: vm.id,
         vm_ids,
         copies,
+        hostnames: names.iter().map(|name| guest_hostname(name)).collect(),
     })
 }
 
@@ -275,12 +283,12 @@ async fn settle_forks(env: &App, forks: &PendingForks, started: Result<()>) -> R
     Ok(())
 }
 
-/// What the forks' node gets of each: its NICs, security groups and copies
-/// of the source's data disks.
+/// What the forks' node gets of each: its NICs, security groups, copies of
+/// the source's data disks and hostname.
 async fn node_forks(env: &App, forks: &PendingForks) -> Result<Vec<Fork>> {
     let host = &forks.host;
     let mut node_forks = Vec::with_capacity(forks.vm_ids.len());
-    for (vm_id, disks) in forks.vm_ids.iter().zip(&forks.copies) {
+    for ((vm_id, disks), hostname) in forks.vm_ids.iter().zip(&forks.copies).zip(&forks.hostnames) {
         let nics = network_interfaces::list_by_vm(env.pool(), *vm_id).await?;
         let (networks, _) = net_configs_on_host(env, &nics, Some(host.id)).await?;
         let firewall =
@@ -290,6 +298,7 @@ async fn node_forks(env: &App, forks: &PendingForks) -> Result<Vec<Fork>> {
             networks,
             firewall,
             disks: disks.clone(),
+            hostname: hostname.clone(),
         });
     }
     Ok(node_forks)

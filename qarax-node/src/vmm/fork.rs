@@ -33,6 +33,11 @@ use crate::rpc::node::{DiskCopy, Fork, NetConfig as ProtoNetConfig, VmConfig as 
 
 /// How long a fork's guest agent has to answer the fork notice once it resumes.
 const FORK_NOTICE_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long a fork's guest has to take its NICs' addresses.
+const READDRESS_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long a fork's guest has to take its identity: making SSH host keys
+/// can take a while, RSA ones more so nested.
+const IDENTITY_TIMEOUT: Duration = Duration::from_secs(120);
 
 /// Bytes of entropy each fork gets.
 const FORK_ENTROPY_BYTES: usize = 64;
@@ -133,9 +138,16 @@ pub(crate) fn data_disks(
 }
 
 /// `fork`'s config: its source's under its ID, with its own NICs, one for each
-/// of the source's (by id), each with the addresses its guest is to take, and
-/// its copies of the source's data disks.
+/// of the source's (by id), each with the addresses its guest is to take, its
+/// copies of the source's data disks, and its hostname.
 pub(crate) fn fork_config(source: &ProtoVmConfig, fork: &Fork) -> Result<ProtoVmConfig, VmmError> {
+    // A control plane older than the fork's identity sends none.
+    if fork.hostname.is_empty() {
+        return Err(VmmError::InvalidConfig(format!(
+            "fork {} has no hostname: upgrade qarax",
+            fork.vm_id
+        )));
+    }
     let ids = |networks: &[ProtoNetConfig]| {
         let mut ids: Vec<String> = networks.iter().map(|net| net.id.clone()).collect();
         ids.sort();
@@ -163,23 +175,22 @@ pub(crate) fn fork_config(source: &ProtoVmConfig, fork: &Fork) -> Result<ProtoVm
         networks: fork.networks.clone(),
         ..source.clone()
     };
-    // The control plane puts each NIC's address on the kernel command line
-    // (`ip=<address>::...`): a fork's are its own, for when it boots again.
+    // The control plane puts each NIC's address and the guest's hostname on
+    // the kernel command line: a fork's are its own, for when it boots again.
     if let Some(cmdline) = config
         .payload
         .as_mut()
         .and_then(|payload| payload.cmdline.as_mut())
     {
-        for net in &fork.networks {
-            let from = source
-                .networks
-                .iter()
-                .find(|source_net| source_net.id == net.id)
-                .and_then(|source_net| source_net.ip.as_deref());
-            if let (Some(from), Some(to)) = (from, net.ip.as_deref()) {
-                *cmdline = cmdline.replace(&format!("ip={from}:"), &format!("ip={to}:"));
-            }
-        }
+        let addresses: Vec<(&str, &str)> = fork
+            .networks
+            .iter()
+            .filter_map(|net| {
+                let source_net = source.networks.iter().find(|s| s.id == net.id)?;
+                Some((source_net.ip.as_deref()?, net.ip.as_deref()?))
+            })
+            .collect();
+        *cmdline = fork_cmdline(cmdline, &addresses, &fork.hostname);
     }
     for copy in &fork.disks {
         let drive = config
@@ -195,6 +206,50 @@ pub(crate) fn fork_config(source: &ProtoVmConfig, fork: &Fork) -> Result<ProtoVm
         drive.path = Some(copy.path.clone());
     }
     Ok(config)
+}
+
+/// `cmdline` with each `ip=<address>::<gateway>:<mask>:<hostname>:...`
+/// parameter's address that is a source NIC's the fork's NIC's (`addresses`,
+/// from and to), and its hostname `hostname`.
+fn fork_cmdline(cmdline: &str, addresses: &[(&str, &str)], hostname: &str) -> String {
+    cmdline
+        .split(' ')
+        .map(|param| match param.strip_prefix("ip=") {
+            Some(value) => {
+                let mut fields: Vec<&str> = value.split(':').collect();
+                if let Some(address) = fields.first_mut()
+                    && let Some((_, to)) = addresses.iter().find(|(from, _)| from == address)
+                {
+                    *address = to;
+                }
+                if let Some(name) = fields.get_mut(4) {
+                    *name = hostname;
+                }
+                format!("ip={}", fields.join(":"))
+            }
+            None => param.to_string(),
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// What gives a fork's guest its identity, on one line: `{"identity":
+/// {"vm_id": ID, "hostname": NAME, "fork_index": I, "fork_count": N}}`, for
+/// `fork`, the `index`th (from 0) of the `count` forks its request makes.
+pub(crate) fn identity_request(
+    fork: &Fork,
+    index: usize,
+    count: usize,
+) -> Result<Vec<u8>, VmmError> {
+    let mut request = serde_json::to_vec(&serde_json::json!({ "identity": {
+        "vm_id": fork.vm_id,
+        "hostname": fork.hostname,
+        "fork_index": index,
+        "fork_count": count,
+    }}))
+    .map_err(|e| VmmError::ProcessError(format!("failed to encode the fork's identity: {e}")))?;
+    request.push(b'\n');
+    Ok(request)
 }
 
 /// What gives a fork's guest its NICs' addresses, on one line:
@@ -419,30 +474,54 @@ pub(crate) async fn give_fork_its_initramfs(
     Ok(())
 }
 
-/// Tell a fork's guest, behind `vsock_path`, that it was forked, and its NICs'
-/// addresses if it has NICs (`readdress`, a [`readdress_request`]).
-pub(crate) async fn tell_fork(vsock_path: &Path, readdress: Option<&[u8]>) -> Result<(), VmmError> {
+/// Tell a fork's guest, behind `vsock_path`, that it was forked, its NICs'
+/// addresses if it has NICs (`readdress`, a [`readdress_request`]), and its
+/// identity (`identity`, an [`identity_request`]), which releases a workload
+/// waiting at its fork point: last, so that it goes on with the fork's
+/// addresses and identity.
+pub(crate) async fn tell_fork(
+    vsock_path: &Path,
+    readdress: Option<&[u8]>,
+    identity: &[u8],
+) -> Result<(), VmmError> {
     send_fork_notice(vsock_path).await?;
     if let Some(readdress) = readdress {
-        readdress_guest(vsock_path, readdress).await?;
+        ask_guest(
+            vsock_path,
+            readdress,
+            "the fork's addresses",
+            READDRESS_TIMEOUT,
+        )
+        .await?;
     }
-    Ok(())
+    ask_guest(
+        vsock_path,
+        identity,
+        "the fork's identity",
+        IDENTITY_TIMEOUT,
+    )
+    .await
 }
 
-/// Give a fork's guest its NICs' addresses ([`readdress_request`]).
-async fn readdress_guest(vsock_path: &Path, request: &[u8]) -> Result<(), VmmError> {
-    const TIMEOUT: Duration = Duration::from_secs(10);
-
-    let response = guest_agent::request(vsock_path, request, TIMEOUT).await?;
+/// Have a fork's guest take `what`, which `request` gives it, within
+/// `timeout`.
+async fn ask_guest(
+    vsock_path: &Path,
+    request: &[u8],
+    what: &str,
+    timeout: Duration,
+) -> Result<(), VmmError> {
+    let response = guest_agent::request(vsock_path, request, timeout).await?;
     let ack: guest_agent::Ack = serde_json::from_slice(&response).map_err(|e| {
         VmmError::GuestAgentError(format!(
-            "invalid answer to the fork's addresses from the guest agent: {e}"
+            "invalid answer to {what} from the guest agent: {e}"
         ))
     })?;
     if ack.exit_code != 0 {
-        // An older qarax-init answers it as an invalid exec request.
+        // An older qarax-init answers a request it doesn't know as an
+        // invalid one.
         return Err(VmmError::GuestAgentError(format!(
-            "the guest agent did not take the fork's addresses (exit {}): {}",
+            "the guest agent did not take {what} (exit {}): {}",
             ack.exit_code,
             ack.stderr.trim_end()
         )));
@@ -450,11 +529,12 @@ async fn readdress_guest(vsock_path: &Path, request: &[u8]) -> Result<(), VmmErr
     Ok(())
 }
 
-/// Tell a fork's guest that it was forked. Its agent was listening when
-/// the snapshot was taken, and answers on the new socket once the guest
-/// has handled the vsock reset that comes with a restore; until then,
-/// connecting fails, so retry until the deadline.
-async fn send_fork_notice(vsock_path: &Path) -> Result<(), VmmError> {
+/// Tell a guest that resumed from a snapshot, a fork or a VM woken from
+/// suspend, that it did: it reseeds its random generator and sets its clock.
+/// Its agent was listening when the snapshot was taken, and answers on the
+/// new socket once the guest has handled the vsock reset that comes with a
+/// restore; until then, connecting fails, so retry until the deadline.
+pub(crate) async fn send_fork_notice(vsock_path: &Path) -> Result<(), VmmError> {
     const ATTEMPT_TIMEOUT: Duration = Duration::from_secs(2);
     const RETRY_INTERVAL: Duration = Duration::from_millis(5);
 
@@ -541,8 +621,8 @@ mod tests {
             ],
             payload: Some(PayloadConfig {
                 cmdline: Some(
-                    "console=ttyS0 ip=10.0.0.2::10.0.0.1:255.255.255.0::eth0:off:10.0.0.1 \
-                     ip=10.0.1.2::10.0.1.1:255.255.255.0::eth1:off:10.0.1.1"
+                    "console=ttyS0 ip=10.0.0.2::10.0.0.1:255.255.255.0:source:eth0:off:10.0.0.1 \
+                     ip=10.0.1.2::10.0.1.1:255.255.255.0:source:eth1:off:10.0.1.1"
                         .into(),
                 ),
                 ..Default::default()
@@ -552,8 +632,8 @@ mod tests {
         let fork = |networks| Fork {
             vm_id: "fork".into(),
             networks,
-            firewall: vec![],
-            disks: vec![],
+            hostname: "fork".into(),
+            ..Default::default()
         };
         let own = vec![
             nic("net1", "02:00:00:00:01:02", "10.0.1.3"),
@@ -563,11 +643,11 @@ mod tests {
         let config = fork_config(&source, &fork(own.clone())).unwrap();
         assert_eq!(config.vm_id, "fork");
         assert_eq!(config.networks, own);
-        // Booted again, it comes up on its own addresses.
+        // Booted again, it comes up on its own addresses, named as it is.
         assert_eq!(
             config.payload.unwrap().cmdline.unwrap(),
-            "console=ttyS0 ip=10.0.0.3::10.0.0.1:255.255.255.0::eth0:off:10.0.0.1 \
-             ip=10.0.1.3::10.0.1.1:255.255.255.0::eth1:off:10.0.1.1"
+            "console=ttyS0 ip=10.0.0.3::10.0.0.1:255.255.255.0:fork:eth0:off:10.0.0.1 \
+             ip=10.0.1.3::10.0.1.1:255.255.255.0:fork:eth1:off:10.0.1.1"
         );
 
         let missing = vec![own[0].clone()];
@@ -584,6 +664,33 @@ mod tests {
                 Err(VmmError::InvalidConfig(_))
             ));
         }
+        // From a control plane that names no fork.
+        let unnamed = Fork {
+            hostname: String::new(),
+            ..fork(own)
+        };
+        assert!(matches!(
+            fork_config(&source, &unnamed),
+            Err(VmmError::InvalidConfig(_))
+        ));
+    }
+
+    #[test]
+    fn a_forks_guest_is_told_which_fork_it_is() {
+        let fork = Fork {
+            vm_id: "5f0c".into(),
+            hostname: "worker-1".into(),
+            ..Default::default()
+        };
+        let request = identity_request(&fork, 1, 2).unwrap();
+        assert_eq!(request.last(), Some(&b'\n'));
+        // As qarax-init reads it (its a_forks_identity_is_a_control_request).
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&request).unwrap(),
+            serde_json::json!({"identity": {
+                "vm_id": "5f0c", "hostname": "worker-1", "fork_index": 1, "fork_count": 2,
+            }})
+        );
     }
 
     #[test]
@@ -650,6 +757,10 @@ mod tests {
             ..Default::default()
         };
         let forks = [fork("fork-1", &["data"]), fork("fork-2", &["data"])];
+        let forks = forks.map(|fork| Fork {
+            hostname: fork.vm_id.clone(),
+            ..fork
+        });
 
         let data = data_disks(&source, &forks).unwrap();
         let copied: Vec<_> = data
@@ -815,6 +926,7 @@ mod tests {
         };
         let forks = [Fork {
             vm_id: "fork-1".into(),
+            hostname: "fork-1".into(),
             ..Default::default()
         }];
         let augmented = with_ephemeral_upper_copies(&source, &forks, |id| {

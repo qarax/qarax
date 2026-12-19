@@ -80,6 +80,7 @@ async fn instance_types_and_vm_templates_support_crud() {
             "max_vcpus": 1,
             "memory_size": 268435456,
             "boot_mode": "firmware",
+            "fork_point": true,
             "config": {"os": "ubuntu"}
         }))
         .send()
@@ -97,6 +98,7 @@ async fn instance_types_and_vm_templates_support_crud() {
     let vm_template: serde_json::Value = res.json().await.unwrap();
     assert_eq!(vm_template["name"], "ubuntu-base");
     assert_eq!(vm_template["boot_mode"], "firmware");
+    assert_eq!(vm_template["fork_point"], true);
     assert_eq!(vm_template["config"]["os"], "ubuntu");
 
     let res = client

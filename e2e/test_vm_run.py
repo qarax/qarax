@@ -3,6 +3,7 @@ pools, the idle timeout and suspend."""
 
 import asyncio
 import contextlib
+import json
 import os
 import re
 import time
@@ -14,6 +15,8 @@ import pytest_asyncio
 from helpers import (
     MIB,
     NODE_CONTAINER_PREFIX,
+    REGISTRY_INTERNAL_URL,
+    REGISTRY_PUSH_URL,
     Api,
     containers,
     create_disk,
@@ -299,6 +302,56 @@ async def sh(client, vm_id, script):
 async def root_fstype(client, vm_id):
     """The type of the filesystem a VM's guest has at /."""
     return await sh(client, vm_id, "awk '$2 == \"/\" { print $3 }' /proc/mounts")
+
+
+async def guest_file(client, vm_id, path, timeout=30):
+    """A file in a VM's guest, stripped, once it is there and not empty."""
+    deadline = time.monotonic() + timeout
+    while not (text := await sh(client, vm_id, f"cat {path} 2>/dev/null || true")):
+        assert time.monotonic() < deadline, f"{path} never appeared in VM {vm_id}"
+        await asyncio.sleep(0.5)
+    return text
+
+
+async def fork_env(client, vm_id):
+    """The QARAX_ variables the workload of a fork of a fork_point_image_ref
+    VM went on with."""
+    text = await guest_file(client, vm_id, "/root/fork-env")
+    return dict(line.split("=", 1) for line in text.splitlines())
+
+
+@pytest.fixture(scope="module")
+def fork_point_image_ref():
+    """An image whose workload warms up, writing /root/warm, and waits at its
+    fork point; in a fork it goes on, writing the QARAX_ variables and the
+    hostname it finds to /root/fork-env and /root/fork-hostname. It has a
+    machine ID and an SSH host key for each fork to replace."""
+    builder = f"e2e-fork-point-{uuid.uuid4().hex[:8]}"
+    tag = f"{REGISTRY_PUSH_URL}/test/fork-point:latest"
+    docker("pull", "alpine:latest")
+    try:
+        docker(
+            "run",
+            "--name",
+            builder,
+            "alpine:latest",
+            "sh",
+            "-c",
+            "apk add --no-cache openssh-keygen && mkdir -p /etc/ssh"
+            " && ssh-keygen -q -t ed25519 -N '' -f /etc/ssh/ssh_host_ed25519_key"
+            " && head -c 16 /dev/urandom | md5sum | cut -c 1-32 > /etc/machine-id",
+        )
+        workload = (
+            "echo warm > /root/warm; exec /run/qarax/bin/qarax-fork-point -- sh -c "
+            "'env | grep ^QARAX_ | sort > /root/fork-env; "
+            "hostname > /root/fork-hostname; exec sleep 1000000'"
+        )
+        cmd = json.dumps(["sh", "-c", workload])
+        docker("commit", "--change", f"CMD {cmd}", builder, tag)
+    finally:
+        docker("rm", builder, check=False)
+    docker("push", tag)
+    return f"{REGISTRY_INTERNAL_URL}/test/fork-point:latest"
 
 
 async def wait_for_pool(client, template_id, done, what):
@@ -597,6 +650,60 @@ async def test_a_vm_booted_from_erofs_forks_with_its_files_and_processes(
         made.remove(f"/vms/{source['vm_id']}")
         for fork in forks:
             assert await sh(client, fork["id"], "cat /root/state") == fork["id"]
+
+
+@pytest.mark.parametrize("hypervisor", ["firecracker", "cloud_hv"])
+async def test_each_fork_goes_on_from_the_fork_point_as_itself(
+    client, fork_point_image_ref, hypervisor
+):
+    """A VM of a template with a fork point is ready once its workload, warmed
+    up, waits there, and it stays there. Each fork's workload goes on from it
+    with the fork's identity in its environment and under the fork's name as
+    hostname; each fork has a machine ID and an SSH host key of its own."""
+    machine_id = "cat /etc/machine-id"
+    host_key = "cut -d ' ' -f 2 /etc/ssh/ssh_host_ed25519_key.pub"
+    async with (
+        vm_template(
+            client,
+            "e2e-fork-point",
+            hypervisor,
+            image_ref=fork_point_image_ref,
+            fork_point=True,
+        ) as template_id,
+        vm_cleanup(client) as made,
+    ):
+        source = await ready_vm(
+            client, made, f"e2e-fork-point-{uuid.uuid4().hex[:8]}", template_id
+        )
+        assert await sh(client, source["vm_id"], "cat /root/warm") == "warm"
+        machine_ids = {await sh(client, source["vm_id"], machine_id)}
+        host_keys = {await sh(client, source["vm_id"], host_key)}
+
+        forks = await fork_vm(client, made, source, 2)
+        indexes = set()
+        for fork in forks:
+            env = await fork_env(client, fork["id"])
+            assert env["QARAX_VM_ID"] == fork["id"]
+            assert env["QARAX_FORK_COUNT"] == "2"
+            indexes.add(env["QARAX_FORK_INDEX"])
+            assert (
+                await guest_file(client, fork["id"], "/root/fork-hostname")
+                == fork["name"]
+            )
+            machine_ids.add(await sh(client, fork["id"], machine_id))
+            host_keys.add(await sh(client, fork["id"], host_key))
+        assert indexes == {"0", "1"}
+        assert len(machine_ids) == 3, "a fork kept its source's machine ID"
+        assert len(host_keys) == 3, "a fork kept its source's SSH host key"
+
+        assert (
+            await sh(
+                client,
+                source["vm_id"],
+                "[ -e /root/fork-env ] && echo going || echo waiting",
+            )
+            == "waiting"
+        )
 
 
 @pytest.mark.parametrize("hypervisor", ["firecracker", "cloud_hv"])
@@ -1085,6 +1192,35 @@ async def test_a_forking_pool_of_erofs_vms_hands_out_forks_of_its_seed(
             client, f"/vms/{created['vm_id']}/exec", program("cat", "/root/marker")
         )
         assert marker == "seed"
+
+
+async def test_a_forking_pool_hands_out_forks_that_go_on_from_the_fork_point(
+    client, fork_point_image_ref
+):
+    """The seed of a forking pool of a template with a fork point is ready
+    once its workload waits there, and each VM asked for is a fork whose
+    workload goes on from it, under the name asked for."""
+    async with (
+        vm_template(
+            client,
+            "e2e-fork-point",
+            "firecracker",
+            image_ref=fork_point_image_ref,
+            fork_point=True,
+        ) as template_id,
+        template_pool(client, template_id, min_ready=0, fork=True),
+        vm_cleanup(client) as made,
+    ):
+        pool = await wait_for_ready_seeds(client, template_id)
+        seed_vm_id = pool["seeds"][0]["vm_id"]
+        assert await sh(client, seed_vm_id, "cat /root/warm") == "warm"
+
+        name = f"e2e-fork-point-pool-{uuid.uuid4().hex[:8]}"
+        created = await claim(client, made, name, template_id)
+        env = await fork_env(client, created["vm_id"])
+        assert env["QARAX_VM_ID"] == created["vm_id"]
+        assert (env["QARAX_FORK_INDEX"], env["QARAX_FORK_COUNT"]) == ("0", "1")
+        assert await guest_file(client, created["vm_id"], "/root/fork-hostname") == name
 
 
 async def test_a_forking_pool_keeps_a_seed_on_each_of_its_seed_hosts(client):

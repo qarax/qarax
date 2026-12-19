@@ -18,6 +18,7 @@ use crate::{
         hosts::Charge,
         template_pool_members::{self, TemplatePoolMember, TemplatePoolMemberStatus},
         template_pools::{self, TemplatePool},
+        vm_templates,
         vms::{self, VmStatus},
     },
     pagination::PageRequest,
@@ -373,14 +374,9 @@ async fn provision_pool_vm(
     pool_vm: PoolVm<'_>,
 ) -> Result<Uuid, crate::errors::Error> {
     let seed = matches!(pool_vm, PoolVm::Seed { .. });
-    let mut resolved_vm = resolve_template_vm(
-        env,
-        pool.vm_template_id,
-        member_vm_name(pool, seed),
-        None,
-        None,
-    )
-    .await?;
+    let template = vm_templates::get(env.pool(), pool.vm_template_id).await?;
+    let mut resolved_vm =
+        resolve_template_vm(env, &template, member_vm_name(pool, seed), None, None).await?;
     if let PoolVm::Seed { other_seed_hosts } = pool_vm {
         resolved_vm.excluded_host_ids = other_seed_hosts.to_vec();
     }
@@ -428,14 +424,20 @@ async fn provision_pool_vm(
         wait = ?wait,
         "Template pool manager: booting a pool VM"
     );
-    spawn_member_ready_watcher(env.clone(), member.id, vm_id, wait);
+    spawn_member_ready_watcher(env.clone(), member.id, vm_id, wait, template.fork_point);
 
     Ok(vm_id)
 }
 
-fn spawn_member_ready_watcher(env: App, member_id: Uuid, vm_id: Uuid, wait: ReadyWait) {
+fn spawn_member_ready_watcher(
+    env: App,
+    member_id: Uuid,
+    vm_id: Uuid,
+    wait: ReadyWait,
+    at_fork_point: bool,
+) {
     tokio::spawn(async move {
-        let outcome = template_vms::watch_for_ready(&env, vm_id, wait).await;
+        let outcome = template_vms::watch_for_ready(&env, vm_id, wait, at_fork_point).await;
         let error = match outcome {
             ReadyOutcome::Ready => {
                 let _ = template_pool_members::mark_ready(env.pool(), member_id).await;

@@ -23,7 +23,7 @@ use crate::{
         audit_log::{AuditAction, AuditResourceType},
         hosts::Charge,
         jobs::{self, JobType, NewJob},
-        template_pool_members,
+        template_pool_members, vm_templates,
         vms::{self, RunVmRequest},
     },
     template_pool_manager,
@@ -38,7 +38,7 @@ use crate::{
     ),
     request_body = RunVmRequest,
     responses(
-        (status = 202, description = "The VM, and the job that completes once it runs and its guest agent answers: already, when the VM came from the template's pool", body = CreateVmResponse),
+        (status = 202, description = "The VM, and the job that completes once it runs and its guest agent answers, and for a template with a fork point once its workload waits there: already, when the VM came from the template's pool", body = CreateVmResponse),
         (status = 404, description = "VM template not found"),
         (status = 422, description = "Invalid input or no available hosts"),
         (status = 500, description = "Internal server error")
@@ -204,11 +204,13 @@ async fn start_seed_fork(env: &App, req: &RunVmRequest, seed_vm_id: Uuid) -> Res
 }
 
 /// Make a VM of the template and start it: at once, or once its image is
-/// pulled. The job returned follows it until its guest agent answers.
+/// pulled. The job returned follows it until its guest agent answers, and
+/// for a template with a fork point until its workload waits there.
 async fn boot(env: &App, vm_template_id: Uuid, req: &RunVmRequest) -> Result<CreateVmResponse> {
+    let template = vm_templates::get(env.pool(), vm_template_id).await?;
     let resolved_vm = resolve_template_vm(
         env,
-        vm_template_id,
+        &template,
         req.name.clone(),
         req.instance_type_id,
         req.network_id,
@@ -260,6 +262,7 @@ async fn boot(env: &App, vm_template_id: Uuid, req: &RunVmRequest) -> Result<Cre
         job.id,
         vm_id,
         wait,
+        template.fork_point,
         req.idle_timeout_secs,
     ));
 
@@ -269,22 +272,24 @@ async fn boot(env: &App, vm_template_id: Uuid, req: &RunVmRequest) -> Result<Cre
     })
 }
 
-/// Complete the job once the VM runs and its guest agent answers, which is
-/// when its idle timeout starts to count, or fail it with why it didn't get
-/// there. A VM that didn't is left as it is, without an idle timeout, for
-/// whoever asked for it to look at.
+/// Complete the job once the VM runs and its guest agent answers, and with
+/// `at_fork_point` its workload waits at its fork point, which is when its
+/// idle timeout starts to count, or fail it with why it didn't get there. A
+/// VM that didn't is left as it is, without an idle timeout, for whoever
+/// asked for it to look at.
 async fn follow_boot(
     env: App,
     job_id: Uuid,
     vm_id: Uuid,
     wait: ReadyWait,
+    at_fork_point: bool,
     idle_timeout_secs: Option<i32>,
 ) {
     let pool = env.pool();
     if let Err(e) = jobs::mark_running(pool, job_id).await {
         tracing::error!(job_id = %job_id, error = %e, "Failed to mark VM run job running");
     }
-    let outcome = match template_vms::watch_for_ready(&env, vm_id, wait).await {
+    let outcome = match template_vms::watch_for_ready(&env, vm_id, wait, at_fork_point).await {
         ReadyOutcome::Ready => vms::set_idle_timeout(pool, vm_id, idle_timeout_secs)
             .await
             .map_err(|e| format!("failed to set the VM's idle timeout: {e}")),

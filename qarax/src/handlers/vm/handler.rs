@@ -2447,7 +2447,7 @@ fn kernel_ip_params(nics: &[KernelIp], hostname: &str) -> String {
 /// `vm_name` as a hostname: one DNS label of at most 63 characters. What a
 /// label can't have becomes '-': a ':' would end the hostname's `ip=` field,
 /// and a dot would make the rest of the name the guest's domain.
-fn guest_hostname(vm_name: &str) -> String {
+pub(crate) fn guest_hostname(vm_name: &str) -> String {
     let label: String = vm_name
         .chars()
         .map(|c| {

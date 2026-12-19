@@ -250,7 +250,7 @@ impl VmServiceImpl {
                     .await?;
             }
             manager
-                .resume_forks(&req.source_vm_id, &fork_ids)
+                .resume_forks(&req.source_vm_id, &req.forks)
                 .await
                 .map_err(map_vmm_error)
         }
@@ -723,6 +723,7 @@ impl VmService for VmServiceImpl {
             manager.as_ref(),
             &req.vm_id,
             Duration::from_secs(req.timeout_secs),
+            req.fork_point,
         )
         .await
         .map_err(|e| {

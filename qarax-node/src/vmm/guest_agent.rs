@@ -33,6 +33,10 @@ pub(crate) struct Ack {
     /// predate the protocols leave it out.
     #[serde(default)]
     pub(crate) protocol: u32,
+    /// In the answer to a ping: whether the guest's workload waits at its
+    /// fork point. Agents that predate fork points leave it out.
+    #[serde(default)]
+    pub(crate) fork_point: bool,
 }
 
 /// A connection to the guest agent behind `vsock_socket_path`, within
@@ -124,12 +128,14 @@ pub(crate) async fn request(
     .map_err(|_| VmmError::GuestAgentTimeout(timeout.as_secs()))?
 }
 
-/// Wait until `vm_id`'s guest agent answers, at most `timeout`, and return
-/// the protocol it speaks. Fails as soon as the VM stops running.
+/// Wait until `vm_id`'s guest agent answers, and with `at_fork_point` until
+/// its workload waits at its fork point too, at most `timeout`, and return
+/// the protocol the agent speaks. Fails as soon as the VM stops running.
 pub(crate) async fn wait_until_up(
     manager: &dyn VmmManager,
     vm_id: &str,
     timeout: Duration,
+    at_fork_point: bool,
 ) -> Result<u32, VmmError> {
     // Until the agent listens, the VMM refuses a connection at once.
     const RETRY_INTERVAL: Duration = Duration::from_millis(50);
@@ -138,7 +144,17 @@ pub(crate) async fn wait_until_up(
     loop {
         let socket = manager.guest_agent_socket(vm_id).await?;
         match ping(&socket).await {
-            Ok(protocol) => return Ok(protocol),
+            Ok(ack) if ack.fork_point || !at_fork_point => return Ok(ack.protocol),
+            Ok(_) if Instant::now() < deadline => {
+                debug!("The workload of VM {vm_id} is not at its fork point yet");
+                tokio::time::sleep(RETRY_INTERVAL).await;
+            }
+            Ok(_) => {
+                return Err(VmmError::GuestAgentError(format!(
+                    "the workload of VM {vm_id} did not reach its fork point in {} s",
+                    timeout.as_secs()
+                )));
+            }
             Err(e) if Instant::now() < deadline => {
                 debug!("Guest agent of VM {vm_id} does not answer yet: {e}");
                 tokio::time::sleep(RETRY_INTERVAL).await;
@@ -151,15 +167,14 @@ pub(crate) async fn wait_until_up(
     }
 }
 
-/// Whether the agent behind `socket` answers, and the protocol it speaks.
-/// One older than the ping answers it as an invalid exec request: an answer
-/// all the same.
-async fn ping(socket: &Path) -> Result<u32, VmmError> {
+/// Whether the agent behind `socket` answers, with the protocol it speaks
+/// and whether its workload waits at its fork point. One older than the
+/// ping answers it as an invalid exec request: an answer all the same.
+async fn ping(socket: &Path) -> Result<Ack, VmmError> {
     const TIMEOUT: Duration = Duration::from_secs(2);
 
     let response = request(socket, PING, TIMEOUT).await?;
     serde_json::from_slice(&response)
-        .map(|ack: Ack| ack.protocol)
         .map_err(|e| VmmError::GuestAgentError(format!("invalid guest-agent response: {e}")))
 }
 
@@ -190,14 +205,22 @@ mod tests {
 
     #[tokio::test]
     async fn an_agent_answers_a_ping_whatever_its_version() {
-        let current = r#"{"exit_code":0,"stdout":"","stderr":"","timed_out":false,"protocol":2}"#;
+        let at_fork_point = r#"{"exit_code":0,"stdout":"","stderr":"","timed_out":false,"protocol":2,"fork_point":true}"#;
+        let before_fork_points =
+            r#"{"exit_code":0,"stdout":"","stderr":"","timed_out":false,"protocol":2}"#;
         let ping_only = r#"{"exit_code":0,"stdout":"","stderr":"","timed_out":false}"#;
         let older = r#"{"exit_code":2,"stdout":"","stderr":"invalid exec request: missing field `command`","timed_out":false}"#;
-        for (answer, protocol) in [(current, 2), (ping_only, 0), (older, 0)] {
+        for (answer, protocol, fork_point) in [
+            (at_fork_point, 2, true),
+            (before_fork_points, 2, false),
+            (ping_only, 0, false),
+            (older, 0, false),
+        ] {
             let dir = tempfile::tempdir().unwrap();
             let socket = dir.path().join("vsock");
             let served = agent(&socket, answer);
-            assert_eq!(ping(&socket).await.unwrap(), protocol);
+            let ack = ping(&socket).await.unwrap();
+            assert_eq!((ack.protocol, ack.fork_point), (protocol, fork_point));
             assert_eq!(served.await.unwrap().as_bytes(), PING);
         }
     }

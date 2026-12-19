@@ -1,5 +1,7 @@
 mod agent;
 mod files;
+mod fork_point;
+mod identity;
 mod processes;
 
 use std::ffi::CString;
@@ -21,6 +23,7 @@ use nix::unistd::{ForkResult, Pid, fork};
 use serde::Deserialize;
 
 use crate::agent::NicAddress;
+use crate::fork_point::ForkPoint;
 use crate::processes::Processes;
 
 /// Where the guest agent keeps its processes' output, on a tmpfs of its own.
@@ -839,6 +842,10 @@ fn reap_children(entrypoint: Pid, processes: &Processes) -> ! {
 }
 
 fn main() {
+    if fork_point::run_as_helper() {
+        fork_point::helper(std::env::args_os().skip(1).collect());
+    }
+
     try_mount("proc", "/proc", "proc");
     try_mount("sysfs", "/sys", "sysfs");
     try_mount("devtmpfs", "/dev", "devtmpfs");
@@ -852,6 +859,13 @@ fn main() {
     setup_loopback();
     raise_pid_max();
     configure_name_resolution();
+    if let Err(e) = fork_point::install_helper() {
+        log(format!("warning: {e}"));
+    }
+    // Before the workload starts, which may go to its fork point at once.
+    let fork_point_listener = fork_point::bind(Path::new(fork_point::SOCKET))
+        .map_err(|e| log(format!("warning: {e}")))
+        .ok();
 
     let config: Config = std::fs::read_to_string(CONFIG_PATH)
         .ok()
@@ -892,7 +906,11 @@ fn main() {
             let processes =
                 Processes::start(PathBuf::from(PROCESSES_DIR), output_space, working_dir)
                     .expect("starting the guest agent's processes");
-            agent::spawn_server(Arc::clone(&processes));
+            let fork_point = Arc::new(ForkPoint::default());
+            if let Some(listener) = fork_point_listener {
+                fork_point::serve(Arc::clone(&fork_point), listener);
+            }
+            agent::spawn_server(Arc::clone(&processes), fork_point);
             spawn_power_button_watchers();
             reap_children(child, &processes);
         }

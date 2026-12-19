@@ -192,6 +192,7 @@ mod tests {
     fn fork(vm_id: &str, copies: &[(&str, &Path)]) -> Fork {
         Fork {
             vm_id: vm_id.into(),
+            hostname: vm_id.into(),
             disks: copies
                 .iter()
                 .map(|(drive_id, path)| DiskCopy {
