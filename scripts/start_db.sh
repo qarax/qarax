@@ -1,6 +1,11 @@
 #!/usr/bin/env bash
 set -eo pipefail
 
+REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+# POSTGRES_VERSION: the PostgreSQL CI runs.
+# shellcheck source=versions/verify.env
+source "${REPO_ROOT}/versions/verify.env"
+
 DB_USER=${POSTGRES_USER:=qarax}
 DB_PASSWORD="${POSTGRES_PASSWORD:=qarax}"
 DB_NAME=${POSTGRES_DB:=qarax}
@@ -31,7 +36,7 @@ if [[ -z "${SKIP_DOCKER}" ]]; then
 			-e POSTGRES_PASSWORD="${DB_PASSWORD}" \
 			-e POSTGRES_DB="${DB_NAME}" \
 			-p "${DB_PORT}":5432 \
-			-d docker.io/library/postgres:16)
+			-d "docker.io/library/postgres:${POSTGRES_VERSION}")
 		echo >&2 "Started Postgres container ${DB_CONTAINER_NAME} (${CONTAINER_ID})"
 	fi
 	until docker exec "${CONTAINER_ID}" pg_isready -U "${DB_USER}"; do

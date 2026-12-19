@@ -8,7 +8,7 @@ database, and the nodes that run VMs. For a local stack on one machine, use
 
 - **The control plane**, `qarax-server`: the REST API (port 8000) and the
   background tasks that schedule, monitor and fail over VMs. It keeps its
-  state in PostgreSQL 16 or later. Run one instance.
+  state in PostgreSQL 17 or later. Run one instance.
 - **Nodes**: hosts that run VMs. Each runs the appliance image, a bootc image
   with `qarax-node` (gRPC, port 50051), Cloud Hypervisor, Firecracker and
   erofs-utils. The control plane installs and upgrades it over SSH. Nodes reach
@@ -45,7 +45,7 @@ a directory made before nodes had them) without touching the rest.
 
 ## 2. Database
 
-Create a PostgreSQL 16+ database and a user that owns it. The control plane
+Create a PostgreSQL 17+ database and a user that owns it. The control plane
 runs its migrations at startup; there are no down migrations.
 
 ## 3. Control plane

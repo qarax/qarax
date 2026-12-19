@@ -17,10 +17,13 @@ COPY openapi.yaml /src/openapi.yaml
 COPY webui/ ./
 RUN pnpm build
 
-FROM alpine:3.24
+FROM alpine:3.25
 
-# pg_dump and pg_restore for database backups, curl for health checks.
-RUN apk add --no-cache postgresql16-client curl
+# pg_dump and pg_restore for database backups, curl for health checks. The
+# newest client Alpine has: pg_dump refuses a server newer than itself. qarax
+# takes PostgreSQL 17 and later: pg_restore from 17 on sets transaction_timeout,
+# which 16 doesn't have.
+RUN apk add --no-cache postgresql19-client curl
 
 COPY --chmod=0755 target/x86_64-unknown-linux-musl/release/qarax-server /usr/local/bin/qarax-server
 COPY configuration /etc/qarax/configuration
