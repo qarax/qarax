@@ -44,7 +44,15 @@ fn fork_snapshot_config(
     vsock_socket: &Path,
 ) -> Result<serde_json::Value, VmmError> {
     let invalid = |what: String| VmmError::InvalidConfig(format!("fork {}: {what}", fork.vm_id));
-    for disk in snapshot["disks"].as_array_mut().into_iter().flatten() {
+    // `get_mut`, not `[]`, which would add a missing list as null: Cloud
+    // Hypervisor after v55 leaves an empty list out of a snapshot, and rejects
+    // a null one.
+    for disk in snapshot
+        .get_mut("disks")
+        .and_then(serde_json::Value::as_array_mut)
+        .into_iter()
+        .flatten()
+    {
         let id = disk["id"].as_str().unwrap_or_default().to_string();
         let path = fork
             .disks
@@ -54,7 +62,12 @@ fn fork_snapshot_config(
             .ok_or_else(|| invalid(format!("no file for disk {id:?}")))?;
         disk["path"] = path.into();
     }
-    for net in snapshot["net"].as_array_mut().into_iter().flatten() {
+    for net in snapshot
+        .get_mut("net")
+        .and_then(serde_json::Value::as_array_mut)
+        .into_iter()
+        .flatten()
+    {
         let id = net["id"].as_str().unwrap_or_default().to_string();
         let nic = fork
             .networks
@@ -688,5 +701,27 @@ mod tests {
                 Err(VmmError::InvalidConfig(_))
             ));
         }
+    }
+
+    #[test]
+    fn a_vm_without_disks_or_nics_forks_without_them() {
+        let snapshot = serde_json::json!({
+            "cpus": {"boot_vcpus": 1},
+            "serial": {"mode": "Null"},
+            "console": {"mode": "Off"},
+        });
+        let fork = ProtoVmConfig {
+            vm_id: "fork".into(),
+            ..Default::default()
+        };
+
+        let config = fork_snapshot_config(
+            snapshot.clone(),
+            "source",
+            &fork,
+            Path::new("/run/fork.vsock"),
+        )
+        .unwrap();
+        assert_eq!(config, snapshot);
     }
 }
