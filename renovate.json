@@ -138,6 +138,16 @@
       ]
     },
     {
+      "description": "Hypervisor updates merge themselves once every check passes, E2E included (their groups above add run-e2e). Renovate merges them rather than GitHub's auto-merge, which only waits for required checks, and master has none",
+      "matchPackageNames": [
+        "qarax/cloud-hypervisor-sdk",
+        "qarax/firecracker-rust-sdk"
+      ],
+      "automerge": true,
+      "automergeStrategy": "squash",
+      "platformAutomerge": false
+    },
+    {
       "description": "Only E2E builds and runs what these pin (node images, hypervisors, node artifacts, the E2E suite), so label their PRs to start it",
       "matchFileNames": [
         "e2e/**",
