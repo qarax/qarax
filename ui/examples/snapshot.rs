@@ -33,14 +33,28 @@ fn main() -> anyhow::Result<()> {
         .unwrap_or_else(|| "snapshots".into());
     std::fs::create_dir_all(&out)?;
     let lab = Arc::new(Lab::new());
-    let selected = lab
-        .vms
-        .iter()
-        .find(|vm| vm.name == "home-assistant")
-        .map(|vm| vm.id);
+    let named = |name: &str| lab.vms.iter().find(|vm| vm.name == name).map(|vm| vm.id);
     for (page, route) in [
         ("overview", Route::Overview),
-        ("vms", Route::Vms { selected }),
+        (
+            "vms",
+            Route::Vms {
+                selected: named("home-assistant"),
+            },
+        ),
+        // A fork with forks of its own, and one whose source is gone.
+        (
+            "vm-fork",
+            Route::Vms {
+                selected: named("sandbox-a24e"),
+            },
+        ),
+        (
+            "vm-fork-of-deleted",
+            Route::Vms {
+                selected: named("agent-e04f"),
+            },
+        ),
         ("sandboxes", Route::Sandboxes),
         ("hosts", Route::Hosts),
     ] {
@@ -247,9 +261,39 @@ impl Lab {
                 Firecracker,
                 image,
             ),
+            vm(
+                32,
+                "agent-e04f",
+                Some(1),
+                Running,
+                1,
+                512,
+                Firecracker,
+                image,
+            ),
+            vm(
+                33,
+                "sandbox-e8b2",
+                Some(2),
+                Running,
+                1,
+                512,
+                Firecracker,
+                image,
+            ),
         ];
         let mut vms = vms;
+        let id = |n: u128| Uuid::from_u128(0x5eed_0000_0000_0000_0000_0000_0000_0000 + n);
         for vm in &mut vms {
+            // The pools' members are forks of their seeds; two sandboxes
+            // were forked from another, and one from a VM deleted since.
+            vm.forked_from = match vm.name.as_str() {
+                "sandbox-7f3a" | "sandbox-91c0" | "sandbox-a24e" => Some(id(20)),
+                "sandbox-c5d1" | "sandbox-e8b2" => Some(id(23)),
+                "agent-7c1e" | "agent-b9d2" => Some(id(28)),
+                "agent-e04f" => Some(id(99)),
+                _ => None,
+            };
             // Seeds are kept; the others count down from their last call.
             let idle = match vm.name.as_str() {
                 "sandbox-seed" | "seed-atlas" | "browser-seed" => None,
@@ -259,6 +303,8 @@ impl Lab {
                 "sandbox-c5d1" => Some(5),
                 "agent-7c1e" => Some(560),
                 "agent-b9d2" => Some(25),
+                "agent-e04f" => Some(240),
+                "sandbox-e8b2" => Some(60),
                 _ => continue,
             };
             match idle {
@@ -267,7 +313,7 @@ impl Lab {
             }
         }
         let seed = |n: u128, host: u128| TemplatePoolSeed {
-            vm_id: Uuid::from_u128(0x5eed_0000_0000_0000_0000_0000_0000_0000 + n),
+            vm_id: id(n),
             host_id: Some(Uuid::from_u128(host)),
             status: TemplatePoolMemberStatus::Ready,
         };
@@ -491,6 +537,7 @@ fn vm(
         boot_source_id: None,
         boot_mode: BootMode::Kernel,
         description: None,
+        forked_from: None,
         placement_policy: None,
         guest_agent: true,
         ha_enabled: n == 10,

@@ -117,6 +117,38 @@ async fn a_fork_is_a_running_vm_with_its_source_s_idle_timeout() {
     assert!(fork["name"].as_str().unwrap().starts_with("source-fork-"));
 }
 
+/// A fork says which VM it was forked from, and still does once that VM is
+/// deleted, so the forks of a deleted VM show as siblings.
+#[tokio::test]
+async fn a_fork_names_its_source_also_once_that_is_deleted() {
+    let app = spawn_app().await;
+    let client = reqwest::Client::new();
+    add_forking_node(&app, "fork-node").await;
+    let vm_id = forkable_vm(&app, &client, "source", "firecracker", json!({})).await;
+
+    let (status, body) = fork(&app, &client, vm_id, json!({})).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let forks: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(forks[0]["forked_from"], vm_id.to_string());
+    let fork_url = format!("{}/vms/{}", app.address, forks[0]["id"].as_str().unwrap());
+
+    let res = client
+        .delete(format!("{}/vms/{vm_id}", app.address))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::NO_CONTENT);
+    let fork: Value = client
+        .get(fork_url)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(fork["forked_from"], vm_id.to_string());
+}
+
 #[tokio::test]
 async fn forks_share_one_connection_to_their_node() {
     let app = spawn_app().await;

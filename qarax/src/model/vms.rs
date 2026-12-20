@@ -248,6 +248,7 @@ pub struct VmRow {
     pub boot_source_id: Option<Uuid>,
     pub boot_mode: BootMode,
     pub description: Option<String>,
+    pub forked_from: Option<Uuid>,
 
     // CPU configuration
     pub boot_vcpus: i32,
@@ -290,6 +291,7 @@ impl From<VmRow> for Vm {
             boot_source_id: row.boot_source_id,
             boot_mode: row.boot_mode,
             description: row.description,
+            forked_from: row.forked_from,
             placement_policy: placement_policy_from_config(&row.config.0),
             guest_agent: guest_agent_enabled(&row.config.0),
             ha_enabled: ha_enabled(&row.config.0),
@@ -856,6 +858,7 @@ SELECT id,
         boot_source_id as "boot_source_id?",
         boot_mode as "boot_mode: _",
         description as "description?",
+        forked_from as "forked_from?",
         boot_vcpus,
         max_vcpus,
         cpu_topology as "cpu_topology: _",
@@ -909,6 +912,7 @@ SELECT id,
         boot_source_id as "boot_source_id?",
         boot_mode as "boot_mode: _",
         description as "description?",
+        forked_from as "forked_from?",
         boot_vcpus,
         max_vcpus,
         cpu_topology as "cpu_topology: _",
@@ -954,6 +958,7 @@ SELECT id,
         boot_source_id as "boot_source_id?",
         boot_mode as "boot_mode: _",
         description as "description?",
+        forked_from as "forked_from?",
         boot_vcpus,
         max_vcpus,
         cpu_topology as "cpu_topology: _",
@@ -1146,7 +1151,8 @@ VALUES (
 
 /// A row for a VM forked from `source_id`: the source's host,
 /// configuration and idle timeout, its image included, under a new name,
-/// `PENDING` until its node has started it.
+/// `PENDING` until its node has started it. Its `forked_from` is
+/// `source_id`.
 /// `memory_copy_on_write`: the fork's memory maps its source's memory image
 /// (see [`transition_tx`]).
 pub async fn create_fork_tx(
@@ -1164,7 +1170,7 @@ INSERT INTO vms (
     memory_size, memory_hotplug_size, memory_mergeable, memory_shared,
     memory_hugepages, memory_hugepage_size, memory_prefault, memory_thp,
     idle_timeout_secs, memory_copy_on_write,
-    boot_source_id, boot_mode, description, image_ref, image_resolved_ref,
+    boot_source_id, boot_mode, description, forked_from, image_ref, image_resolved_ref,
     cloud_init_user_data, cloud_init_meta_data, cloud_init_network_config,
     config
 )
@@ -1174,7 +1180,7 @@ SELECT
     memory_size, memory_hotplug_size, memory_mergeable, memory_shared,
     memory_hugepages, memory_hugepage_size, memory_prefault, memory_thp,
     idle_timeout_secs, $4,
-    boot_source_id, boot_mode, description, image_ref, image_resolved_ref,
+    boot_source_id, boot_mode, description, id, image_ref, image_resolved_ref,
     cloud_init_user_data, cloud_init_meta_data, cloud_init_network_config,
     config
 FROM vms
@@ -1429,6 +1435,7 @@ SELECT id,
         boot_source_id as "boot_source_id?",
         boot_mode as "boot_mode: _",
         description as "description?",
+        forked_from as "forked_from?",
         boot_vcpus,
         max_vcpus,
         cpu_topology as "cpu_topology: _",

@@ -96,6 +96,26 @@ impl Fleet {
     pub fn vms_on(&self, host: Option<Uuid>) -> impl Iterator<Item = &Vm> {
         self.vms.iter().filter(move |vm| vm.host_id == host)
     }
+
+    /// What a VM was forked from, or `None` for one that was booted (or
+    /// forked before qarax recorded forks).
+    pub fn source(&self, vm: &Vm) -> Option<Source<'_>> {
+        let id = vm.forked_from?;
+        Some(self.vm(id).map_or(Source::Deleted(id), Source::Vm))
+    }
+
+    /// The VMs forked from a VM, by name.
+    pub fn forks_of(&self, id: Uuid) -> impl Iterator<Item = &Vm> {
+        self.vms.iter().filter(move |vm| vm.forked_from == Some(id))
+    }
+}
+
+/// The VM a fork was forked from.
+#[derive(Clone, Copy)]
+pub enum Source<'a> {
+    Vm(&'a Vm),
+    /// Deleted since: its ID.
+    Deleted(Uuid),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

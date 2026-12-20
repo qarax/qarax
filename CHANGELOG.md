@@ -107,7 +107,9 @@ The first release.
   Firecracker or Cloud Hypervisor VM with the guest agent forks (`POST
   /v1/vms/{id}/fork`, `qarax vm fork`), its OCI image disk, data disks,
   network interfaces and cloud-init included: its forks are running VMs that
-  continue from its state, with its idle timeout; forking a Firecracker VM
+  continue from its state, with its idle timeout, and name it in
+  `forked_from` (a pool's forks name their seed), also once it is deleted;
+  forking a Firecracker VM
   again writes only the memory it changed since, and a fork counts against
   its host's memory for what it holds of its own, not its memory size
   ([docs/VM_FORKING.md](docs/VM_FORKING.md)). A run places a VM it boots
