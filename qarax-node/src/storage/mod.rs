@@ -1,5 +1,6 @@
 pub mod block;
 pub mod files;
+pub mod lease;
 pub mod local;
 pub mod nfs;
 

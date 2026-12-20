@@ -78,16 +78,11 @@ pub struct HaSettings {
     /// Master switch for the HA failover monitor.
     #[serde(default = "default_ha_enabled")]
     pub enabled: bool,
-    /// Fail over the HA VMs of a host that has stayed down and unreachable
-    /// for `failover_grace_seconds`, without waiting for an operator to
-    /// confirm it fenced. Unsafe: a host cut off from the control plane but
-    /// not from its shared storage keeps running its VMs, and their copies
-    /// elsewhere write to the same disks.
-    #[serde(default)]
-    pub fail_over_unfenced: bool,
-    /// With `fail_over_unfenced`, how long a host must stay down and
-    /// unreachable before its HA VMs are failed over: keep it comfortably
-    /// above a transient network blip.
+    /// How long a host that is down, and not confirmed fenced, must stay
+    /// unreachable before the HA VMs its storage lease fences (on Cloud
+    /// Hypervisor, with a writable disk on an NFS pool) fail over. Keep it
+    /// comfortably above a transient network blip: while the host still runs
+    /// them, each attempt fails on their disk locks.
     #[serde(default = "default_ha_failover_grace_seconds")]
     pub failover_grace_seconds: u64,
     /// How often the HA monitor re-probes down hosts.
@@ -103,7 +98,6 @@ impl Default for HaSettings {
     fn default() -> Self {
         Self {
             enabled: default_ha_enabled(),
-            fail_over_unfenced: false,
             failover_grace_seconds: default_ha_failover_grace_seconds(),
             check_interval_seconds: default_ha_check_interval_seconds(),
             retry_cooldown_seconds: default_ha_retry_cooldown_seconds(),
@@ -376,12 +370,6 @@ pub fn get_configuration() -> Result<Settings, config::ConfigError> {
             std::env::var("HA_ENABLED").ok().filter(|s| !s.is_empty()),
         )?
         .set_override_option(
-            "ha.fail_over_unfenced",
-            std::env::var("HA_FAIL_OVER_UNFENCED")
-                .ok()
-                .filter(|s| !s.is_empty()),
-        )?
-        .set_override_option(
             "ha.failover_grace_seconds",
             std::env::var("HA_FAILOVER_GRACE_SECONDS")
                 .ok()
@@ -390,6 +378,12 @@ pub fn get_configuration() -> Result<Settings, config::ConfigError> {
         .set_override_option(
             "ha.check_interval_seconds",
             std::env::var("HA_CHECK_INTERVAL_SECONDS")
+                .ok()
+                .filter(|s| !s.is_empty()),
+        )?
+        .set_override_option(
+            "ha.retry_cooldown_seconds",
+            std::env::var("HA_RETRY_COOLDOWN_SECONDS")
                 .ok()
                 .filter(|s| !s.is_empty()),
         )?

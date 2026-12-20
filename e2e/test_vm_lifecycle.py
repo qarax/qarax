@@ -3,8 +3,6 @@ delete), exec in the guest, and the status changes GET /events streams; and,
 on both hypervisors, a VM whose hypervisor process dies."""
 
 import asyncio
-import contextlib
-import json
 import time
 import uuid
 
@@ -18,6 +16,7 @@ from helpers import (
     exec_when_ready,
     get_host,
     start_vm,
+    streamed_transitions,
     up_hosts,
     vm_status,
     wait_for_status,
@@ -267,33 +266,6 @@ async def test_vm_whose_vmm_dies_is_shutdown_and_starts_again(client, hypervisor
         await exec_when_ready(client, vm_id, "true")
     finally:
         await client.delete(f"/vms/{vm_id}")
-
-
-@contextlib.asynccontextmanager
-async def streamed_transitions(client, vm_name, query=""):
-    """The status changes of the VM named vm_name, as "previous→new", that
-    GET /events{query} streams, appended as they arrive. The server subscribes
-    the client before it answers, so every later change arrives."""
-    transitions = []
-    async with client.http.stream("GET", f"/events{query}") as response:
-        assert response.status_code == 200
-
-        async def read():
-            async for line in response.aiter_lines():
-                if line.startswith("data:"):
-                    event = json.loads(line.removeprefix("data:"))
-                    if event["vm_name"] == vm_name:
-                        transitions.append(
-                            f"{event['previous_status']}→{event['new_status']}"
-                        )
-
-        reader = asyncio.create_task(read())
-        try:
-            yield transitions
-        finally:
-            reader.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await reader
 
 
 async def test_events_stream_each_status_change(client):

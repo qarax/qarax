@@ -42,8 +42,12 @@ impl StorageBackend for NfsBackend {
         let mount_point = format!("/var/lib/qarax/pools/{}", pool_id);
         tokio::fs::create_dir_all(&mount_point).await?;
 
+        // NFSv4, whose server holds the locks Cloud Hypervisor takes on disk
+        // images for as long as the host renews its lease: they keep a VM
+        // from starting on two hosts at once (see `super::lease`). NFSv3's
+        // locks need a lock daemon on both ends and outlive a dead host.
         let output = tokio::process::Command::new("mount")
-            .args(["-t", "nfs", "-o", "nolock", url, &mount_point])
+            .args(["-t", "nfs", "-o", "vers=4", url, &mount_point])
             .output()
             .await?;
 

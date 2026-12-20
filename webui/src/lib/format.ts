@@ -60,7 +60,7 @@ export const POOL_TYPE: Record<StoragePoolType, string> = {
 /** What a pool of each type is, for someone who hasn't met one. */
 export const POOL_ABOUT: Record<StoragePoolType, string> = {
 	local: 'A directory on each host it is attached to. What it holds stays on that host.',
-	nfs: 'An NFS export each host it is attached to mounts. Its disks can follow a VM to another host.',
+	nfs: 'An NFSv4 export each host it is attached to mounts. Its disks can follow a VM to another host.',
 	block: 'LUNs on an iSCSI target, which each host it is attached to logs in to.'
 };
 

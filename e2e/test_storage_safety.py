@@ -22,7 +22,7 @@ from helpers import (
 async def test_pool_capacity_accounts_for_create_resize_and_delete(client, pool_type):
     name = f"e2e-capacity-{uuid.uuid4().hex[:8]}"
     host = (await up_hosts(client))[0]
-    nfs_export = f"{os.getenv('NFS_SERVER_HOST', 'nfs-server')}:{os.getenv('NFS_EXPORT_PATH', '/nfs-export')}"
+    nfs_export = f"{os.getenv('NFS_SERVER_HOST', 'nfs-server')}:{os.getenv('NFS_EXPORT_PATH', '/')}"
     pool_id = await client.post(
         "/storage-pools",
         json={

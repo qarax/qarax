@@ -13,7 +13,7 @@ attaches it to both hosts and attaches a disk from it before starting the VM.
 
 Prerequisites (provided by docker-compose.yml):
 - Two qarax-node instances: qarax-node (port 50051) and qarax-node-2 (port 50051)
-- A shared NFS server at nfs-server:/nfs-export
+- A shared NFS server at nfs-server:/
 """
 
 import os
@@ -36,7 +36,7 @@ from helpers import (
 )
 
 NFS_SERVER_HOST = os.getenv("NFS_SERVER_HOST", "nfs-server")
-NFS_EXPORT_PATH = os.getenv("NFS_EXPORT_PATH", "/nfs-export")
+NFS_EXPORT_PATH = os.getenv("NFS_EXPORT_PATH", "/")
 
 VM_OPERATION_TIMEOUT = 60
 MIGRATION_TIMEOUT = 120

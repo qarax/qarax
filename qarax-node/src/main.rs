@@ -316,6 +316,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         });
     }
 
+    let mut fenced: Vec<Arc<dyn VmmManager>> = vec![vm_manager.clone() as Arc<dyn VmmManager>];
+    fenced.extend(fc_manager.clone().map(|fc| fc as Arc<dyn VmmManager>));
+    tokio::spawn(qarax_node::storage::lease::fence_vms(fenced));
+
     // Create the VM service with all available backends
     let vm_service = VmServiceImpl::new(vm_manager, fc_manager);
     // Without it, recovered VMs run unfiltered until their next change; new
