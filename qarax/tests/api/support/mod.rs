@@ -119,8 +119,9 @@ pub async fn spawn_app_with_auth(auth: AuthSettings) -> TestApp {
 }
 
 /// Spawns the control plane, with authentication disabled, whose HA monitor
-/// looks at the down hosts every second and tries a VM again only after an
-/// hour, so that a test sees what one failover attempt leaves.
+/// looks at the down hosts every second, fails over the VMs a storage lease
+/// fences from one that has been down for a second, and tries a VM again only
+/// after an hour, so that a test sees what one failover attempt leaves.
 pub async fn spawn_app_with_ha_every_second() -> TestApp {
     spawn(
         AuthSettings {
@@ -130,6 +131,7 @@ pub async fn spawn_app_with_ha_every_second() -> TestApp {
         PgPoolOptions::new(),
         |ha| {
             ha.check_interval_seconds = 1;
+            ha.failover_grace_seconds = 1;
             ha.retry_cooldown_seconds = 3600;
         },
     )

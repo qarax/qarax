@@ -4,7 +4,10 @@ set -eu
 SHARED_DIR="${SHARED_DIRECTORY:-/nfs-export}"
 mkdir -p "$SHARED_DIR"
 
-echo "${SHARED_DIR} *(rw,sync,no_subtree_check,no_root_squash)" >/etc/exports
+# fsid=0 makes the export the NFSv4 root, which clients mount as nfs-server:/.
+# Without it, the kernel's nfsd looks for the export's path outside the
+# container, where it doesn't exist.
+echo "${SHARED_DIR} *(rw,sync,fsid=0,no_subtree_check,no_root_squash)" >/etc/exports
 
 RPCBIND_PID=""
 MOUNTD_PID=""
@@ -40,6 +43,12 @@ trap cleanup EXIT INT TERM
 
 # Mount the nfsd kernel filesystem — requires --privileged
 mount -t nfsd nfsd /proc/fs/nfsd 2>/dev/null || true
+
+# Before nfsd starts: a short NFSv4 lease, which the storage lease tests wait
+# out (a node kills the VMs on a pool whose lease ran out), and a grace period
+# as short, during which a server that just started takes no new locks.
+echo "${NFSV4_LEASE_SECONDS:-15}" >/proc/fs/nfsd/nfsv4leasetime
+echo "${NFSV4_LEASE_SECONDS:-15}" >/proc/fs/nfsd/nfsv4gracetime
 
 rpcbind -f -w &
 RPCBIND_PID=$!

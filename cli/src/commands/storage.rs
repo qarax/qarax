@@ -118,11 +118,11 @@ enum NewPool {
         #[arg(long)]
         host: String,
     },
-    /// An NFS export
+    /// An NFSv4 export
     Nfs {
         #[command(flatten)]
         pool: PoolArgs,
-        /// The export (e.g. nfs://server/export)
+        /// The export, as server:/path (e.g. nfs-server:/exports/qarax)
         #[arg(long)]
         url: String,
     },

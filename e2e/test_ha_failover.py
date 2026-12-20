@@ -8,7 +8,8 @@ stay put:
   creation), then that host's qarax-node container is stopped.
 - The control plane marks the host DOWN. Past the HA grace period
   (HA_FAILOVER_GRACE_SECONDS, set low in docker-compose.yml) the HA VM still
-  stays: nobody has confirmed that the host runs none of its VMs.
+  stays: nobody has confirmed that the host runs none of its VMs, and it has no
+  disk on an NFS pool, whose lease would fence it (test_storage_lease.py).
 - Once the host is confirmed fenced, the HA monitor cold-restarts the HA VM
   on the surviving host.
 - The non-HA VM must not be rescheduled.

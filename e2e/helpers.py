@@ -2,6 +2,7 @@
 
 import asyncio
 import contextlib
+import json
 import os
 import shlex
 import subprocess
@@ -327,6 +328,33 @@ def docker(*args, check=True) -> subprocess.CompletedProcess:
         text=True,
         timeout=DOCKER_TIMEOUT,
     )
+
+
+@contextlib.asynccontextmanager
+async def streamed_transitions(client, vm_name, query=""):
+    """The status changes of the VM named vm_name, as "previous→new", that
+    GET /events{query} streams, appended as they arrive. The server subscribes
+    the client before it answers, so every later change arrives."""
+    transitions = []
+    async with client.http.stream("GET", f"/events{query}") as response:
+        assert response.status_code == 200
+
+        async def read():
+            async for line in response.aiter_lines():
+                if line.startswith("data:"):
+                    event = json.loads(line.removeprefix("data:"))
+                    if event["vm_name"] == vm_name:
+                        transitions.append(
+                            f"{event['previous_status']}→{event['new_status']}"
+                        )
+
+        reader = asyncio.create_task(read())
+        try:
+            yield transitions
+        finally:
+            reader.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await reader
 
 
 def compose(*args):

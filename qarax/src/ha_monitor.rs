@@ -5,14 +5,21 @@
 /// monitor re-probes those hosts on every tick and cold-restarts the resident
 /// VMs that have `ha_enabled` of a fenced one on another eligible host via
 /// the regular scheduling path. A host that is only down may still run its
-/// VMs (it may be cut off from the control plane alone), so its VMs wait for
-/// the operator, unless `ha.fail_over_unfenced` is on, when they go once it
-/// has stayed unreachable for `ha.failover_grace_seconds`.
+/// VMs (it may be cut off from the control plane alone): those its storage
+/// lease fences go once it has stayed unreachable for
+/// `ha.failover_grace_seconds`, and the others wait for the operator.
+///
+/// The storage lease: a VM on Cloud Hypervisor locks its disk images, and on
+/// an NFS pool the NFS server holds the lock of a writable one for the VM's
+/// host only while the host renews its NFS lease. So while the VM still runs
+/// there, its start on another host fails on the lock (and it goes back, as
+/// below); once the lease has run out, the old host's node has killed it
+/// (`qarax_node::storage::lease`), and the start gets the lock.
 ///
 /// Split-brain guards (a VM must never run twice against shared storage):
-/// - failover waits for the host to be confirmed fenced (or, with
-///   `ha.fail_over_unfenced`, for the grace period), *and* a fresh probe
-///   failure immediately before acting,
+/// - failover waits for the host to be confirmed fenced, or for the grace
+///   period for a VM its storage lease fences, *and* a fresh probe failure
+///   immediately before acting,
 /// - only VMs whose disks all live on shared pools are eligible,
 /// - failed-over VMs are tagged with `failed_over_from` in their config; if
 ///   the source host ever becomes reachable again while still marked Down,
@@ -38,8 +45,10 @@ use crate::model::{
     host_gpus,
     hosts::{self, Host, HostStatus},
     jobs::{self, JobType, NewJob},
-    storage_objects, storage_pools, vm_disks,
-    vms::{self, Vm, VmOp, VmStatus},
+    storage_objects,
+    storage_pools::{self, StoragePoolType},
+    vm_disks,
+    vms::{self, Hypervisor, Vm, VmOp, VmStatus},
 };
 
 /// What the monitor remembers between ticks, and the decisions it makes from
@@ -47,9 +56,9 @@ use crate::model::{
 /// from, and when to try a VM again. It does no I/O; the caller probes the
 /// hosts and reads the clock.
 struct MonitorState {
-    /// How long to wait before failing over from a host that is down but not
-    /// confirmed fenced, or `None` to wait for the confirmation.
-    unfenced_grace: Option<Duration>,
+    /// How long a host that is down but not confirmed fenced must stay
+    /// unreachable before the VMs its storage lease fences fail over.
+    grace: Duration,
     cooldown: Duration,
     /// When the monitor itself first confirmed each down host unreachable.
     unreachable_since: HashMap<Uuid, Instant>,
@@ -65,21 +74,27 @@ enum HostAction {
     /// already failed over from it instead.
     CleanUp,
     /// It didn't answer, but may still run its VMs: nobody confirmed it
-    /// fenced (and, with `ha.fail_over_unfenced`, it hasn't been unreachable
-    /// for the grace period).
+    /// fenced, and it hasn't been unreachable for the grace period.
     Wait,
-    /// It didn't answer, and it is confirmed fenced (or, with
-    /// `ha.fail_over_unfenced`, hasn't answered for the whole grace period):
-    /// fail its HA VMs over.
-    FailOver,
+    /// It didn't answer, and the fence shows that some of its HA VMs no
+    /// longer run there: fail those over.
+    FailOver(Fence),
+}
+
+/// What shows that a VM of a host that doesn't answer no longer runs there.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Fence {
+    /// An operator confirmed the host fenced: none of its VMs runs.
+    Confirmed,
+    /// The host hasn't answered for the grace period: a VM its storage lease
+    /// fences can't start elsewhere while it still runs there.
+    StorageLease,
 }
 
 impl MonitorState {
     fn new(settings: &HaSettings) -> Self {
         Self {
-            unfenced_grace: settings
-                .fail_over_unfenced
-                .then(|| Duration::from_secs(settings.failover_grace_seconds)),
+            grace: Duration::from_secs(settings.failover_grace_seconds),
             cooldown: Duration::from_secs(settings.retry_cooldown_seconds),
             unreachable_since: HashMap::new(),
             last_attempt: HashMap::new(),
@@ -108,16 +123,13 @@ impl MonitorState {
             return HostAction::CleanUp;
         }
         if *status == HostStatus::Fenced {
-            return HostAction::FailOver;
+            return HostAction::FailOver(Fence::Confirmed);
         }
-        let Some(grace) = self.unfenced_grace else {
-            return HostAction::Wait;
-        };
         let since = *self.unreachable_since.entry(host_id).or_insert(now);
-        if now.duration_since(since) < grace {
+        if now.duration_since(since) < self.grace {
             HostAction::Wait
         } else {
-            HostAction::FailOver
+            HostAction::FailOver(Fence::StorageLease)
         }
     }
 
@@ -182,7 +194,7 @@ async fn run_cycle(env: &App, state: &mut MonitorState) {
         match state.observe(host.id, &host.status, is_reachable, Instant::now()) {
             HostAction::CleanUp => cleanup_stale_copies(env, &host).await,
             HostAction::Wait => {}
-            HostAction::FailOver => failover_host(env, state, &host).await,
+            HostAction::FailOver(fence) => failover_host(env, state, &host, fence).await,
         }
     }
 }
@@ -246,7 +258,7 @@ async fn collect_failover_candidates(env: &App, host_id: Uuid) -> Result<Vec<Vm>
         .collect())
 }
 
-async fn failover_host(env: &App, state: &mut MonitorState, host: &Host) {
+async fn failover_host(env: &App, state: &mut MonitorState, host: &Host, fence: Fence) {
     let candidates = match collect_failover_candidates(env, host.id).await {
         Ok(vms) => vms,
         Err(e) => {
@@ -259,10 +271,45 @@ async fn failover_host(env: &App, state: &mut MonitorState, host: &Host) {
     };
 
     for vm in candidates {
-        if state.begin_attempt(vm.id, Instant::now()) {
+        let fenced = match fence {
+            Fence::Confirmed => true,
+            Fence::StorageLease => storage_lease_fences(env, &vm).await.unwrap_or_else(|e| {
+                warn!(
+                    "HA monitor: failed to read the disks of VM {}: {}",
+                    vm.id, e
+                );
+                false
+            }),
+        };
+        if fenced && state.begin_attempt(vm.id, Instant::now()) {
             failover_vm(env, &vm, host).await;
         }
     }
+}
+
+/// Whether `vm`'s storage lease fences it (see the module docs): it runs on
+/// Cloud Hypervisor, which locks its disk images, and has a writable disk on
+/// an NFS pool, whose lock lasts only as long as its host's NFS lease.
+/// Firecracker locks none, and a read lock doesn't keep a second one out.
+async fn storage_lease_fences(env: &App, vm: &Vm) -> Result<bool, sqlx::Error> {
+    if vm.hypervisor != Hypervisor::CloudHv {
+        return Ok(false);
+    }
+    let object_ids: Vec<Uuid> = vm_disks::list_by_vm(env.pool(), vm.id)
+        .await?
+        .into_iter()
+        .filter(|disk| !disk.read_only)
+        .filter_map(|disk| disk.storage_object_id)
+        .collect();
+    let pool_ids: Vec<Uuid> = storage_objects::get_batch(env.pool(), &object_ids)
+        .await?
+        .into_iter()
+        .map(|object| object.storage_pool_id)
+        .collect();
+    Ok(storage_pools::get_batch(env.pool(), &pool_ids)
+        .await?
+        .iter()
+        .any(|pool| pool.pool_type == StoragePoolType::Nfs))
 }
 
 async fn failover_vm(env: &App, vm: &Vm, dead_host: &Host) {
@@ -600,7 +647,7 @@ mod tests {
     use tokio::time::{Duration, Instant};
     use uuid::Uuid;
 
-    use super::{HostAction, MonitorState};
+    use super::{Fence, HostAction, MonitorState};
     use crate::configuration::HaSettings;
     use crate::model::hosts::HostStatus;
 
@@ -608,9 +655,8 @@ mod tests {
     const COOLDOWN: Duration = Duration::from_secs(30);
     const SECOND: Duration = Duration::from_secs(1);
 
-    fn state(fail_over_unfenced: bool) -> MonitorState {
+    fn state() -> MonitorState {
         MonitorState::new(&HaSettings {
-            fail_over_unfenced,
             failover_grace_seconds: GRACE.as_secs(),
             retry_cooldown_seconds: COOLDOWN.as_secs(),
             ..HaSettings::default()
@@ -618,33 +664,11 @@ mod tests {
     }
 
     /// A down host may only be cut off from the control plane, still running
-    /// its VMs: they wait, however long it stays unreachable, until an
-    /// operator confirms it fenced. Then they go at once, unless it answers.
+    /// its VMs: only the VMs its storage lease fences go, once it has been
+    /// unreachable for the grace period.
     #[test]
-    fn a_down_host_is_failed_over_only_once_confirmed_fenced() {
-        let mut state = state(false);
-        let host = Uuid::new_v4();
-        let t0 = Instant::now();
-        let down = HostStatus::Down;
-        let fenced = HostStatus::Fenced;
-        assert_eq!(state.observe(host, &down, false, t0), HostAction::Wait);
-        assert_eq!(
-            state.observe(host, &down, false, t0 + 10 * GRACE),
-            HostAction::Wait
-        );
-        assert_eq!(
-            state.observe(host, &fenced, true, t0 + 10 * GRACE),
-            HostAction::CleanUp
-        );
-        assert_eq!(
-            state.observe(host, &fenced, false, t0 + 10 * GRACE + SECOND),
-            HostAction::FailOver
-        );
-    }
-
-    #[test]
-    fn an_unfenced_host_is_failed_over_once_unreachable_for_the_grace_period() {
-        let mut state = state(true);
+    fn a_down_host_is_failed_over_by_its_storage_lease_after_the_grace_period() {
+        let mut state = state();
         let host = Uuid::new_v4();
         let t0 = Instant::now();
         let down = HostStatus::Down;
@@ -655,13 +679,28 @@ mod tests {
         );
         assert_eq!(
             state.observe(host, &down, false, t0 + GRACE),
-            HostAction::FailOver
+            HostAction::FailOver(Fence::StorageLease)
+        );
+    }
+
+    /// Once an operator confirms a host fenced, all its HA VMs go at once,
+    /// unless it answers.
+    #[test]
+    fn a_confirmed_fenced_host_is_failed_over_at_once() {
+        let mut state = state();
+        let host = Uuid::new_v4();
+        let t0 = Instant::now();
+        let fenced = HostStatus::Fenced;
+        assert_eq!(state.observe(host, &fenced, true, t0), HostAction::CleanUp);
+        assert_eq!(
+            state.observe(host, &fenced, false, t0 + SECOND),
+            HostAction::FailOver(Fence::Confirmed)
         );
     }
 
     #[test]
-    fn an_unfenced_host_that_answers_starts_a_new_grace_period() {
-        let mut state = state(true);
+    fn a_down_host_that_answers_starts_a_new_grace_period() {
+        let mut state = state();
         let host = Uuid::new_v4();
         let t0 = Instant::now();
         let down = HostStatus::Down;
@@ -674,13 +713,13 @@ mod tests {
         assert_eq!(state.observe(host, &down, false, t1), HostAction::Wait);
         assert_eq!(
             state.observe(host, &down, false, t1 + GRACE),
-            HostAction::FailOver
+            HostAction::FailOver(Fence::StorageLease)
         );
     }
 
     #[test]
-    fn an_unfenced_host_marked_down_again_starts_a_new_grace_period() {
-        let mut state = state(true);
+    fn a_host_marked_down_again_starts_a_new_grace_period() {
+        let mut state = state();
         let host = Uuid::new_v4();
         let t0 = Instant::now();
         let down = HostStatus::Down;
@@ -695,7 +734,7 @@ mod tests {
 
     #[test]
     fn a_vm_is_tried_again_only_after_the_cooldown() {
-        let mut state = state(false);
+        let mut state = state();
         let vm = Uuid::new_v4();
         let t0 = Instant::now();
         assert!(state.begin_attempt(vm, t0));

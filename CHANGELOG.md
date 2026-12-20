@@ -57,7 +57,7 @@ The first release.
   `/etc/resolv.conf` and `/etc/hosts` hold, its guest resolves names through
   its network's DNS server, and localhost
   ([docs/OCI_IMAGES.md](docs/OCI_IMAGES.md#name-resolution-in-the-guest)).
-- Storage pools: local, NFS and iSCSI block, with capacity accounting and
+- Storage pools: local, NFS (NFSv4) and iSCSI block, with capacity accounting and
   durable cleanup of the files qarax provisions. A storage object a VM makes
   for itself, such as the persistent upper disk of a VM booted from an OCI
   image, is deleted with the VM unless something still uses it.
@@ -68,13 +68,17 @@ The first release.
 - Hosts: deployment and upgrades as bootc appliances over SSH, maintenance and
   evacuation, placement policies (labels, affinity, spread), GPU passthrough
   and NUMA placement.
-- Live migration (TLS, postcopy). HA failover of VMs from dead hosts: once an
-  operator confirms a down host fenced, that is off or cut off from its shared
+- Live migration (TLS, postcopy). HA failover of VMs from dead hosts. A down
+  host may be cut off from the control plane alone, still running its VMs, so
+  an HA VM starts on another host only once it can't run twice: once an
+  operator confirms its host fenced, that is off or cut off from its shared
   storage (`qarax host confirm-fenced`, `PATCH /v1/hosts/{id}` with status
-  `fenced`), its HA VMs start on other hosts, and its other VMs can be
-  stopped without it. Until then they wait, since a host cut off from the
-  control plane alone still runs them; `ha.fail_over_unfenced` fails them
-  over after `ha.failover_grace_seconds` instead, at that risk. An HA VM that
+  `fenced`), when its host's other VMs can be stopped without the host too;
+  or, for a VM on Cloud Hypervisor with a writable disk on an NFS pool, once
+  its host has been down for `ha.failover_grace_seconds`. The NFS server
+  holds such a VM's disk lock for its host only while the host renews its NFS
+  lease, so the VM's start elsewhere fails while it still runs there, and a
+  node kills the VMs with a disk on a pool whose lease ran out. An HA VM that
   doesn't start where it was failed over to goes back to its host as it was,
   and is tried again after `ha.retry_cooldown_seconds`.
 - Snapshots and backups of VMs, which capture the VM's writable disks with

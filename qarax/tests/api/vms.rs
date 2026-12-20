@@ -8,7 +8,7 @@ use crate::support::{
 };
 use qarax::grpc_client::node::ConsoleMode;
 use qarax::model::{
-    networks as network_model, storage_pools, vm_disks,
+    networks as network_model, storage_objects, storage_pools, vm_disks,
     vms::{self, VmStatus},
 };
 use reqwest::StatusCode;
@@ -2148,6 +2148,132 @@ async fn a_failover_whose_vm_does_not_boot_puts_it_back_on_its_fenced_host() {
     assert_eq!(vm["host_id"], dead_host.to_string(), "{vm}");
     assert_eq!(vm["status"], "running", "{vm}");
     assert!(vm["config"].get("failed_over_from").is_none(), "{vm}");
+}
+
+/// A down host that nobody confirmed fenced may still run its VMs. Past the
+/// grace period, a VM on Cloud Hypervisor with a writable disk on an NFS pool
+/// fails over all the same: while it still runs there, the NFS server holds
+/// its disk's lock for that host, so its start elsewhere fails. Its other VMs
+/// wait for the confirmation: Firecracker locks no disk, a read lock keeps no
+/// second VM out, and a VM without a disk has nothing to lock.
+#[tokio::test]
+async fn a_down_hosts_vm_that_its_storage_lease_fences_fails_over_unconfirmed() {
+    let app = spawn_app_with_ha_every_second().await;
+    let client = reqwest::Client::new();
+    let dead_host = add_up_host(&client, &app.address, "dead").await;
+    let nfs = storage_pools::create(
+        &app.pool,
+        storage_pools::NewStoragePool {
+            name: "nfs".into(),
+            pool_type: storage_pools::StoragePoolType::Nfs,
+            config: json!({"url": "nfs.test:/export"}),
+            capacity_bytes: None,
+        },
+    )
+    .await
+    .unwrap();
+    let ha_vm_with_disk = async |name: &str, read_only: bool| {
+        let vm_id = create_vm(
+            &client,
+            &app.address,
+            with(vm_body(name), json!({"ha_enabled": true})),
+        )
+        .await;
+        let object = storage_objects::create(
+            &app.pool,
+            storage_objects::NewStorageObject {
+                name: format!("{name}-disk"),
+                storage_pool_id: Some(nfs),
+                object_type: storage_objects::StorageObjectType::Disk,
+                size_bytes: GIB,
+                config: json!({}),
+                parent_id: None,
+            },
+        )
+        .await
+        .unwrap();
+        vm_disks::create(
+            &app.pool,
+            &vm_disks::NewVmDisk {
+                vm_id,
+                storage_object_id: Some(object),
+                logical_name: "disk0".into(),
+                device_path: "/dev/vda".into(),
+                read_only: Some(read_only),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        set_vm_status(&app.pool, vm_id, "RUNNING").await;
+        vm_id
+    };
+    let leased = ha_vm_with_disk("leased", false).await;
+    let firecracker = ha_vm_with_disk("firecracker", false).await;
+    sqlx::query("UPDATE vms SET hypervisor = 'FIRECRACKER' WHERE id = $1")
+        .bind(firecracker)
+        .execute(&app.pool)
+        .await
+        .unwrap();
+    let read_only = ha_vm_with_disk("read-only", true).await;
+    let diskless = create_vm(
+        &client,
+        &app.address,
+        with(vm_body("diskless"), json!({"ha_enabled": true})),
+    )
+    .await;
+    set_vm_status(&app.pool, diskless, "RUNNING").await;
+    let (target, node) = add_forking_node(&app, "target").await;
+    node.define_vms();
+    for host_id in [dead_host, target] {
+        storage_pools::attach_host(&app.pool, nfs, host_id)
+            .await
+            .unwrap();
+    }
+    let res = client
+        .patch(format!("{}/hosts/{dead_host}", app.address))
+        .json(&json!({"status": "down"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+
+    let failover_jobs = async |vm_id: Uuid| -> Vec<Uuid> {
+        sqlx::query_scalar(
+            "SELECT id FROM jobs WHERE resource_id = $1 AND job_type = 'VM_FAILOVER'",
+        )
+        .bind(vm_id)
+        .fetch_all(&app.pool)
+        .await
+        .unwrap()
+    };
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    let failover_job = loop {
+        let jobs = failover_jobs(leased).await;
+        if let [job] = jobs[..] {
+            break job;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "VM {leased} never failed over"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+    // Its start on the target fails on this fake node, as one would on its
+    // lock while it still runs on the dead host.
+    let job = wait_for_job(&client, &app.address, &failover_job.to_string()).await;
+    assert_eq!(job["status"], "failed", "{job}");
+
+    // Nothing to wait for when nothing happens: give the monitor, which looks
+    // every second, two more looks at the host.
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    for (name, vm_id) in [
+        ("firecracker", firecracker),
+        ("read-only", read_only),
+        ("diskless", diskless),
+    ] {
+        assert!(failover_jobs(vm_id).await.is_empty(), "{name} failed over");
+    }
 }
 
 /// A down host that answers again has the stale copies of the VMs failed

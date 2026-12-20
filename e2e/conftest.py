@@ -310,6 +310,7 @@ SHARD_SECONDS = {
     "test_vm_lifecycle.py": 75,
     "test_vm_run.py::test_a_forking_pool_fills_with_forks_of_its_seed": 64,
     "test_vm_run.py::test_vm_fork_is_charged_the_memory_it_holds_of_its_own": 60,
+    "test_storage_lease.py": 170,
     "test_ha_failover.py": 56,
     "test_hotplug.py": 43,
     "test_guest_networking.py": 41,
