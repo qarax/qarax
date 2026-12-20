@@ -1,0 +1,43 @@
+[package]
+name = "qarax-ui"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "The qarax UI: one GPUI app, native on the desktop and WebAssembly in the browser"
+
+# Its own workspace: GPUI builds for the host and for wasm32, not for the musl
+# target the rest of qarax builds for, and its dependencies stay out of the
+# root Cargo.lock.
+[workspace]
+
+[dependencies]
+qarax-api = { path = "../qarax-api" }
+gpui = { version = "0.3", default-features = false }
+anyhow = "1"
+chrono = { version = "0.4", features = ["serde"] }
+futures = "0.3"
+log = "0.4"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+uuid = { version = "1", features = ["serde"] }
+
+[target.'cfg(not(target_family = "wasm"))'.dependencies]
+gpui_platform = { version = "0.3", features = ["wayland", "x11"] }
+async-channel = "2"
+dirs = "7"
+env_logger = "0.11"
+reqwest = { version = "0.13", default-features = false, features = ["rustls", "stream"] }
+tokio = { version = "1", features = ["rt-multi-thread"] }
+toml = "1"
+
+[target.'cfg(target_family = "wasm")'.dependencies]
+gpui_platform = { version = "0.3", default-features = false }
+gpui_platform_web = { version = "0.3", default-features = false }
+wasm-bindgen = "0.2"
+web-sys = { version = "0.3", features = ["Location", "Storage", "Window"] }
+
+[target.'cfg(not(target_family = "wasm"))'.dev-dependencies]
+gpui = { version = "0.3", default-features = false, features = ["test-support"] }
+gpui_platform = { version = "0.3", features = ["test-support"] }
+gpui_renderer_wgpu = { version = "0.3", features = ["test-support"] }
+image = { version = "0.25", default-features = false, features = ["png"] }

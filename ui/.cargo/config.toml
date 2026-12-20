@@ -1,0 +1,4 @@
+# GPUI links the host's display and GPU libraries: build for the host, not for
+# the musl target the parent .cargo/config.toml sets for the rest of qarax.
+[build]
+target = "host-tuple"
