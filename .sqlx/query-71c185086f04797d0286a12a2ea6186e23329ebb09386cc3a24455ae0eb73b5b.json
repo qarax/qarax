@@ -1,0 +1,17 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\nINSERT INTO vms (\n    id, name, tags, status, host_id, hypervisor,\n    boot_vcpus, max_vcpus, cpu_topology, kvm_hyperv,\n    memory_size, memory_hotplug_size, memory_mergeable, memory_shared,\n    memory_hugepages, memory_hugepage_size, memory_prefault, memory_thp,\n    idle_timeout_secs, memory_copy_on_write,\n    boot_source_id, boot_mode, description, forked_from, image_ref, image_resolved_ref,\n    cloud_init_user_data, cloud_init_meta_data, cloud_init_network_config,\n    config\n)\nSELECT\n    $1, $2, tags, 'PENDING', host_id, hypervisor,\n    boot_vcpus, max_vcpus, cpu_topology, kvm_hyperv,\n    memory_size, memory_hotplug_size, memory_mergeable, memory_shared,\n    memory_hugepages, memory_hugepage_size, memory_prefault, memory_thp,\n    idle_timeout_secs, $4,\n    boot_source_id, boot_mode, description, id, image_ref, image_resolved_ref,\n    cloud_init_user_data, cloud_init_meta_data, cloud_init_network_config,\n    config\nFROM vms\nWHERE id = $3\n        ",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Varchar",
+        "Uuid",
+        "Bool"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "71c185086f04797d0286a12a2ea6186e23329ebb09386cc3a24455ae0eb73b5b"
+}

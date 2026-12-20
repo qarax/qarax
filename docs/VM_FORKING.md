@@ -32,6 +32,10 @@ qarax vm fork my-vm --count 3
   is suspended when nothing calls its guest (see "Suspended VMs"), and the
   name
   `<source>-fork-<8 hex digits>`.
+- A fork's `forked_from` is its source's ID; a forking pool's members, and
+  the VMs it forks on request, have their seed's. It stays once the source is
+  deleted, so the forks of a deleted VM still show as siblings. A booted VM
+  has none.
 
 ## How it works
 

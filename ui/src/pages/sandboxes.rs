@@ -6,7 +6,7 @@ use super::{header, plural};
 use crate::{
     format,
     shell::Shell,
-    store::{ActionState, Fleet, Store, VmAction},
+    store::{ActionState, Fleet, Source, Store, VmAction},
     theme::{Colors, Tone, vm_status, vm_status_help},
     widgets::{self, ButtonKind, Pod},
 };
@@ -194,6 +194,7 @@ fn pool_card(
             )
             .children(pool.seeds.iter().zip(&seed_tones).map(|(seed, &tone)| {
                 let id = seed.vm_id;
+                let forks = fleet.forks_of(id).count();
                 div()
                     .id(ElementId::Name(format!("seed-{id}").into()))
                     .h(px(24.))
@@ -208,6 +209,12 @@ fn pool_card(
                     .cursor_pointer()
                     .hover(move |style| style.border_color(colors_.accent))
                     .on_click(cx.listener(move |this, _, _, cx| this.open_vm(id, cx)))
+                    .tooltip(widgets::tooltip(
+                        fleet
+                            .vm(id)
+                            .map_or_else(|| id.to_string(), |vm| vm.name.clone()),
+                        Some(format!("{} forked from it", plural(forks, "VM", "VMs")).into()),
+                    ))
                     .child(widgets::led(tone, &colors_))
                     .child(
                         fleet
@@ -215,6 +222,9 @@ fn pool_card(
                             .unwrap_or("no host")
                             .to_string(),
                     )
+                    .when(forks > 0, |chip| {
+                        chip.child(div().text_color(colors_.faint).child(forks.to_string()))
+                    })
             }))
     } else {
         div()
@@ -381,6 +391,56 @@ fn paint(window: &mut gpui::Window, path: PathBuilder, color: gpui::Hsla) {
     match path.build() {
         Ok(path) => window.paint_path(path, color),
         Err(error) => log::error!("a brood's path didn't build: {error:?}"),
+    }
+}
+
+/// "Forked from" a sandbox's source, which opens it, or the word that it's
+/// gone, on a branch like the lineage's on the VMs page.
+fn forked_from(source: Source, colors: &Colors, cx: &Context<Shell>) -> Div {
+    let colors = *colors;
+    let line = div()
+        .flex()
+        .items_center()
+        .gap(px(6.))
+        .min_w_0()
+        .text_size(px(13.))
+        .child(
+            div()
+                .flex_none()
+                .ml(px(3.5))
+                .mb(px(5.))
+                .w(px(8.))
+                .h(px(8.))
+                .border_l_1()
+                .border_b_1()
+                .rounded_bl(px(4.))
+                .border_color(colors.line_strong),
+        )
+        .child(
+            div()
+                .flex_none()
+                .text_color(colors.faint)
+                .child("Forked from"),
+        );
+    match source {
+        Source::Vm(source) => {
+            let id = source.id;
+            line.child(widgets::led(vm_status(&source.status).0, &colors))
+                .child(
+                    div()
+                        .id("source")
+                        .min_w_0()
+                        .truncate()
+                        .text_color(colors.muted)
+                        .cursor_pointer()
+                        .hover(move |style| style.text_color(colors.accent))
+                        .on_click(cx.listener(move |this, _, _, cx| this.open_vm(id, cx)))
+                        .child(source.name.clone()),
+                )
+        }
+        Source::Deleted(_) => line
+            .child(widgets::led(Tone::Unknown, &colors))
+            .child(div().text_color(colors.muted).child("a deleted VM")),
     }
 }
 
@@ -573,6 +633,11 @@ fn card(
                                 )),
                         ),
                 ),
+        )
+        .children(
+            fleet
+                .source(vm)
+                .map(|source| forked_from(source, &colors, cx)),
         )
         .children(vm.image_ref.as_ref().map(|image| {
             widgets::mono(image.clone())

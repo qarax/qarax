@@ -467,7 +467,7 @@ async fn a_pool_forks_the_seed_on_a_host_with_room() {
     }
 
     // Both the VM and the member are forks of the seed with room, on its
-    // host, from the snapshot of it the node keeps.
+    // host, from the snapshot of it the node keeps, and say so.
     assert!(node.forks().is_empty());
     let forks = node.seed_forks();
     assert_eq!(forks.len(), 2, "{forks:?}");
@@ -483,12 +483,11 @@ async fn a_pool_forks_the_seed_on_a_host_with_room() {
         .map(|fork| Uuid::parse_str(&fork.vm_id).unwrap())
         .collect();
     assert!(fork_vms.contains(&Uuid::parse_str(created["vm_id"].as_str().unwrap()).unwrap()));
-    let hosts: Vec<Uuid> = sqlx::query_scalar("SELECT host_id FROM vms WHERE id = ANY($1)")
-        .bind(&fork_vms)
-        .fetch_all(&app.pool)
-        .await
-        .unwrap();
-    assert_eq!(hosts, [roomy, roomy]);
+    for vm_id in fork_vms {
+        let vm = get_json(&client, format!("{}/vms/{vm_id}", app.address)).await;
+        assert_eq!(vm["host_id"], roomy.to_string());
+        assert_eq!(vm["forked_from"], roomy_seed.to_string());
+    }
 }
 
 /// Without a pool to give one, a run boots a VM, and its job says how that

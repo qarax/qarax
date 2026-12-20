@@ -483,6 +483,7 @@ async def test_vm_fork_continues_from_its_source(client, hypervisor):
         assert len(forks) == 2
         for fork in forks:
             assert fork["status"] == "running", fork["status"]
+            assert fork["forked_from"] == source["vm_id"]
 
         randoms = set()
         for fork in forks:

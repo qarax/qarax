@@ -66,6 +66,10 @@ pub struct Vm {
     pub boot_source_id: Option<Uuid>,
     pub boot_mode: BootMode,
     pub description: Option<String>,
+    /// The VM this one is a fork of: the VM forked, or for a forking pool's
+    /// VM, the pool's seed. That VM may since have been deleted. A booted VM
+    /// has none.
+    pub forked_from: Option<Uuid>,
     pub placement_policy: Option<PlacementPolicy>,
     pub guest_agent: bool,
     pub ha_enabled: bool,

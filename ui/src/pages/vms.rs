@@ -8,7 +8,7 @@ const MAX_FORKS: u32 = 16;
 use crate::{
     format,
     shell::{Route, Shell},
-    store::{ActionState, Fleet, SAMPLES, Store, VmAction, Watch},
+    store::{ActionState, Fleet, SAMPLES, Source, Store, VmAction, Watch},
     theme::{Colors, Tone, vm_status, vm_status_help},
     widgets::{self, ButtonKind},
 };
@@ -605,6 +605,7 @@ fn detail(
                         })
                         .map(|watch| io(watch, &colors)),
                 )
+                .children(lineage(vm, fleet, &colors, cx))
                 .child(div().flex().flex_wrap().gap_y(px(16.)).pt(px(4.)).children(
                     facts.into_iter().map(|(fact, wide)| {
                         div()
@@ -627,6 +628,165 @@ fn detail(
             |pane, delta| pane.opacity(0.4 + 0.6 * delta).ml(px(14. * (1. - delta))),
         )
         .into_any_element()
+}
+
+/// The most forks a VM's lineage lists; the rest show as a count.
+const MAX_LINEAGE_FORKS: usize = 6;
+const LINEAGE_ROW: f32 = 28.;
+const LINEAGE_INDENT: f32 = 18.;
+const LINEAGE_PAD: f32 = 8.;
+
+/// Where a VM came from and what came of it, as a small tree: the VM it was
+/// forked from, the VM itself, and its forks. None for a VM neither forked
+/// nor forked from.
+fn lineage(vm: &Vm, fleet: &Fleet, colors: &Colors, cx: &Context<Shell>) -> Option<Div> {
+    let source = fleet.source(vm);
+    let forks: Vec<&Vm> = fleet.forks_of(vm.id).collect();
+    if source.is_none() && forks.is_empty() {
+        return None;
+    }
+    let colors = *colors;
+    let trailing = |text: String| {
+        div()
+            .flex_none()
+            .text_size(px(12.))
+            .text_color(colors.faint)
+            .child(text)
+    };
+    let depth = usize::from(source.is_some());
+    let mut rows: Vec<AnyElement> = Vec::new();
+    match source {
+        Some(Source::Vm(source)) => rows.push(
+            lineage_vm(source, 0, true, &colors, cx)
+                .child(trailing(plural(
+                    fleet.forks_of(source.id).count(),
+                    "fork",
+                    "forks",
+                )))
+                .into_any_element(),
+        ),
+        Some(Source::Deleted(id)) => rows.push(
+            lineage_row(0, true, &colors)
+                .id("lineage-deleted")
+                .tooltip(widgets::tooltip(
+                    "Deleted since it was forked",
+                    Some(id.to_string().into()),
+                ))
+                .child(widgets::led(Tone::Unknown, &colors))
+                .child(
+                    div()
+                        .flex_1()
+                        .text_color(colors.muted)
+                        .child("A deleted VM"),
+                )
+                .child(
+                    widgets::mono(id.simple().to_string()[..8].to_string())
+                        .text_size(px(12.))
+                        .text_color(colors.faint),
+                )
+                .into_any_element(),
+        ),
+        None => {}
+    }
+    rows.push(
+        lineage_row(depth, true, &colors)
+            .bg(colors.accent_soft)
+            .child(widgets::led(vm_status(&vm.status).0, &colors))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(vm.name.clone()),
+            )
+            .child(trailing("This VM".into()))
+            .into_any_element(),
+    );
+    for (index, fork) in forks.iter().take(MAX_LINEAGE_FORKS).enumerate() {
+        rows.push(
+            lineage_vm(fork, depth + 1, index == 0, &colors, cx)
+                .child(trailing(vm_status(&fork.status).1.into()))
+                .into_any_element(),
+        );
+    }
+    if forks.len() > MAX_LINEAGE_FORKS {
+        rows.push(
+            lineage_row(depth + 1, false, &colors)
+                .text_color(colors.faint)
+                .child(format!("and {} more", forks.len() - MAX_LINEAGE_FORKS))
+                .into_any_element(),
+        );
+    }
+    Some(
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(6.))
+            .child(
+                div()
+                    .text_size(px(12.))
+                    .text_color(colors.faint)
+                    .child("Lineage"),
+            )
+            .child(div().flex().flex_col().children(rows)),
+    )
+}
+
+/// A row of a lineage at `depth`, with the branch that joins it to its
+/// parent's light: from just under it for its first child, else from the
+/// branch of the sibling above.
+fn lineage_row(depth: usize, first_child: bool, colors: &Colors) -> Div {
+    let row = div()
+        .relative()
+        .h(px(LINEAGE_ROW))
+        .flex()
+        .items_center()
+        .gap(px(8.))
+        .pl(px(LINEAGE_PAD + depth as f32 * LINEAGE_INDENT))
+        .pr(px(LINEAGE_PAD))
+        .rounded(px(6.))
+        .text_size(px(13.));
+    let Some(parent) = depth.checked_sub(1) else {
+        return row;
+    };
+    let top = if first_child {
+        -(LINEAGE_ROW / 2. - 6.)
+    } else {
+        -(LINEAGE_ROW / 2. + 6.)
+    };
+    row.child(
+        div()
+            .absolute()
+            // Under the middle of the parent's 8 px light, up to this row's.
+            .left(px(LINEAGE_PAD + parent as f32 * LINEAGE_INDENT + 3.5))
+            .top(px(top))
+            .w(px(LINEAGE_INDENT - 6.5))
+            .h(px(LINEAGE_ROW / 2. - top + 0.5))
+            .border_l_1()
+            .border_b_1()
+            .rounded_bl(px(5.))
+            .border_color(colors.line_strong),
+    )
+}
+
+/// A VM in a lineage, which opens it.
+fn lineage_vm(
+    vm: &Vm,
+    depth: usize,
+    first_child: bool,
+    colors: &Colors,
+    cx: &Context<Shell>,
+) -> gpui::Stateful<Div> {
+    let id = vm.id;
+    let colors = *colors;
+    lineage_row(depth, first_child, &colors)
+        .id(ElementId::Name(format!("lineage-{id}").into()))
+        .cursor_pointer()
+        .hover(move |style| style.bg(colors.hover))
+        .on_click(cx.listener(move |this, _, _, cx| this.open_vm(id, cx)))
+        .child(widgets::led(vm_status(&vm.status).0, &colors))
+        .child(div().flex_1().min_w_0().truncate().child(vm.name.clone()))
 }
 
 /// How many forks to make, and the button that makes them.

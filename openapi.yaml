@@ -6711,6 +6711,15 @@ components:
           - $ref: '#/components/schemas/RateLimiterConfig'
             description: See [`NewVm::disk_rate_limiter`].
           - type: 'null'
+        forked_from:
+          type:
+          - string
+          - 'null'
+          format: uuid
+          description: |-
+            The VM this one is a fork of: the VM forked, or for a forking pool's
+            VM, the pool's seed. That VM may since have been deleted. A booted VM
+            has none.
         guest_agent:
           type: boolean
         ha_enabled:
