@@ -471,10 +471,10 @@ fn console_mode(mode: node::ConsoleMode) -> ConsoleConfig {
     }
 }
 
-/// A node's refusal to stop a VM. Only a VM the node doesn't have is
-/// `Error::NotFound`: a node that fails says nothing about whether the VM
+/// A node's refusal to stop or delete a VM. Only a VM the node doesn't have
+/// is `Error::NotFound`: a node that fails says nothing about whether the VM
 /// still runs.
-fn stop_error(status: tonic::Status, context: &'static str) -> anyhow::Error {
+fn stop_or_delete_error(status: tonic::Status, context: &'static str) -> anyhow::Error {
     match status.code() {
         tonic::Code::NotFound => crate::errors::Error::NotFound.into(),
         _ => anyhow::Error::new(NodeError(status)).context(context),
@@ -760,7 +760,7 @@ impl NodeClient {
                 id: vm_id.to_string(),
             })
             .await
-            .map_err(|s| stop_error(s, "Failed to stop VM on qarax-node"))?;
+            .map_err(|s| stop_or_delete_error(s, "Failed to stop VM on qarax-node"))?;
 
         debug!("VM {} stopped successfully", vm_id);
         Ok(())
@@ -779,7 +779,7 @@ impl NodeClient {
                 id: vm_id.to_string(),
             })
             .await
-            .map_err(|s| stop_error(s, "Failed to force stop VM on qarax-node"))?;
+            .map_err(|s| stop_or_delete_error(s, "Failed to force stop VM on qarax-node"))?;
 
         debug!("VM {} force stopped successfully", vm_id);
         Ok(())
@@ -1315,7 +1315,8 @@ impl NodeClient {
         Ok(response.into_inner())
     }
 
-    /// Delete a VM on the qarax-node
+    /// Delete a VM on the qarax-node. `Error::NotFound` when the node doesn't
+    /// have the VM, as after a restart that found its hypervisor dead.
     #[instrument(skip(self))]
     pub async fn delete_vm(&self, vm_id: Uuid) -> Result<()> {
         debug!("Deleting VM {} on node {}", vm_id, self.address);
@@ -1327,8 +1328,7 @@ impl NodeClient {
                 id: vm_id.to_string(),
             })
             .await
-            .map_err(NodeError)
-            .context("Failed to delete VM on qarax-node")?;
+            .map_err(|s| stop_or_delete_error(s, "Failed to delete VM on qarax-node"))?;
 
         debug!("VM {} deleted successfully", vm_id);
         Ok(())

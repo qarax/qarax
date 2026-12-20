@@ -4,6 +4,7 @@ use crate::support::{
     add_host, add_up_host, create_vm,
     fake_node::{EROFS_PINNED_REF, add_forking_node},
     running_vm, set_erofs_image_boot, set_vm_status, spawn_app, spawn_app_on_one_connection,
+    spawn_app_with_ha_every_second,
 };
 use qarax::grpc_client::node::ConsoleMode;
 use qarax::model::{
@@ -2086,6 +2087,109 @@ async fn stopping_a_vm_on_a_fenced_host_needs_no_node() {
             "{op}"
         );
     }
+}
+
+/// A failover whose VM doesn't boot where it went puts the VM back on its
+/// fenced host as it was, to be tried again, and leaves the node it went to
+/// nothing of it: its next start there defines it again, and a fenced host
+/// that recovers keeps the copy it runs.
+#[tokio::test]
+async fn a_failover_whose_vm_does_not_boot_puts_it_back_on_its_fenced_host() {
+    let app = spawn_app_with_ha_every_second().await;
+    let client = reqwest::Client::new();
+    let dead_host = add_up_host(&client, &app.address, "dead").await;
+    let vm_id = create_vm(
+        &client,
+        &app.address,
+        with(vm_body("ha-vm"), json!({"ha_enabled": true})),
+    )
+    .await;
+    set_vm_status(&app.pool, vm_id, "RUNNING").await;
+    let (_, node) = add_forking_node(&app, "target").await;
+    node.define_vms();
+    for status in ["down", "fenced"] {
+        let res = client
+            .patch(format!("{}/hosts/{dead_host}", app.address))
+            .json(&json!({"status": status}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+    }
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    let failover_job: Uuid = loop {
+        let job = sqlx::query_scalar(
+            "SELECT id FROM jobs WHERE resource_id = $1 AND job_type = 'VM_FAILOVER'",
+        )
+        .bind(vm_id)
+        .fetch_optional(&app.pool)
+        .await
+        .unwrap();
+        if let Some(job) = job {
+            break job;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "VM {vm_id} never failed over"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+    let job = wait_for_job(&client, &app.address, &failover_job.to_string()).await;
+    assert_eq!(job["status"], "failed", "{job}");
+    assert!(
+        job["error"].as_str().unwrap().contains("start_vm failed"),
+        "{job}"
+    );
+
+    assert_eq!(node.created().len(), 1);
+    assert_eq!(node.deleted(), vec![vm_id.to_string()]);
+    let vm = get_json(&client, format!("{}/vms/{vm_id}", app.address)).await;
+    assert_eq!(vm["host_id"], dead_host.to_string(), "{vm}");
+    assert_eq!(vm["status"], "running", "{vm}");
+    assert!(vm["config"].get("failed_over_from").is_none(), "{vm}");
+}
+
+/// A down host that answers again has the stale copies of the VMs failed
+/// over from it removed. One its node no longer has, as after a restart that
+/// found the VM's hypervisor dead, is gone already: the VM stops waiting for
+/// it, instead of asking the node again on every check.
+#[tokio::test]
+async fn a_stale_copy_its_recovered_node_no_longer_has_is_gone() {
+    let app = spawn_app_with_ha_every_second().await;
+    let client = reqwest::Client::new();
+    let (recovered, node) = add_forking_node(&app, "recovered").await;
+    node.forget_vms();
+    let target = add_up_host(&client, &app.address, "target").await;
+    let vm_id = running_vm(&app, target, false).await;
+    // As its failover from the recovered host left it.
+    sqlx::query("UPDATE vms SET config = config || $1 WHERE id = $2")
+        .bind(json!({"ha_enabled": true, "failed_over_from": recovered}))
+        .bind(vm_id)
+        .execute(&app.pool)
+        .await
+        .unwrap();
+    let res = client
+        .patch(format!("{}/hosts/{recovered}", app.address))
+        .json(&json!({"status": "down"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let vm = get_json(&client, format!("{}/vms/{vm_id}", app.address)).await;
+        if vm["config"].get("failed_over_from").is_none() {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "VM {vm_id} still waits for its stale copy to go: {vm}"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(node.deleted(), vec![vm_id.to_string()]);
 }
 
 /// A running VM past its idle timeout is suspended on its node. One that

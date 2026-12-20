@@ -14,7 +14,8 @@ use std::{
 use ::common::telemtry::{get_subscriber, init_subscriber};
 use qarax::{
     configuration::{
-        AuthSettings, DatabaseSettings, default_control_plane_architecture, get_configuration,
+        AuthSettings, DatabaseSettings, HaSettings, default_control_plane_architecture,
+        get_configuration,
     },
     grpc_client::NodeTls,
     startup::run,
@@ -114,7 +115,25 @@ pub async fn spawn_app() -> TestApp {
 }
 
 pub async fn spawn_app_with_auth(auth: AuthSettings) -> TestApp {
-    spawn(auth, PgPoolOptions::new()).await
+    spawn(auth, PgPoolOptions::new(), |_| {}).await
+}
+
+/// Spawns the control plane, with authentication disabled, whose HA monitor
+/// looks at the down hosts every second and tries a VM again only after an
+/// hour, so that a test sees what one failover attempt leaves.
+pub async fn spawn_app_with_ha_every_second() -> TestApp {
+    spawn(
+        AuthSettings {
+            enabled: false,
+            tokens: vec![],
+        },
+        PgPoolOptions::new(),
+        |ha| {
+            ha.check_interval_seconds = 1;
+            ha.retry_cooldown_seconds = 3600;
+        },
+    )
+    .await
 }
 
 /// Spawns the control plane, with authentication disabled, on a pool of one
@@ -129,13 +148,19 @@ pub async fn spawn_app_on_one_connection() -> TestApp {
         PgPoolOptions::new()
             .max_connections(1)
             .acquire_timeout(Duration::from_secs(5)),
+        |_| {},
     )
     .await
 }
 
-async fn spawn(auth: AuthSettings, app_pool: PgPoolOptions) -> TestApp {
+async fn spawn(
+    auth: AuthSettings,
+    app_pool: PgPoolOptions,
+    tune_ha: fn(&mut HaSettings),
+) -> TestApp {
     LazyLock::force(&TRACING);
     let mut configuration = get_configuration().expect("Failed to read configuration");
+    tune_ha(&mut configuration.ha);
     configuration.database.name = Uuid::new_v4().to_string();
     let pool = configure_database(&configuration.database).await;
 

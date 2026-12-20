@@ -4,8 +4,9 @@
 //! request, refuses to snapshot them for
 //! [`SNAPSHOT_REFUSAL`], and refuses every other call. It also answers
 //! ImportErofsImage with [`EROFS_PINNED_REF`], and keeps each CreateVM
-//! request it refuses, for what the control plane asks a node to boot, and
-//! each VM it is told to delete. It
+//! request, for what the control plane asks a node to boot, refusing it
+//! unless told to define VMs (it never boots one), and each VM it is told to
+//! delete, which it may have forgotten. It
 //! counts the connections it takes, and restarts, or stops answering without
 //! closing them, when told to. Its guest agents answer each call with the next
 //! answer a test gave it ([`ForkingNode::answer_guest_call`]).
@@ -61,6 +62,8 @@ pub struct ForkingNode {
     woken: Arc<Mutex<Vec<node::WakeVmRequest>>>,
     connections: Arc<AtomicUsize>,
     frozen: Arc<AtomicBool>,
+    defines_vms: Arc<AtomicBool>,
+    forgot_vms: Arc<AtomicBool>,
     server: Arc<Mutex<Option<Running>>>,
     guest: Arc<Mutex<GuestAgent>>,
 }
@@ -198,6 +201,18 @@ impl ForkingNode {
         self.frozen.store(true, Ordering::SeqCst);
     }
 
+    /// Define the VMs it is asked to create, which it then fails to boot, as
+    /// a node whose hypervisor can't take a disk's lock.
+    pub fn define_vms(&self) {
+        self.defines_vms.store(true, Ordering::SeqCst);
+    }
+
+    /// Answer each delete with NotFound, as a node that restarted and found
+    /// its VMs' hypervisors dead.
+    pub fn forget_vms(&self) {
+        self.forgot_vms.store(true, Ordering::SeqCst);
+    }
+
     fn serve(&self, listener: TcpListener) {
         let (connections, frozen) = (self.connections.clone(), self.frozen.clone());
         let incoming = async_stream::stream! {
@@ -316,6 +331,8 @@ pub async fn add_forking_node_at(app: &TestApp, name: &str, address: &str) -> (U
         woken: Default::default(),
         connections: Default::default(),
         frozen: Default::default(),
+        defines_vms: Default::default(),
+        forgot_vms: Default::default(),
         server: Default::default(),
         guest: Default::default(),
     };
@@ -436,11 +453,18 @@ vm_service! {
             request: Request<node::VmConfig>,
         ) -> Result<Response<node::VmState>, Status> {
             self.created.lock().unwrap().push(request.into_inner());
+            if self.defines_vms.load(Ordering::SeqCst) {
+                return Ok(Response::new(node::VmState::default()));
+            }
             Err(Status::unimplemented("create_vm"))
         }
 
         async fn delete_vm(&self, request: Request<node::VmId>) -> Result<Response<()>, Status> {
-            self.deleted.lock().unwrap().push(request.into_inner().id);
+            let vm_id = request.into_inner().id;
+            self.deleted.lock().unwrap().push(vm_id.clone());
+            if self.forgot_vms.load(Ordering::SeqCst) {
+                return Err(Status::not_found(format!("VM {vm_id} not found")));
+            }
             Ok(Response::new(()))
         }
 

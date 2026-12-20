@@ -17,6 +17,9 @@
 /// - failed-over VMs are tagged with `failed_over_from` in their config; if
 ///   the source host ever becomes reachable again while still marked Down,
 ///   the stale copies are force-stopped and deleted before anything else.
+///   A VM that doesn't start where it was failed over to goes back to the
+///   dead host as it was, untagged, so that a host that recovers keeps the
+///   copy it runs, and is tried again after `ha.retry_cooldown_seconds`.
 use std::collections::{HashMap, HashSet};
 
 use sqlx::{Postgres, Transaction};
@@ -30,7 +33,7 @@ use crate::configuration::HaSettings;
 use crate::errors::Error;
 use crate::grpc_client::NodeClient;
 use crate::handlers::host::handler::evacuation_scheduling_request;
-use crate::handlers::vm::handler::start_vm_internal;
+use crate::handlers::vm::handler::begin_vm_start;
 use crate::model::{
     host_gpus,
     hosts::{self, Host, HostStatus},
@@ -299,25 +302,81 @@ async fn failover_vm(env: &App, vm: &Vm, dead_host: &Host) {
         );
     }
 
-    match execute_failover(env, vm, dead_host).await {
-        Ok(result) => {
-            let _ = jobs::mark_completed(env.pool(), job.id, Some(result)).await;
-        }
+    let moved = match move_off_dead_host(env, vm, dead_host).await {
+        Ok(moved) => moved,
         Err(error) => {
             warn!(
                 "HA monitor: failover of VM {} from host {} failed: {}",
                 vm.name, dead_host.name, error
             );
             let _ = jobs::mark_failed(env.pool(), job.id, &error.to_string()).await;
+            return;
+        }
+    };
+    // Its own task, so that a slow boot holds up no other failover: one whose
+    // disk the dead host's storage still holds a lock on waits for the lock.
+    tokio::spawn(start_on_target(
+        env.clone(),
+        vm.clone(),
+        dead_host.clone(),
+        moved,
+        job.id,
+    ));
+}
+
+/// Where a failover put a VM, and what it had before.
+struct FailoverMove {
+    target: Host,
+    previous_status: VmStatus,
+    gpu_request: Option<hosts::GpuRequest>,
+}
+
+/// Start the VM a failover moved, and end failover job `job_id` as the start
+/// ends. A VM that doesn't start goes back to the dead host as it was.
+async fn start_on_target(env: App, vm: Vm, dead_host: Host, moved: FailoverMove, job_id: Uuid) {
+    let started = match begin_vm_start(&env, vm.id).await {
+        Ok(start) => start.boot.await.map(|()| start.job_id),
+        Err(e) => Err(e.to_string()),
+    };
+    match started {
+        Ok(start_job_id) => {
+            info!(
+                "HA monitor: VM {} ({}) failed over from host {} to host {} (start job {})",
+                vm.name, vm.id, dead_host.name, moved.target.name, start_job_id
+            );
+            let result = serde_json::json!({
+                "source_host_id": dead_host.id,
+                "target_host_id": moved.target.id,
+                "start_job_id": start_job_id,
+            });
+            let _ = jobs::mark_completed(env.pool(), job_id, Some(result)).await;
+        }
+        Err(error) => {
+            warn!(
+                "HA monitor: VM {} did not start on host {}, so it goes back to host {} to be tried again: {}",
+                vm.name, moved.target.name, dead_host.name, error
+            );
+            if let Err(e) = revert_failover_move(
+                &env,
+                &vm,
+                moved.previous_status,
+                dead_host.id,
+                &moved.gpu_request,
+            )
+            .await
+            {
+                warn!(
+                    "HA monitor: failed to put VM {} back on host {} after its start failed: {}",
+                    vm.id, dead_host.name, e
+                );
+            }
+            let _ = jobs::mark_failed(env.pool(), job_id, &error).await;
         }
     }
 }
 
-async fn execute_failover(
-    env: &App,
-    vm: &Vm,
-    dead_host: &Host,
-) -> Result<serde_json::Value, Error> {
+/// Pick a host for the VM and point the VM at it, `Created` there.
+async fn move_off_dead_host(env: &App, vm: &Vm, dead_host: &Host) -> Result<FailoverMove, Error> {
     let required_pool_ids = shared_disk_pool_ids(env, vm).await?;
     let gpu_request = gpu_request_for_vm(env, vm).await?;
     let target =
@@ -334,34 +393,11 @@ async fn execute_failover(
     let previous_status =
         move_vm_to_failover_target(env, vm, dead_host.id, target.id, &gpu_request).await?;
 
-    let start_job_id = match start_vm_internal(env, vm.id).await {
-        Ok(job_id) => job_id,
-        Err(e) => {
-            // Put the VM back on the dead host so the HA monitor picks it up
-            // as a candidate again on a later tick, instead of leaving it
-            // stranded in `Created` on the target host.
-            if let Err(revert_err) =
-                revert_failover_move(env, vm, previous_status, dead_host.id, &gpu_request).await
-            {
-                warn!(
-                    "HA monitor: failed to put VM {} back on host {} after its start failed: {}",
-                    vm.id, dead_host.name, revert_err
-                );
-            }
-            return Err(e);
-        }
-    };
-
-    info!(
-        "HA monitor: VM {} ({}) failed over from host {} to host {} (start job {})",
-        vm.name, vm.id, dead_host.name, target.name, start_job_id
-    );
-
-    Ok(serde_json::json!({
-        "source_host_id": dead_host.id,
-        "target_host_id": target.id,
-        "start_job_id": start_job_id,
-    }))
+    Ok(FailoverMove {
+        target,
+        previous_status,
+        gpu_request,
+    })
 }
 
 /// Point the VM at `target_host_id` in one transaction: status `Created`
