@@ -2,7 +2,7 @@ use std::time::Duration;
 
 use crate::support::{
     add_host, add_up_host, create_vm,
-    fake_node::{EROFS_PINNED_REF, add_forking_node},
+    fake_node::{EROFS_PINNED_REF, add_forking_node, add_forking_node_at},
     running_vm, set_erofs_image_boot, set_vm_status, spawn_app, spawn_app_on_one_connection,
     spawn_app_with_ha_every_second,
 };
@@ -2155,12 +2155,16 @@ async fn a_failover_whose_vm_does_not_boot_puts_it_back_on_its_fenced_host() {
 /// fails over all the same: while it still runs there, the NFS server holds
 /// its disk's lock for that host, so its start elsewhere fails. Its other VMs
 /// wait for the confirmation: Firecracker locks no disk, a read lock keeps no
-/// second VM out, and a VM without a disk has nothing to lock.
+/// second VM out, and a VM without a disk has nothing to lock. A failover the
+/// lease fences leaves the copy on the down host alone, even when its node
+/// answers again just after the probe that found it down: the lock decides
+/// where the VM runs.
 #[tokio::test]
 async fn a_down_hosts_vm_that_its_storage_lease_fences_fails_over_unconfirmed() {
     let app = spawn_app_with_ha_every_second().await;
     let client = reqwest::Client::new();
-    let dead_host = add_up_host(&client, &app.address, "dead").await;
+    let (dead_host, dead_node) = add_forking_node_at(&app, "dead", "127.0.0.2").await;
+    dead_node.fail_probes();
     let nfs = storage_pools::create(
         &app.pool,
         storage_pools::NewStoragePool {
@@ -2263,6 +2267,14 @@ async fn a_down_hosts_vm_that_its_storage_lease_fences_fails_over_unconfirmed() 
     // lock while it still runs on the dead host.
     let job = wait_for_job(&client, &app.address, &failover_job.to_string()).await;
     assert_eq!(job["status"], "failed", "{job}");
+    assert!(
+        dead_node.force_stopped().is_empty(),
+        "the down host's copy was killed"
+    );
+    assert!(
+        dead_node.deleted().is_empty(),
+        "the down host's copy was deleted"
+    );
 
     // Nothing to wait for when nothing happens: give the monitor, which looks
     // every second, two more looks at the host.

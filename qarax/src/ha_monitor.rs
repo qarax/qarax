@@ -282,7 +282,7 @@ async fn failover_host(env: &App, state: &mut MonitorState, host: &Host, fence: 
             }),
         };
         if fenced && state.begin_attempt(vm.id, Instant::now()) {
-            failover_vm(env, &vm, host).await;
+            failover_vm(env, &vm, host, fence).await;
         }
     }
 }
@@ -312,7 +312,7 @@ async fn storage_lease_fences(env: &App, vm: &Vm) -> Result<bool, sqlx::Error> {
         .any(|pool| pool.pool_type == StoragePoolType::Nfs))
 }
 
-async fn failover_vm(env: &App, vm: &Vm, dead_host: &Host) {
+async fn failover_vm(env: &App, vm: &Vm, dead_host: &Host, fence: Fence) {
     info!(
         "HA monitor: failing over VM {} ({}) from dead host {} ({})",
         vm.name, vm.id, dead_host.name, dead_host.id
@@ -349,7 +349,7 @@ async fn failover_vm(env: &App, vm: &Vm, dead_host: &Host) {
         );
     }
 
-    let moved = match move_off_dead_host(env, vm, dead_host).await {
+    let moved = match move_off_dead_host(env, vm, dead_host, fence).await {
         Ok(moved) => moved,
         Err(error) => {
             warn!(
@@ -423,19 +423,33 @@ async fn start_on_target(env: App, vm: Vm, dead_host: Host, moved: FailoverMove,
 }
 
 /// Pick a host for the VM and point the VM at it, `Created` there.
-async fn move_off_dead_host(env: &App, vm: &Vm, dead_host: &Host) -> Result<FailoverMove, Error> {
+async fn move_off_dead_host(
+    env: &App,
+    vm: &Vm,
+    dead_host: &Host,
+    fence: Fence,
+) -> Result<FailoverMove, Error> {
     let required_pool_ids = shared_disk_pool_ids(env, vm).await?;
     let gpu_request = gpu_request_for_vm(env, vm).await?;
     let target =
         pick_failover_host(env, vm, dead_host.id, &required_pool_ids, &gpu_request).await?;
 
-    // Best-effort: if the dead host is partially alive, remove the old copy
-    // before starting elsewhere. Use a short timeout since the host is
-    // already known to be unreachable.
-    let old_client = NodeClient::new(&dead_host.address, dead_host.port as u16);
-    let cleanup_timeout = Duration::from_secs(2);
-    let _ = tokio::time::timeout(cleanup_timeout, old_client.force_stop_vm(vm.id)).await;
-    let _ = tokio::time::timeout(cleanup_timeout, old_client.delete_vm(vm.id)).await;
+    match fence {
+        // The host may have come back since the probe: a copy still running
+        // there is one the operator says isn't, so remove it before starting
+        // elsewhere. Best-effort, with a short timeout, as the host most
+        // likely still doesn't answer.
+        Fence::Confirmed => {
+            let old_client = NodeClient::new(&dead_host.address, dead_host.port as u16);
+            let cleanup_timeout = Duration::from_secs(2);
+            let _ = tokio::time::timeout(cleanup_timeout, old_client.force_stop_vm(vm.id)).await;
+            let _ = tokio::time::timeout(cleanup_timeout, old_client.delete_vm(vm.id)).await;
+        }
+        // A copy still running there holds its disk's lock, which fails the
+        // start elsewhere: the lock decides where the VM runs, and a host
+        // back since the probe keeps it.
+        Fence::StorageLease => {}
+    }
 
     let previous_status =
         move_vm_to_failover_target(env, vm, dead_host.id, target.id, &gpu_request).await?;

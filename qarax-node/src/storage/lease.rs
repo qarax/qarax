@@ -17,10 +17,10 @@
 //! later), which the node reads without asking the server: that can't hang on
 //! a server that doesn't answer.
 
-use std::sync::Arc;
+use std::collections::HashSet;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use futures::future::join_all;
 use tracing::{error, warn};
 
 use crate::rpc::node::{VmConfig, VmStatus};
@@ -29,9 +29,12 @@ use crate::vmm::VmmManager;
 /// Where NFS pools are mounted, each in a directory named after its id.
 const POOLS_DIR: &str = "/var/lib/qarax/pools/";
 
-/// How often the node reads its NFS leases: many times within the shortest
-/// lease a server gives (10 s).
-const CHECK_INTERVAL: Duration = Duration::from_secs(1);
+/// How often the node reads its NFS leases. The kernel counts a lease from
+/// when it sent the renewal and the server from when it got it, so the kernel
+/// sees the lease run out first: a node that looks this often kills the VM
+/// before the server can give its lock to another host. A read takes tens of
+/// microseconds.
+const CHECK_INTERVAL: Duration = Duration::from_millis(100);
 
 /// The ids of the pools whose NFS lease has run out, from `mountstats`, the
 /// text of `/proc/self/mountstats`. Each NFSv4 mount's `nfsv4:` line says
@@ -83,48 +86,67 @@ fn on_pools(config: &VmConfig, pools: &[String]) -> bool {
 /// Kill, for as long as the node runs, the VMs of `managers` that may still
 /// run and have a disk on a pool whose NFS lease ran out.
 pub async fn fence_vms(managers: Vec<Arc<dyn VmmManager>>) {
+    let killing = Killing::default();
     let mut ticker = tokio::time::interval(CHECK_INTERVAL);
     loop {
         ticker.tick().await;
-        let mountstats = match tokio::fs::read_to_string("/proc/self/mountstats").await {
-            Ok(text) => text,
-            Err(e) => {
-                warn!("Can't read the NFS leases in /proc/self/mountstats: {e}");
-                continue;
-            }
-        };
-        let expired = expired_pools(&mountstats);
-        if expired.is_empty() {
-            continue;
+        match tokio::fs::read_to_string("/proc/self/mountstats").await {
+            Ok(mountstats) => killing.start(&managers, &expired_pools(&mountstats)).await,
+            Err(e) => warn!("Can't read the NFS leases in /proc/self/mountstats: {e}"),
         }
-        for manager in &managers {
-            let doomed: Vec<String> = manager
+    }
+}
+
+/// The ids of the VMs being killed for a lease that ran out.
+#[derive(Clone, Default)]
+struct Killing(Arc<Mutex<HashSet<String>>>);
+
+impl Killing {
+    /// Start killing the VMs of `managers` that may still run and have a disk
+    /// on one of the `expired` pools, but for those being killed already.
+    /// It doesn't wait for the kills: a killed VMM's guest stops at once, but
+    /// the VMM exits only once its NFS server answers, which may be never,
+    /// and other pools' leases may run out meanwhile.
+    async fn start(&self, managers: &[Arc<dyn VmmManager>], expired: &[String]) {
+        if expired.is_empty() {
+            return;
+        }
+        for manager in managers {
+            let doomed = manager
                 .list_vms()
                 .await
                 .into_iter()
                 .filter(|vm| !matches!(vm.status(), VmStatus::Created | VmStatus::Shutdown))
                 .filter_map(|vm| vm.config)
-                .filter(|config| on_pools(config, &expired))
-                .map(|config| config.vm_id)
-                .collect();
-            join_all(doomed.iter().map(|vm_id| async move {
+                .filter(|config| on_pools(config, expired))
+                .map(|config| config.vm_id);
+            for vm_id in doomed {
+                if !self.0.lock().unwrap().insert(vm_id.clone()) {
+                    continue;
+                }
                 error!(
                     vm_id,
                     "The NFS lease of a pool with this VM's disk ran out, so another host may start the VM: killing it here"
                 );
-                if let Err(e) = manager.force_stop_vm(vm_id).await {
-                    error!(vm_id, "Failed to kill the VM: {e}");
-                }
-            }))
-            .await;
+                let (manager, killing) = (manager.clone(), self.clone());
+                tokio::spawn(async move {
+                    if let Err(e) = manager.force_stop_vm(&vm_id).await {
+                        error!(vm_id, "Failed to kill the VM: {e}");
+                    }
+                    killing.0.lock().unwrap().remove(&vm_id);
+                });
+            }
         }
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use std::path::{Path, PathBuf};
+
     use super::*;
-    use crate::rpc::node::DiskConfig;
+    use crate::rpc::node::{DiskConfig, VmState};
+    use crate::vmm::VmmError;
 
     const POOL: &str = "753ff67e-b443-4e25-a4ed-7b0d2529a8dd";
     const OTHER_POOL: &str = "00695111-c5e5-4e7d-9b36-fee8532da778";
@@ -178,5 +200,126 @@ mod tests {
         ));
         // A pool whose id starts like another's isn't that one.
         assert!(!on_pools(&vm(&format!("{POOLS_DIR}{POOL}0/disk")), &pools));
+    }
+
+    /// Running VMs, each with a disk on a pool, whose kills never end, as a
+    /// VMM's exit waits on an NFS server that doesn't answer.
+    struct HangingKills {
+        vms: Vec<VmState>,
+        killed: Mutex<Vec<String>>,
+    }
+
+    impl HangingKills {
+        fn new(vms: &[(&str, &str)]) -> Self {
+            let vm = |(vm_id, pool): &(&str, &str)| VmState {
+                config: Some(VmConfig {
+                    vm_id: vm_id.to_string(),
+                    disks: vec![DiskConfig {
+                        path: Some(format!("{POOLS_DIR}{pool}/disk")),
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                }),
+                status: VmStatus::Running.into(),
+                ..Default::default()
+            };
+            Self {
+                vms: vms.iter().map(vm).collect(),
+                killed: Default::default(),
+            }
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl VmmManager for HangingKills {
+        async fn list_vms(&self) -> Vec<VmState> {
+            self.vms.clone()
+        }
+
+        async fn force_stop_vm(&self, vm_id: &str) -> Result<(), VmmError> {
+            self.killed.lock().unwrap().push(vm_id.to_string());
+            std::future::pending().await
+        }
+
+        async fn create_vm(&self, _: VmConfig) -> Result<VmState, VmmError> {
+            unreachable!()
+        }
+        async fn start_vm(&self, _: &str) -> Result<(), VmmError> {
+            unreachable!()
+        }
+        async fn stop_vm(&self, _: &str) -> Result<(), VmmError> {
+            unreachable!()
+        }
+        async fn pause_vm(&self, _: &str) -> Result<(), VmmError> {
+            unreachable!()
+        }
+        async fn resume_vm(&self, _: &str) -> Result<(), VmmError> {
+            unreachable!()
+        }
+        async fn delete_vm(&self, _: &str) -> Result<(), VmmError> {
+            unreachable!()
+        }
+        async fn get_vm_info(&self, _: &str) -> Result<VmState, VmmError> {
+            unreachable!()
+        }
+        async fn snapshot_vm(&self, _: &str, _: &str, _: Vec<String>) -> Result<(), VmmError> {
+            unreachable!()
+        }
+        async fn restore_vm(&self, _: &str, _: &str) -> Result<(), VmmError> {
+            unreachable!()
+        }
+        async fn suspend_vm(&self, _: &str) -> Result<(), VmmError> {
+            unreachable!()
+        }
+        async fn wake_vm(&self, _: &str) -> Result<(), VmmError> {
+            unreachable!()
+        }
+        async fn resume_woken(&self, _: &str) -> Result<(), VmmError> {
+            unreachable!()
+        }
+        fn is_suspended(&self, _: &str) -> bool {
+            unreachable!()
+        }
+        async fn recover_vms(&self) {
+            unreachable!()
+        }
+        fn runtime_dir(&self) -> &Path {
+            unreachable!()
+        }
+        fn api_socket(&self, _: &str) -> PathBuf {
+            unreachable!()
+        }
+        async fn guest_agent_socket(&self, _: &str) -> Result<PathBuf, VmmError> {
+            unreachable!()
+        }
+    }
+
+    /// A VMM whose exit hangs on its NFS server holds up neither the next
+    /// look at the leases nor the kill of a VM on another pool whose lease
+    /// runs out meanwhile, and isn't killed again while its kill goes on.
+    #[tokio::test]
+    async fn a_kill_that_hangs_holds_up_no_other() {
+        let manager = Arc::new(HangingKills::new(&[("a", POOL), ("b", OTHER_POOL)]));
+        let managers = [manager.clone() as Arc<dyn VmmManager>];
+        let killing = Killing::default();
+        let looks = async {
+            killing.start(&managers, &[POOL.to_string()]).await;
+            killing.start(&managers, &[POOL.to_string()]).await;
+            killing
+                .start(&managers, &[POOL.to_string(), OTHER_POOL.to_string()])
+                .await;
+        };
+        tokio::time::timeout(Duration::from_secs(5), looks)
+            .await
+            .expect("a look at the leases waited for a kill");
+        let killed = async {
+            while manager.killed.lock().unwrap().len() < 2 {
+                tokio::task::yield_now().await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(5), killed)
+            .await
+            .expect("the kills never started");
+        assert_eq!(*manager.killed.lock().unwrap(), ["a", "b"]);
     }
 }
