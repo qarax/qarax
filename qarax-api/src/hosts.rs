@@ -74,6 +74,11 @@ pub enum HostStatus {
     Unknown,
     /// Registered but not probed yet, or a probe of an `Up` host failed.
     Down,
+    /// An operator confirmed that the host is off, or cut off from its shared
+    /// storage, so none of its VMs runs: its HA VMs fail over without
+    /// waiting, and stopping one of its VMs asks no node. Set from `Down`
+    /// only.
+    Fenced,
     /// A deploy or upgrade is running. Only that deploy moves the host on,
     /// to `Up` or `InstallationFailed`.
     Installing,
@@ -91,21 +96,27 @@ impl HostStatus {
     pub const NOT_INSTALLING: &[HostStatus] = &[
         HostStatus::Unknown,
         HostStatus::Down,
+        HostStatus::Fenced,
         HostStatus::InstallationFailed,
         HostStatus::Initializing,
         HostStatus::Maintenance,
         HostStatus::Up,
     ];
 
-    /// Whether an operator may set this status with `PATCH /hosts/{id}`.
-    /// The others record what qarax itself did to the host.
-    pub fn operator_settable(&self) -> bool {
+    /// The statuses from which an operator may set this one with
+    /// `PATCH /hosts/{id}`, or `None` for those that record what qarax itself
+    /// did to the host.
+    pub fn operator_sets_from(&self) -> Option<&'static [HostStatus]> {
         match self {
-            HostStatus::Up | HostStatus::Down | HostStatus::Maintenance => true,
+            HostStatus::Up | HostStatus::Down | HostStatus::Maintenance => {
+                Some(Self::NOT_INSTALLING)
+            }
+            // A host that still answers can't be off.
+            HostStatus::Fenced => Some(&[HostStatus::Down]),
             HostStatus::Unknown
             | HostStatus::Installing
             | HostStatus::InstallationFailed
-            | HostStatus::Initializing => false,
+            | HostStatus::Initializing => None,
         }
     }
 }

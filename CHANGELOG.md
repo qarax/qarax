@@ -68,7 +68,13 @@ The first release.
 - Hosts: deployment and upgrades as bootc appliances over SSH, maintenance and
   evacuation, placement policies (labels, affinity, spread), GPU passthrough
   and NUMA placement.
-- Live migration (TLS, postcopy), HA failover of VMs from dead hosts.
+- Live migration (TLS, postcopy). HA failover of VMs from dead hosts: once an
+  operator confirms a down host fenced, that is off or cut off from its shared
+  storage (`qarax host confirm-fenced`, `PATCH /v1/hosts/{id}` with status
+  `fenced`), its HA VMs start on other hosts, and its other VMs can be
+  stopped without it. Until then they wait, since a host cut off from the
+  control plane alone still runs them; `ha.fail_over_unfenced` fails them
+  over after `ha.failover_grace_seconds` instead, at that risk.
 - Snapshots and backups of VMs, which capture the VM's writable disks with
   its memory and put them back on restore, and backups of the control-plane
   database. A VM backup can be copied to another storage pool, such as one on

@@ -89,7 +89,7 @@ locally: `E2E_SHARD=2/5 ./run_e2e_tests.sh`.
 | `test_disk_resize.py` | Disk resize on a Shutdown VM grows the backing file on the node |
 | `test_firecracker.py` | Firecracker lifecycle, force stop, cloud-init, snapshot/restore, unsupported disk hotplug, host versions |
 | `test_gpu_scheduling.py` | A VM requesting a GPU is rejected when no host has one |
-| `test_ha_failover.py` | HA VMs restart on the surviving host when a node dies; non-HA VMs stay |
+| `test_ha_failover.py` | HA VMs restart on the surviving host once a dead node is confirmed fenced, not before; non-HA VMs stay |
 | `test_guest_networking.py` | DHCP, DNS, security groups between guests, and isolation between VPCs |
 | `test_hotplug.py` | Disk and NIC hotplug on running and Shutdown VMs |
 | `test_lifecycle_hooks.py` | Webhooks fire for a VM's status transitions; tag-scoped hooks sign each one, deletion included |

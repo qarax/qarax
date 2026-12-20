@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "\nSELECT id, name, address, port, host_user, credential_ref, status AS \"status: _\",\n       cloud_hypervisor_version, firecracker_version, kernel_version, node_version, erofs_image_boot,\n       last_deployed_image, reservation_class, placement_labels AS \"placement_labels: _\",\n       architecture, total_cpus, total_memory_bytes, available_memory_bytes, load_average,\n       disk_total_bytes, disk_available_bytes, resources_updated_at, installation_error\nFROM hosts\nWHERE status = 'DOWN'\n        ",
+  "query": "\nSELECT id, name, address, port, host_user, credential_ref, status AS \"status: _\",\n       cloud_hypervisor_version, firecracker_version, kernel_version, node_version, erofs_image_boot,\n       last_deployed_image, reservation_class, placement_labels AS \"placement_labels: _\",\n       architecture, total_cpus, total_memory_bytes, available_memory_bytes, load_average,\n       disk_total_bytes, disk_available_bytes, resources_updated_at, installation_error\nFROM hosts\nWHERE status IN ('DOWN', 'FENCED')\n        ",
   "describe": {
     "columns": [
       {
@@ -83,7 +83,8 @@
                 "INSTALLATION_FAILED",
                 "INITIALIZING",
                 "UP",
-                "MAINTENANCE"
+                "MAINTENANCE",
+                "FENCED"
               ]
             }
           }
@@ -313,5 +314,5 @@
       true
     ]
   },
-  "hash": "ce0e0c40ca1931d8eef2b03dd476f0ff953ab64912847a6991a990b86e9f3736"
+  "hash": "92df8e6bffdb39e784eddd8db8ae9a094766ef0949e080130dc4b612824dd2a9"
 }

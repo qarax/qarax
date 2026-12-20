@@ -48,14 +48,22 @@
 	type ActionState =
 		| { kind: 'idle' }
 		| { kind: 'confirming-evacuation' }
-		| { kind: 'running'; action: 'maintenance' | 'end-maintenance' | 'evacuate' }
+		| { kind: 'confirming-fence' }
+		| { kind: 'running'; action: RunningAction }
 		| { kind: 'failed'; message: string };
 	let action: ActionState = $state({ kind: 'idle' });
 
 	const message = (e: unknown) => (e instanceof Error ? e.message : String(e));
 
-	async function setStatus(status: 'maintenance' | 'up') {
-		action = { kind: 'running', action: status === 'up' ? 'end-maintenance' : 'maintenance' };
+	type RunningAction = 'maintenance' | 'end-maintenance' | 'fence' | 'evacuate';
+	const SETTING: Record<'maintenance' | 'up' | 'fenced', RunningAction> = {
+		maintenance: 'maintenance',
+		up: 'end-maintenance',
+		fenced: 'fence'
+	};
+
+	async function setStatus(status: 'maintenance' | 'up' | 'fenced') {
+		action = { kind: 'running', action: SETTING[status] };
 		try {
 			await call(api.PATCH('/v1/hosts/{host_id}', { ...path, body: { status } }));
 			action = { kind: 'idle' };
@@ -79,8 +87,7 @@
 		void detail.refresh();
 	}
 
-	const running = (name: 'maintenance' | 'end-maintenance' | 'evacuate') =>
-		action.kind === 'running' && action.action === name;
+	const running = (name: RunningAction) => action.kind === 'running' && action.action === name;
 	const notReported = 'Not reported';
 </script>
 
@@ -160,6 +167,18 @@
 							>
 								<span class="pf-v6-c-button__text">
 									{running('maintenance') ? 'Starting maintenance…' : 'Start maintenance'}
+								</span>
+							</button>
+						{/if}
+						{#if host.status === 'down'}
+							<button
+								class="pf-v6-c-button pf-m-secondary"
+								type="button"
+								disabled={busy}
+								onclick={() => (action = { kind: 'confirming-fence' })}
+							>
+								<span class="pf-v6-c-button__text">
+									{running('fence') ? 'Confirming…' : 'Confirm it is off'}
 								</span>
 							</button>
 						{/if}
@@ -462,6 +481,18 @@
 				qarax moves {vms.length === 1 ? 'its VM' : `its ${vms.length} VMs`} to other hosts one at a time
 				while they keep running, and puts {host.name} in maintenance so it takes no new ones. Only running
 				and paused VMs can move.
+			</ConfirmModal>
+		{/if}
+		{#if action.kind === 'confirming-fence'}
+			<ConfirmModal
+				title="Is {host.name} off?"
+				confirm="It is off"
+				onconfirm={() => setStatus('fenced')}
+				oncancel={() => (action = { kind: 'idle' })}
+			>
+				Confirm only once {host.name} is powered off, or cut off from its shared storage. qarax then starts
+				its HA VMs on other hosts, and its other VMs can be stopped without it. If it still runs them,
+				the copies write to the same disks and corrupt them.
 			</ConfirmModal>
 		{/if}
 	{/snippet}

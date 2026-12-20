@@ -83,7 +83,8 @@
                 "INSTALLATION_FAILED",
                 "INITIALIZING",
                 "UP",
-                "MAINTENANCE"
+                "MAINTENANCE",
+                "FENCED"
               ]
             }
           }
