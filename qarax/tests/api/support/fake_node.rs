@@ -5,10 +5,10 @@
 //! [`SNAPSHOT_REFUSAL`], and refuses every other call. It also answers
 //! ImportErofsImage with [`EROFS_PINNED_REF`], and keeps each CreateVM
 //! request, for what the control plane asks a node to boot, refusing it
-//! unless told to define VMs (it never boots one), and each VM it is told to
-//! delete, which it may have forgotten. It
-//! counts the connections it takes, and restarts, or stops answering without
-//! closing them, when told to. Its guest agents answer each call with the next
+//! unless told to define VMs (it never boots one), each VM it is told to
+//! force-stop, and each VM it is told to delete, which it may have forgotten.
+//! It counts the connections it takes, and restarts, stops answering without
+//! closing them, or fails the probe of whether it is up, when told to. Its guest agents answer each call with the next
 //! answer a test gave it ([`ForkingNode::answer_guest_call`]).
 
 use std::collections::VecDeque;
@@ -50,6 +50,7 @@ pub struct ForkingNode {
     port: u16,
     created: Arc<Mutex<Vec<node::VmConfig>>>,
     deleted: Arc<Mutex<Vec<String>>>,
+    force_stopped: Arc<Mutex<Vec<String>>>,
     forks: Arc<Mutex<Vec<node::ForkVmRequest>>>,
     seed_forks: Arc<Mutex<Vec<node::ForkVmRequest>>>,
     erofs_imports: Arc<Mutex<Vec<node::ImportErofsImageRequest>>>,
@@ -64,6 +65,7 @@ pub struct ForkingNode {
     frozen: Arc<AtomicBool>,
     defines_vms: Arc<AtomicBool>,
     forgot_vms: Arc<AtomicBool>,
+    fails_probes: Arc<AtomicBool>,
     server: Arc<Mutex<Option<Running>>>,
     guest: Arc<Mutex<GuestAgent>>,
 }
@@ -112,6 +114,11 @@ impl ForkingNode {
     /// The IDs of the VMs it was told to delete, oldest first.
     pub fn deleted(&self) -> Vec<String> {
         self.deleted.lock().unwrap().clone()
+    }
+
+    /// The IDs of the VMs it was told to force-stop, oldest first.
+    pub fn force_stopped(&self) -> Vec<String> {
+        self.force_stopped.lock().unwrap().clone()
     }
 
     /// The ForkVM requests it has answered, oldest first.
@@ -211,6 +218,13 @@ impl ForkingNode {
     /// its VMs' hypervisors dead.
     pub fn forget_vms(&self) {
         self.forgot_vms.store(true, Ordering::SeqCst);
+    }
+
+    /// Fail GetNodeInfo, the control plane's probe of whether a node is up,
+    /// and answer the rest: as a node that answers again just after a probe
+    /// of it timed out.
+    pub fn fail_probes(&self) {
+        self.fails_probes.store(true, Ordering::SeqCst);
     }
 
     fn serve(&self, listener: TcpListener) {
@@ -319,6 +333,7 @@ pub async fn add_forking_node_at(app: &TestApp, name: &str, address: &str) -> (U
         port,
         created: Default::default(),
         deleted: Default::default(),
+        force_stopped: Default::default(),
         forks: Default::default(),
         seed_forks: Default::default(),
         erofs_imports: Default::default(),
@@ -333,6 +348,7 @@ pub async fn add_forking_node_at(app: &TestApp, name: &str, address: &str) -> (U
         frozen: Default::default(),
         defines_vms: Default::default(),
         forgot_vms: Default::default(),
+        fails_probes: Default::default(),
         server: Default::default(),
         guest: Default::default(),
     };
@@ -468,6 +484,14 @@ vm_service! {
             Ok(Response::new(()))
         }
 
+        async fn force_stop_vm(
+            &self,
+            request: Request<node::VmId>,
+        ) -> Result<Response<()>, Status> {
+            self.force_stopped.lock().unwrap().push(request.into_inner().id);
+            Ok(Response::new(()))
+        }
+
         async fn suspend_vm(&self, request: Request<node::VmId>) -> Result<Response<()>, Status> {
             self.suspended.lock().unwrap().push(request.into_inner().id);
             Ok(Response::new(()))
@@ -518,6 +542,9 @@ vm_service! {
             &self,
             _: Request<()>,
         ) -> Result<Response<node::NodeInfo>, Status> {
+            if self.fails_probes.load(Ordering::SeqCst) {
+                return Err(Status::unavailable("the probe timed out"));
+            }
             Ok(Response::new(node::NodeInfo {
                 hostname: "forking-node".to_string(),
                 cloud_hypervisor_version: "v55.0".to_string(),
@@ -577,7 +604,6 @@ vm_service! {
     }
     start_vm(node::VmId) -> ();
     stop_vm(node::VmId) -> ();
-    force_stop_vm(node::VmId) -> ();
     restore_vm(node::RestoreVmRequest) -> ();
     delete_snapshot(node::DeleteSnapshotRequest) -> ();
     get_vm_info(node::VmId) -> node::VmState;
