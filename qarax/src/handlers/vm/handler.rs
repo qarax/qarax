@@ -1349,6 +1349,23 @@ pub async fn keepalive(
 /// Kick off an async VM start: validate state, build CreateVmRequest, spawn background task.
 /// Returns the job ID.
 pub(crate) async fn start_vm_internal(env: &App, vm_id: Uuid) -> Result<Uuid> {
+    let start = begin_vm_start(env, vm_id).await?;
+    tokio::spawn(start.boot);
+    Ok(start.job_id)
+}
+
+/// A VM's start past its checks: its job exists, and the VM is `Pending`.
+pub(crate) struct VmStart {
+    pub job_id: Uuid,
+    /// Defines the VM on its node when it has to and boots it, then moves
+    /// the VM on and ends the job. Its error is the job's, given once the VM
+    /// is back in the status it was started from.
+    pub boot: futures::future::BoxFuture<'static, std::result::Result<(), String>>,
+}
+
+/// Start VM `vm_id` up to its boot, which the caller runs: on a task of its
+/// own, or awaited by a caller that acts on how the start ended.
+pub(crate) async fn begin_vm_start(env: &App, vm_id: Uuid) -> Result<VmStart> {
     let vm = vms::get(env.pool(), vm_id).await?;
     VmOp::Start.check(vm.status)?;
 
@@ -1410,7 +1427,7 @@ pub(crate) async fn start_vm_internal(env: &App, vm_id: Uuid) -> Result<Uuid> {
     let db_pool = env.pool_arc();
     let env_for_start = env.clone();
 
-    tokio::spawn(async move {
+    let boot = async move {
         tracing::info!(vm_id = %vm_id, job_id = %job_id, "Starting async VM start");
         #[cfg(feature = "otel")]
         let start_time = Instant::now();
@@ -1441,19 +1458,18 @@ pub(crate) async fn start_vm_internal(env: &App, vm_id: Uuid) -> Result<Uuid> {
                 let _ = jobs::mark_failed(db_pool, job_id, &msg).await;
                 #[cfg(feature = "otel")]
                 record_vm_start_metric("failed");
+                msg
             }
         };
 
         if let Err(e) = jobs::mark_running(&db_pool, job_id).await {
-            fail(format!("failed to mark job as running: {e}")).await;
-            return;
+            return Err(fail(format!("failed to mark job as running: {e}")).await);
         }
 
         let node_client = NodeClient::new(&host.address, host.port as u16);
 
         if let Err(msg) = ensure_vm_start_allowed(&db_pool, vm_id).await {
-            fail(msg).await;
-            return;
+            return Err(fail(msg).await);
         }
 
         // A VM is defined on its node when it first starts (`Created`). A node
@@ -1466,44 +1482,42 @@ pub(crate) async fn start_vm_internal(env: &App, vm_id: Uuid) -> Result<Uuid> {
                 match build_create_vm_request(&env_for_start, &vm).await {
                     Ok(req) => Some(req),
                     Err(e) => {
-                        fail(format!("defining the VM on its node again failed: {e:#}")).await;
-                        return;
+                        return Err(fail(format!(
+                            "defining the VM on its node again failed: {e:#}"
+                        ))
+                        .await);
                     }
                 }
             }
             None => None,
         };
+        let defined_here = create_req.is_some();
         if let Some(req) = create_req {
             if let Err(e) = node_client.create_vm(req).await {
-                fail(format!("create_vm failed: {:#}", e)).await;
-                return;
+                return Err(fail(format!("create_vm failed: {:#}", e)).await);
             }
-
-            if let Err(msg) = ensure_vm_start_allowed(&db_pool, vm_id).await {
-                let _ = node_client.delete_vm(vm_id).await;
-                fail(msg).await;
-                return;
-            }
-
             let _ = jobs::update_progress(&db_pool, job_id, 50).await;
         }
 
-        if let Err(msg) = ensure_vm_start_allowed(&db_pool, vm_id).await {
-            fail(msg).await;
-            return;
+        let booted = async {
+            ensure_vm_start_allowed(&db_pool, vm_id).await?;
+            // Before boot, so the guest never runs without its security groups.
+            network_policy::sync_vm_firewall_on_host(env_for_start.pool(), vm_id, host.id)
+                .await
+                .map_err(|e| format!("sync_vm_firewall failed: {e}"))?;
+            node_client
+                .start_vm(vm_id)
+                .await
+                .map_err(|e| format!("start_vm failed: {e:#}"))
         }
-
-        // Before boot, so the guest never runs without its security groups.
-        if let Err(e) =
-            network_policy::sync_vm_firewall_on_host(env_for_start.pool(), vm_id, host.id).await
-        {
-            fail(format!("sync_vm_firewall failed: {e}")).await;
-            return;
-        }
-
-        if let Err(e) = node_client.start_vm(vm_id).await {
-            fail(format!("start_vm failed: {:#}", e)).await;
-            return;
+        .await;
+        if let Err(msg) = booted {
+            // The VM this start defined goes again: a node refuses to define
+            // a VM twice, so the next start could not define it.
+            if defined_here {
+                let _ = node_client.delete_vm(vm_id).await;
+            }
+            return Err(fail(msg).await);
         }
 
         let _ = vms::transition(&db_pool, vm_id, &[VmStatus::Pending], VmStatus::Running).await;
@@ -1512,9 +1526,13 @@ pub(crate) async fn start_vm_internal(env: &App, vm_id: Uuid) -> Result<Uuid> {
         record_vm_start_metric("success");
 
         tracing::info!(vm_id = %vm_id, job_id = %job_id, "VM start job completed");
-    });
+        Ok(())
+    };
 
-    Ok(job_id)
+    Ok(VmStart {
+        job_id,
+        boot: Box::pin(boot),
+    })
 }
 
 /// Whether the VM's node answers that it doesn't have the VM. Any other error

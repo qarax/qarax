@@ -74,7 +74,9 @@ The first release.
   `fenced`), its HA VMs start on other hosts, and its other VMs can be
   stopped without it. Until then they wait, since a host cut off from the
   control plane alone still runs them; `ha.fail_over_unfenced` fails them
-  over after `ha.failover_grace_seconds` instead, at that risk.
+  over after `ha.failover_grace_seconds` instead, at that risk. An HA VM that
+  doesn't start where it was failed over to goes back to its host as it was,
+  and is tried again after `ha.retry_cooldown_seconds`.
 - Snapshots and backups of VMs, which capture the VM's writable disks with
   its memory and put them back on restore, and backups of the control-plane
   database. A VM backup can be copied to another storage pool, such as one on
