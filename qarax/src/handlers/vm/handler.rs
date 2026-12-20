@@ -1572,20 +1572,23 @@ pub async fn stop(
 ) -> Result<axum::response::Response> {
     VmOp::Stop.check(vms::get(env.pool(), vm_id).await?.status)?;
     let host = host_for_vm(&env, vm_id).await?;
-    let node_client = NodeClient::new(&host.address, host.port as u16);
-    match node_client.stop_vm(vm_id).await {
-        Ok(()) => {}
-        Err(e)
-            if e.downcast_ref::<crate::errors::Error>()
-                .map(|e| matches!(e, crate::errors::Error::NotFound))
-                .unwrap_or(false) =>
-        {
-            // VM process already gone on the node — treat as already stopped
-            tracing::warn!(vm_id = %vm_id, "VM not found on node during stop, treating as already stopped");
-        }
-        Err(e) => {
-            tracing::error!("Failed to stop VM on qarax-node: {}", e);
-            return Err(crate::errors::Error::InternalServerError);
+    // A fenced host runs none of its VMs, and may never answer again.
+    if host.status != HostStatus::Fenced {
+        let node_client = NodeClient::new(&host.address, host.port as u16);
+        match node_client.stop_vm(vm_id).await {
+            Ok(()) => {}
+            Err(e)
+                if e.downcast_ref::<crate::errors::Error>()
+                    .map(|e| matches!(e, crate::errors::Error::NotFound))
+                    .unwrap_or(false) =>
+            {
+                // VM process already gone on the node — treat as already stopped
+                tracing::warn!(vm_id = %vm_id, "VM not found on node during stop, treating as already stopped");
+            }
+            Err(e) => {
+                tracing::error!("Failed to stop VM on qarax-node: {}", e);
+                return Err(crate::errors::Error::InternalServerError);
+            }
         }
     }
 
@@ -1628,19 +1631,22 @@ pub async fn force_stop(
     Path(vm_id): Path<Uuid>,
 ) -> Result<axum::response::Response> {
     let host = host_for_vm(&env, vm_id).await?;
-    let node_client = NodeClient::new(&host.address, host.port as u16);
-    match node_client.force_stop_vm(vm_id).await {
-        Ok(()) => {}
-        Err(e)
-            if e.downcast_ref::<crate::errors::Error>()
-                .map(|e| matches!(e, crate::errors::Error::NotFound))
-                .unwrap_or(false) =>
-        {
-            tracing::warn!(vm_id = %vm_id, "VM not found on node during force stop, treating as already stopped");
-        }
-        Err(e) => {
-            tracing::error!("Failed to force stop VM on qarax-node: {}", e);
-            return Err(crate::errors::Error::InternalServerError);
+    // A fenced host runs none of its VMs, and may never answer again.
+    if host.status != HostStatus::Fenced {
+        let node_client = NodeClient::new(&host.address, host.port as u16);
+        match node_client.force_stop_vm(vm_id).await {
+            Ok(()) => {}
+            Err(e)
+                if e.downcast_ref::<crate::errors::Error>()
+                    .map(|e| matches!(e, crate::errors::Error::NotFound))
+                    .unwrap_or(false) =>
+            {
+                tracing::warn!(vm_id = %vm_id, "VM not found on node during force stop, treating as already stopped");
+            }
+            Err(e) => {
+                tracing::error!("Failed to force stop VM on qarax-node: {}", e);
+                return Err(crate::errors::Error::InternalServerError);
+            }
         }
     }
 

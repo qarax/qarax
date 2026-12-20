@@ -21,7 +21,8 @@
                       "INSTALLATION_FAILED",
                       "INITIALIZING",
                       "UP",
-                      "MAINTENANCE"
+                      "MAINTENANCE",
+                      "FENCED"
                     ]
                   }
                 }
@@ -40,7 +41,8 @@
                 "INSTALLATION_FAILED",
                 "INITIALIZING",
                 "UP",
-                "MAINTENANCE"
+                "MAINTENANCE",
+                "FENCED"
               ]
             }
           }

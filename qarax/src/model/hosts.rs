@@ -679,8 +679,9 @@ WHERE status = 'UP'
     Ok(rows.into_iter().map(Host::from).collect())
 }
 
-/// Return all DOWN hosts (candidates for HA failover).
-pub async fn list_down(pool: &PgPool) -> Result<Vec<Host>, sqlx::Error> {
+/// Hosts that stopped answering, whether or not an operator has confirmed
+/// them fenced: the HA monitor's to fail over from.
+pub async fn list_down_or_fenced(pool: &PgPool) -> Result<Vec<Host>, sqlx::Error> {
     let rows = sqlx::query_as!(
         HostRow,
         r#"
@@ -690,7 +691,7 @@ SELECT id, name, address, port, host_user, credential_ref, status AS "status: _"
        architecture, total_cpus, total_memory_bytes, available_memory_bytes, load_average,
        disk_total_bytes, disk_available_bytes, resources_updated_at, installation_error
 FROM hosts
-WHERE status = 'DOWN'
+WHERE status IN ('DOWN', 'FENCED')
         "#,
     )
     .fetch_all(pool)

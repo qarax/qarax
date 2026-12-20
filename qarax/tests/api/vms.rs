@@ -2050,6 +2050,44 @@ async fn stopping_a_vm_on_an_unreachable_node_fails_and_leaves_it_running() {
     }
 }
 
+/// A host an operator confirmed fenced runs none of its VMs, so stopping one
+/// asks no node.
+#[tokio::test]
+async fn stopping_a_vm_on_a_fenced_host_needs_no_node() {
+    let app = spawn_app().await;
+    let client = reqwest::Client::new();
+    // No qarax-node listens on a test host's port.
+    let host_id = add_up_host(&client, &app.address, "fenced-host").await;
+    let vms_on_host: Vec<Uuid> = [
+        running_vm(&app, host_id, false).await,
+        running_vm(&app, host_id, false).await,
+    ]
+    .into();
+    for status in ["down", "fenced"] {
+        let res = client
+            .patch(format!("{}/hosts/{host_id}", app.address))
+            .json(&json!({ "status": status }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK, "{status}");
+    }
+
+    for (op, vm_id) in ["stop", "force-stop"].into_iter().zip(vms_on_host) {
+        let res = client
+            .post(format!("{}/vms/{vm_id}/{op}", app.address))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK, "{op}");
+        assert_eq!(
+            vms::get(&app.pool, vm_id).await.unwrap().status,
+            VmStatus::Shutdown,
+            "{op}"
+        );
+    }
+}
+
 /// A running VM past its idle timeout is suspended on its node. One that
 /// isn't running or has no timeout is left as it is.
 #[tokio::test]

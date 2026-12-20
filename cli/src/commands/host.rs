@@ -105,6 +105,16 @@ enum HostCommand {
         #[command(subcommand)]
         command: MaintenanceCommand,
     },
+    /// Confirm that a down host is off, so its HA VMs fail over
+    ///
+    /// Confirm only once the host is powered off, or cut off from its shared
+    /// storage: its HA VMs then start on other hosts, and its other VMs can be
+    /// stopped without it. If it still runs them, the copies write to the same
+    /// disks and corrupt them.
+    ConfirmFenced {
+        /// Host name or ID
+        host: String,
+    },
     /// Manage host placement metadata used by the scheduler
     Placement {
         #[command(subcommand)]
@@ -281,21 +291,13 @@ pub async fn run(args: HostArgs, client: &Client, output: OutputFormat) -> anyho
             println!("Node upgrade started: {host}");
             Ok(())
         }
-        HostCommand::Maintenance { command } => {
-            let (host, status) = match command {
-                MaintenanceCommand::Enter { host } => (host, HostStatus::Maintenance),
-                MaintenanceCommand::Exit { host } => (host, HostStatus::Up),
-            };
-            let id = resolve::<Host>(client, &host).await?;
-            let request = UpdateHostRequest { status };
-            client
-                .patch(&format!("/hosts/{id}"))
-                .json(&request)
-                .call()
-                .await?;
-            println!("Host {host} is now {}", request.status);
-            Ok(())
-        }
+        HostCommand::Maintenance { command } => match command {
+            MaintenanceCommand::Enter { host } => {
+                set_status(client, &host, HostStatus::Maintenance).await
+            }
+            MaintenanceCommand::Exit { host } => set_status(client, &host, HostStatus::Up).await,
+        },
+        HostCommand::ConfirmFenced { host } => set_status(client, &host, HostStatus::Fenced).await,
         HostCommand::Placement {
             command:
                 PlacementCommand::Set {
@@ -353,6 +355,18 @@ pub async fn run(args: HostArgs, client: &Client, output: OutputFormat) -> anyho
             emit(&resources, output)
         }
     }
+}
+
+async fn set_status(client: &Client, host: &str, status: HostStatus) -> anyhow::Result<()> {
+    let id = resolve::<Host>(client, host).await?;
+    let request = UpdateHostRequest { status };
+    client
+        .patch(&format!("/hosts/{id}"))
+        .json(&request)
+        .call()
+        .await?;
+    println!("Host {host} is now {}", request.status);
+    Ok(())
 }
 
 /// The host `name_or_id` names, from the list of hosts: the API has no GET

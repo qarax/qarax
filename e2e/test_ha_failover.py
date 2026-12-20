@@ -1,13 +1,16 @@
 """
 E2E tests for automatic HA failover.
 
-These tests verify that when a host dies, VMs created with ha_enabled are
-automatically restarted on another host, while non-HA VMs stay put:
+These tests verify that when a host dies and an operator confirms it fenced,
+VMs created with ha_enabled are restarted on another host, while non-HA VMs
+stay put:
 - Both VMs are pinned to one host (the other is put in maintenance during
   creation), then that host's qarax-node container is stopped.
-- The control plane marks the host DOWN, and after the HA grace period
-  (HA_FAILOVER_GRACE_SECONDS, set low in docker-compose.yml) the HA monitor
-  cold-restarts the HA VM on the surviving host.
+- The control plane marks the host DOWN. Past the HA grace period
+  (HA_FAILOVER_GRACE_SECONDS, set low in docker-compose.yml) the HA VM still
+  stays: nobody has confirmed that the host runs none of its VMs.
+- Once the host is confirmed fenced, the HA monitor cold-restarts the HA VM
+  on the surviving host.
 - The non-HA VM must not be rescheduled.
 
 Prerequisites (provided by docker-compose.yml):
@@ -30,6 +33,9 @@ FAILOVER_TIMEOUT = 180
 # The resource monitor marks an unreachable host DOWN on its next 30s tick, so
 # waiting exactly one period can miss it.
 HOST_DOWN_TIMEOUT = 60
+# The HA grace period and three HA ticks (both 5 s in docker-compose.yml):
+# long enough for a failover that didn't wait for the fence to have started.
+UNFENCED_WAIT = 20
 
 
 async def _wait_for_failover(client, vm_id, source_host_id, timeout=FAILOVER_TIMEOUT):
@@ -52,7 +58,8 @@ async def test_ha_failover_on_host_failure(client, two_hosts):
     Full HA failover lifecycle:
     - Pin one HA VM and one non-HA VM to host A (host B in maintenance)
     - Stop host A's qarax-node container
-    - Assert the HA VM is restarted RUNNING on host B
+    - Assert the HA VM stays on host A until host A is confirmed fenced
+    - Assert the HA VM is then restarted RUNNING on host B
     - Assert the non-HA VM is not rescheduled
     """
     # host1 is the qarax-node service, host2 qarax-node-2.
@@ -88,6 +95,15 @@ async def test_ha_failover_on_host_failure(client, two_hosts):
 
         # The dead host must be marked DOWN before failover can start.
         await wait_for_host_status(client, host1_id, "down", timeout=HOST_DOWN_TIMEOUT)
+
+        # A down host may only be cut off from the control plane, still running
+        # the VM: it stays until someone confirms the host is off. This checks
+        # that nothing happens, so it sleeps rather than polls for a state.
+        await asyncio.sleep(UNFENCED_WAIT)
+        vm = await client.get(f"/vms/{ha_vm_id}")
+        assert vm["host_id"] == host1_id, "HA VM failed over from an unfenced host"
+
+        await client.patch(f"/hosts/{host1_id}", json={"status": "fenced"})
 
         # The HA VM must come back RUNNING on the surviving host.
         vm = await _wait_for_failover(client, ha_vm_id, host1_id)

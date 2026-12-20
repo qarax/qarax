@@ -665,7 +665,7 @@ paths:
         '409':
           description: Host is being installed
         '422':
-          description: Status is not up, down or maintenance
+          description: Status is not up, down, maintenance or fenced, or fenced for a host that is not down
         '500':
           description: Internal server error
   /v1/hosts/{host_id}/deploy:
@@ -4648,6 +4648,7 @@ components:
       enum:
       - unknown
       - down
+      - fenced
       - installing
       - installation_failed
       - initializing

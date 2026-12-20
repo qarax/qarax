@@ -63,6 +63,7 @@ export const SNAPSHOT_STATUS: Record<SnapshotStatus, StatusLook> = {
 export const HOST_STATUS: Record<HostStatus, StatusLook> = {
 	up: { tone: 'run', text: 'Up' },
 	down: { tone: 'fault', text: 'Down' },
+	fenced: { tone: 'idle', text: 'Fenced' },
 	installing: { tone: 'busy', text: 'Installing' },
 	installation_failed: { tone: 'fault', text: 'Installation failed' },
 	maintenance: { tone: 'hold', text: 'Maintenance' },

@@ -327,7 +327,7 @@ pub async fn add(
         (status = 200, description = "Host updated successfully"),
         (status = 404, description = "Host not found"),
         (status = 409, description = "Host is being installed"),
-        (status = 422, description = "Status is not up, down or maintenance"),
+        (status = 422, description = "Status is not up, down, maintenance or fenced, or fenced for a host that is not down"),
         (status = 500, description = "Internal server error")
     ),
     tag = "hosts"
@@ -337,21 +337,36 @@ pub async fn update(
     Extension(env): Extension<App>,
     Path(host_id): Path<Uuid>,
     Json(body): Json<UpdateHostRequest>,
-) -> Result<ApiResponse<()>> {
-    if !body.status.operator_settable() {
+) -> Result<axum::response::Response> {
+    let Some(from) = body.status.operator_sets_from() else {
         return Err(crate::errors::Error::UnprocessableEntity(format!(
-            "host status {} is set by qarax itself; set up, down or maintenance",
+            "host status {} is set by qarax itself; set up, down, maintenance or fenced",
             body.status
         )));
-    }
-    hosts::require_by_id(env.pool(), host_id).await?;
-    if !hosts::transition(env.pool(), host_id, HostStatus::NOT_INSTALLING, body.status).await? {
-        return Err(host_installing(host_id));
+    };
+    let host = hosts::require_by_id(env.pool(), host_id).await?;
+    if !hosts::transition(env.pool(), host_id, from, body.status.clone()).await? {
+        return Err(match host.status {
+            HostStatus::Installing => host_installing(host_id),
+            // Only fenced is set from fewer statuses than every one but
+            // installing.
+            current => crate::errors::Error::UnprocessableEntity(format!(
+                "host {} is {current}, not down: only a host that stopped answering can be confirmed fenced",
+                host.name
+            )),
+        });
     }
     Ok(ApiResponse {
         data: (),
         code: StatusCode::OK,
-    })
+    }
+    .with_audit_event(AuditEvent {
+        action: AuditAction::Update,
+        resource_type: AuditResourceType::Host,
+        resource_id: host_id,
+        resource_name: Some(host.name),
+        metadata: Some(serde_json::json!({ "status": body.status })),
+    }))
 }
 
 #[utoipa::path(

@@ -25,6 +25,7 @@ scheduling:
 #   registry_url: "http://registry.example.com:5000"
 ha:
   enabled: true
+  fail_over_unfenced: false
   failover_grace_seconds: 60
   check_interval_seconds: 15
   retry_cooldown_seconds: 120

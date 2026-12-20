@@ -101,8 +101,9 @@ async fn test_deploy_resolves_file_credential_without_exposing_it() {
     assert_eq!(response.status(), StatusCode::ACCEPTED);
 }
 
-/// Operators set up, down or maintenance. The other statuses record what
-/// qarax did to the host, and a host is out of reach while a deploy runs.
+/// Operators set up, down or maintenance, and confirm a down host fenced.
+/// The other statuses record what qarax did to the host, and a host is out
+/// of reach while a deploy runs.
 #[tokio::test]
 async fn test_update_host_status_is_limited_to_operator_statuses() {
     let app = spawn_app().await;
@@ -132,6 +133,18 @@ async fn test_update_host_status_is_limited_to_operator_statuses() {
         set_status("maintenance").await.unwrap().status(),
         StatusCode::OK
     );
+    // A host that still answers can't be confirmed off.
+    assert_eq!(
+        set_status("fenced").await.unwrap().status(),
+        StatusCode::UNPROCESSABLE_ENTITY
+    );
+    for status in ["down", "fenced", "up"] {
+        assert_eq!(
+            set_status(status).await.unwrap().status(),
+            StatusCode::OK,
+            "{status}"
+        );
+    }
 
     sqlx::query("UPDATE hosts SET status = 'INSTALLING' WHERE id = $1")
         .bind(host_id)

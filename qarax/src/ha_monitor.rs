@@ -1,15 +1,18 @@
-/// Background task that automatically fails over HA-enabled VMs from failed
-/// hosts.
+/// Background task that fails over HA-enabled VMs from failed hosts.
 ///
-/// The resource monitor marks hosts `Down` when probes fail. This monitor
-/// re-probes those hosts on every tick and, once a host has stayed
-/// unreachable for at least `ha.failover_grace_seconds`, cold-restarts its
-/// resident VMs that have `ha_enabled` on another eligible host via the
-/// regular scheduling path.
+/// The resource monitor marks hosts `Down` when probes fail, and an operator
+/// marks a down host `Fenced` once it is known to run none of its VMs. This
+/// monitor re-probes those hosts on every tick and cold-restarts the resident
+/// VMs that have `ha_enabled` of a fenced one on another eligible host via
+/// the regular scheduling path. A host that is only down may still run its
+/// VMs (it may be cut off from the control plane alone), so its VMs wait for
+/// the operator, unless `ha.fail_over_unfenced` is on, when they go once it
+/// has stayed unreachable for `ha.failover_grace_seconds`.
 ///
 /// Split-brain guards (a VM must never run twice against shared storage):
-/// - failover only happens after the grace period *and* a fresh probe failure
-///   immediately before acting,
+/// - failover waits for the host to be confirmed fenced (or, with
+///   `ha.fail_over_unfenced`, for the grace period), *and* a fresh probe
+///   failure immediately before acting,
 /// - only VMs whose disks all live on shared pools are eligible,
 /// - failed-over VMs are tagged with `failed_over_from` in their config; if
 ///   the source host ever becomes reachable again while still marked Down,
@@ -30,7 +33,7 @@ use crate::handlers::host::handler::evacuation_scheduling_request;
 use crate::handlers::vm::handler::start_vm_internal;
 use crate::model::{
     host_gpus,
-    hosts::{self, Host},
+    hosts::{self, Host, HostStatus},
     jobs::{self, JobType, NewJob},
     storage_objects, storage_pools, vm_disks,
     vms::{self, Vm, VmOp, VmStatus},
@@ -41,7 +44,9 @@ use crate::model::{
 /// from, and when to try a VM again. It does no I/O; the caller probes the
 /// hosts and reads the clock.
 struct MonitorState {
-    grace: Duration,
+    /// How long to wait before failing over from a host that is down but not
+    /// confirmed fenced, or `None` to wait for the confirmation.
+    unfenced_grace: Option<Duration>,
     cooldown: Duration,
     /// When the monitor itself first confirmed each down host unreachable.
     unreachable_since: HashMap<Uuid, Instant>,
@@ -49,46 +54,64 @@ struct MonitorState {
     last_attempt: HashMap<Uuid, Instant>,
 }
 
-/// What to do about a host marked Down, given a fresh probe of it.
+/// What to do about a host marked Down or Fenced, given a fresh probe of it.
 #[derive(Debug, PartialEq, Eq)]
 enum HostAction {
     /// It answered. Never fail over from a live host (it may have recovered
     /// before an operator re-enabled it); remove the stale copies of VMs
     /// already failed over from it instead.
     CleanUp,
-    /// It didn't answer, but hasn't been unreachable for the grace period.
+    /// It didn't answer, but may still run its VMs: nobody confirmed it
+    /// fenced (and, with `ha.fail_over_unfenced`, it hasn't been unreachable
+    /// for the grace period).
     Wait,
-    /// It hasn't answered for the whole grace period: fail its HA VMs over.
+    /// It didn't answer, and it is confirmed fenced (or, with
+    /// `ha.fail_over_unfenced`, hasn't answered for the whole grace period):
+    /// fail its HA VMs over.
     FailOver,
 }
 
 impl MonitorState {
     fn new(settings: &HaSettings) -> Self {
         Self {
-            grace: Duration::from_secs(settings.failover_grace_seconds),
+            unfenced_grace: settings
+                .fail_over_unfenced
+                .then(|| Duration::from_secs(settings.failover_grace_seconds)),
             cooldown: Duration::from_secs(settings.retry_cooldown_seconds),
             unreachable_since: HashMap::new(),
             last_attempt: HashMap::new(),
         }
     }
 
-    /// Forget the hosts no longer marked Down, so that one marked Down again
-    /// starts a new grace period.
+    /// Forget the hosts no longer marked Down or Fenced, so that one marked
+    /// Down again starts a new grace period.
     fn retain_down_hosts(&mut self, down: impl IntoIterator<Item = Uuid>) {
         let down: HashSet<Uuid> = down.into_iter().collect();
         self.unreachable_since
             .retain(|host_id, _| down.contains(host_id));
     }
 
-    /// What to do about down host `host_id`, given whether it answered a
-    /// probe that ended at `now`.
-    fn observe(&mut self, host_id: Uuid, reachable: bool, now: Instant) -> HostAction {
+    /// What to do about host `host_id`, down or fenced as `status` says,
+    /// given whether it answered a probe that ended at `now`.
+    fn observe(
+        &mut self,
+        host_id: Uuid,
+        status: &HostStatus,
+        reachable: bool,
+        now: Instant,
+    ) -> HostAction {
         if reachable {
             self.unreachable_since.remove(&host_id);
             return HostAction::CleanUp;
         }
+        if *status == HostStatus::Fenced {
+            return HostAction::FailOver;
+        }
+        let Some(grace) = self.unfenced_grace else {
+            return HostAction::Wait;
+        };
         let since = *self.unreachable_since.entry(host_id).or_insert(now);
-        if now.duration_since(since) < self.grace {
+        if now.duration_since(since) < grace {
             HostAction::Wait
         } else {
             HostAction::FailOver
@@ -137,7 +160,7 @@ pub async fn start_ha_monitor(env: App, settings: HaSettings) {
 }
 
 async fn run_cycle(env: &App, state: &mut MonitorState) {
-    let down_hosts = match hosts::list_down(env.pool()).await {
+    let down_hosts = match hosts::list_down_or_fenced(env.pool()).await {
         Ok(hosts) => hosts,
         Err(e) => {
             warn!("HA monitor: failed to list down hosts: {}", e);
@@ -153,7 +176,7 @@ async fn run_cycle(env: &App, state: &mut MonitorState) {
             .await
             .map(|res| res.is_ok())
             .unwrap_or(false);
-        match state.observe(host.id, is_reachable, Instant::now()) {
+        match state.observe(host.id, &host.status, is_reachable, Instant::now()) {
             HostAction::CleanUp => cleanup_stale_copies(env, &host).await,
             HostAction::Wait => {}
             HostAction::FailOver => failover_host(env, state, &host).await,
@@ -543,61 +566,100 @@ mod tests {
 
     use super::{HostAction, MonitorState};
     use crate::configuration::HaSettings;
+    use crate::model::hosts::HostStatus;
 
     const GRACE: Duration = Duration::from_secs(60);
     const COOLDOWN: Duration = Duration::from_secs(30);
     const SECOND: Duration = Duration::from_secs(1);
 
-    fn state() -> MonitorState {
+    fn state(fail_over_unfenced: bool) -> MonitorState {
         MonitorState::new(&HaSettings {
+            fail_over_unfenced,
             failover_grace_seconds: GRACE.as_secs(),
             retry_cooldown_seconds: COOLDOWN.as_secs(),
             ..HaSettings::default()
         })
     }
 
+    /// A down host may only be cut off from the control plane, still running
+    /// its VMs: they wait, however long it stays unreachable, until an
+    /// operator confirms it fenced. Then they go at once, unless it answers.
     #[test]
-    fn a_host_is_failed_over_once_unreachable_for_the_grace_period() {
-        let mut state = state();
+    fn a_down_host_is_failed_over_only_once_confirmed_fenced() {
+        let mut state = state(false);
         let host = Uuid::new_v4();
         let t0 = Instant::now();
-        assert_eq!(state.observe(host, false, t0), HostAction::Wait);
+        let down = HostStatus::Down;
+        let fenced = HostStatus::Fenced;
+        assert_eq!(state.observe(host, &down, false, t0), HostAction::Wait);
         assert_eq!(
-            state.observe(host, false, t0 + GRACE - SECOND),
+            state.observe(host, &down, false, t0 + 10 * GRACE),
             HostAction::Wait
         );
-        assert_eq!(state.observe(host, false, t0 + GRACE), HostAction::FailOver);
+        assert_eq!(
+            state.observe(host, &fenced, true, t0 + 10 * GRACE),
+            HostAction::CleanUp
+        );
+        assert_eq!(
+            state.observe(host, &fenced, false, t0 + 10 * GRACE + SECOND),
+            HostAction::FailOver
+        );
     }
 
     #[test]
-    fn a_host_that_answers_starts_a_new_grace_period() {
-        let mut state = state();
+    fn an_unfenced_host_is_failed_over_once_unreachable_for_the_grace_period() {
+        let mut state = state(true);
         let host = Uuid::new_v4();
         let t0 = Instant::now();
-        state.observe(host, false, t0);
+        let down = HostStatus::Down;
+        assert_eq!(state.observe(host, &down, false, t0), HostAction::Wait);
         assert_eq!(
-            state.observe(host, true, t0 + GRACE / 2),
+            state.observe(host, &down, false, t0 + GRACE - SECOND),
+            HostAction::Wait
+        );
+        assert_eq!(
+            state.observe(host, &down, false, t0 + GRACE),
+            HostAction::FailOver
+        );
+    }
+
+    #[test]
+    fn an_unfenced_host_that_answers_starts_a_new_grace_period() {
+        let mut state = state(true);
+        let host = Uuid::new_v4();
+        let t0 = Instant::now();
+        let down = HostStatus::Down;
+        state.observe(host, &down, false, t0);
+        assert_eq!(
+            state.observe(host, &down, true, t0 + GRACE / 2),
             HostAction::CleanUp
         );
         let t1 = t0 + GRACE;
-        assert_eq!(state.observe(host, false, t1), HostAction::Wait);
-        assert_eq!(state.observe(host, false, t1 + GRACE), HostAction::FailOver);
+        assert_eq!(state.observe(host, &down, false, t1), HostAction::Wait);
+        assert_eq!(
+            state.observe(host, &down, false, t1 + GRACE),
+            HostAction::FailOver
+        );
     }
 
     #[test]
-    fn a_host_marked_down_again_starts_a_new_grace_period() {
-        let mut state = state();
+    fn an_unfenced_host_marked_down_again_starts_a_new_grace_period() {
+        let mut state = state(true);
         let host = Uuid::new_v4();
         let t0 = Instant::now();
-        state.observe(host, false, t0);
+        let down = HostStatus::Down;
+        state.observe(host, &down, false, t0);
         // Marked Up, then Down again, between two ticks.
         state.retain_down_hosts([]);
-        assert_eq!(state.observe(host, false, t0 + GRACE), HostAction::Wait);
+        assert_eq!(
+            state.observe(host, &down, false, t0 + GRACE),
+            HostAction::Wait
+        );
     }
 
     #[test]
     fn a_vm_is_tried_again_only_after_the_cooldown() {
-        let mut state = state();
+        let mut state = state(false);
         let vm = Uuid::new_v4();
         let t0 = Instant::now();
         assert!(state.begin_attempt(vm, t0));
