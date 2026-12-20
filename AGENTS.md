@@ -1,6 +1,6 @@
 # AGENTS.md
 
-Qarax manages VMs on Cloud Hypervisor and Firecracker: a control plane (`qarax/`, Axum and PostgreSQL) and an agent on each host (`qarax-node/`, gRPC). Also `cli/`, `qarax-init/`, `guest-protocol/`, `common/`, `webui/`, `e2e/` and `xtask/`.
+Qarax manages VMs on Cloud Hypervisor and Firecracker: a control plane (`qarax/`, Axum and PostgreSQL) and an agent on each host (`qarax-node/`, gRPC). Also `cli/`, `qarax-init/`, `guest-protocol/`, `common/`, `webui/`, `e2e/` and `xtask/`. `ui/` (a GPUI desktop app) is a Cargo workspace of its own, built for the host: run its cargo commands from inside it.
 
 `make help` lists the build, test and code generation targets. `cargo xtask verify` runs the checks, locally as in CI (`.github/workflows/rust-ci.yml`, `.github/workflows/e2e.yml`); on macOS use the `make verify-*` targets, which build for the host instead of musl.
 
