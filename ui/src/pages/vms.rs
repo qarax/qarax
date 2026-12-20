@@ -786,13 +786,7 @@ fn lineage_vm(
         .hover(move |style| style.bg(colors.hover))
         .on_click(cx.listener(move |this, _, _, cx| this.open_vm(id, cx)))
         .child(widgets::led(vm_status(&vm.status).0, &colors))
-        .child(
-            div()
-                .flex_1()
-                .min_w_0()
-                .truncate()
-                .child(vm.name.clone()),
-        )
+        .child(div().flex_1().min_w_0().truncate().child(vm.name.clone()))
 }
 
 /// How many forks to make, and the button that makes them.

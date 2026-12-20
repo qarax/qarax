@@ -416,7 +416,12 @@ fn forked_from(source: Source, colors: &Colors, cx: &Context<Shell>) -> Div {
                 .rounded_bl(px(4.))
                 .border_color(colors.line_strong),
         )
-        .child(div().flex_none().text_color(colors.faint).child("Forked from"));
+        .child(
+            div()
+                .flex_none()
+                .text_color(colors.faint)
+                .child("Forked from"),
+        );
     match source {
         Source::Vm(source) => {
             let id = source.id;
@@ -629,7 +634,11 @@ fn card(
                         ),
                 ),
         )
-        .children(fleet.source(vm).map(|source| forked_from(source, &colors, cx)))
+        .children(
+            fleet
+                .source(vm)
+                .map(|source| forked_from(source, &colors, cx)),
+        )
         .children(vm.image_ref.as_ref().map(|image| {
             widgets::mono(image.clone())
                 .text_size(px(12.))
