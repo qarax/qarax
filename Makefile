@@ -1,4 +1,4 @@
-.PHONY: build build-release test test-deps clean openapi help lint fmt shfmt shellcheck ruff-fmt ci-checks verify-fast verify-integration verify-kvm sqlx-prepare check-fmt check-clippy check-test check-sqlx check-openapi check-e2e-lint check-audit check-shell check-conventions check-webui webui appliance-build appliance-push run-local stop-local
+.PHONY: build build-release test test-deps clean openapi help lint fmt shfmt shellcheck ruff-fmt ci-checks verify-fast verify-integration verify-kvm sqlx-prepare check-fmt check-clippy check-test check-sqlx check-openapi check-e2e-lint check-audit check-shell check-conventions appliance-build appliance-push run-local stop-local
 
 # On macOS, override default musl target (linker fails cross-compiling from Mac)
 UNAME_S := $(shell uname -s)
@@ -31,7 +31,6 @@ help:
 	@echo "  make verify-integration - Integration tier (ephemeral Postgres + migrations + DB/HTTP tests)"
 	@echo "  make verify-kvm         - KVM E2E tier (requires /dev/kvm)"
 	@echo "  make ci-checks  - Run every non-KVM CI check (verify-fast + verify-integration)"
-	@echo "  make webui      - Build the web UI (webui/build, served at /ui with UI_DIR=webui/build)"
 	@echo "  make ruff-fmt   - Run ruff format on the e2e tests"
 	@echo "  make appliance-build - Build bootc appliance image locally"
 	@echo "  make appliance-push  - Push appliance image to registry"
@@ -137,13 +136,6 @@ check-audit:
 
 check-conventions:
 	$(XTASK) verify --tier fast --only conventions
-
-check-webui:
-	$(XTASK) verify --tier fast --only webui
-
-# The web UI's static build, in webui/build.
-webui:
-	cd webui && pnpm install --frozen-lockfile && pnpm build
 
 check-shell:
 	$(XTASK) verify --tier fast --only shell

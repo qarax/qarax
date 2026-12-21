@@ -1,21 +1,10 @@
 # The control plane (qarax-server) as a container image, built from the
-# release binary (`make build-release` first; the Release workflow does), with
-# the web UI (webui/), which this file builds, at /usr/share/qarax/ui.
+# release binary (`make build-release` first; the Release workflow does).
 # The e2e stack runs this image too, with APP_ENVIRONMENT=local.
 #
 # Configure it with environment variables (see docs/INSTALL.md): DATABASE_*,
 # AUTH_TOKENS, NODE_TLS_DIR (mount the control plane's node TLS files) and the
 # VM_* boot defaults.
-
-FROM node:26-alpine AS webui
-WORKDIR /src/webui
-COPY webui/package.json webui/pnpm-lock.yaml webui/pnpm-workspace.yaml webui/.npmrc ./
-# Node ships no corepack since 25: install the pnpm that package.json pins.
-RUN npm install -g "$(node -p 'require("./package.json").packageManager')"
-RUN pnpm install --frozen-lockfile
-COPY openapi.yaml /src/openapi.yaml
-COPY webui/ ./
-RUN pnpm build
 
 FROM alpine:3.25
 
@@ -27,7 +16,6 @@ RUN apk add --no-cache postgresql19-client curl
 
 COPY --chmod=0755 target/x86_64-unknown-linux-musl/release/qarax-server /usr/local/bin/qarax-server
 COPY configuration /etc/qarax/configuration
-COPY --from=webui /src/webui/build /usr/share/qarax/ui
 
 ENV APP_ENVIRONMENT=production \
     QARAX_CONFIG_DIR=/etc/qarax/configuration

@@ -319,7 +319,6 @@ SHARD_SECONDS = {
     "test_backups.py": 32,
     "test_snapshots.py": 30,
     "test_network.py": 24,
-    "test_webui.py": 24,
     "test_disk_resize.py": 21,
     "test_vm_run.py::test_a_forking_pool_keeps_a_seed_on_each_of_its_seed_hosts": 21,
     "test_live_migration.py": 20,

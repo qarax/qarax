@@ -98,32 +98,6 @@ jobs:
       - run: cargo xtask verify --tier fast --only unit,openapi,e2e-lint
       - run: cargo xtask verify --tier integration
 
-  webui:
-    name: Web UI
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v7
-      # The Node the control-plane image builds the web UI with.
-      - name: Read Node version
-        run: |
-          version=$(sed -n 's/^FROM node:\([0-9]*\)-alpine.*/\1/p' deployments/Containerfile.qarax)
-          test -n "$version"
-          echo "NODE_VERSION=$version" >> "$GITHUB_ENV"
-      - uses: ./.github/actions/setup-rust
-        with:
-          cache-key: xtask
-          install-sys-deps: "false"
-      # Installs the pnpm that webui/package.json pins (packageManager).
-      - uses: pnpm/action-setup@v6
-        with:
-          package_json_file: webui/package.json
-      - uses: actions/setup-node@v7
-        with:
-          node-version: ${{ env.NODE_VERSION }}
-          cache: pnpm
-          cache-dependency-path: webui/pnpm-lock.yaml
-      - run: cargo xtask verify --tier fast --only webui
-
   audit-and-shell:
     name: Audit and shell lint
     runs-on: ubuntu-latest
