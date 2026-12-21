@@ -192,7 +192,6 @@ fn run_fast(
             Check::E2eLint => check_e2e_lint(root),
             Check::Shell => check_shell(root),
             Check::Audit => check_audit(root),
-            Check::Webui => check_webui(root),
             _ => unreachable!("non-fast check routed to run_fast: {check}"),
         })?;
     }
@@ -299,18 +298,6 @@ fn check_audit(root: &Path) -> Result<()> {
         "install via `cargo install cargo-audit --locked`",
     )?;
     run(command_in("cargo", root).arg("audit"))
-}
-
-fn check_webui(root: &Path) -> Result<()> {
-    require_tool(
-        "pnpm",
-        "install pnpm matching webui/package.json packageManager",
-    )?;
-    let webui = root.join("webui");
-    run(command_in("pnpm", &webui).args(["install", "--frozen-lockfile"]))?;
-    run(command_in("pnpm", &webui).arg("lint"))?;
-    run(command_in("pnpm", &webui).arg("check"))?;
-    run(command_in("pnpm", &webui).arg("build"))
 }
 
 // ---------------------------------------------------------------------------

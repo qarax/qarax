@@ -103,20 +103,15 @@ docker compose -f e2e/docker-compose.yml exec bootc-vm \
 - Workload VMs fail with `/dev/kvm` missing in the node: the host doesn't
   allow nested virtualization.
 
-## The web UI
+## The desktop app
 
-`webui/` is a SvelteKit single-page app on PatternFly 6, built to static files that
-qarax-server serves at `/ui` from `ui_dir` (`UI_DIR`); the control-plane image
-builds it in (`deployments/Containerfile.qarax`). To work on it against a
-running stack (`make run-local`), run `pnpm dev` in `webui/`: Vite serves the
-UI on `http://localhost:5173/ui` and passes `/v1`, the console's WebSocket
-included, to `QARAX_URL` (default `http://localhost:8000`).
+`ui/` is a desktop app built on GPUI, a Cargo workspace of its own that builds
+for the host, so run its cargo commands from inside `ui/`
+([ui/README.md](../ui/README.md)). It uses `qarax-api`'s types, so building it
+shows what an API change breaks. `cargo run --example snapshot -- DIR` renders
+each page, light and dark, from a fixture lab, without a control plane.
 
-Its API types are generated from `openapi.yaml` (`pnpm gen`, which `dev`,
-`build` and `check` run first), so after an API change `make openapi` and
-`pnpm check` show what the UI has to follow. `make check-webui`, CI's Web UI
-job, runs that with the formatting check and the build.
-
-A browser can't set the Authorization header on a WebSocket, so the console
-sends the token as the subprotocol `qarax.bearer.<the token, hex-encoded>`,
-which the auth middleware accepts like the header (`qarax/src/auth.rs`).
+A browser can't set the Authorization header on a WebSocket, so a console in a
+browser sends the token as the subprotocol `qarax.bearer.<the token,
+hex-encoded>`, which the auth middleware accepts like the header
+(`qarax/src/auth.rs`).

@@ -22,4 +22,3 @@ mod vm_fork;
 mod vm_suspend;
 mod vm_templates;
 mod vms;
-mod web_ui;

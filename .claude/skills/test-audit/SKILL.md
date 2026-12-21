@@ -55,7 +55,7 @@ Full checklist with Rust and pytest examples: [references/audit.md](references/a
 
 Keep these even when slow or static:
 
-- REST status codes and error shapes (the CLI and the web UI depend on them), auth, credential handling (`credential_ref`).
+- REST status codes and error shapes (the CLI and the desktop app depend on them), auth, credential handling (`credential_ref`).
 - Migrations, persisted enum strings, data written by older versions.
 - `proto/node.proto` semantics: control plane and nodes upgrade separately.
 - Config defaults in `configuration/*.yaml`, CLI flags and output that scripts parse.

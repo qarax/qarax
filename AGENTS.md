@@ -1,12 +1,12 @@
 # AGENTS.md
 
-Qarax manages VMs on Cloud Hypervisor and Firecracker: a control plane (`qarax/`, Axum and PostgreSQL) and an agent on each host (`qarax-node/`, gRPC). Also `cli/`, `qarax-init/`, `guest-protocol/`, `common/`, `webui/`, `e2e/` and `xtask/`. `ui/` (a GPUI desktop app) is a Cargo workspace of its own, built for the host: run its cargo commands from inside it.
+Qarax manages VMs on Cloud Hypervisor and Firecracker: a control plane (`qarax/`, Axum and PostgreSQL) and an agent on each host (`qarax-node/`, gRPC). Also `cli/`, `qarax-init/`, `guest-protocol/`, `common/`, `e2e/` and `xtask/`. `ui/` (a GPUI desktop app) is a Cargo workspace of its own, built for the host: run its cargo commands from inside it.
 
 `make help` lists the build, test and code generation targets. `cargo xtask verify` runs the checks, locally as in CI (`.github/workflows/rust-ci.yml`, `.github/workflows/e2e.yml`); on macOS use the `make verify-*` targets, which build for the host instead of musl.
 
 | Tier | Command | Needs | Runs |
 |---|---|---|---|
-| Fast | `cargo xtask verify --tier fast` (`make verify-fast`) | `mkfs.erofs` >= 1.9.4, `shellcheck`, `shfmt`, `uv`, `pnpm`, `cargo-nextest`, `cargo-audit` | `conventions`, `fmt`, `clippy`, `openapi` drift, `unit` (tests without Postgres), `e2e-lint`, `shell`, `audit`, `webui` |
+| Fast | `cargo xtask verify --tier fast` (`make verify-fast`) | `mkfs.erofs` >= 1.9.4, `shellcheck`, `shfmt`, `uv`, `cargo-nextest`, `cargo-audit` | `conventions`, `fmt`, `clippy`, `openapi` drift, `unit` (tests without Postgres), `e2e-lint`, `shell`, `audit` |
 | Integration | `cargo xtask verify --tier integration` (`make verify-integration`) | Docker or Podman, `cargo-sqlx` | `db-tests` (`mod db_tests` and `qarax/tests/api/`) and `sqlx` (`.sqlx` matches the queries), against a throwaway Postgres |
 | KVM | `cargo xtask verify --tier kvm` (`make verify-kvm`) | `/dev/kvm`, Docker Compose | `e2e` (`e2e/run_e2e_tests.sh`) |
 

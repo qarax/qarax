@@ -23,7 +23,6 @@ Communication flow: control plane -> gRPC (`proto/node.proto`) -> qarax-node -> 
 make build       # build all packages and generate OpenAPI spec
 make test        # run tests (the DB tests in a throwaway Postgres container)
 make lint        # clippy and the e2e lint
-make webui       # build the web UI (needs pnpm)
 make ci-checks   # run every CI check but E2E (cargo xtask verify, fast and integration tiers)
 ```
 
@@ -43,8 +42,8 @@ The API is served under `/v1` (e.g. `http://localhost:8000/v1/vms`), with Swagge
 `http://localhost:8000/swagger-ui`. Lists return one page, `{"items": [...], "next_cursor": ...}`:
 pass `limit` (1 to 1000, default 100) and the previous page's `next_cursor` as `cursor` for the next.
 
-The web UI is at `http://localhost:8000/ui`: sign in with the API token (`e2e-test-token` on the
-local stack). [webui/README.md](webui/README.md) covers working on it.
+The desktop app in [ui/](ui/README.md) connects like the CLI: run `cargo run` from `ui/` with
+`QARAX_SERVER` and `QARAX_TOKEN` set (`e2e-test-token` on the local stack).
 
 ## Installing a release
 

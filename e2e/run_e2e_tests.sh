@@ -278,8 +278,6 @@ echo ""
 # Setup Python environment with uv
 echo -e "${YELLOW}Installing test dependencies...${NC}"
 uv sync --frozen
-# The browser test_webui.py drives (headless Chromium); a no-op once installed.
-uv run playwright install chromium
 
 if [ "$BOOTC_VM_ENABLED" -eq 1 ]; then
 	echo -e "${YELLOW}Pushing versioned bootc node images...${NC}"

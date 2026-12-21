@@ -40,8 +40,6 @@ VMs boot the Cloud Hypervisor test kernel with a BusyBox initramfs that runs
 - [uv](https://docs.astral.sh/uv/)
 - Rust toolchain (the runner builds the release musl binaries on every run;
   cargo is a no-op when they're current)
-- The browser tests in `test_webui.py` run headless Chromium, which the runner
-  installs with Playwright (`~/.cache/ms-playwright`, about 125 MiB, once)
 
 ## Running
 
@@ -85,6 +83,7 @@ locally: `E2E_SHARD=2/5 ./run_e2e_tests.sh`.
 | `test_auth.py` | The deployed API rejects requests without a token |
 | `test_backups.py` | VM and database backups: create, restore, delete removes stored data |
 | `test_block_storage.py` | A BLOCK (iSCSI) pool attaches to the bootc microVM node, and a VM there boots with a LUN as its disk (`ENABLE_BOOTC_UPGRADE_E2E=1`; CI's `bootc` shard) |
+| `test_console.py` | A VM's console connection, with the token as a WebSocket subprotocol as a browser sends it, reaches its serial console, or its virtio console when the guest's console is hvc0 |
 | `test_cloud_init.py` | Cloud-init seed image written on start and removed on delete (Cloud Hypervisor) |
 | `test_disk_resize.py` | Disk resize on a Shutdown VM grows the backing file on the node |
 | `test_firecracker.py` | Firecracker lifecycle, force stop, cloud-init, snapshot/restore, unsupported disk hotplug, host versions |
@@ -105,7 +104,6 @@ locally: `E2E_SHARD=2/5 ./run_e2e_tests.sh`.
 | `test_telemetry.py` | OTLP trace propagation and metrics (needs `ENABLE_OTEL=1`) |
 | `test_transfers.py` | Local copy transfer into a storage pool |
 | `test_vm_lifecycle.py` | VM lifecycle, start/stop cycles, force stop, guest exec, monitor tick, the `/v1/events` stream of status changes |
-| `test_webui.py` | The image serves the web UI, its console connection reaches a VM's serial console, and in headless Chromium the UI signs in, loads each section and a host's page, and creates, starts and deletes a VM |
 
 ## Writing Tests
 

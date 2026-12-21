@@ -118,26 +118,22 @@ The first release.
 - Lifecycle hooks (webhooks), a Server-Sent Events stream of VM changes, an
   audit log of API mutations, OpenTelemetry traces and metrics.
 - A CLI (`qarax`).
-- A web UI at `/ui`: the fleet at a glance; VMs, hosts (each with its VMs,
-  capacity, placement, NUMA nodes and GPUs, and maintenance and evacuation),
-  networks (their hosts and the addresses VMs hold) and storage pools (their
-  hosts, objects and transfers), each created, attached to hosts and detached,
-  and deleted there, VM templates (their pools; creating a VM from one or
-  running one of it, deleting one); creating a VM from an OCI image, a kernel
-  or a disk, sized by vCPUs and memory or an instance type, on a network with
-  security groups; a VM's details and actions (start, stop, pause, resume,
-  force stop, fork, keep alive, delete), commands run in its guest,
-  its disks and snapshots (taking one, restoring the VM from one, deleting
-  one), live charts of its disk and network throughput, and its serial console
-  in the browser, all kept current from the event stream. For clients that
-  can't set the Authorization header on a WebSocket, as browsers can't, the
-  console also takes the API token as the subprotocol
+- A desktop app (`ui/`, built on GPUI): the fleet as a rack of hosts with
+  their VMs; VMs with their actions (start, stop, pause, suspend, resume,
+  force stop, fork, keep alive, delete), which VM each was forked from, and
+  live charts of their disk and network throughput; sandboxes with their idle
+  timeouts, and the template pools that hand them out. It connects like the
+  CLI and is kept current from the event stream.
+- For clients that can't set the Authorization header on a WebSocket, as
+  browsers can't, a VM's console takes the API token as the subprotocol
   `qarax.bearer.<the token, hex-encoded>`.
 
 ### Changed since pre-release builds of master
 
 These need action if you ran a build from before them:
 
+- The web UI at `/ui` is gone, and with it the `ui_dir` setting (`UI_DIR`):
+  the desktop app in `ui/` replaces it.
 - A VM idle past its timeout is suspended, no longer deleted, and its status
   is then `suspended` (a new `vm_status`, added by a migration). Nodes
   suspend and wake VMs with new calls (`SuspendVM`, `WakeVM`): upgrade the
@@ -228,9 +224,6 @@ These need action if you ran a build from before them:
     makes from now on are named `pool-<template>-...`.
   - The control plane's settings for the idle check, the pools and the wait
     for a VM to be ready are under `vm_run` (it was `sandbox`).
-  - The web UI has no Sandboxes section: "Run from a template" is on the
-    Virtual machines page and on a template's, and a VM's page has what a
-    sandbox's had (Commands, Fork, Keep alive).
   On upgrade, existing sandboxes stay as their VMs, with their idle timeouts
   if they were ready, and their jobs point at those VMs.
 - Deleting a VM that is starting deletes it on its node too, where it could

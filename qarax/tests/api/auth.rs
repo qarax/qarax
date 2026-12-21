@@ -82,22 +82,15 @@ async fn test_auth_enabled_allows_public_paths_without_token() {
     .await;
 
     // reqwest follows the swagger-ui redirect, so every path ends in a 200.
-    // Every page of the web UI is its index.html, which asks for a token.
-    for path in [
-        "",
-        "/swagger-ui",
-        "/api-docs/openapi.json",
-        "/ui",
-        "/ui/vms/some-id",
-    ] {
+    for path in ["", "/swagger-ui", "/api-docs/openapi.json"] {
         let res = reqwest::get(format!("{}{path}", app.root)).await.unwrap();
         assert_eq!(res.status(), StatusCode::OK, "{path}");
     }
 }
 
-/// A browser can't set the Authorization header on a WebSocket upgrade, so the
-/// web UI's console offers its token as a subprotocol, and the browser drops
-/// the connection unless the server selects the console's subprotocol.
+/// A browser can't set the Authorization header on a WebSocket upgrade, so a
+/// console in a browser offers its token as a subprotocol, and the browser
+/// drops the connection unless the server selects the console's subprotocol.
 #[tokio::test]
 async fn test_console_upgrade_takes_the_token_as_a_subprotocol() {
     let app = spawn_app_with_auth(AuthSettings {
