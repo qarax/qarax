@@ -494,79 +494,33 @@ async fn stopping_a_vm_whose_vmm_does_not_answer_fails() {
 async fn stop_vm_lets_the_guest_power_off_before_forcing_it() {
     use models::VmState::{Paused, Running};
 
-    for (case, state, no_shutdown, obeys_power_button, expected_puts) in [
-        (
-            "guest powers off",
-            Running,
-            true,
-            true,
-            &["vm.power-button"][..],
-        ),
+    for (case, state, obeys_power_button, expected_puts) in [
+        ("guest powers off", Running, true, &["vm.power-button"][..]),
         (
             "guest ignores the button",
             Running,
-            true,
             false,
             &["vm.power-button", "vm.shutdown"][..],
         ),
-        ("paused guest", Paused, true, true, &["vm.shutdown"][..]),
-        // Started by an older qarax-node: the VMM would exit with the guest.
-        (
-            "VMM without --no-shutdown",
-            Running,
-            false,
-            true,
-            &["vm.shutdown"][..],
-        ),
+        ("paused guest", Paused, true, &["vm.shutdown"][..]),
     ] {
         let directory = TempDir::new().unwrap();
         let manager = test_manager(&directory);
         let vm_id = Uuid::new_v4().to_string();
         let socket = manager.socket_path(&vm_id);
 
-        // Stands in for the Cloud Hypervisor process: stop_vm only reads its
-        // command line, and sleep runs whatever its argv[0] is.
-        let argv0 = if no_shutdown {
-            "--no-shutdown"
-        } else {
-            "sleep"
-        };
-        let vmm = Command::new("sleep")
-            .arg0(argv0)
-            .arg("30")
-            .kill_on_drop(true)
-            .spawn()
-            .unwrap();
-        let vmm_pid = vmm.id().unwrap();
-        // spawn can return while the child still has this process's command
-        // line, before it has run sleep; stop_vm would read that one.
-        tokio::time::timeout(Duration::from_secs(5), async {
-            while !tokio::fs::read(format!("/proc/{vmm_pid}/cmdline"))
-                .await
-                .is_ok_and(|cmdline| cmdline.starts_with(format!("{argv0}\0").as_bytes()))
-            {
-                tokio::time::sleep(Duration::from_millis(1)).await;
-            }
-        })
-        .await
-        .expect("the stand-in for Cloud Hypervisor ran sleep");
         let puts = Arc::new(std::sync::Mutex::new(Vec::new()));
         let state = std::sync::Mutex::new(state);
         let served_puts = puts.clone();
         serve_fake_cloud_hypervisor(
             tokio::net::UnixListener::bind(&socket).unwrap(),
-            move |method, endpoint, _| {
-                match (method, endpoint) {
+            move |method, endpoint, _| match (method, endpoint) {
                 ("GET", "vm.info") => serde_json::to_string(&models::VmInfo::new(
                     VmConfig::default(),
                     *state.lock().unwrap(),
                     0,
                 ))
                 .unwrap(),
-                ("GET", "vmm.ping") => {
-                    serde_json::json!({"build_version": "v55.0", "version": "v55.0", "pid": vmm_pid, "features": []})
-                        .to_string()
-                }
                 ("PUT", "vm.power-button" | "vm.shutdown") => {
                     served_puts.lock().unwrap().push(endpoint.to_string());
                     if endpoint == "vm.shutdown" || obeys_power_button {
@@ -576,7 +530,6 @@ async fn stop_vm_lets_the_guest_power_off_before_forcing_it() {
                     String::new()
                 }
                 _ => panic!("unexpected request: {method} {endpoint}"),
-            }
             },
         );
         add_running_vm(&manager, &vm_id).await;
@@ -676,8 +629,8 @@ async fn send_migration_waits_for_the_migration_to_end() {
 
     struct Case {
         name: &'static str,
-        /// Events the VMM reported before; `None` when it has no event monitor.
-        earlier_events: Option<&'static [&'static str]>,
+        /// Events the VMM reported before.
+        earlier_events: &'static [&'static str],
         sent_events: &'static [&'static str],
         vmm_exits: bool,
         expected: Result<(), &'static str>,
@@ -685,7 +638,7 @@ async fn send_migration_waits_for_the_migration_to_end() {
     let cases = [
         Case {
             name: "finishes, after an earlier attempt failed",
-            earlier_events: Some(&["migration-starting", "migration-failed"]),
+            earlier_events: &["migration-starting", "migration-failed"],
             sent_events: &[
                 "migration-starting",
                 "migration-memory-iteration",
@@ -696,24 +649,17 @@ async fn send_migration_waits_for_the_migration_to_end() {
         },
         Case {
             name: "fails",
-            earlier_events: Some(&[]),
+            earlier_events: &[],
             sent_events: &["migration-starting", "migration-failed"],
             vmm_exits: false,
             expected: Err("Cloud Hypervisor reported migration-failed"),
         },
         Case {
             name: "VMM exits without an outcome",
-            earlier_events: Some(&[]),
+            earlier_events: &[],
             sent_events: &["migration-starting"],
             vmm_exits: true,
             expected: Err("Cloud Hypervisor exited before the migration ended"),
-        },
-        Case {
-            name: "VMM started without the event monitor",
-            earlier_events: None,
-            sent_events: &[],
-            vmm_exits: true,
-            expected: Ok(()),
         },
     ];
     for Case {
@@ -729,13 +675,11 @@ async fn send_migration_waits_for_the_migration_to_end() {
         let vm_id = Uuid::new_v4().to_string();
         let socket = manager.socket_path(&vm_id);
         let events_path = manager.events_path(&vm_id);
-        if let Some(earlier_events) = earlier_events {
-            let mut events = event("vmm", "starting");
-            for name in earlier_events {
-                events.push_str(&event("vm", name));
-            }
-            std::fs::write(&events_path, events).unwrap();
+        let mut events = event("vmm", "starting");
+        for name in earlier_events {
+            events.push_str(&event("vm", name));
         }
+        std::fs::write(&events_path, events).unwrap();
 
         let sent = Arc::new(tokio::sync::Notify::new());
         let notify_sent = sent.clone();
@@ -748,13 +692,11 @@ async fn send_migration_waits_for_the_migration_to_end() {
                         .to_string()
                 }
                 ("PUT", "vm.send-migration") => {
-                    if !sent_events.is_empty() {
-                        let mut events = std::fs::OpenOptions::new()
-                            .append(true)
-                            .open(&events_path)
-                            .unwrap();
-                        std::io::Write::write_all(&mut events, sent_events.as_bytes()).unwrap();
-                    }
+                    let mut events = std::fs::OpenOptions::new()
+                        .append(true)
+                        .open(&events_path)
+                        .unwrap();
+                    std::io::Write::write_all(&mut events, sent_events.as_bytes()).unwrap();
                     notify_sent.notify_one();
                     String::new()
                 }
@@ -928,8 +870,7 @@ async fn send_migration_passes_tls_and_settings_to_cloud_hypervisor() {
 }
 
 /// A disk's recorded format decides how Cloud Hypervisor opens it, whatever
-/// its first bytes say; only a disk without one, from an older control plane,
-/// is probed.
+/// its first bytes say.
 #[test]
 fn disk_image_type_comes_from_the_recorded_format() {
     let directory = TempDir::new().unwrap();
@@ -940,7 +881,6 @@ fn disk_image_type_comes_from_the_recorded_format() {
     for (format, expected) in [
         (ProtoImageFormat::Raw, ImageType::Raw),
         (ProtoImageFormat::Qcow2, ImageType::Qcow2),
-        (ProtoImageFormat::Unspecified, ImageType::Qcow2),
     ] {
         let disk = ProtoDiskConfig {
             id: "disk0".to_string(),

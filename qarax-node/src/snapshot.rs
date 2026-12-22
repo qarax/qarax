@@ -21,7 +21,6 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use tracing::info;
 
-use crate::disk_image;
 use crate::rpc::node::{ImageFormat, VmConfig};
 use crate::storage::files;
 
@@ -143,9 +142,7 @@ pub fn disks_to_capture(config: &VmConfig) -> Result<Vec<String>, SnapshotDisksE
                     "it isn't an image file (an iSCSI LUN?), which only its storage can snapshot",
                 ));
             }
-            if disk_image::recorded_or_probed(disk.image_format(), Path::new(path))
-                == ImageFormat::Qcow2
-            {
+            if disk.image_format() == ImageFormat::Qcow2 {
                 return Err(refuse(
                     "it is qcow2, whose metadata the hypervisor keeps in memory, so a copy could miss what the guest wrote",
                 ));
@@ -190,20 +187,16 @@ pub async fn capture_disks(
 }
 
 /// Put back the disks captured with the snapshot at `snapshot_url`, each copy
-/// over the disk it was taken of. Call it before the hypervisor restores the
+/// over the disk it was taken of. A snapshot without the list of them is
+/// incomplete, and not restored. Call it before the hypervisor restores the
 /// VM, with the VM not running.
 pub async fn restore_disks(snapshot_url: &str) -> Result<(), SnapshotDisksError> {
     let dir = snapshot_dir(snapshot_url)
         .map_err(|why| SnapshotDisksError::InvalidPath(snapshot_url.into(), why))?
         .to_path_buf();
     blocking(move || {
-        let list = match std::fs::read(dir.join(DISKS_FILE)) {
-            Ok(list) => list,
-            // A snapshot from before snapshots captured disks: its VM gets back
-            // its memory and devices only, as such a snapshot always did.
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
-            Err(e) => return Err(io_error(format!("reading {DISKS_FILE}"))(e)),
-        };
+        let list = std::fs::read(dir.join(DISKS_FILE))
+            .map_err(io_error(format!("reading {DISKS_FILE}")))?;
         let disks: Vec<CapturedDisk> = serde_json::from_slice(&list)
             .map_err(|e| io_error(format!("reading {DISKS_FILE}"))(io::Error::other(e)))?;
         for (n, disk) in disks.iter().enumerate() {
@@ -395,13 +388,14 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_snapshot_from_before_disk_capture_restores_no_disk() {
+    async fn a_snapshot_without_its_list_of_disks_is_not_restored() {
         let dir = TempDir::new().unwrap();
-        let (disk, snapshot) = disk_and_snapshot(&dir, b"current");
+        let (_, snapshot) = disk_and_snapshot(&dir, b"current");
 
-        restore_disks(&snapshot).await.unwrap();
-
-        assert_eq!(&std::fs::read(&disk).unwrap()[..7], b"current");
+        assert_matches!(
+            restore_disks(&snapshot).await,
+            Err(SnapshotDisksError::Io(..))
+        );
     }
 
     #[tokio::test]

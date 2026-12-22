@@ -3270,8 +3270,8 @@ async fn file_disk_image_format(
                     ))
                 })?;
             let format = match probed {
+                ProtoImageFormat::Raw => storage_objects::ImageFormat::Raw,
                 ProtoImageFormat::Qcow2 => storage_objects::ImageFormat::Qcow2,
-                _ => storage_objects::ImageFormat::Raw,
             };
             let mut config = object.config.clone();
             config["format"] = serde_json::json!(format);

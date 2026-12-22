@@ -293,14 +293,10 @@ impl VmManager {
     /// Cloud Hypervisor's image type for `disk`. Always explicit: left to
     /// autodetect, CH refuses writes to sector 0 of a raw image, which breaks
     /// ext4 superblock updates.
-    pub(super) fn image_type_to_sdk(format: ProtoImageFormat, path: Option<&str>) -> ImageType {
-        let format = match path {
-            Some(path) => crate::disk_image::recorded_or_probed(format, Path::new(path)),
-            None => format,
-        };
+    fn image_type_to_sdk(format: ProtoImageFormat) -> ImageType {
         match format {
+            ProtoImageFormat::Raw => ImageType::Raw,
             ProtoImageFormat::Qcow2 => ImageType::Qcow2,
-            _ => ImageType::Raw,
         }
     }
 
@@ -323,10 +319,7 @@ impl VmManager {
             id: Some(disk.id.clone()),
             serial: disk.serial.clone(),
             rate_limit_group: disk.rate_limit_group.clone(),
-            image_type: Some(Self::image_type_to_sdk(
-                disk.image_format(),
-                disk.path.as_deref(),
-            )),
+            image_type: Some(Self::image_type_to_sdk(disk.image_format())),
             ..Default::default()
         })
     }

@@ -20,7 +20,7 @@ message CloudInitConfig {
 }
 
 enum HypervisorType {
-  HYPERVISOR_TYPE_CLOUD_HV = 0;      // default, backward compatible
+  HYPERVISOR_TYPE_CLOUD_HV = 0;
   HYPERVISOR_TYPE_FIRECRACKER = 1;
 }
 
@@ -62,7 +62,7 @@ message VmConfig {
   // NUMA placement (optional; set by control plane for GPU-local or explicit NUMA pinning)
   optional NumaPlacement numa_placement = 15;
 
-  // Hypervisor type (default CLOUD_HV for backward compatibility)
+  // Hypervisor type
   HypervisorType hypervisor = 16;
 
   // Files the guest maps read-only through virtio-pmem, /dev/pmem0 first.
@@ -202,11 +202,8 @@ message DiskConfig {
 }
 
 enum ImageFormat {
-  // Not recorded (a control plane older than the node); the node probes the
-  // image, as it always did.
-  IMAGE_FORMAT_UNSPECIFIED = 0;
-  IMAGE_FORMAT_RAW = 1;
-  IMAGE_FORMAT_QCOW2 = 2;
+  IMAGE_FORMAT_RAW = 0;
+  IMAGE_FORMAT_QCOW2 = 1;
 }
 
 message ProbeImageFormatRequest {
@@ -484,7 +481,7 @@ message DeleteSnapshotRequest {
 message RestoreVmRequest {
   string vm_id         = 1;
   string source_url    = 2;
-  HypervisorType hypervisor = 3; // defaults to CLOUD_HV (0) for backward compatibility
+  HypervisorType hypervisor = 3;
 }
 
 // ForkVmRequest starts new VMs that continue from a running VM's current
@@ -497,7 +494,6 @@ message RestoreVmRequest {
 // pool's: its forks continue from the snapshot of it the node keeps, not from
 // its current state (see ForkSeed).
 message ForkVmRequest {
-  reserved 2;
   string source_vm_id  = 1;
   repeated Fork forks  = 3;
 }
@@ -701,7 +697,6 @@ message TransferResponse {
 message CreateDiskRequest {
   string path       = 1;  // Absolute host path to create the disk at
   int64  size_bytes  = 2;  // Logical size of the disk in bytes
-  reserved 3, 4, 5, 6, 7, 8;  // previously flat optional fields, replaced by oneof
   oneof source {
     BlankDiskSource blank = 9;
     UrlDiskSource   url   = 10;

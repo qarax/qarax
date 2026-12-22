@@ -66,7 +66,7 @@ pub(super) struct Source {
     pub(super) client: Client,
     pub(super) reference: Reference,
     pub(super) layer: OciDescriptor,
-    pub(super) chunk_digests: Option<OciDescriptor>,
+    pub(super) chunk_digests: OciDescriptor,
 }
 
 /// Per-chunk SHA-256 digests of an EROFS image, encoded as an 8-byte little-
@@ -631,7 +631,7 @@ mod tests {
                 size: size as i64,
                 ..Default::default()
             },
-            chunk_digests: None,
+            chunk_digests: OciDescriptor::default(),
         }
     }
 
