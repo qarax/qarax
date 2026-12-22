@@ -142,9 +142,10 @@ pub async fn vm_stat_file(
 /// Write a file
 ///
 /// Replaces the file at `path` in the VM's guest with the request's body,
-/// or creates it and its missing parent directories. The new file takes the
-/// path's place at once, and only once the whole body has arrived: a
-/// request that fails midway leaves the path as it was.
+/// or creates it and its missing parent directories, which are the image's
+/// user's. The new file takes the path's place at once, and only once the
+/// whole body has arrived: a request that fails midway leaves the path as it
+/// was.
 #[utoipa::path(
     put,
     path = "/v1/vms/{vm_id}/files",

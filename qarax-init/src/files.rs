@@ -3,14 +3,16 @@
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt, fchown};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt, chown, fchown};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::UNIX_EPOCH;
 
 use guest_protocol::{
-    self as proto, ErrorKind as Kind, ErrorReply, FileInfo, FileKind, Frame, FrameKind,
+    self as proto, ErrorKind as Kind, ErrorReply, FileInfo, FileKind, Frame, FrameKind, user::User,
 };
+
+use crate::user;
 
 /// The mode of a new file written without one.
 const NEW_FILE_MODE: u32 = 0o644;
@@ -61,9 +63,15 @@ pub(crate) fn read(path: &str, out: &mut impl Write) -> Result<(), ErrorReply> {
 /// Write the file the caller sends after `write`, reading its frames from
 /// `input`, and answer on `out`. The file takes the place of what is at the
 /// path only once its end frame arrives, so a caller that goes away midway
-/// leaves the path as it was.
-pub(crate) fn write(write: &proto::WriteFile, input: &mut impl Read, out: &mut impl Write) {
-    let received = match receive(write, input) {
+/// leaves the path as it was. A new file, and the directories made for it, are
+/// `owner`'s, the image's user.
+pub(crate) fn write(
+    write: &proto::WriteFile,
+    owner: &str,
+    input: &mut impl Read,
+    out: &mut impl Write,
+) {
+    let received = match receive(write, owner, input) {
         Ok(received) => received,
         Err(e) => {
             let _ = proto::write_error(out, e.kind, &e.message);
@@ -85,9 +93,15 @@ struct Received {
     target: PathBuf,
     /// What was at the target before, if anything.
     replaced: Option<fs::Metadata>,
+    /// Whose it is if nothing was.
+    owner: User,
 }
 
-fn receive(write: &proto::WriteFile, input: &mut impl Read) -> Result<Received, ErrorReply> {
+fn receive(
+    write: &proto::WriteFile,
+    owner: &str,
+    input: &mut impl Read,
+) -> Result<Received, ErrorReply> {
     proto::check_path(&write.path).map_err(invalid)?;
     if let Some(mode) = write.mode {
         proto::check_mode(mode).map_err(invalid)?;
@@ -104,7 +118,8 @@ fn receive(write: &proto::WriteFile, input: &mut impl Read) -> Result<Received, 
     let (Some(dir), Some(name)) = (target.parent(), target.file_name()) else {
         return Err(invalid(format!("{} names no file", write.path)));
     };
-    fs::create_dir_all(dir).map_err(|e| io_error(&dir.display().to_string(), e))?;
+    let owner = user::find(owner).map_err(refused)?;
+    make_dirs(dir, &owner).map_err(|e| io_error(&dir.display().to_string(), e))?;
     let temp_path = dir.join(format!(
         ".{}.qarax-{}",
         name.to_string_lossy(),
@@ -138,6 +153,7 @@ fn receive(write: &proto::WriteFile, input: &mut impl Read) -> Result<Received, 
                     temp,
                     target,
                     replaced,
+                    owner,
                 });
             }
             Ok(Some(frame)) => {
@@ -152,19 +168,32 @@ fn receive(write: &proto::WriteFile, input: &mut impl Read) -> Result<Received, 
     }
 }
 
-/// Put a received file in its place, with `mode`, or else the mode and owner
-/// of the file it replaces.
+/// Make `dir` and those above it that are missing, all `owner`'s.
+fn make_dirs(dir: &Path, owner: &User) -> io::Result<()> {
+    let missing: Vec<&Path> = dir.ancestors().take_while(|dir| !dir.exists()).collect();
+    fs::create_dir_all(dir)?;
+    for dir in missing {
+        chown(dir, Some(owner.uid), Some(owner.gid))?;
+    }
+    Ok(())
+}
+
+/// Put a received file in its place, with the owner of the file it replaces,
+/// if it does, and with `mode`, or else that file's.
 fn place(received: Received, mode: Option<u32>) -> Result<FileInfo, ErrorReply> {
     let Received {
         mut temp,
         target,
         replaced,
+        owner,
     } = received;
     let fail = |e: io::Error| io_error(&target.display().to_string(), e);
     // Owner first: changing it clears the setuid and setgid bits.
-    if let Some(replaced) = &replaced {
-        fchown(&temp.file, Some(replaced.uid()), Some(replaced.gid())).map_err(fail)?;
-    }
+    let (uid, gid) = match &replaced {
+        Some(replaced) => (replaced.uid(), replaced.gid()),
+        None => (owner.uid, owner.gid),
+    };
+    fchown(&temp.file, Some(uid), Some(gid)).map_err(fail)?;
     let mode = mode
         .or(replaced.as_ref().map(|metadata| metadata.mode() & 0o7777))
         .unwrap_or(NEW_FILE_MODE);
@@ -287,7 +316,7 @@ mod tests {
     use guest_protocol::{WriteFile, encode_frame};
 
     use super::*;
-    use crate::processes::tests::tempdir;
+    use crate::processes::tests::{own_user, tempdir};
 
     /// A file's bytes as a caller sends them: data frames, then, if `end`,
     /// the end frame.
@@ -313,6 +342,7 @@ mod tests {
                 path: path.display().to_string(),
                 mode,
             },
+            &own_user(),
             &mut Cursor::new(input),
             &mut out,
         );
@@ -390,6 +420,7 @@ mod tests {
                 path: dir.path().display().to_string(),
                 mode: None,
             },
+            &own_user(),
             &mut cursor,
             &mut out,
         );

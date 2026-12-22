@@ -34,6 +34,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
 pub use cache::CacheRegistry;
+use guest_protocol::user::User;
 use oci_client::Reference;
 use oci_client::client::Client;
 use oci_client::manifest::{
@@ -370,6 +371,7 @@ impl ErofsImages {
         let dump_erofs = erofs_tool(&self.mkfs_erofs, "dump.erofs");
         checks
             .push(validate_erofs_guest_command(&dump_erofs, &image.path, &oci_config.config).await);
+        checks.push(validate_erofs_user(&dump_erofs, &image.path, &oci_config.config).await);
 
         let init_check = match qarax_init_binary {
             Some(path) if path.is_file() => PreflightCheckResult::ok(
@@ -1699,7 +1701,9 @@ async fn dump_erofs_stat(dump_erofs: &Path, image: &Path, path: &str) -> Option<
     parse_dump_erofs_inode(&String::from_utf8_lossy(&output.stdout))
 }
 
-async fn dump_erofs_readlink(dump_erofs: &Path, image: &Path, path: &str) -> Option<String> {
+/// What the file at `path` holds, or the target of the symlink there; None if
+/// that is nothing.
+async fn dump_erofs_cat(dump_erofs: &Path, image: &Path, path: &str) -> Option<String> {
     let output = Command::new(dump_erofs)
         .arg("--cat")
         .arg(format!("--path={path}"))
@@ -1711,33 +1715,30 @@ async fn dump_erofs_readlink(dump_erofs: &Path, image: &Path, path: &str) -> Opt
     if !output.status.success() {
         return None;
     }
-    let target = String::from_utf8_lossy(&output.stdout)
+    let contents = String::from_utf8_lossy(&output.stdout)
         .trim_end_matches('\0')
         .to_string();
-    (!target.is_empty()).then_some(target)
+    (!contents.is_empty()).then_some(contents)
 }
 
 /// Resolve `path` inside an EROFS image in userspace, following both file and
 /// intermediate directory symlinks (e.g. usrmerge `/bin -> usr/bin`, Alpine
-/// `/bin/sh -> /bin/busybox`), and check whether the final target is an
-/// executable regular file.
-async fn erofs_is_executable(dump_erofs: &Path, image: &Path, path: &str) -> bool {
+/// `/bin/sh -> /bin/busybox`), to the path and mode of a regular file, if that
+/// is what it leads to.
+async fn erofs_regular_file(dump_erofs: &Path, image: &Path, path: &str) -> Option<(String, u32)> {
     const MAX_SYMLINKS: usize = 16;
 
     let mut current = normalize_posix_path(path);
     for _ in 0..MAX_SYMLINKS {
         if let Some(info) = dump_erofs_stat(dump_erofs, image, &current).await {
             match info.kind {
-                ErofsInodeKind::RegularFile => return (info.mode & 0o111) != 0,
+                ErofsInodeKind::RegularFile => return Some((current, info.mode)),
                 ErofsInodeKind::Symlink => {
-                    let Some(target) = dump_erofs_readlink(dump_erofs, image, &current).await
-                    else {
-                        return false;
-                    };
+                    let target = dump_erofs_cat(dump_erofs, image, &current).await?;
                     current = resolve_symlink_target(&current, &target);
                     continue;
                 }
-                ErofsInodeKind::Directory | ErofsInodeKind::Other => return false,
+                ErofsInodeKind::Directory | ErofsInodeKind::Other => return None,
             }
         }
 
@@ -1749,13 +1750,9 @@ async fn erofs_is_executable(dump_erofs: &Path, image: &Path, path: &str) -> boo
         for (i, comp) in components.iter().enumerate() {
             prefix.push('/');
             prefix.push_str(comp);
-            let Some(info) = dump_erofs_stat(dump_erofs, image, &prefix).await else {
-                return false;
-            };
+            let info = dump_erofs_stat(dump_erofs, image, &prefix).await?;
             if info.kind == ErofsInodeKind::Symlink {
-                let Some(target) = dump_erofs_readlink(dump_erofs, image, &prefix).await else {
-                    return false;
-                };
+                let target = dump_erofs_cat(dump_erofs, image, &prefix).await?;
                 let resolved_prefix = resolve_symlink_target(&prefix, &target);
                 let rest = components[i + 1..].join("/");
                 current = if rest.is_empty() {
@@ -1768,10 +1765,49 @@ async fn erofs_is_executable(dump_erofs: &Path, image: &Path, path: &str) -> boo
             }
         }
         if !expanded {
-            return false;
+            return None;
         }
     }
-    false
+    None
+}
+
+async fn erofs_is_executable(dump_erofs: &Path, image: &Path, path: &str) -> bool {
+    erofs_regular_file(dump_erofs, image, path)
+        .await
+        .is_some_and(|(_, mode)| mode & 0o111 != 0)
+}
+
+/// The text of the file `path` leads to in an EROFS image, empty if there is
+/// none.
+async fn erofs_text(dump_erofs: &Path, image: &Path, path: &str) -> String {
+    match erofs_regular_file(dump_erofs, image, path).await {
+        Some((path, _)) => dump_erofs_cat(dump_erofs, image, &path)
+            .await
+            .unwrap_or_default(),
+        None => String::new(),
+    }
+}
+
+/// Whether the image has the user and group its config names: qarax-init
+/// looks them up in the guest the same way, and can't start the workload
+/// without them.
+async fn validate_erofs_user(
+    dump_erofs: &Path,
+    image: &Path,
+    config: &OciImageConfigDetails,
+) -> PreflightCheckResult {
+    let Some(spec) = config.named_user() else {
+        return PreflightCheckResult::ok("user", "the image names no user: it runs as root");
+    };
+    let passwd = erofs_text(dump_erofs, image, "/etc/passwd").await;
+    let group = erofs_text(dump_erofs, image, "/etc/group").await;
+    match User::resolve(spec, &passwd, &group) {
+        Ok(user) => PreflightCheckResult::ok(
+            "user",
+            format!("user {spec} is uid {}, gid {}", user.uid, user.gid),
+        ),
+        Err(e) => PreflightCheckResult::fail("user", e),
+    }
 }
 
 fn resolve_symlink_target(link_path: &str, target: &str) -> String {
@@ -2510,5 +2546,37 @@ Uid: 0   Gid: 0  Access: 0777/rwxrwxrwx
                 .await
                 .ok
         );
+    }
+
+    #[tokio::test]
+    async fn the_user_an_image_names_must_be_in_its_passwd_file() {
+        let dir = tempfile::tempdir().unwrap();
+        // Behind a link, as images built by Nix have it.
+        let l = layer(dir.path(), "users", Compression::None, |root| {
+            put(root, "store/passwd", "app:x:1234:2345::/home/app:/bin/sh\n");
+            std::fs::create_dir_all(root.join("etc")).unwrap();
+            std::os::unix::fs::symlink("/store/passwd", root.join("etc/passwd")).unwrap();
+        });
+        let image = dir.path().join("users.erofs");
+        flatten(Path::new(MKFS_EROFS), &[l], dir.path(), &image)
+            .await
+            .unwrap();
+
+        for (user, ok) in [
+            (None, true),
+            (Some(""), true),
+            (Some("app"), true),
+            (Some("4321"), true),
+            (Some("nobody"), false),
+            // The image has no /etc/group.
+            (Some("app:staff"), false),
+        ] {
+            let config = super::OciImageConfigDetails {
+                user: user.map(str::to_string),
+                ..Default::default()
+            };
+            let check = super::validate_erofs_user(Path::new("dump.erofs"), &image, &config).await;
+            assert_eq!(check.ok, ok, "{user:?}: {}", check.detail);
+        }
     }
 }

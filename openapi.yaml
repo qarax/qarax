@@ -2617,9 +2617,10 @@ paths:
       summary: Write a file
       description: |-
         Replaces the file at `path` in the VM's guest with the request's body,
-        or creates it and its missing parent directories. The new file takes the
-        path's place at once, and only once the whole body has arrived: a
-        request that fails midway leaves the path as it was.
+        or creates it and its missing parent directories, which are the image's
+        user's. The new file takes the path's place at once, and only once the
+        whole body has arrived: a request that fails midway leaves the path as it
+        was.
       operationId: write_file
       parameters:
       - name: vm_id
@@ -4225,6 +4226,13 @@ components:
           - string
           - 'null'
           description: The process's standard input, up to 1 MiB; none when unset.
+        user:
+          type:
+          - string
+          - 'null'
+          description: |-
+            The user to run as: `user`, `uid`, `user:group` or `uid:gid`. The
+            image's user when unset.
         wait_secs:
           type:
           - integer

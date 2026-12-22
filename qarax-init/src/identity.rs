@@ -200,6 +200,8 @@ fn run<const N: usize>(processes: &Processes, argv: [&str; N]) -> Result<(), Str
     let exec = Exec {
         command: Command::Argv(argv.iter().map(|arg| arg.to_string()).collect()),
         cwd: None,
+        // Not the image's user: the host keys are root's.
+        user: Some("0".to_string()),
         env: BTreeMap::new(),
         stdin: None,
         wait_secs: 0,

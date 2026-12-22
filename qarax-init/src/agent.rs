@@ -320,7 +320,7 @@ fn call(
         Op::Stat(file) => wrote(proto::write_reply(stream, &files::stat(&file.path)?)),
         Op::ReadFile(file) => files::read(&file.path, stream),
         Op::WriteFile(write) => {
-            files::write(&write, input, stream);
+            files::write(&write, processes.default_user(), input, stream);
             Ok(())
         }
     }

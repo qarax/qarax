@@ -320,38 +320,59 @@ async def fork_env(client, vm_id):
     return dict(line.split("=", 1) for line in text.splitlines())
 
 
+def push_image(name, setup, *changes):
+    """Push alpine with the shell script setup run in it, and changes made to
+    its config (Dockerfile instructions), to the test registry as test/{name};
+    returns its internal ref."""
+    builder = f"e2e-{name}-{uuid.uuid4().hex[:8]}"
+    tag = f"{REGISTRY_PUSH_URL}/test/{name}:latest"
+    docker("pull", "alpine:latest")
+    try:
+        docker("run", "--name", builder, "alpine:latest", "sh", "-ec", setup)
+        options = [option for change in changes for option in ("--change", change)]
+        docker("commit", *options, builder, tag)
+    finally:
+        docker("rm", builder, check=False)
+    docker("push", tag)
+    return f"{REGISTRY_INTERNAL_URL}/test/{name}:latest"
+
+
+@pytest.fixture(scope="module")
+def user_image_ref():
+    """An image whose User is app, uid 1234 of group 2345 and also in group
+    3456. Its workload opens its console anew, then writes who it runs as to
+    /home/app/workload."""
+    workload = (
+        "echo up > /dev/stdout && echo $(id -u) $(id -g) $HOME > /home/app/workload;"
+        " exec sleep 1000000"
+    )
+    return push_image(
+        "user",
+        "addgroup -g 2345 app; addgroup -g 3456 extra;"
+        " adduser -D -u 1234 -G app app; addgroup app extra",
+        "USER app",
+        f"CMD {json.dumps(['sh', '-c', workload])}",
+    )
+
+
 @pytest.fixture(scope="module")
 def fork_point_image_ref():
     """An image whose workload warms up, writing /root/warm, and waits at its
     fork point; in a fork it goes on, writing the QARAX_ variables and the
     hostname it finds to /root/fork-env and /root/fork-hostname. It has a
     machine ID and an SSH host key for each fork to replace."""
-    builder = f"e2e-fork-point-{uuid.uuid4().hex[:8]}"
-    tag = f"{REGISTRY_PUSH_URL}/test/fork-point:latest"
-    docker("pull", "alpine:latest")
-    try:
-        docker(
-            "run",
-            "--name",
-            builder,
-            "alpine:latest",
-            "sh",
-            "-c",
-            "apk add --no-cache openssh-keygen && mkdir -p /etc/ssh"
-            " && ssh-keygen -q -t ed25519 -N '' -f /etc/ssh/ssh_host_ed25519_key"
-            " && head -c 16 /dev/urandom | md5sum | cut -c 1-32 > /etc/machine-id",
-        )
-        workload = (
-            "echo warm > /root/warm; exec /run/qarax/bin/qarax-fork-point -- sh -c "
-            "'env | grep ^QARAX_ | sort > /root/fork-env; "
-            "hostname > /root/fork-hostname; exec sleep 1000000'"
-        )
-        cmd = json.dumps(["sh", "-c", workload])
-        docker("commit", "--change", f"CMD {cmd}", builder, tag)
-    finally:
-        docker("rm", builder, check=False)
-    docker("push", tag)
-    return f"{REGISTRY_INTERNAL_URL}/test/fork-point:latest"
+    workload = (
+        "echo warm > /root/warm; exec /run/qarax/bin/qarax-fork-point -- sh -c "
+        "'env | grep ^QARAX_ | sort > /root/fork-env; "
+        "hostname > /root/fork-hostname; exec sleep 1000000'"
+    )
+    return push_image(
+        "fork-point",
+        "apk add --no-cache openssh-keygen; mkdir -p /etc/ssh;"
+        " ssh-keygen -q -t ed25519 -N '' -f /etc/ssh/ssh_host_ed25519_key;"
+        " head -c 16 /dev/urandom | md5sum | cut -c 1-32 > /etc/machine-id",
+        f"CMD {json.dumps(['sh', '-c', workload])}",
+    )
 
 
 async def wait_for_pool(client, template_id, done, what):
@@ -947,6 +968,49 @@ async def test_a_vm_runs_processes_through_its_guest_agent(client, run_template)
         assert (await client.get(f"{guest}/processes?running=true"))["items"] == []
     finally:
         await client.delete(guest)
+
+
+async def test_an_image_runs_as_the_user_it_names(client, user_image_ref):
+    """The workload of an image with a User runs as that user, and so do the
+    commands run in its VM, unless they name another; the files written to the
+    VM are the user's to change."""
+    who = "echo $(id -u) $(id -g) $HOME"
+    async with (
+        vm_template(
+            client, "e2e-run-user", "cloud_hv", image_ref=user_image_ref
+        ) as template_id,
+        vm_cleanup(client) as made,
+    ):
+        created = await ready_vm(
+            client, made, f"e2e-user-{uuid.uuid4().hex[:8]}", template_id
+        )
+        vm_id = created["vm_id"]
+        exec_path = f"/vms/{vm_id}/exec"
+
+        app = "1234 2345 /home/app"
+        assert await guest_file(client, vm_id, "/home/app/workload") == app
+        assert await sh(client, vm_id, who) == app
+        groups = await sh(client, vm_id, "id -G")
+        assert set(groups.split()) == {"2345", "3456"}
+        assert await sh(client, vm_id, "echo reopened > /dev/stdout") == "reopened"
+
+        for user, runs_as in [("root", "0 0 /root"), ("4321:app", "4321 2345 /")]:
+            assert await run(client, exec_path, shell(who) | {"user": user}) == runs_as
+        await client.post(
+            exec_path, json=shell("true") | {"user": "no-such-user"}, expect=422
+        )
+
+        response = await client.http.put(
+            f"/vms/{vm_id}/files",
+            params={"path": "/home/app/new/notes"},
+            content=b"written\n",
+        )
+        assert response.status_code == 200, response.text
+        await sh(
+            client,
+            vm_id,
+            "echo changed >> /home/app/new/notes && touch /home/app/new/other",
+        )
 
 
 async def test_a_vm_keeps_the_files_written_to_it(client, run_template, tmp_path):

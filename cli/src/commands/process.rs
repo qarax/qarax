@@ -78,6 +78,10 @@ pub struct ExecArgs {
     /// The working directory (default: the image's)
     #[arg(long)]
     cwd: Option<String>,
+    /// The user to run as, by name or ID, as USER or USER:GROUP (default: the
+    /// image's)
+    #[arg(long, short)]
+    user: Option<String>,
     /// An environment variable, as NAME=VALUE
     #[arg(long = "env", value_name = "NAME=VALUE", value_parser = parse_env)]
     env: Vec<(String, String)>,
@@ -196,6 +200,7 @@ async fn exec(
         command,
         argv,
         cwd: args.cwd,
+        user: args.user,
         env: args.env.into_iter().collect(),
         stdin,
         wait_secs: Some(match (args.detach, table) {

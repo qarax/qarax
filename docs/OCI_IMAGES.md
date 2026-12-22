@@ -199,6 +199,20 @@ A VM whose kernel lacks one of them boots without it, with a warning on its cons
 
 ---
 
+## The user in the guest
+
+The workload runs as the image's `User`, or as root if it names none, looked up in the
+image's `/etc/passwd` and `/etc/group` as container runtimes do: `user`, `uid`, `user:group`
+or `uid:gid`. `HOME` is that user's home directory unless the image sets it. A name the image
+has no entry for fails its preflight check and its boot.
+
+- `qarax vm exec` runs commands as the same user. `--user root` runs one as root.
+- New files that `qarax vm cp` writes are that user's, as are the directories made for them. A
+  file that replaces another keeps its owner.
+- Every user can bind ports below 1024 and ping, as in a container.
+
+---
+
 ## Name resolution in the guest
 
 An image's `/etc/resolv.conf` and `/etc/hosts` are whatever its build left there, since

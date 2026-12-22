@@ -21,6 +21,8 @@ use std::io::{self, Read, Write};
 
 use serde::{Deserialize, Serialize};
 
+pub mod user;
+
 /// This protocol's version. The agent reports it in its answer to the
 /// node's ping; agents before it answer without one.
 pub const VERSION: u32 = 2;
@@ -117,6 +119,10 @@ pub struct Exec {
     /// The working directory; the image's when unset.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cwd: Option<String>,
+    /// Who to run it as, as [`user::User::resolve`] reads it; the image's
+    /// user when unset.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user: Option<String>,
     /// Set on top of the image's environment.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub env: BTreeMap<String, String>,
@@ -686,6 +692,7 @@ mod tests {
         let request = Request::new(Op::Exec(Exec {
             command: Command::Shell("make test".into()),
             cwd: Some("/src".into()),
+            user: Some("app".into()),
             env: BTreeMap::from([("CI".into(), "1".into())]),
             stdin: None,
             wait_secs: 30,
@@ -699,7 +706,7 @@ mod tests {
             serde_json::from_slice::<serde_json::Value>(&line).unwrap(),
             serde_json::json!({
                 "v": 2, "op": "exec", "command": {"shell": "make test"}, "cwd": "/src",
-                "env": {"CI": "1"}, "wait_secs": 30, "kill_after_secs": 600,
+                "user": "app", "env": {"CI": "1"}, "wait_secs": 30, "kill_after_secs": 600,
                 "max_output_bytes": 16384,
             })
         );
@@ -757,6 +764,7 @@ mod tests {
         let exec = |command, cwd: Option<&str>| Exec {
             command,
             cwd: cwd.map(str::to_string),
+            user: None,
             env: BTreeMap::new(),
             stdin: None,
             wait_secs: 1,
