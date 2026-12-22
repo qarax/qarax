@@ -63,6 +63,7 @@ pub struct ForkingNode {
     sent_migrations: Arc<Mutex<Vec<node::SendMigrationRequest>>>,
     suspended: Arc<Mutex<Vec<String>>>,
     woken: Arc<Mutex<Vec<node::WakeVmRequest>>>,
+    firewalls: Arc<Mutex<Vec<node::SyncVmFirewallRequest>>>,
     connections: Arc<AtomicUsize>,
     frozen: Arc<AtomicBool>,
     defines_vms: Arc<AtomicBool>,
@@ -173,6 +174,11 @@ impl ForkingNode {
     /// The WakeVM requests it has answered, oldest first.
     pub fn woken(&self) -> Vec<node::WakeVmRequest> {
         self.woken.lock().unwrap().clone()
+    }
+
+    /// The SyncVmFirewall requests it has taken, oldest first.
+    pub fn firewalls(&self) -> Vec<node::SyncVmFirewallRequest> {
+        self.firewalls.lock().unwrap().clone()
     }
 
     /// Answer the next guest call with `bytes`, as the agent would send them.
@@ -364,6 +370,7 @@ pub async fn add_forking_node_at(app: &TestApp, name: &str, address: &str) -> (U
         sent_migrations: Default::default(),
         suspended: Default::default(),
         woken: Default::default(),
+        firewalls: Default::default(),
         connections: Default::default(),
         frozen: Default::default(),
         defines_vms: Default::default(),
@@ -615,8 +622,9 @@ vm_service! {
 
         async fn sync_vm_firewall(
             &self,
-            _: Request<node::SyncVmFirewallRequest>,
+            request: Request<node::SyncVmFirewallRequest>,
         ) -> Result<Response<()>, Status> {
+            self.firewalls.lock().unwrap().push(request.into_inner());
             Ok(Response::new(()))
         }
 

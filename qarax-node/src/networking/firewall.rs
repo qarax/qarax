@@ -18,6 +18,13 @@
 //!   [`sync_security_groups`] and empty (no filtering) for a VM without any.
 //!   Being in the kernel, they survive a node restart that keeps its VMs.
 //!
+//! A rule on a hostname can't be checked here: it marks the packets that may
+//! only go to the gateway's proxy or DNS forwarder ([`egress`]), and a second
+//! table, of IP, redirects those with the mark there. The proxy marks what it
+//! sends as well, which keeps a name that resolves to this host or to a VM from
+//! being a way around the rules on them. With the proxy down, its connections
+//! are refused.
+//!
 //! [`sync_nics`] writes the first two for every NIC on the node and removes the
 //! chains of NICs that are gone; the security-group chains of NICs that stay
 //! are left alone. Each call is one nft transaction, and calls are serialized.
@@ -27,16 +34,21 @@ use std::fmt::Write as _;
 use std::net::Ipv4Addr;
 
 use anyhow::{Context, Result, bail};
+use common::hostname::HostnamePattern;
 use tokio::io::AsyncWriteExt;
 use tokio::sync::Mutex;
 use tracing::debug;
 
 use super::Ipv4Cidr;
+use super::egress::{self, HostnameRule, HostnameRules, NicAddr};
+use super::vxlan::QARAX_VXLAN_PREFIX;
 use crate::rpc::node::{
     FirewallDirection, FirewallProtocol, NetConfig, VmFirewallInterface, VmFirewallRule,
+    vm_firewall_rule,
 };
 
 const TABLE: &str = "bridge qarax";
+const REDIRECTS: &str = "ip qarax";
 /// Prefixes of the per-NIC chains; the rest of the name comes from the TAP.
 const NIC_CHAINS: [&str; 4] = ["out_", "in_", "sgo_", "sgi_"];
 
@@ -87,6 +99,15 @@ impl Nic {
             .collect()
     }
 
+    /// Where its network's gateway finds this NIC. None for one that isn't on
+    /// a managed network.
+    fn addr(&self) -> Option<NicAddr> {
+        Some(NicAddr {
+            bridge: self.bridge.clone()?,
+            ip: self.ip?,
+        })
+    }
+
     /// The chain-name suffix for this NIC: its TAP name, as an nft identifier.
     fn suffix(&self) -> String {
         chain_suffix(&self.tap)
@@ -101,11 +122,17 @@ fn chain_suffix(tap: &str) -> String {
 
 /// Make the per-NIC chains match `nics`, every TAP-backed NIC on this node.
 /// `host_addrs` gives the host's own addresses on each bridge.
-pub async fn sync_nics(nics: &[Nic], host_addrs: &HashMap<String, Vec<Ipv4Addr>>) -> Result<()> {
+pub async fn sync_nics(
+    nics: &[Nic],
+    host_addrs: &HashMap<String, Vec<Ipv4Addr>>,
+    hostname_rules: &HostnameRules,
+) -> Result<()> {
     let _guard = NFT.lock().await;
     let existing = existing_nic_suffixes().await?;
-    let script = render_nics(nics, host_addrs, &existing);
-    run_nft(&script).await
+    let script = render_redirects() + &render_nics(nics, host_addrs, &existing);
+    run_nft(&script).await?;
+    let addrs: Vec<NicAddr> = nics.iter().filter_map(Nic::addr).collect();
+    hostname_rules.retain(&addrs).await
 }
 
 /// Apply a VM's security groups. `interfaces` are the NICs the control plane
@@ -114,6 +141,7 @@ pub async fn sync_nics(nics: &[Nic], host_addrs: &HashMap<String, Vec<Ipv4Addr>>
 pub async fn sync_security_groups(
     vm_nics: &[Nic],
     interfaces: &[VmFirewallInterface],
+    hostname_rules: &HostnameRules,
 ) -> Result<()> {
     let mut filtered: HashMap<&str, Vec<Rule>> = HashMap::new();
     for iface in interfaces {
@@ -143,8 +171,65 @@ pub async fn sync_security_groups(
         return Ok(());
     }
     let script = render_security_groups(vm_nics, &filtered);
+    let by_hostname = vm_nics
+        .iter()
+        .filter_map(|nic| {
+            let rules = filtered.get(nic.tap.as_str()).into_iter().flatten();
+            Some((nic.addr()?, rules.filter_map(Rule::by_hostname).collect()))
+        })
+        .collect();
     let _guard = NFT.lock().await;
+    // The names first: the gateway must know a NIC is held to them before the
+    // kernel sends it any.
+    hostname_rules.set(by_hostname).await?;
     run_nft(&script).await
+}
+
+/// Where packets with [`egress::MARK`] go, and where they don't.
+fn render_redirects() -> String {
+    let mark = format!("meta mark {:#x}", egress::MARK);
+    let mut s = format!("add table {REDIRECTS}\n");
+    for (chain, hook, rules) in [
+        (
+            "prerouting",
+            "type nat hook prerouting priority dstnat",
+            vec![
+                format!("{mark} udp dport 53 redirect"),
+                format!("{mark} tcp dport 53 redirect"),
+                format!(
+                    "{mark} meta l4proto tcp redirect to :{}",
+                    egress::PROXY_PORT
+                ),
+            ],
+        ),
+        // Marked, but not redirected: never on to where it was going.
+        (
+            "forward",
+            "type filter hook forward priority filter",
+            vec![format!("{mark} drop")],
+        ),
+        // What the proxy sends: not to the host's own addresses, those of its
+        // cloud's metadata service, or a VPC's VMs on other hosts.
+        (
+            "output",
+            "type filter hook output priority filter",
+            vec![
+                format!("{mark} oifname \"lo\" drop"),
+                format!("{mark} oifname \"{QARAX_VXLAN_PREFIX}*\" drop"),
+                format!("{mark} ip daddr 169.254.0.0/16 drop"),
+            ],
+        ),
+    ] {
+        let _ = writeln!(
+            s,
+            "add chain {REDIRECTS} {chain} {{ {hook}; policy accept; }}"
+        );
+        let _ = writeln!(s, "flush chain {REDIRECTS} {chain}");
+        for rule in rules {
+            let _ = writeln!(s, "add rule {REDIRECTS} {chain} {rule}");
+        }
+    }
+    s
 }
 
 fn render_nics(
@@ -213,6 +298,12 @@ fn render_nics(
         }
         s += &out(&format!("jump sgo_{x}"));
 
+        // From the proxy, for another VM.
+        let _ = writeln!(
+            s,
+            "add rule {TABLE} in_{x} meta mark {:#x} drop",
+            egress::MARK
+        );
         let _ = writeln!(s, "add rule {TABLE} in_{x} ether type arp accept");
         if let Some(host) = &host {
             // DHCP replies go to the broadcast address, so they aren't
@@ -270,12 +361,26 @@ fn render_security_groups(vm_nics: &[Nic], filtered: &HashMap<&str, Vec<Rule>>) 
                 "add rule {TABLE} {chain}{x} ct state established,related accept"
             );
         }
-        for rule in rules {
+        // What a rule on addresses allows doesn't go through the proxy.
+        let (by_hostname, by_address): (Vec<_>, Vec<_>) = rules
+            .iter()
+            .partition(|rule| matches!(rule.peer, Peer::Hosts(_)));
+        for rule in by_address.into_iter().chain(by_hostname.iter().copied()) {
             let chain = match rule.direction {
                 Direction::Ingress => "sgi_",
                 Direction::Egress => "sgo_",
             };
             let _ = writeln!(s, "add rule {TABLE} {chain}{x} {}", rule.render());
+        }
+        if !by_hostname.is_empty() {
+            // Whatever DNS server the guest uses, the gateway answers.
+            for proto in ["udp", "tcp"] {
+                let _ = writeln!(
+                    s,
+                    "add rule {TABLE} sgo_{x} ether type ip ip protocol {proto} {proto} dport 53 {}",
+                    to_gateway()
+                );
+            }
         }
         // Ingress is denied unless allowed; egress only once it has rules.
         let _ = writeln!(s, "add rule {TABLE} sgi_{x} drop");
@@ -300,13 +405,21 @@ enum Protocol {
     Icmp,
 }
 
+/// The peer of a rule: the source for ingress, the destination for egress.
+#[derive(Clone, Debug, PartialEq)]
+enum Peer {
+    Any,
+    Cidr(Ipv4Cidr),
+    /// For TCP egress.
+    Hosts(HostnamePattern),
+}
+
 /// A security-group rule allowing traffic, validated.
 #[derive(Clone, Debug, PartialEq)]
 struct Rule {
     direction: Direction,
     protocol: Protocol,
-    /// The peer: the source for ingress, the destination for egress.
-    cidr: Option<Ipv4Cidr>,
+    peer: Peer,
     /// Destination ports, for TCP and UDP.
     ports: Option<(u16, u16)>,
 }
@@ -328,9 +441,15 @@ impl TryFrom<&VmFirewallRule> for Rule {
             Ok(FirewallProtocol::Icmp) => Protocol::Icmp,
             Err(_) => bail!("Unknown firewall protocol {}", rule.protocol),
         };
-        let cidr = match rule.cidr.as_str() {
-            "" => None,
-            cidr => Some(cidr.parse()?),
+        let peer = match &rule.peer {
+            None => Peer::Any,
+            Some(vm_firewall_rule::Peer::Cidr(cidr)) => Peer::Cidr(cidr.parse()?),
+            Some(vm_firewall_rule::Peer::Hostname(hosts)) => {
+                if (direction, protocol) != (Direction::Egress, Protocol::Tcp) {
+                    bail!("Hostname {hosts:?} in a rule that isn't for TCP egress");
+                }
+                Peer::Hosts(hosts.parse()?)
+            }
         };
         let port = |p: i32| u16::try_from(p).with_context(|| format!("Invalid port {p}"));
         let ports = match (protocol, rule.port_start, rule.port_end) {
@@ -346,17 +465,35 @@ impl TryFrom<&VmFirewallRule> for Rule {
         Ok(Self {
             direction,
             protocol,
-            cidr,
+            peer,
             ports,
         })
     }
 }
 
+/// The verdict for a packet the gateway is to get: accepted if it goes to the
+/// host, which redirects it, and not if the bridge would take it elsewhere.
+fn to_gateway() -> String {
+    format!("meta pkttype host meta mark set {:#x} accept", egress::MARK)
+}
+
 impl Rule {
-    /// The rule as nft match expressions ending in accept. Rules are IPv4.
+    /// The rule for the gateway's proxy, if it is on a hostname.
+    fn by_hostname(&self) -> Option<HostnameRule> {
+        let Peer::Hosts(hosts) = &self.peer else {
+            return None;
+        };
+        let (start, end) = self.ports.unwrap_or((1, u16::MAX));
+        Some(HostnameRule {
+            hosts: hosts.clone(),
+            ports: start..=end,
+        })
+    }
+
+    /// The rule as nft match expressions ending in a verdict. Rules are IPv4.
     fn render(&self) -> String {
         let mut r = String::from("ether type ip");
-        if let Some(cidr) = self.cidr {
+        if let Peer::Cidr(cidr) = self.peer {
             // Ingress: the source before NAT. Traffic the host routes from a
             // network it masquerades arrives from the bridge's own address.
             let field = match self.direction {
@@ -386,7 +523,11 @@ impl Rule {
                 }
             }
         }
-        r + " accept"
+        let verdict = match self.peer {
+            Peer::Any | Peer::Cidr(_) => "accept".to_string(),
+            Peer::Hosts(_) => to_gateway(),
+        };
+        r + " " + &verdict
     }
 }
 
@@ -454,7 +595,7 @@ mod tests {
         VmFirewallRule {
             direction: direction as i32,
             protocol,
-            cidr: cidr.to_string(),
+            peer: (!cidr.is_empty()).then(|| vm_firewall_rule::Peer::Cidr(cidr.to_string())),
             port_start: Some(22),
             port_end: Some(22),
         }
@@ -476,6 +617,51 @@ mod tests {
             "10.0.0.0/40",
         );
         assert!(Rule::try_from(&bad_cidr).is_err());
+        // The proxy covers TCP egress only.
+        assert!(Rule::try_from(&by_hostname(FirewallProtocol::Udp)).is_err());
+        let ingress = VmFirewallRule {
+            direction: FirewallDirection::Ingress as i32,
+            ..by_hostname(FirewallProtocol::Tcp)
+        };
+        assert!(Rule::try_from(&ingress).is_err());
+    }
+
+    fn by_hostname(protocol: FirewallProtocol) -> VmFirewallRule {
+        VmFirewallRule {
+            peer: Some(vm_firewall_rule::Peer::Hostname("*.example.com".into())),
+            ..rule(FirewallDirection::Egress, protocol as i32, "")
+        }
+    }
+
+    #[test]
+    fn a_hostname_rule_only_accepts_what_the_gateway_gets() {
+        let a = nic("qta", [10, 0, 0, 2]);
+        let by_address = rule(
+            FirewallDirection::Egress,
+            FirewallProtocol::Tcp as i32,
+            "10.1.0.0/16",
+        );
+        let rules = [&by_hostname(FirewallProtocol::Tcp), &by_address]
+            .map(|rule| Rule::try_from(rule).unwrap());
+        let script = render_security_groups(&[a], &HashMap::from([("qta", rules.to_vec())]));
+        let egress: Vec<&str> = script
+            .lines()
+            .filter_map(|line| line.strip_prefix("add rule bridge qarax sgo_qta "))
+            .collect();
+        assert_eq!(
+            egress,
+            [
+                "ct state established,related accept",
+                "ether type ip ip daddr 10.1.0.0/16 ip protocol tcp tcp dport 22 accept",
+                "ether type ip ip protocol tcp tcp dport 22 \
+                 meta pkttype host meta mark set 0x7178 accept",
+                "ether type ip ip protocol udp udp dport 53 \
+                 meta pkttype host meta mark set 0x7178 accept",
+                "ether type ip ip protocol tcp tcp dport 53 \
+                 meta pkttype host meta mark set 0x7178 accept",
+                "drop",
+            ]
+        );
     }
 
     fn nic(tap: &str, ip: [u8; 4]) -> Nic {

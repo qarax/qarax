@@ -884,6 +884,7 @@ pub(crate) async fn create_vm_internal(
     for security_group_id in vm.security_group_ids.as_deref().unwrap_or(&[]) {
         security_groups::add_to_vm(&mut tx, id, *security_group_id).await?;
     }
+    network_policy::check_hostname_rules(tx.as_mut(), id, None).await?;
 
     if let Some(ref accel) = accel_config {
         allocate_vm_gpus(&mut tx, host.id, id, accel).await?;
@@ -1068,6 +1069,7 @@ pub(crate) async fn create_vm_with_image_internal(
     for security_group_id in vm.security_group_ids.as_deref().unwrap_or(&[]) {
         security_groups::add_to_vm(&mut tx, vm_id, *security_group_id).await?;
     }
+    network_policy::check_hostname_rules(tx.as_mut(), vm_id, None).await?;
     if let Some(root_disk_object_id) = vm.root_disk_object_id {
         create_root_disk_record(&mut tx, vm_id, root_disk_object_id).await?;
     }
@@ -3483,6 +3485,7 @@ pub async fn add_nic(
             req
         };
         let nic_id = network_interfaces::create(&mut tx, vm_id, &req).await?;
+        network_policy::check_hostname_rules(tx.as_mut(), vm_id, None).await?;
         tx.commit().await?;
         nic_id
     };
@@ -3635,6 +3638,7 @@ pub async fn list_security_groups(
     responses(
         (status = 204, description = "Security group bound to VM"),
         (status = 404, description = "VM or security group not found"),
+        (status = 422, description = "It has rules on hostnames, and the VM a NIC that isn't on an isolated network"),
         (status = 500, description = "Internal server error")
     ),
     tag = "vms"
@@ -3650,6 +3654,7 @@ pub async fn attach_security_group(
 
     let mut tx = env.pool().begin().await?;
     security_groups::add_to_vm(&mut tx, vm_id, body.security_group_id).await?;
+    network_policy::check_hostname_rules(tx.as_mut(), vm_id, None).await?;
     tx.commit().await?;
 
     network_policy::sync_vm_firewall(&env, vm_id).await?;

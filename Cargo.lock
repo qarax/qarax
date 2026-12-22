@@ -3942,6 +3942,7 @@ dependencies = [
  "guest-protocol",
  "http",
  "http-body-util",
+ "httparse",
  "hyper",
  "io-uring",
  "libc",

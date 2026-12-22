@@ -99,6 +99,17 @@ impl Ipv4Subnet {
     }
 }
 
+impl std::fmt::Display for Ipv4Subnet {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{}/{}",
+            std::net::Ipv4Addr::from(self.network),
+            self.prefix
+        )
+    }
+}
+
 // CRUD
 
 /// Ordered by name.

@@ -1,7 +1,7 @@
 use clap::{Args, Subcommand};
 use qarax_api::security_groups::{
     NewSecurityGroup, NewSecurityGroupRule, SecurityGroup, SecurityGroupDirection,
-    SecurityGroupProtocol, SecurityGroupRule,
+    SecurityGroupPeer, SecurityGroupProtocol, SecurityGroupRule,
 };
 use serde::Serialize;
 use uuid::Uuid;
@@ -52,8 +52,13 @@ enum SecurityGroupCommand {
         direction: SecurityGroupDirection,
         #[arg(long, value_enum)]
         protocol: SecurityGroupProtocol,
-        #[arg(long)]
+        /// The addresses to allow; any, without this and --hostname
+        #[arg(long, conflicts_with = "hostname")]
         cidr: Option<String>,
+        /// A host to allow by name, or "*.example.com" for all under one (TCP
+        /// egress only)
+        #[arg(long)]
+        hostname: Option<String>,
         #[arg(long)]
         port_start: Option<i32>,
         #[arg(long)]
@@ -90,7 +95,10 @@ row!(SecurityGroupRule, |rule| {
     "ID": rule.id,
     "Direction": rule.direction,
     "Protocol": rule.protocol,
-    "CIDR": or_dash(rule.cidr.as_ref()),
+    "Peer": match &rule.peer {
+        SecurityGroupPeer::Any => "any",
+        SecurityGroupPeer::Cidr(peer) | SecurityGroupPeer::Hostname(peer) => peer.as_str(),
+    },
     "Ports": match (rule.port_start, rule.port_end) {
         (Some(start), Some(end)) if start != end => format!("{start}-{end}"),
         (Some(port), _) | (None, Some(port)) => port.to_string(),
@@ -141,15 +149,21 @@ pub async fn run(
             direction,
             protocol,
             cidr,
+            hostname,
             port_start,
             port_end,
             description,
         } => {
             let id = group_id(security_group).await?;
+            let peer = match (cidr, hostname) {
+                (Some(cidr), _) => SecurityGroupPeer::Cidr(cidr),
+                (None, Some(hostname)) => SecurityGroupPeer::Hostname(hostname),
+                (None, None) => SecurityGroupPeer::Any,
+            };
             let rule = NewSecurityGroupRule {
                 direction,
                 protocol,
-                cidr,
+                peer,
                 port_start,
                 port_end,
                 description,

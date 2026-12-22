@@ -6,8 +6,10 @@ use sha2::{Digest, Sha256};
 
 pub mod bridge;
 pub mod dhcp;
-pub mod dns;
+mod dns;
+pub mod egress;
 pub mod firewall;
+pub mod gateway;
 pub mod iptables;
 pub mod vxlan;
 

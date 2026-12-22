@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "\nSELECT id,\n       security_group_id,\n       direction AS \"direction: _\",\n       protocol AS \"protocol: _\",\n       cidr::text,\n       port_start,\n       port_end,\n       description\nFROM security_group_rules\nWHERE security_group_id = $1\nORDER BY direction, protocol, cidr NULLS FIRST, port_start NULLS FIRST, id\n        ",
+  "query": "\nSELECT id,\n       security_group_id,\n       direction AS \"direction: _\",\n       protocol AS \"protocol: _\",\n       cidr::text,\n       hostname,\n       port_start,\n       port_end,\n       description\nFROM security_group_rules\nWHERE security_group_id = $1\nORDER BY direction, protocol, cidr NULLS FIRST, hostname NULLS FIRST, port_start NULLS FIRST, id\n        ",
   "describe": {
     "columns": [
       {
@@ -77,6 +77,17 @@
       },
       {
         "ordinal": 5,
+        "name": "hostname",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "security_group_rules",
+            "name": "hostname"
+          }
+        }
+      },
+      {
+        "ordinal": 6,
         "name": "port_start",
         "type_info": "Int4",
         "origin": {
@@ -87,7 +98,7 @@
         }
       },
       {
-        "ordinal": 6,
+        "ordinal": 7,
         "name": "port_end",
         "type_info": "Int4",
         "origin": {
@@ -98,7 +109,7 @@
         }
       },
       {
-        "ordinal": 7,
+        "ordinal": 8,
         "name": "description",
         "type_info": "Text",
         "origin": {
@@ -122,8 +133,9 @@
       null,
       true,
       true,
+      true,
       true
     ]
   },
-  "hash": "a5902336b871d4072363f419c0fd808f8aedc1fe85b9c8d5f3d32235ddd578d5"
+  "hash": "8b31999939db20793eaf5b295845c2dd9705681f4ce4bfcd1b0f7d42c9e33f5a"
 }

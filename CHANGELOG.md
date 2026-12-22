@@ -69,8 +69,12 @@ The first release.
   image, is deleted with the VM unless something still uses it.
 - Networking: bridged and isolated networks with IPAM, DHCP and DNS,
   VPC-style isolation with VXLAN overlays across hosts, per-NIC security
-  groups, and disk and NIC rate limits. A guest booted from a kernel with a
-  NIC on such a network is named after its VM.
+  groups, and disk and NIC rate limits. A security group can limit the TCP
+  connections a VM makes to hosts by name, `*.example.com` say, which its
+  host's proxy checks, and its DNS lookups to those names
+  ([docs/NETWORK_ISOLATION.md](docs/NETWORK_ISOLATION.md#egress-by-hostname)).
+  A guest booted from a kernel with a NIC on such a network is named after its
+  VM.
 - Hosts: deployment and upgrades as bootc appliances over SSH, maintenance and
   evacuation, placement policies (labels, affinity, spread), GPU passthrough
   and NUMA placement.

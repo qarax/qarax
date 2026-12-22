@@ -890,7 +890,13 @@ enum FirewallProtocol {
 message VmFirewallRule {
   FirewallDirection direction = 1;
   FirewallProtocol protocol = 2;
-  string cidr = 3;
+  // Whom the VM may exchange this traffic with: anyone, when it is unset.
+  oneof peer {
+    string cidr = 3;
+    // A hostname, or "*." and the name its hosts are under. For TCP egress
+    // through the node's gateway, whose proxy reads the name a client gives.
+    string hostname = 6;
+  }
   optional int32 port_start = 4;
   optional int32 port_end = 5;
 }

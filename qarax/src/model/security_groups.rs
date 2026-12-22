@@ -4,7 +4,7 @@ use uuid::Uuid;
 use crate::pagination::PageRequest;
 pub use qarax_api::security_groups::{
     NewSecurityGroup, NewSecurityGroupRule, SecurityGroup, SecurityGroupDirection,
-    SecurityGroupProtocol, SecurityGroupRule,
+    SecurityGroupPeer, SecurityGroupProtocol, SecurityGroupRule,
 };
 
 pub type PgTransaction<'a> = Transaction<'a, Postgres>;
@@ -31,6 +31,7 @@ struct SecurityGroupRuleRow {
     direction: SecurityGroupDirection,
     protocol: SecurityGroupProtocol,
     cidr: Option<String>,
+    hostname: Option<String>,
     port_start: Option<i32>,
     port_end: Option<i32>,
     description: Option<String>,
@@ -43,7 +44,12 @@ impl From<SecurityGroupRuleRow> for SecurityGroupRule {
             security_group_id: row.security_group_id,
             direction: row.direction,
             protocol: row.protocol,
-            cidr: row.cidr,
+            // At most one: check_security_group_rule_one_peer.
+            peer: match (row.cidr, row.hostname) {
+                (Some(cidr), _) => SecurityGroupPeer::Cidr(cidr),
+                (None, Some(hostname)) => SecurityGroupPeer::Hostname(hostname),
+                (None, None) => SecurityGroupPeer::Any,
+            },
             port_start: row.port_start,
             port_end: row.port_end,
             description: row.description,
@@ -134,12 +140,13 @@ SELECT id,
        direction AS "direction: _",
        protocol AS "protocol: _",
        cidr::text,
+       hostname,
        port_start,
        port_end,
        description
 FROM security_group_rules
 WHERE security_group_id = $1
-ORDER BY direction, protocol, cidr NULLS FIRST, port_start NULLS FIRST, id
+ORDER BY direction, protocol, cidr NULLS FIRST, hostname NULLS FIRST, port_start NULLS FIRST, id
         "#,
         security_group_id
     )
@@ -150,29 +157,35 @@ ORDER BY direction, protocol, cidr NULLS FIRST, port_start NULLS FIRST, id
 }
 
 pub async fn create_rule(
-    pool: &PgPool,
+    tx: &mut PgTransaction<'_>,
     security_group_id: Uuid,
     rule: NewSecurityGroupRule,
 ) -> Result<Uuid, sqlx::Error> {
     let id = Uuid::new_v4();
+    let (cidr, hostname) = match rule.peer {
+        SecurityGroupPeer::Any => (None, None),
+        SecurityGroupPeer::Cidr(cidr) => (Some(cidr), None),
+        SecurityGroupPeer::Hostname(hostname) => (None, Some(hostname)),
+    };
 
     sqlx::query!(
         r#"
 INSERT INTO security_group_rules (
-    id, security_group_id, direction, protocol, cidr, port_start, port_end, description
+    id, security_group_id, direction, protocol, cidr, hostname, port_start, port_end, description
 )
-VALUES ($1, $2, $3, $4, $5::text::cidr, $6, $7, $8)
+VALUES ($1, $2, $3, $4, $5::text::cidr, $6, $7, $8, $9)
         "#,
         id,
         security_group_id,
         rule.direction as SecurityGroupDirection,
         rule.protocol as SecurityGroupProtocol,
-        rule.cidr,
+        cidr,
+        hostname,
         rule.port_start,
         rule.port_end,
         rule.description
     )
-    .execute(pool)
+    .execute(tx.as_mut())
     .await?;
 
     Ok(id)
@@ -223,13 +236,15 @@ SELECT sgr.id,
        sgr.direction AS "direction: _",
        sgr.protocol AS "protocol: _",
        sgr.cidr::text,
+       sgr.hostname,
        sgr.port_start,
        sgr.port_end,
        sgr.description
 FROM security_group_rules sgr
 JOIN vm_security_groups vsg ON vsg.security_group_id = sgr.security_group_id
 WHERE vsg.vm_id = $1
-ORDER BY sgr.direction, sgr.protocol, sgr.cidr NULLS FIRST, sgr.port_start NULLS FIRST, sgr.id
+ORDER BY sgr.direction, sgr.protocol, sgr.cidr NULLS FIRST, sgr.hostname NULLS FIRST,
+         sgr.port_start NULLS FIRST, sgr.id
         "#,
         vm_id
     )
@@ -300,5 +315,42 @@ pub async fn list_vm_ids(pool: &PgPool, security_group_id: Uuid) -> Result<Vec<U
         security_group_id
     )
     .fetch_all(pool)
+    .await
+}
+
+/// A NIC of a VM with hostname rules, by device ID, whose traffic doesn't go
+/// through its host's gateway, which holds it to them: one that isn't on a
+/// managed network with an address of its own, or is on a passt network or one
+/// bridged to the LAN. On `host_id`, or the VM's host.
+pub async fn nic_past_the_gateway(
+    executor: impl sqlx::PgExecutor<'_>,
+    vm_id: Uuid,
+    host_id: Option<Uuid>,
+) -> Result<Option<String>, sqlx::Error> {
+    sqlx::query_scalar!(
+        r#"
+SELECT nic.device_id
+FROM network_interfaces nic
+JOIN vms vm ON vm.id = nic.vm_id
+LEFT JOIN networks network ON network.id = nic.network_id
+LEFT JOIN host_networks attachment
+       ON attachment.network_id = nic.network_id
+      AND attachment.host_id = COALESCE($2, vm.host_id)
+WHERE nic.vm_id = $1
+  AND (nic.network_id IS NULL
+       OR nic.ip_address IS NULL
+       OR network.type = 'passt'
+       OR attachment.parent_interface IS NOT NULL)
+  AND EXISTS (
+      SELECT FROM security_group_rules rule
+      JOIN vm_security_groups bound ON bound.security_group_id = rule.security_group_id
+      WHERE bound.vm_id = $1 AND rule.hostname IS NOT NULL)
+ORDER BY nic.device_id
+LIMIT 1
+        "#,
+        vm_id,
+        host_id
+    )
+    .fetch_optional(executor)
     .await
 }
