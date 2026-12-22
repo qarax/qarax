@@ -116,6 +116,21 @@ async def _create_erofs_vm(client, vm_ids, image_ref, hypervisor, tag, **placeme
 
 # OCI image tests
 
+# Uses each filesystem container runtimes mount for a container, since a bare
+# directory in its place would pass a look at the path: opens a
+# pseudo-terminal, shares memory as a user other than root, makes a message
+# queue, and moves itself into a cgroup of its own.
+USE_CONTAINER_FILESYSTEMS = """set -ex
+exec 3<>/dev/ptmx
+[ -c /dev/pts/0 ]
+su nobody -s /bin/sh -c 'echo shared > /dev/shm/e2e'
+: > /dev/mqueue/e2e
+grep QSIZE: /dev/mqueue/e2e
+mkdir /sys/fs/cgroup/e2e
+echo $$ > /sys/fs/cgroup/e2e/cgroup.procs
+grep ':/e2e$' /proc/self/cgroup
+"""
+
 
 @pytest.mark.parametrize("hypervisor", ["cloud_hv", "firecracker"])
 async def test_vm_boots_an_oci_image_from_erofs(
@@ -123,7 +138,8 @@ async def test_vm_boots_an_oci_image_from_erofs(
 ):
     """A VM boots an OCI image from its EROFS image on either hypervisor: its
     host pins and flattens the image, which the guest maps read-only as
-    /dev/pmem0 with DAX, under an overlay root it can write."""
+    /dev/pmem0 with DAX, under an overlay root it can write, with the
+    filesystems a container runtime would mount."""
     test_id = str(uuid.uuid4())[:8]
     async with _vms(client) as vm_ids:
         vm = await _create_erofs_vm(
@@ -162,6 +178,9 @@ async def test_vm_boots_an_oci_image_from_erofs(
         )
         assert written["exit_code"] == 0, written["output"]["text"]
         assert written["output"]["text"].strip() == "written", written["output"]["text"]
+
+        used = await exec_when_ready(client, vm["id"], USE_CONTAINER_FILESYSTEMS)
+        assert used["exit_code"] == 0, used["output"]["text"]
 
 
 def _push_image_copy(image_ref):
