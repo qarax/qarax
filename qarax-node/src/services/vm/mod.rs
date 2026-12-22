@@ -22,18 +22,25 @@ use crate::rpc::node::{
     AddDiskDeviceRequest, AddNetworkDeviceRequest, AttachNetworkRequest, AttachNetworkResponse,
     AttachStoragePoolRequest, AttachStoragePoolResponse, ConsoleInput, ConsoleLogResponse,
     ConsoleOutput, DeleteSnapshotRequest, DetachNetworkRequest, DetachNetworkResponse,
-    DetachStoragePoolRequest, DeviceCounters, ForkVmRequest, GpuInfo, GuestCallInput,
-    GuestCallOutput, HypervisorType, ImportErofsImageRequest, ImportErofsImageResponse, NodeInfo,
-    NumaNode, PreflightCheck, PreflightImageRequest, PreflightImageResponse,
-    ProbeImageFormatRequest, ProbeImageFormatResponse, ReceiveMigrationRequest,
-    ReceiveMigrationResponse, RemoveDeviceRequest, ResizeDiskRequest, ResizeVmRequest,
-    RestoreVmRequest, SendMigrationRequest, SnapshotVmRequest, StoragePoolKind,
+    DetachStoragePoolRequest, DeviceCounters, Fork, ForkSnapshotRequest, ForkVmRequest, GpuInfo,
+    GuestCallInput, GuestCallOutput, HypervisorType, ImportErofsImageRequest,
+    ImportErofsImageResponse, NodeInfo, NumaNode, PreflightCheck, PreflightImageRequest,
+    PreflightImageResponse, ProbeImageFormatRequest, ProbeImageFormatResponse,
+    ReceiveMigrationRequest, ReceiveMigrationResponse, RemoveDeviceRequest, ResizeDiskRequest,
+    ResizeVmRequest, RestoreVmRequest, SendMigrationRequest, SnapshotVmRequest, StoragePoolKind,
     SyncNetworkIsolationRequest, SyncVmFirewallRequest, SyncVpcOverlaysRequest, VmConfig,
     VmCounters, VmFirewallInterface, VmId, VmMemory, VmState, WaitForGuestAgentRequest,
     WakeVmRequest, guest_call_input, vm_service_server::VmService,
 };
 use crate::vmm::{VmmError, VmmManager, guest_agent};
 use common::cpu_list::expand_cpu_list;
+
+/// Give each fork's NICs MACs of their own.
+fn assign_fork_macs(forks: &mut [Fork]) {
+    for fork in forks {
+        assign_nic_macs(&fork.vm_id, &mut fork.networks);
+    }
+}
 
 /// Give every NIC without a MAC its derived one, so the node knows the MAC of
 /// each NIC it runs (Cloud Hypervisor and Firecracker would pick random ones).
@@ -219,38 +226,37 @@ impl VmServiceImpl {
     /// their own.
     #[allow(clippy::result_large_err)]
     async fn fork_manager(&self, req: &mut ForkVmRequest) -> Result<Arc<dyn VmmManager>, Status> {
-        for fork in &mut req.forks {
-            assign_nic_macs(&fork.vm_id, &mut fork.networks);
-        }
+        assign_fork_macs(&mut req.forks);
         self.find_manager(&req.source_vm_id)
             .await
             .ok_or_else(|| Status::not_found(format!("VM {} not found", req.source_vm_id)))
     }
 
-    /// Resume the forks `manager` loaded for `req`, once their firewall is in
-    /// place. When that fails, the forks go.
+    /// Resume `forks`, which `manager` loaded from a source whose config was
+    /// `source`, once their firewall is in place. When that fails, they go.
     #[allow(clippy::result_large_err)]
     async fn start_loaded_forks(
         &self,
         manager: Arc<dyn VmmManager>,
-        req: &ForkVmRequest,
+        source: &VmConfig,
+        forks: &[Fork],
     ) -> Result<Response<()>, Status> {
-        let fork_ids: Vec<String> = req.forks.iter().map(|fork| fork.vm_id.clone()).collect();
+        let fork_ids: Vec<String> = forks.iter().map(|fork| fork.vm_id.clone()).collect();
         // Loaded and paused: their NICs are filtered before they run. Forks
         // without NICs leave the node's NICs as they were.
-        let nics_added = req.forks.iter().any(|fork| !fork.networks.is_empty());
+        let nics_added = forks.iter().any(|fork| !fork.networks.is_empty());
         let node_vms = self.node_vms();
         let started = async {
             if nics_added {
                 firewall_status(node_vms.sync_nic_firewall().await, true)?;
             }
-            for fork in &req.forks {
+            for fork in forks {
                 node_vms
                     .sync_security_groups(&fork.vm_id, &fork.firewall)
                     .await?;
             }
             manager
-                .resume_forks(&req.source_vm_id, &req.forks)
+                .resume_forks(source, forks)
                 .await
                 .map_err(map_vmm_error)
         }
@@ -258,7 +264,7 @@ impl VmServiceImpl {
         if let Err(status) = started {
             error!(
                 "Failed to start the forks of VM {}: {}",
-                req.source_vm_id,
+                source.vm_id,
                 status.message()
             );
             for fork_id in &fork_ids {
@@ -271,7 +277,7 @@ impl VmServiceImpl {
             }
             return Err(status);
         }
-        info!("VM {} forked into {:?}", req.source_vm_id, fork_ids);
+        info!("VM {} forked into {:?}", source.vm_id, fork_ids);
         Ok(Response::new(()))
     }
 
@@ -445,23 +451,7 @@ impl VmService for VmServiceImpl {
             .find_manager(&req.vm_id)
             .await
             .ok_or_else(|| Status::not_found(format!("VM {} not found", req.vm_id)))?;
-        let result = async {
-            let config = manager
-                .get_vm_info(&req.vm_id)
-                .await?
-                .config
-                .ok_or_else(|| {
-                    VmmError::ProcessError(format!("VM {} has no config to snapshot", req.vm_id))
-                })?;
-            // Before the hypervisor writes anything: a VM with a disk that
-            // can't be captured isn't snapshotted at all.
-            let disks = crate::snapshot::disks_to_capture(&config)?;
-            manager
-                .snapshot_vm(&req.vm_id, &req.snapshot_url, disks)
-                .await
-        }
-        .await;
-        match result {
+        match manager.snapshot_vm(&req.vm_id, &req.snapshot_url).await {
             Ok(()) => {
                 info!("VM {} snapshotted successfully", req.vm_id);
                 Ok(Response::new(()))
@@ -493,28 +483,51 @@ impl VmService for VmServiceImpl {
         let mut req = request.into_inner();
         info!("Forking VM {}", req.source_vm_id);
         let manager = self.fork_manager(&mut req).await?;
-        manager
+        let source = manager
             .fork_vm(&req.source_vm_id, &req.forks)
             .await
             .map_err(|e| {
                 error!("Failed to fork VM {}: {}", req.source_vm_id, e);
                 map_vmm_error(e)
             })?;
-        self.start_loaded_forks(manager, &req).await
+        self.start_loaded_forks(manager, &source, &req.forks).await
     }
 
     async fn fork_seed(&self, request: Request<ForkVmRequest>) -> Result<Response<()>, Status> {
         let mut req = request.into_inner();
         info!("Forking seed {}", req.source_vm_id);
         let manager = self.fork_manager(&mut req).await?;
-        manager
+        let source = manager
             .fork_seed(&req.source_vm_id, &req.forks)
             .await
             .map_err(|e| {
                 error!("Failed to fork seed {}: {}", req.source_vm_id, e);
                 map_vmm_error(e)
             })?;
-        self.start_loaded_forks(manager, &req).await
+        self.start_loaded_forks(manager, &source, &req.forks).await
+    }
+
+    async fn fork_snapshot(
+        &self,
+        request: Request<ForkSnapshotRequest>,
+    ) -> Result<Response<()>, Status> {
+        let mut req = request.into_inner();
+        info!("Forking VM {} from a snapshot", req.source_vm_id);
+        let snapshot = crate::snapshot::snapshot_dir(&req.snapshot_url)
+            .map_err(|why| Status::invalid_argument(format!("{}: {why}", req.snapshot_url)))?;
+        assign_fork_macs(&mut req.forks);
+        let manager = self.manager_for_create(req.hypervisor)?;
+        let source = manager
+            .fork_snapshot(&req.source_vm_id, snapshot, &req.forks)
+            .await
+            .map_err(|e| {
+                error!(
+                    "Failed to fork VM {} from {}: {}",
+                    req.source_vm_id, req.snapshot_url, e
+                );
+                map_vmm_error(e)
+            })?;
+        self.start_loaded_forks(manager, &source, &req.forks).await
     }
 
     async fn delete_snapshot(

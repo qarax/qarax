@@ -31,6 +31,7 @@ from helpers import (
     docker,
     exec_when_ready,
     get_host,
+    snapshot_pool,
     start_vm,
     up_hosts,
     vm_diagnostics,
@@ -530,9 +531,10 @@ async def test_erofs_ephemeral_disk_upper_and_virtio_blk_transport(
     writes to a node-local ephemeral ext4 upper disk, /dev/vda, without
     consuming guest RAM tmpfs, and boots its read-only EROFS root from the
     disk after it, /dev/vdb: the image comes last, so that the other disks
-    keep their names whichever way the image is attached."""
+    keep their names whichever way the image is attached. A snapshot has the
+    upper disk, and a fork from it gets a copy of its own."""
     test_id = str(uuid.uuid4())[:8]
-    async with _vms(client) as vm_ids:
+    async with snapshot_pool(client) as pool_id, _vms(client) as vm_ids:
         vm = await _create_erofs_vm(
             client,
             vm_ids,
@@ -556,6 +558,27 @@ async def test_erofs_ephemeral_disk_upper_and_virtio_blk_transport(
         )
         assert written["exit_code"] == 0, written["output"]["text"]
         assert written["output"]["text"].strip() == "disk-upper"
+
+        snapshot = await client.post(
+            f"/vms/{vm['id']}/snapshots",
+            json={"storage_pool_id": pool_id},
+            expect=201,
+        )
+        [fork] = await client.post(
+            f"/vms/{vm['id']}/fork", json={"snapshot_id": snapshot["id"]}, expect=201
+        )
+        vm_ids.append(fork["id"])
+        # Read off the disk, past the page cache the fork continues with.
+        read = "echo 3 > /proc/sys/vm/drop_caches; cat /etc/e2e-vblk"
+        for vm_id, wrote in [(fork["id"], "fork"), (vm["id"], "source")]:
+            result = await exec_when_ready(client, vm_id, read)
+            assert result["output"]["text"].strip() == "disk-upper", result
+            result = await exec_when_ready(
+                client, vm_id, f"echo {wrote} > /etc/e2e-vblk && sync"
+            )
+            assert result["exit_code"] == 0, result
+        result = await exec_when_ready(client, fork["id"], read)
+        assert result["output"]["text"].strip() == "fork", result
 
 
 async def test_erofs_preflight_and_commit(client, bootable_oci_image_ref):

@@ -29,7 +29,8 @@
 //!
 //! A seed (see [`crate::vmm::seed`]) forks from a snapshot the node keeps
 //! instead: its first fork as a seed takes a full snapshot of it, and its forks
-//! from then on load that one, whose memory image they all map.
+//! from then on load that one, whose memory image they all map. The forks of a
+//! snapshot taken through the API load a copy of it the same way.
 //!
 //! The forks load paused and are resumed in a second step, so that their
 //! firewall is in place before they run.
@@ -48,7 +49,7 @@ use crate::vmm::fork::{
     give_fork_its_initramfs, give_fork_its_seed, identity_request, readdress_request, tell_fork,
     with_ephemeral_upper_copies,
 };
-use crate::vmm::seed::{SeedDir, SeedSnapshot};
+use crate::vmm::seed::{KeptDir, KeptSnapshot};
 use crate::vmm::vms::Adding;
 
 /// Whether Firecracker tracks the pages a VM dirties: for a VM with the guest
@@ -82,7 +83,7 @@ pub(super) enum ForkMemory {
     /// A seed: its forks as a seed load this snapshot of it
     /// ([`FirecrackerManager::fork_seed`]), and a fork of its current state
     /// takes a full snapshot, as an untracked VM's does.
-    Seed(Arc<SeedSnapshot>),
+    Seed(Arc<KeptSnapshot>),
 }
 
 impl ForkMemory {
@@ -137,8 +138,13 @@ enum MemorySnapshot {
 }
 
 impl FirecrackerManager {
-    pub(super) async fn fork(&self, source_id: &str, forks: &[Fork]) -> Result<(), VmmError> {
-        let (adding, source_config, memory) = self.begin_fork(source_id, forks).await?;
+    pub(super) async fn fork(
+        &self,
+        source_id: &str,
+        forks: &[Fork],
+    ) -> Result<ProtoVmConfig, VmmError> {
+        let adding = self.begin_fork(source_id, forks)?;
+        let (source_config, memory) = self.fork_source(source_id).await?;
         // One fork round of a VM at a time: each diffs against the last one's
         // memory image.
         let mut memory = memory.lock().await;
@@ -169,13 +175,18 @@ impl FirecrackerManager {
             );
         }
         self.add_forks(source_id, adding, forked?).await;
-        Ok(())
+        Ok(source_config)
     }
 
     /// Fork `seed_id`, a seed, into `forks`, paused: from the snapshot of it
     /// the node keeps, which its first fork as a seed takes.
-    pub(super) async fn fork_seed(&self, seed_id: &str, forks: &[Fork]) -> Result<(), VmmError> {
-        let (adding, seed_config, memory) = self.begin_fork(seed_id, forks).await?;
+    pub(super) async fn fork_seed(
+        &self,
+        seed_id: &str,
+        forks: &[Fork],
+    ) -> Result<ProtoVmConfig, VmmError> {
+        let adding = self.begin_fork(seed_id, forks)?;
+        let (seed_config, memory) = self.fork_source(seed_id).await?;
         let seed = {
             let mut memory = memory.lock().await;
             match &*memory {
@@ -190,25 +201,46 @@ impl FirecrackerManager {
                 }
             }
         };
-        let forks =
-            with_ephemeral_upper_copies(&seed.config, forks, |id| self.ephemeral_upper_path(id));
+        self.fork_kept(seed_id, adding, &seed, forks).await
+    }
+
+    /// Fork `source_id` into `forks`, paused, from `snapshot`, the directory
+    /// of a snapshot of it.
+    pub(super) async fn fork_snapshot(
+        &self,
+        source_id: &str,
+        snapshot: &Path,
+        forks: &[Fork],
+    ) -> Result<ProtoVmConfig, VmmError> {
+        let adding = self.begin_fork(source_id, forks)?;
+        let copy = KeptSnapshot::copy_of(&self.runtime_dir, source_id, snapshot).await?;
+        self.fork_kept(source_id, adding, &copy, forks).await
+    }
+
+    /// Load `forks` of `source_id`, paused, from `kept`.
+    async fn fork_kept(
+        &self,
+        source_id: &str,
+        adding: Adding<'_, ManagedVm>,
+        kept: &KeptSnapshot,
+        forks: &[Fork],
+    ) -> Result<ProtoVmConfig, VmmError> {
+        let source = &kept.config;
+        check_forkable(source)?;
+        let forks = with_ephemeral_upper_copies(source, forks, |id| self.ephemeral_upper_path(id));
+        check_fork_disks(source, &data_disks(source, &forks)?)?;
         let configs = forks
             .iter()
-            .map(|fork| fork_config(&seed.config, fork))
+            .map(|fork| fork_config(source, fork))
             .collect::<Result<Vec<_>, _>>()?;
-        seed.give_disks(&forks, &configs).await?;
-        let snapshot = seed.vm();
+        kept.give_disks(&forks, &configs).await?;
+        let snapshot = kept.vm();
+        let image = snapshot.join("mem.snap");
         let forked = self
-            .load_forks(
-                seed_id,
-                configs,
-                seed.data(),
-                &snapshot,
-                &snapshot.join("mem.snap"),
-            )
+            .load_forks(source_id, configs, kept.data(), &snapshot, &image)
             .await?;
-        self.add_forks(seed_id, adding, forked).await;
-        Ok(())
+        self.add_forks(source_id, adding, forked).await;
+        Ok(source.clone())
     }
 
     /// Take a snapshot of `seed_id`, whose config is `config`, as a seed: all
@@ -219,12 +251,12 @@ impl FirecrackerManager {
         seed_id: &str,
         config: ProtoVmConfig,
         forks: &[Fork],
-    ) -> Result<SeedSnapshot, VmmError> {
+    ) -> Result<KeptSnapshot, VmmError> {
         check_forkable(&config)?;
         let forks = with_ephemeral_upper_copies(&config, forks, |id| self.ephemeral_upper_path(id));
         let data = data_disks(&config, &forks)?;
         check_fork_disks(&config, &data)?;
-        let dir = SeedDir::new(&self.runtime_dir, seed_id).await?;
+        let dir = KeptDir::new(&self.runtime_dir, seed_id).await?;
         let (disks, kept) = dir.disks(&data);
         disks.write_back().await?;
         let snapshot = dir.vm();
@@ -240,27 +272,32 @@ impl FirecrackerManager {
         Ok(dir.keep(config, kept))
     }
 
-    /// Start a fork round of `source_id` into `forks`: reserve their IDs, and
-    /// take its config and [`ForkMemory`].
-    async fn begin_fork(
+    /// Start a fork round of `source_id` into `forks`: reserve their IDs.
+    fn begin_fork(
         &self,
         source_id: &str,
         forks: &[Fork],
-    ) -> Result<(Adding<'_, ManagedVm>, ProtoVmConfig, ForkMemoryLock), VmmError> {
+    ) -> Result<Adding<'_, ManagedVm>, VmmError> {
         let fork_ids: Vec<String> = forks.iter().map(|fork| fork.vm_id.clone()).collect();
         info!("FC: Forking VM {} into {:?}", source_id, fork_ids);
         if fork_ids.is_empty() {
             return Err(VmmError::InvalidConfig("no VMs to fork into".into()));
         }
-        let adding = self
-            .vms
+        self.vms
             .reserve(fork_ids)
-            .map_err(VmmError::VmAlreadyExists)?;
+            .map_err(VmmError::VmAlreadyExists)
+    }
+
+    /// The config and [`ForkMemory`] of `source_id`, a running VM to fork.
+    async fn fork_source(
+        &self,
+        source_id: &str,
+    ) -> Result<(ProtoVmConfig, ForkMemoryLock), VmmError> {
         let instance = self.lock_vm(source_id).await?;
         let FcPhase::Live { forking, .. } = &instance.phase else {
             return Err(VmmError::ProcessError("VM is not running".into()));
         };
-        Ok((adding, instance.proto_config.clone(), forking.clone()))
+        Ok((instance.proto_config.clone(), forking.clone()))
     }
 
     /// Make `forks`, loaded from `source_id`, the manager's VMs.
@@ -295,7 +332,7 @@ impl FirecrackerManager {
     /// identity.
     pub(super) async fn resume_forks(
         &self,
-        source_id: &str,
+        source: &ProtoVmConfig,
         forks: &[Fork],
     ) -> Result<(), VmmError> {
         let config = |vm_id: &str| {
@@ -303,7 +340,6 @@ impl FirecrackerManager {
                 .get(vm_id, |vm| vm.config.clone())
                 .ok_or_else(|| VmmError::VmNotFound(vm_id.to_string()))
         };
-        let source = config(source_id)?;
         let guests = forks
             .iter()
             .enumerate()
@@ -311,7 +347,7 @@ impl FirecrackerManager {
                 Ok((
                     fork.vm_id.as_str(),
                     self.vsock_socket_path(&fork.vm_id),
-                    readdress_request(&source, &config(&fork.vm_id)?)?,
+                    readdress_request(source, &config(&fork.vm_id)?)?,
                     identity_request(fork, index, forks.len())?,
                 ))
             })
@@ -329,7 +365,7 @@ impl FirecrackerManager {
         .into_iter()
         .collect::<Result<(), VmmError>>()?;
         if let Some(fork) = forks.first() {
-            self.note_startup(source_id, &fork.vm_id).await;
+            self.note_startup(&source.vm_id, &fork.vm_id).await;
         }
         Ok(())
     }

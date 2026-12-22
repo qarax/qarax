@@ -11,7 +11,7 @@ use uuid::Uuid;
 use crate::{
     App,
     handlers::{
-        vm::fork::{MAX_FORKS, create_forks_tx, start_seed_forks},
+        vm::fork::{ForkFrom, MAX_FORKS, create_forks_tx, start_seed_forks},
         vm::handler::{create_vm_internal, start_vm_internal},
     },
     model::{
@@ -327,7 +327,7 @@ async fn fork_seed(
     let seed = vms::get(env.pool(), seed_vm_id).await?;
     let names: Vec<String> = (0..count).map(|_| member_vm_name(pool, false)).collect();
     let mut tx = env.pool().begin().await?;
-    let forks = create_forks_tx(env, &mut tx, &seed, &names).await?;
+    let forks = create_forks_tx(env, &mut tx, &seed, ForkFrom::Now, &names).await?;
     let mut members = Vec::with_capacity(count);
     for vm_id in &forks.vm_ids {
         members.push(template_pool_members::create_tx(&mut tx, pool.id, *vm_id, false).await?);

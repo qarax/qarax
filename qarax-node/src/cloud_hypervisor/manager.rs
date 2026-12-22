@@ -43,7 +43,7 @@ use crate::rpc::node::{
 };
 use crate::storage::StorageBackendRegistry;
 use crate::vmm::VMM_ANSWER_TIMEOUT;
-use crate::vmm::seed::SeedSnapshot;
+use crate::vmm::seed::KeptSnapshot;
 use crate::vmm::vms::Vms;
 
 /// A directory with the certificates Cloud Hypervisor uses for migration
@@ -201,7 +201,7 @@ struct VmInstance {
     vsock_socket_path: Option<PathBuf>,
     /// Its snapshot as a seed, which its forks as a seed load
     /// ([`VmManager::fork_seed`]): taken at the first, dropped when it stops.
-    seed_snapshot: Option<Arc<SeedSnapshot>>,
+    seed_snapshot: Option<Arc<KeptSnapshot>>,
     /// Woken from its suspended snapshot ([`VmManager::wake`]) and not
     /// resumed since, so that snapshot still holds all of it.
     woken: bool,

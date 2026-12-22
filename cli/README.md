@@ -346,6 +346,7 @@ qarax vm resize my-vm --ram 1073741824
 qarax vm snapshot create my-vm --name snap-1
 qarax vm snapshot list my-vm
 qarax vm snapshot restore my-vm --snapshot snap-1
+qarax vm fork my-vm --snapshot snap-1    # new VMs from it; my-vm stays as it is
 qarax vm snapshot delete my-vm --snapshot snap-1
 ```
 

@@ -326,7 +326,7 @@ mod tests {
         std::fs::create_dir_all(dir.join("disks")).unwrap();
         std::fs::write(dir.join("config.json"), b"{}").unwrap();
         std::fs::write(dir.join("state.json"), b"{}").unwrap();
-        std::fs::write(dir.join("disks.json"), b"[]").unwrap();
+        std::fs::write(dir.join("vm.pb"), b"").unwrap();
         for (name, byte) in [("memory-ranges", 1u8), ("disks/0.img", 2)] {
             let file = File::create(dir.join(name)).unwrap();
             file.set_len(64 * MIB).unwrap();
@@ -369,10 +369,10 @@ mod tests {
             files,
             [
                 "config.json",
-                "disks.json",
                 "disks/0.img",
                 "memory-ranges",
-                "state.json"
+                "state.json",
+                "vm.pb"
             ]
         );
         let target = root.path().join("pool/copy");

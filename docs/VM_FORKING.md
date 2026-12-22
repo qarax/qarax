@@ -14,6 +14,10 @@ each copy.
 qarax vm fork my-vm --count 3
 ```
 
+With a snapshot (`snapshot_id`, `--snapshot`), the forks continue from it
+instead of the VM's current state; see
+[Forking from a snapshot](#forking-from-a-snapshot).
+
 ## What forks
 
 - Firecracker and Cloud Hypervisor VMs with the guest agent (those run from
@@ -147,6 +151,34 @@ fork gets a copy of its source's initramfs
 whose guest reboots boots again after its source is gone.
 
 Either every fork of a request starts or none does.
+
+## Forking from a snapshot
+
+A snapshot of a VM (`qarax vm snapshot create`) holds its memory, its devices,
+its writable disks and its config. The VM's forks can continue from one, to try
+again from an earlier point without undoing what the VM did since, as a restore
+would:
+
+```bash
+qarax vm snapshot create my-vm --name before-migration
+qarax vm fork my-vm --snapshot before-migration --count 3
+```
+
+- The VM is left alone, and needn't be running: only its host must be up. The
+  forks run there.
+- The node first copies the snapshot's memory to its runtime directory (a
+  reflink when the snapshot is on the same filesystem and it has them, a copy
+  of the data otherwise), and the forks map the copy. So they share its pages
+  with each other, but not with the VM or the forks of another request, and
+  the snapshot can be deleted while they run.
+- Their data disks are copies of the snapshot's, and their journals have the
+  source's steps up to the snapshot's `journal_step`.
+- A VM that was resized since the snapshot, or had a disk or network interface
+  added, removed or resized, isn't forked from it: the forks' records are made
+  from the VM's, and would describe other VMs than the ones that run.
+
+What else goes for forks (what forks, addresses, identities, what they count
+against the host) goes for these too.
 
 ## What it costs
 

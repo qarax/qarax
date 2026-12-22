@@ -23,7 +23,7 @@ use crate::{
         backups::{self, Backup, BackupType, NewBackup},
         hosts::{self, Host, HostStatus},
         jobs::{self, JobType, NewJob},
-        snapshots::{self, NewSnapshot, SnapshotStatus},
+        snapshots::{self, SnapshotStatus},
         storage_objects::{self, NewStorageObject, StorageObjectType},
         storage_pools::{self, StoragePoolStatus, StoragePoolType},
         vms,
@@ -575,16 +575,8 @@ pub async fn copy(
     .await?;
     let target_path = storage_objects::get_path_from_config(&object.config)
         .ok_or(crate::errors::Error::InternalServerError)?;
-    let copy_snapshot_id = snapshots::create(
-        env.pool(),
-        &NewSnapshot {
-            vm_id,
-            storage_object_id: object.id,
-            name: name.clone(),
-            journal_step: snapshot.journal_step,
-        },
-    )
-    .await?;
+    let copy_snapshot_id =
+        snapshots::create_copy(env.pool(), snapshot.id, object.id, &name).await?;
     let job = jobs::create(
         env.pool(),
         NewJob {

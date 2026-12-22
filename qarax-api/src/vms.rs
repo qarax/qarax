@@ -574,4 +574,7 @@ pub struct CommitVmResponse {
 pub struct ForkVmRequest {
     /// How many forks to make, from 1 to 16 (default 1).
     pub count: Option<u32>,
+    /// A snapshot of the VM for the forks to continue from, rather than from
+    /// its current state.
+    pub snapshot_id: Option<Uuid>,
 }

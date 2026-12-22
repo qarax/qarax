@@ -464,10 +464,10 @@ message NumaPlacement {
 // ============================================================================
 
 // SnapshotVM writes a VM's memory and device state to snapshot_url, a
-// directory, and copies its writable disks there. It pauses a running VM for
-// as long as that takes, and GetVmInfo doesn't report that pause; a paused VM
-// stays paused. It refuses a VM with a writable disk it can't copy whole
-// (qcow2, an OCI image's, a block device), before writing anything. RestoreVM
+// directory, with its config and copies of its writable disks. It pauses a
+// running VM for as long as that takes, and GetVmInfo doesn't report that
+// pause; a paused VM stays paused. It refuses a VM with a writable disk it
+// can't copy whole (qcow2, a block device), before writing anything. RestoreVM
 // puts the copies back over the disks before it restores the VM.
 message SnapshotVmRequest {
   string vm_id        = 1;
@@ -498,11 +498,25 @@ message ForkVmRequest {
   repeated Fork forks  = 3;
 }
 
-// One fork of a ForkVmRequest: its ID, a NIC for each of the source's (by id)
-// with the fork's own addresses, which its guest takes, its security groups,
-// which hold before it runs, a copy of each of the source's data disks, and
-// its hostname, which its guest takes with a machine ID and SSH host keys of
-// its own.
+// ForkSnapshotRequest starts new VMs that continue from a snapshot SnapshotVM
+// took of source_vm_id, on its hypervisor, at snapshot_url. The source needn't
+// run, nor be one of the node's VMs: each fork has the config the source had
+// then, under its own ID, with its own NICs and copies of the data disks as
+// the snapshot has them. The node copies the snapshot's memory first (a
+// reflink where the filesystem has them), so the forks need nothing of it once
+// they run.
+message ForkSnapshotRequest {
+  string source_vm_id       = 1;
+  HypervisorType hypervisor = 2;
+  string snapshot_url       = 3;
+  repeated Fork forks       = 4;
+}
+
+// One fork of a ForkVmRequest or ForkSnapshotRequest: its ID, a NIC for each
+// of the source's (by id) with the fork's own addresses, which its guest takes,
+// its security groups, which hold before it runs, a copy of each of the
+// source's data disks, and its hostname, which its guest takes with a machine
+// ID and SSH host keys of its own.
 message Fork {
   string vm_id                          = 1;
   repeated NetConfig networks           = 2;
@@ -601,6 +615,7 @@ service VmService {
   // takes a new one, as it does once the seed's config has changed (a resize,
   // a device added).
   rpc ForkSeed(ForkVmRequest) returns (google.protobuf.Empty) {}
+  rpc ForkSnapshot(ForkSnapshotRequest) returns (google.protobuf.Empty) {}
 
   // SuspendVM writes a running VM's memory and device state to the node's
   // disk and stops its hypervisor process, which frees the memory it held.

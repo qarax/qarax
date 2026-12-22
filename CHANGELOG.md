@@ -115,7 +115,8 @@ The first release.
   network interfaces and cloud-init included: its forks are running VMs that
   continue from its state, with its idle timeout, and name it in
   `forked_from` (a pool's forks name their seed), also once it is deleted;
-  forking a Firecracker VM
+  a VM, running or not, also forks from a snapshot of it (`snapshot_id`,
+  `--snapshot`); forking a Firecracker VM
   again writes only the memory it changed since, and a fork counts against
   its host's memory for what it holds of its own, not its memory size
   ([docs/VM_FORKING.md](docs/VM_FORKING.md)). A run places a VM it boots
@@ -166,9 +167,8 @@ These need action if you ran a build from before them:
   them), and a restore puts them back. Earlier builds restored the memory over
   the disks as they were at the restore, which a guest's page cache and
   filesystems don't match. A VM with a writable disk that can't be copied
-  whole while it runs (qcow2, an OCI image's, or one on an iSCSI pool) can't
-  be snapshotted for now (422). A snapshot taken by an earlier build can't be
-  restored.
+  whole while it runs (qcow2, or one on an iSCSI pool) can't be snapshotted
+  for now (422). A snapshot taken by an earlier build can't be restored.
 - Each node has a client certificate (`client-cert.pem` and `client-key.pem`
   in its TLS directory), which it presents to other nodes, and serves NBD on
   port 10809, which the other nodes must reach, to copy backups between hosts.

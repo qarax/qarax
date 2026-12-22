@@ -48,9 +48,13 @@ journal, since they did happen.
 
 A fork's journal starts with copies of its source's steps, up to the last that
 had returned when it was forked (`forked_at_step`), and its own go on from there.
-It keeps them once its source is deleted. A snapshot's `journal_step` is the last
-step that had returned when it was taken. A call being made at that moment may or
-may not have taken effect in the fork or the snapshot.
+It keeps them once its source is deleted. A fork from a snapshot has those up to
+the snapshot's step: to be able to go back to a step, snapshot the VM after it,
+and [fork it from there](VM_FORKING.md#forking-from-a-snapshot).
+
+A snapshot's `journal_step` is the last step that had returned when it was taken.
+A call being made when a VM is forked or snapshotted may or may not have taken
+effect in the fork or the snapshot.
 
 The members of a forking pool start with their seed's journal. They continue from
 the seed's first fork, though (see

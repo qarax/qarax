@@ -169,16 +169,12 @@ pub trait VmmManager: Send + Sync + 'static {
     // ── Snapshots ───────────────────────────────────────────────────────────
 
     /// Write the VM's memory and device state to the directory
-    /// `destination_url` names, and copies of `disks`, the image files of its
-    /// writable disks, with them. A running VM is paused for as long as that
-    /// takes, and [`Self::get_vm_info`] doesn't report that pause; a paused
-    /// one stays paused.
-    async fn snapshot_vm(
-        &self,
-        vm_id: &str,
-        destination_url: &str,
-        disks: Vec<String>,
-    ) -> Result<(), VmmError>;
+    /// `destination_url` names, with its config and copies of its writable
+    /// disks ([`crate::snapshot::capture`]). A running VM is paused for as long
+    /// as that takes, and [`Self::get_vm_info`] doesn't report that pause; a
+    /// paused one stays paused. A VM with a disk that can't be captured is
+    /// refused before anything is written.
+    async fn snapshot_vm(&self, vm_id: &str, destination_url: &str) -> Result<(), VmmError>;
     async fn restore_vm(&self, vm_id: &str, source_url: &str) -> Result<(), VmmError>;
 
     // ── Suspend ─────────────────────────────────────────────────────────────
@@ -281,24 +277,38 @@ pub trait VmmManager: Send + Sync + 'static {
     /// Load `forks`, new VMs that continue from `source_id`'s current state,
     /// each with its own NICs, and leave them paused, for their firewall to
     /// come first. The source keeps running. Either all of them load or none
-    /// is left.
-    async fn fork_vm(&self, _source_id: &str, _forks: &[Fork]) -> Result<(), VmmError> {
+    /// is left. Returns the source's config as they continue from it, for
+    /// [`VmmManager::resume_forks`].
+    async fn fork_vm(&self, _source_id: &str, _forks: &[Fork]) -> Result<ProtoVmConfig, VmmError> {
         Err(VmmError::Unsupported("fork_vm"))
     }
 
     /// Load forks of `seed_id`, a seed, paused as [`VmmManager::fork_vm`]
     /// leaves them, from the snapshot of the seed the node keeps, taking it at
-    /// the seed's first fork as a seed ([`seed::SeedSnapshot`]): they continue
+    /// the seed's first fork as a seed ([`seed::KeptSnapshot`]): they continue
     /// from the seed's state then, not its current one. Either all of them
     /// load or none is left.
-    async fn fork_seed(&self, _seed_id: &str, _forks: &[Fork]) -> Result<(), VmmError> {
+    async fn fork_seed(&self, _seed_id: &str, _forks: &[Fork]) -> Result<ProtoVmConfig, VmmError> {
         Err(VmmError::Unsupported("fork_seed"))
     }
 
-    /// Resume `forks` of `source_id`, which [`VmmManager::fork_vm`] or
-    /// [`VmmManager::fork_seed`] loaded, and tell each one's guest that it
-    /// is a fork, its NICs' addresses and its identity.
-    async fn resume_forks(&self, _source_id: &str, _forks: &[Fork]) -> Result<(), VmmError> {
+    /// Load forks of `source_id`, paused as [`VmmManager::fork_vm`] leaves
+    /// them, from `snapshot`, the directory of a snapshot
+    /// [`VmmManager::snapshot_vm`] took of it. The source needn't run, nor be
+    /// one of the manager's VMs. Either all of them load or none is left.
+    async fn fork_snapshot(
+        &self,
+        _source_id: &str,
+        _snapshot: &Path,
+        _forks: &[Fork],
+    ) -> Result<ProtoVmConfig, VmmError> {
+        Err(VmmError::Unsupported("fork_snapshot"))
+    }
+
+    /// Resume `forks`, loaded from a source whose config was `source`, and
+    /// tell each one's guest that it is a fork, its NICs' addresses and its
+    /// identity.
+    async fn resume_forks(&self, _source: &ProtoVmConfig, _forks: &[Fork]) -> Result<(), VmmError> {
         Err(VmmError::Unsupported("resume_forks"))
     }
 

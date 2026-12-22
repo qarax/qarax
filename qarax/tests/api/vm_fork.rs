@@ -86,6 +86,115 @@ async fn a_vm_s_forks_continue_from_its_current_state() {
     assert_eq!(forks[0].forks.len(), 2);
 }
 
+/// A snapshot of `vm_id`, whose node takes snapshots, in the pool
+/// "snapshots", which it adds.
+async fn snapshot(app: &TestApp, client: &reqwest::Client, vm_id: Uuid) -> Value {
+    let res = client
+        .post(format!("{}/storage-pools", app.address))
+        .json(&json!({
+            "name": "snapshots",
+            "pool_type": "local",
+            "config": { "path": "/tmp/snapshots" }
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::CREATED);
+    let res = client
+        .post(format!("{}/vms/{vm_id}/snapshots", app.address))
+        .json(&json!({}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::CREATED);
+    res.json().await.unwrap()
+}
+
+#[tokio::test]
+async fn a_vm_s_forks_continue_from_a_snapshot_of_it_when_it_is_stopped() {
+    let app = spawn_app().await;
+    let client = reqwest::Client::new();
+    let (_, node) = add_forking_node(&app, "fork-node").await;
+    node.take_snapshots();
+    let vm_id = forkable_vm(&app, &client, "source", "firecracker", json!({})).await;
+    let snapshot = snapshot(&app, &client, vm_id).await;
+    set_vm_status(&app.pool, vm_id, "SHUTDOWN").await;
+
+    let body = json!({ "count": 2, "snapshot_id": snapshot["id"] });
+    let (status, body) = fork(&app, &client, vm_id, body).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let forks: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(forks[0]["status"], "running");
+
+    assert!(node.forks().is_empty());
+    let asked = node.snapshot_forks();
+    assert_eq!(asked.len(), 1);
+    assert_eq!(asked[0].source_vm_id, vm_id.to_string());
+    assert_eq!(
+        asked[0].hypervisor(),
+        qarax::grpc_client::node::HypervisorType::Firecracker
+    );
+    let url = &asked[0].snapshot_url;
+    assert!(url.starts_with("file:///tmp/snapshots/"), "{url}");
+    assert_eq!(asked[0].forks.len(), 2);
+
+    // Another VM's snapshot.
+    let other = forkable_vm(&app, &client, "other", "firecracker", json!({})).await;
+    let body = json!({ "snapshot_id": snapshot["id"] });
+    let (status, body) = fork(&app, &client, other, body).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+}
+
+/// The forks' rows copy the VM's as they are, and their node continues them
+/// from the VM as it was: the two must have the same size and devices.
+#[tokio::test]
+async fn a_vm_with_another_size_or_devices_than_at_a_snapshot_is_not_forked_from_it() {
+    let app = spawn_app().await;
+    let client = reqwest::Client::new();
+    let (_, node) = add_forking_node(&app, "fork-node").await;
+    node.take_snapshots();
+    let vm_id = forkable_vm(&app, &client, "source", "cloud_hv", json!({})).await;
+    let snapshot = snapshot(&app, &client, vm_id).await;
+
+    let changes = [
+        (
+            "UPDATE vms SET memory_size = memory_size * 2 WHERE id = $1",
+            "UPDATE vms SET memory_size = memory_size / 2 WHERE id = $1",
+        ),
+        (
+            "INSERT INTO network_interfaces (vm_id, interface_type, device_id)
+             VALUES ($1, 'tap', 'net9')",
+            "DELETE FROM network_interfaces WHERE vm_id = $1",
+        ),
+        (
+            "INSERT INTO vm_disks (vm_id, storage_object_id, device_path, logical_name, read_only)
+             SELECT $1, id, '/dev/vdz', 'extra', true FROM storage_objects",
+            "DELETE FROM vm_disks WHERE vm_id = $1",
+        ),
+    ];
+    for (change, undo) in changes {
+        sqlx::query(change)
+            .bind(vm_id)
+            .execute(&app.pool)
+            .await
+            .unwrap();
+        let body = json!({ "snapshot_id": snapshot["id"] });
+        let (status, body) = fork(&app, &client, vm_id, body).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{change}: {body}");
+        assert!(body.contains("since snapshot"), "{change}: {body}");
+        sqlx::query(undo)
+            .bind(vm_id)
+            .execute(&app.pool)
+            .await
+            .unwrap();
+    }
+    assert!(node.snapshot_forks().is_empty());
+
+    let body = json!({ "snapshot_id": snapshot["id"] });
+    let (status, body) = fork(&app, &client, vm_id, body).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+}
+
 #[tokio::test]
 async fn a_fork_is_a_running_vm_with_its_source_s_idle_timeout() {
     let app = spawn_app().await;

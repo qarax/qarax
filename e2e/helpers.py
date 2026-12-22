@@ -289,6 +289,19 @@ async def local_pool(client, name, path, host_ids):
     return pool_id
 
 
+@contextlib.asynccontextmanager
+async def snapshot_pool(client):
+    """A Local storage pool of its own on every UP host, for snapshots of VMs
+    that are gone when it ends."""
+    name = f"e2e-snapshots-{uuid.uuid4().hex[:8]}"
+    host_ids = [host["id"] for host in await up_hosts(client)]
+    pool_id = await local_pool(client, name, f"/var/lib/qarax/{name}", host_ids)
+    try:
+        yield pool_id
+    finally:
+        await client.delete(f"/storage-pools/{pool_id}")
+
+
 async def create_disk(client, name, pool_id, path, size_bytes):
     """A disk storage object for the image at path in pool_id; returns its id."""
     return await client.post(

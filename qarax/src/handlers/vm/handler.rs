@@ -1932,7 +1932,7 @@ pub(crate) async fn create_vm_snapshot(
 /// VM is paused while its disks are copied (a reflink where their filesystem
 /// has them); a paused one stays paused.
 /// Refused for a VM with a writable disk that can't be copied whole while it
-/// runs: a qcow2 disk, an OCI image's, or one on an iSCSI pool.
+/// runs: a qcow2 disk, or one on an iSCSI pool.
 #[utoipa::path(
     post,
     path = "/v1/vms/{vm_id}/snapshots",
@@ -1963,6 +1963,33 @@ pub async fn create_snapshot(
     })
 }
 
+/// `vm_id`'s snapshot `snapshot_id`, ready to continue from, and its URL on
+/// the nodes with its storage pool.
+pub(super) async fn ready_snapshot(
+    env: &App,
+    vm_id: Uuid,
+    snapshot_id: Uuid,
+) -> Result<(Snapshot, String)> {
+    let snapshot = snapshots::get(env.pool(), snapshot_id)
+        .await
+        .map_err(|e| match e {
+            sqlx::Error::RowNotFound => crate::errors::Error::NotFound,
+            _ => crate::errors::Error::Sqlx(e),
+        })?;
+    if snapshot.vm_id != vm_id {
+        return Err(crate::errors::Error::NotFound);
+    }
+    if snapshot.status != SnapshotStatus::Ready {
+        return Err(crate::errors::Error::UnprocessableEntity(
+            "snapshot is not in ready state".into(),
+        ));
+    }
+    let so = storage_objects::get(env.pool(), snapshot.storage_object_id).await?;
+    let dir_path = storage_objects::get_path_from_config(&so.config)
+        .ok_or(crate::errors::Error::InternalServerError)?;
+    Ok((snapshot, format!("file://{dir_path}")))
+}
+
 pub(crate) async fn restore_vm_from_snapshot(
     env: &App,
     vm_id: Uuid,
@@ -1971,30 +1998,10 @@ pub(crate) async fn restore_vm_from_snapshot(
     let vm = vms::get(env.pool(), vm_id).await?;
     VmOp::Restore.check(vm.status)?;
 
-    let snapshot = snapshots::get(env.pool(), snapshot_id)
-        .await
-        .map_err(|e| match e {
-            sqlx::Error::RowNotFound => crate::errors::Error::NotFound,
-            _ => crate::errors::Error::Sqlx(e),
-        })?;
-
-    if snapshot.vm_id != vm_id {
-        return Err(crate::errors::Error::NotFound);
-    }
-
-    if snapshot.status != SnapshotStatus::Ready {
-        return Err(crate::errors::Error::UnprocessableEntity(
-            "snapshot is not in ready state".into(),
-        ));
-    }
+    let (snapshot, snapshot_url) = ready_snapshot(env, vm_id, snapshot_id).await?;
 
     let host = host_for_vm(env, vm_id).await?;
     let node_client = NodeClient::new(&host.address, host.port as u16);
-
-    let so = storage_objects::get(env.pool(), snapshot.storage_object_id).await?;
-    let dir_path = storage_objects::get_path_from_config(&so.config)
-        .ok_or(crate::errors::Error::InternalServerError)?;
-    let snapshot_url = format!("file://{}", dir_path);
 
     vms::apply(env.pool(), vm_id, VmOp::Restore).await?;
 

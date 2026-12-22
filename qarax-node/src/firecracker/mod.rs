@@ -929,13 +929,10 @@ impl VmmManager for FirecrackerManager {
         self.vms.list(ManagedVm::to_vm_state)
     }
 
-    async fn snapshot_vm(
-        &self,
-        vm_id: &str,
-        destination_url: &str,
-        disks: Vec<String>,
-    ) -> Result<(), VmmError> {
+    async fn snapshot_vm(&self, vm_id: &str, destination_url: &str) -> Result<(), VmmError> {
         info!("FC: Snapshotting VM {} to {}", vm_id, destination_url);
+        let config = self.lock_vm(vm_id).await?.proto_config.clone();
+        crate::snapshot::check_disks(&config)?;
 
         // A snapshot resets the dirty-page log a fork diffs against: wait for
         // a fork round of the VM to end, and forget its base.
@@ -967,7 +964,7 @@ impl VmmManager for FirecrackerManager {
             .snapshot_paused(&params, async || {
                 // With the VM still paused: the copies hold what its guest
                 // wrote up to the snapshot of its memory.
-                crate::snapshot::capture_disks(destination_url, disks).await?;
+                crate::snapshot::capture(destination_url, config).await?;
                 Ok(())
             })
             .await?;
@@ -1078,16 +1075,25 @@ impl VmmManager for FirecrackerManager {
         FirecrackerManager::guest_agent_socket(self, vm_id).await
     }
 
-    async fn fork_vm(&self, source_id: &str, forks: &[Fork]) -> Result<(), VmmError> {
+    async fn fork_vm(&self, source_id: &str, forks: &[Fork]) -> Result<ProtoVmConfig, VmmError> {
         self.fork(source_id, forks).await
     }
 
-    async fn fork_seed(&self, seed_id: &str, forks: &[Fork]) -> Result<(), VmmError> {
+    async fn fork_seed(&self, seed_id: &str, forks: &[Fork]) -> Result<ProtoVmConfig, VmmError> {
         FirecrackerManager::fork_seed(self, seed_id, forks).await
     }
 
-    async fn resume_forks(&self, source_id: &str, forks: &[Fork]) -> Result<(), VmmError> {
-        FirecrackerManager::resume_forks(self, source_id, forks).await
+    async fn fork_snapshot(
+        &self,
+        source_id: &str,
+        snapshot: &Path,
+        forks: &[Fork],
+    ) -> Result<ProtoVmConfig, VmmError> {
+        FirecrackerManager::fork_snapshot(self, source_id, snapshot, forks).await
+    }
+
+    async fn resume_forks(&self, source: &ProtoVmConfig, forks: &[Fork]) -> Result<(), VmmError> {
+        FirecrackerManager::resume_forks(self, source, forks).await
     }
 
     async fn suspend_vm(&self, vm_id: &str) -> Result<(), VmmError> {

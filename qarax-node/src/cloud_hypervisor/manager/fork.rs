@@ -13,7 +13,8 @@
 //!
 //! A seed (see [`crate::vmm::seed`]) keeps the snapshot its first fork as a
 //! seed takes, and its forks from then on restore that one: their directories
-//! link its memory file, which they all map.
+//! link its memory file, which they all map. The forks of a snapshot taken
+//! through the API restore a copy of it the same way.
 //!
 //! Cloud Hypervisor restores a VM paused: the forks are resumed in a second
 //! step, so that their firewall is in place before they run.
@@ -28,7 +29,7 @@ use crate::vmm::fork::{
     give_fork_its_seed, identity_request, readdress_request, tell_fork,
     with_ephemeral_upper_copies,
 };
-use crate::vmm::seed::{SeedDir, SeedSnapshot};
+use crate::vmm::seed::{KeptDir, KeptSnapshot};
 use crate::vmm::vms::Adding;
 
 /// The snapshot config a fork restores from: its source's, `snapshot`, on the
@@ -140,7 +141,11 @@ impl VmManager {
         self.runtime_dir.join(format!("{vm_id}.fork"))
     }
 
-    pub(super) async fn fork(&self, source_id: &str, forks: &[Fork]) -> Result<(), VmmError> {
+    pub(super) async fn fork(
+        &self,
+        source_id: &str,
+        forks: &[Fork],
+    ) -> Result<ProtoVmConfig, VmmError> {
         let adding = self.begin_fork(source_id, forks)?;
         let source_config = self.lock_vm(source_id).await?.config();
         check_forkable(&source_config)?;
@@ -176,24 +181,54 @@ impl VmManager {
             );
         }
         self.add_forks(source_id, adding, forked?).await;
-        Ok(())
+        Ok(source_config)
     }
 
     /// Fork `seed_id`, a seed, into `forks`, paused: from the snapshot of it
     /// the node keeps, which its first fork as a seed takes.
-    pub(super) async fn fork_seed(&self, seed_id: &str, forks: &[Fork]) -> Result<(), VmmError> {
+    pub(super) async fn fork_seed(
+        &self,
+        seed_id: &str,
+        forks: &[Fork],
+    ) -> Result<ProtoVmConfig, VmmError> {
         let adding = self.begin_fork(seed_id, forks)?;
         let seed = self.seed_snapshot(seed_id, forks).await?;
-        let forks =
-            with_ephemeral_upper_copies(&seed.config, forks, |id| self.ephemeral_upper_path(id));
+        self.fork_kept(seed_id, adding, &seed, forks).await
+    }
+
+    /// Fork `source_id` into `forks`, paused, from `snapshot`, the directory
+    /// of a snapshot of it.
+    pub(super) async fn fork_snapshot(
+        &self,
+        source_id: &str,
+        snapshot: &Path,
+        forks: &[Fork],
+    ) -> Result<ProtoVmConfig, VmmError> {
+        let adding = self.begin_fork(source_id, forks)?;
+        let copy = KeptSnapshot::copy_of(&self.runtime_dir, source_id, snapshot).await?;
+        self.fork_kept(source_id, adding, &copy, forks).await
+    }
+
+    /// Restore `forks` of `source_id`, paused, from `kept`.
+    async fn fork_kept(
+        &self,
+        source_id: &str,
+        adding: Adding<'_, ManagedVm>,
+        kept: &KeptSnapshot,
+        forks: &[Fork],
+    ) -> Result<ProtoVmConfig, VmmError> {
+        let source = &kept.config;
+        check_forkable(source)?;
+        let forks = with_ephemeral_upper_copies(source, forks, |id| self.ephemeral_upper_path(id));
+        check_fork_disks(source, &data_disks(source, &forks)?)?;
         let configs = forks
             .iter()
-            .map(|fork| fork_config(&seed.config, fork))
+            .map(|fork| fork_config(source, fork))
             .collect::<Result<Vec<_>, _>>()?;
-        seed.give_disks(&forks, &configs).await?;
-        let forked = self.restore_forks(seed_id, configs, &seed.vm()).await?;
-        self.add_forks(seed_id, adding, forked).await;
-        Ok(())
+        kept.give_disks(&forks, &configs).await?;
+        let forked = self.restore_forks(source_id, configs, &kept.vm()).await?;
+        self.add_forks(source_id, adding, forked).await;
+        Ok(source.clone())
     }
 
     /// `seed_id`'s snapshot as a seed: the one it has, or a new one, taken
@@ -203,7 +238,7 @@ impl VmManager {
         &self,
         seed_id: &str,
         forks: &[Fork],
-    ) -> Result<Arc<SeedSnapshot>, VmmError> {
+    ) -> Result<Arc<KeptSnapshot>, VmmError> {
         let mut seed = self.lock_vm(seed_id).await?;
         let config = seed.config();
         // A seed resized, or with a device added or removed, since its
@@ -219,7 +254,7 @@ impl VmManager {
         let forks = with_ephemeral_upper_copies(&config, forks, |id| self.ephemeral_upper_path(id));
         let data = data_disks(&config, &forks)?;
         check_fork_disks(&config, &data)?;
-        let dir = SeedDir::new(&self.runtime_dir, seed_id).await?;
+        let dir = KeptDir::new(&self.runtime_dir, seed_id).await?;
         let (disks, kept) = dir.disks(&data);
         disks.write_back().await?;
         Self::pause_for_snapshot(&seed, &disks, &dir.vm()).await?;
@@ -269,7 +304,7 @@ impl VmManager {
     /// identity.
     pub(super) async fn resume_forks(
         &self,
-        source_id: &str,
+        source: &ProtoVmConfig,
         forks: &[Fork],
     ) -> Result<(), VmmError> {
         let config = |vm_id: &str| {
@@ -277,7 +312,6 @@ impl VmManager {
                 .get(vm_id, |vm| vm.summary.borrow().config.clone())
                 .ok_or_else(|| VmmError::VmNotFound(vm_id.to_string()))
         };
-        let source = config(source_id)?;
         let guests = forks
             .iter()
             .enumerate()
@@ -285,7 +319,7 @@ impl VmManager {
                 Ok((
                     fork.vm_id.as_str(),
                     self.vsock_socket_path(&fork.vm_id),
-                    readdress_request(&source, &config(&fork.vm_id)?)?,
+                    readdress_request(source, &config(&fork.vm_id)?)?,
                     identity_request(fork, index, forks.len())?,
                 ))
             })

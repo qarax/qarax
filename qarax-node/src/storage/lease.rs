@@ -262,7 +262,7 @@ mod tests {
         async fn get_vm_info(&self, _: &str) -> Result<VmState, VmmError> {
             unreachable!()
         }
-        async fn snapshot_vm(&self, _: &str, _: &str, _: Vec<String>) -> Result<(), VmmError> {
+        async fn snapshot_vm(&self, _: &str, _: &str) -> Result<(), VmmError> {
             unreachable!()
         }
         async fn restore_vm(&self, _: &str, _: &str) -> Result<(), VmmError> {

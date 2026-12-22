@@ -1083,7 +1083,7 @@ async fn a_status_query_during_a_snapshot_finds_the_vm_running() {
 
     let snapshot = tokio::spawn({
         let (manager, vm_id) = (manager.clone(), vm_id.clone());
-        async move { manager.snapshot_vm(&vm_id, &snapshot_url, Vec::new()).await }
+        async move { manager.snapshot_vm(&vm_id, &snapshot_url).await }
     });
     vmm.snapshot_asked.notified().await;
     assert!(vmm.paused.load(Ordering::SeqCst));
@@ -1114,10 +1114,7 @@ async fn a_snapshot_leaves_a_paused_vm_paused() {
     let snapshot_url = format!("file://{}", directory.path().join("snapshot").display());
 
     vmm.finish_snapshot.notify_one();
-    manager
-        .snapshot_vm(&vm_id, &snapshot_url, Vec::new())
-        .await
-        .unwrap();
+    manager.snapshot_vm(&vm_id, &snapshot_url).await.unwrap();
 
     let info = manager.get_vm_info(&vm_id).await.unwrap();
     assert_eq!(info.status(), VmStatus::Paused);
