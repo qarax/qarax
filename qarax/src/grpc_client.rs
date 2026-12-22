@@ -1631,17 +1631,16 @@ impl NodeClient {
     }
 
     /// Wait until the guest agent of a VM answers, and with `fork_point`
-    /// until its workload waits at its fork point too, at most `timeout`, and
-    /// return the protocol the agent speaks: 0 for one that predates them.
+    /// until its workload waits at its fork point too, at most `timeout`.
     #[instrument(skip(self))]
     pub async fn wait_for_guest_agent(
         &self,
         vm_id: Uuid,
         timeout: Duration,
         fork_point: bool,
-    ) -> Result<u32> {
+    ) -> Result<()> {
         let mut client = self.connect_vm_service().await?;
-        let info = client
+        client
             .wait_for_guest_agent(WaitForGuestAgentRequest {
                 vm_id: vm_id.to_string(),
                 timeout_secs: timeout.as_secs().max(1),
@@ -1649,7 +1648,7 @@ impl NodeClient {
             })
             .await
             .map_err(|status| anyhow::anyhow!("{}", status.message()))?;
-        Ok(info.into_inner().protocol)
+        Ok(())
     }
 
     /// Get node information (versions, hostname) from the qarax-node

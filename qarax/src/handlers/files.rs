@@ -91,7 +91,7 @@ fn response_error(e: http::Error) -> Error {
     responses(
         (status = 200, description = "The file's bytes", content_type = "application/octet-stream", body = String),
         (status = 404, description = "VM not found, or nothing is at the path"),
-        (status = 409, description = "The VM is not running, the guest can't do it (a directory, a read-only filesystem, a full disk), or its guest agent is older than this qarax"),
+        (status = 409, description = "The VM is not running, or the guest can't do it (a directory, a read-only filesystem, a full disk)"),
         (status = 422, description = "The path is not absolute, or the VM has no guest agent"),
         (status = 502, description = "The guest agent failed, or its node did"),
         (status = 503, description = "The guest agent doesn't answer yet, as while its VM boots: try again"),
@@ -121,7 +121,7 @@ pub async fn vm_read_file(
     responses(
         (status = 200, description = "What is at the path, in the headers"),
         (status = 404, description = "VM not found, or nothing is at the path"),
-        (status = 409, description = "The VM is not running, the guest can't do it (a directory, a read-only filesystem, a full disk), or its guest agent is older than this qarax"),
+        (status = 409, description = "The VM is not running, or the guest can't do it (a directory, a read-only filesystem, a full disk)"),
         (status = 422, description = "The path is not absolute, or the VM has no guest agent"),
         (status = 502, description = "The guest agent failed, or its node did"),
         (status = 503, description = "The guest agent doesn't answer yet, as while its VM boots: try again"),
@@ -155,7 +155,7 @@ pub async fn vm_stat_file(
     responses(
         (status = 200, description = "The file written", body = FileInfo),
         (status = 404, description = "VM not found, or nothing is at the path"),
-        (status = 409, description = "The VM is not running, the guest can't do it (a directory, a read-only filesystem, a full disk), or its guest agent is older than this qarax"),
+        (status = 409, description = "The VM is not running, or the guest can't do it (a directory, a read-only filesystem, a full disk)"),
         (status = 422, description = "The path is not absolute, or the VM has no guest agent"),
         (status = 502, description = "The guest agent failed, or its node did"),
         (status = 503, description = "The guest agent doesn't answer yet, as while its VM boots: try again"),

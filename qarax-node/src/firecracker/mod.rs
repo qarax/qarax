@@ -516,7 +516,6 @@ impl FirecrackerManager {
         const AGENT_TIMEOUT: Duration = Duration::from_secs(5);
         const POLL_INTERVAL: Duration = Duration::from_millis(250);
 
-        // An older qarax-init answers it as an invalid exec request.
         let accepted = guest_agent::request(
             agent_socket,
             b"{\"shutdown\":{\"reboot\":true}}\n",
@@ -529,9 +528,9 @@ impl FirecrackerManager {
             })
         });
         match accepted {
-            Ok(guest_agent::Ack { exit_code: 0, .. }) => {}
-            Ok(guest_agent::Ack { exit_code, .. }) => {
-                warn!("FC: VM {vm_id}'s guest agent refused to shut down (exit code {exit_code})");
+            Ok(guest_agent::Ack { error: None, .. }) => {}
+            Ok(guest_agent::Ack { error: Some(e), .. }) => {
+                warn!("FC: VM {vm_id}'s guest agent refused to shut down: {e}");
                 return false;
             }
             Err(e) => {

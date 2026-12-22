@@ -53,8 +53,7 @@ qarax vm fork my-vm --count 3
    node sends each fork's guest agent a fork notice with 64 bytes from the
    node's `/dev/urandom` and the time: qarax-init credits the bytes to the
    kernel's pool, reseeds the kernel's generator from it (`RNDADDENTROPY`,
-   `RNDRESEEDCRNG`) and sets the clock. A qarax-init older than forking refuses
-   the notice, and the fork fails. Random generators in guest processes
+   `RNDRESEEDCRNG`) and sets the clock. Random generators in guest processes
    (OpenSSL, numpy, ...) keep the state they had in the source: reseed them if
    the forks need their own.
 4. The snapshot is deleted once the forks have loaded it: they keep the memory
@@ -112,8 +111,7 @@ fork's own addresses:
    firewall drops. After the fork notice, the node sends the guest agent the
    fork's addresses: for each NIC, the guest interface that has the source's
    MAC is taken down, gets the fork's MAC, address and netmask, comes up, and
-   gets its default route back. A qarax-init older than this refuses, and the
-   fork fails.
+   gets its default route back.
 
 The guest's connections from before the fork carry the source's address in
 the fork, so a fork's TCP connections to other machines break: it reconnects

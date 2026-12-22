@@ -374,11 +374,6 @@ message GuestCallOutput {
   bytes data = 1;
 }
 
-message GuestAgentInfo {
-  // The guest agent protocol the agent speaks; 0 for one that predates them.
-  uint32 protocol = 1;
-}
-
 message WaitForGuestAgentRequest {
   string vm_id = 1;
   uint64 timeout_secs = 2;
@@ -636,7 +631,7 @@ service VmService {
   rpc ReadConsoleLog(VmID) returns (ConsoleLogResponse) {}
   // Returns once the VM's guest agent answers. Fails if it hasn't within
   // timeout_secs, or as soon as the VM stops running.
-  rpc WaitForGuestAgent(WaitForGuestAgentRequest) returns (GuestAgentInfo) {}
+  rpc WaitForGuestAgent(WaitForGuestAgentRequest) returns (google.protobuf.Empty) {}
   // A call to the VM's guest agent (see the guest-protocol crate). Fails
   // with NOT_FOUND for a VM the node doesn't run, or UNAVAILABLE when the
   // agent doesn't answer, before any bytes flow.

@@ -236,8 +236,7 @@ async fn handle_vm_status(
 
 /// Wait, until `deadline`, for the guest agent of a running VM to answer:
 /// for an image, a while after the VM runs; with `at_fork_point`, until its
-/// workload waits at its fork point too. An agent older than qarax's protocol
-/// fails the wait, since calls to it wouldn't work.
+/// workload waits at its fork point too.
 async fn wait_for_guest_agent(
     env: &App,
     vm_id: Uuid,
@@ -268,13 +267,7 @@ async fn wait_for_guest_agent(
         )
         .await
     {
-        Ok(protocol) if protocol >= guest_protocol::VERSION => ReadyOutcome::Ready,
-        Ok(protocol) => ReadyOutcome::Failed(format!(
-            "the guest agent speaks protocol {protocol}, older than this qarax's {}: \
-             upgrade qarax-node on host {}",
-            guest_protocol::VERSION,
-            host.name
-        )),
+        Ok(()) => ReadyOutcome::Ready,
         Err(e) => ReadyOutcome::Failed(format!("the guest agent did not answer: {e:#}")),
     }
 }

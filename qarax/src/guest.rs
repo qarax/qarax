@@ -7,8 +7,7 @@ use std::time::Duration;
 use axum::body::Bytes;
 use futures::{Stream, StreamExt};
 use guest_protocol::{
-    self as proto, DecodeError, ErrorKind, ErrorReply, FileInfo, Frame, FrameDecoder, FrameKind,
-    Op, Request,
+    self as proto, ErrorKind, ErrorReply, FileInfo, Frame, FrameDecoder, FrameKind, Op,
 };
 use serde::de::DeserializeOwned;
 use uuid::Uuid;
@@ -165,7 +164,7 @@ impl Guest {
         more: impl Stream<Item = Vec<u8>> + Send + 'static,
         wait: Duration,
     ) -> Result<Answer, Error> {
-        let line = Request::new(op).to_line();
+        let line = op.to_line();
         let input = futures::stream::once(async move { line }).chain(more);
         let stream = self
             .node
@@ -191,12 +190,6 @@ impl Answer {
             match self.decoder.next_frame() {
                 Ok(Some(frame)) => return Ok(Some(frame)),
                 Ok(None) => {}
-                Err(DecodeError::OldAgent) => {
-                    return Err(Error::Conflict(format!(
-                        "the guest agent predates protocol {}: {RECREATE}",
-                        proto::VERSION
-                    )));
-                }
                 Err(e) => {
                     return Err(Error::BadGateway(format!("the guest agent's answer: {e}")));
                 }
@@ -237,9 +230,6 @@ impl Answer {
     }
 }
 
-const RECREATE: &str = "it is older than this qarax: restart the VM, or make it again, \
-     on a host whose qarax-node is current";
-
 /// Why the node refused to open a call. Nothing reached the agent then (the
 /// node answers once the agent takes the connection), so the call may be
 /// made again.
@@ -278,7 +268,6 @@ fn agent_error(payload: &[u8]) -> Error {
         ErrorKind::NotFound => Error::NotFound,
         ErrorKind::Evicted => Error::Gone(reply.message),
         ErrorKind::Busy => Error::TooManyRequests(reply.message),
-        ErrorKind::Unsupported => Error::Conflict(format!("{}: {RECREATE}", reply.message)),
         ErrorKind::Refused => Error::Conflict(reply.message),
         ErrorKind::Internal => Error::BadGateway(reply.message),
     }

@@ -60,7 +60,7 @@ async fn a_written_file_follows_its_request_in_frames() {
     let calls = node.guest_calls();
     assert_eq!(
         calls[0].request,
-        json!({ "v": 2, "op": "write_file", "path": "/work/data.bin", "mode": 0o755 })
+        json!({ "op": "write_file", "path": "/work/data.bin", "mode": 0o755 })
     );
     assert!(calls[0].upload == bytes, "the agent got other bytes");
     assert!(calls[0].upload_ended);
@@ -96,7 +96,7 @@ async fn a_file_is_read_as_the_agent_sends_it() {
     );
     assert_eq!(
         node.guest_calls()[0].request,
-        json!({ "v": 2, "op": "read_file", "path": "/etc/motd" })
+        json!({ "op": "read_file", "path": "/etc/motd" })
     );
 }
 
@@ -145,7 +145,7 @@ async fn a_stat_is_answered_in_headers() {
     assert_eq!(res.headers()["x-qarax-file-mode"], "1777");
     assert_eq!(
         node.guest_calls()[0].request,
-        json!({ "v": 2, "op": "stat", "path": "/tmp" })
+        json!({ "op": "stat", "path": "/tmp" })
     );
 }
 

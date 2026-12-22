@@ -1,8 +1,8 @@
 //! The guest agent: what qarax and qarax-node ask of the guest, over vsock.
 //!
 //! A connection's first line is either one of qarax-node's control requests
-//! ([`ControlRequest`]), answered with a line of JSON as agents before
-//! [`guest_protocol`] answered them, or a call of that protocol.
+//! ([`ControlRequest`]), answered with a line of JSON, or a call of
+//! [`guest_protocol`].
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::Ipv4Addr;
@@ -50,8 +50,7 @@ pub(crate) enum ControlRequest {
     /// fresh from the node), reseed the kernel's generator, and set the clock
     /// to `unix_time_ns`.
     Forked { entropy: String, unix_time_ns: u64 },
-    /// qarax-node asks whether the agent is up, and which protocol it
-    /// speaks, before it reports a VM ready.
+    /// qarax-node asks whether the agent is up before it reports a VM ready.
     Ping {},
     /// This guest is a fork with NICs of its own, which still have their
     /// source's addresses: give each the fork's.
@@ -72,18 +71,11 @@ pub(crate) struct NicAddress {
     pub(crate) mask: Ipv4Addr,
 }
 
-/// The answer to a control request, shaped as the agent's exec answers were
-/// before the protocol: exit code 0 when it was done, with why it wasn't in
-/// `stderr` otherwise.
+/// The answer to a control request.
 #[derive(Serialize)]
 struct ControlAnswer {
-    exit_code: i32,
-    stdout: String,
-    stderr: String,
-    timed_out: bool,
-    /// The protocol version, in the answer to a ping.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    protocol: Option<u32>,
+    /// Why it wasn't done; null when it was.
+    error: Option<String>,
     /// Whether the workload waits at its fork point, in the answer to a ping.
     #[serde(skip_serializing_if = "Option::is_none")]
     fork_point: Option<bool>,
@@ -91,16 +83,8 @@ struct ControlAnswer {
 
 impl ControlAnswer {
     fn of(result: Result<(), String>) -> Self {
-        let (exit_code, stderr) = match result {
-            Ok(()) => (0, String::new()),
-            Err(e) => (1, e),
-        };
         ControlAnswer {
-            exit_code,
-            stdout: String::new(),
-            stderr,
-            timed_out: false,
-            protocol: None,
+            error: result.err(),
             fork_point: None,
         }
     }
@@ -189,7 +173,7 @@ fn serve(fd: OwnedFd, processes: &Processes, fork_point: &ForkPoint, calls: &Ato
             return;
         }
     };
-    if request.get("v").is_none() {
+    if request.get("op").is_none() {
         control(&stream, request, processes, fork_point);
         return;
     }
@@ -205,9 +189,9 @@ fn serve(fd: OwnedFd, processes: &Processes, fork_point: &ForkPoint, calls: &Ato
             return;
         }
     };
-    let result = match parse(request) {
+    let result = match serde_json::from_value(request) {
         Ok(op) => call(&mut out, &mut input, processes, op),
-        Err(e) => Err(e),
+        Err(e) => Err(invalid(e.to_string())),
     };
     if let Err(e) = result {
         let _ = proto::write_error(&mut out, e.kind, &e.message);
@@ -238,35 +222,6 @@ fn invalid(message: impl Into<String>) -> ErrorReply {
         kind: Kind::Invalid,
         message: message.into(),
     }
-}
-
-/// The op a request asks for, telling a version or op this agent doesn't
-/// know, which a newer qarax could send, from a malformed request.
-fn parse(request: serde_json::Value) -> Result<Op, ErrorReply> {
-    let unsupported = |message: String| ErrorReply {
-        kind: Kind::Unsupported,
-        message,
-    };
-    match request.get("v").and_then(serde_json::Value::as_u64) {
-        Some(v) if v == u64::from(proto::VERSION) => {}
-        v => {
-            return Err(unsupported(format!(
-                "protocol version {v:?}; this agent speaks {}",
-                proto::VERSION
-            )));
-        }
-    }
-    let op = request
-        .get("op")
-        .and_then(serde_json::Value::as_str)
-        .ok_or_else(|| invalid("the request names no op"))?
-        .to_string();
-    if !proto::OPS.contains(&op.as_str()) {
-        return Err(unsupported(format!("this agent has no op {op:?}")));
-    }
-    serde_json::from_value::<proto::Request>(request)
-        .map(|request| request.op)
-        .map_err(|e| invalid(format!("{op}: {e}")))
 }
 
 fn call(
@@ -400,10 +355,7 @@ fn control(
     let request = match serde_json::from_value::<ControlRequest>(request) {
         Ok(request) => request,
         Err(e) => {
-            let answer = ControlAnswer {
-                exit_code: 2,
-                ..ControlAnswer::of(Err(format!("invalid request: {e}")))
-            };
+            let answer = ControlAnswer::of(Err(format!("invalid request: {e}")));
             let _ = stream.write_all(&serde_json::to_vec(&answer).unwrap_or_default());
             return;
         }
@@ -423,7 +375,6 @@ fn control(
             return;
         }
         ControlRequest::Ping {} => ControlAnswer {
-            protocol: Some(proto::VERSION),
             fork_point: Some(fork_point.reached()),
             ..ControlAnswer::of(Ok(()))
         },
@@ -465,7 +416,7 @@ fn control(
 mod tests {
     use std::io::Read;
 
-    use guest_protocol::{Command, Exec, FrameKind, Request};
+    use guest_protocol::{Command, Exec, FrameKind};
 
     use super::*;
     use crate::processes::tests::{processes, shell};
@@ -546,19 +497,20 @@ mod tests {
     }
 
     #[test]
-    fn a_ping_is_answered_in_the_old_shape_with_the_protocol_version() {
+    fn a_ping_is_answered_with_whether_the_workload_is_at_its_fork_point() {
         let (_guard, processes, _dir) = processes(64 << 20);
         let answer: serde_json::Value =
             serde_json::from_slice(&exchange(&processes, b"{\"ping\":{}}\n")).unwrap();
-        assert_eq!(answer["exit_code"], 0);
-        assert_eq!(answer["protocol"], proto::VERSION);
-        assert_eq!(answer["fork_point"], false);
+        assert_eq!(
+            answer,
+            serde_json::json!({ "error": null, "fork_point": false })
+        );
     }
 
     #[test]
     fn an_exec_call_replies_with_the_process() {
         let (_guard, processes, _dir) = processes(64 << 20);
-        let request = Request::new(Op::Exec(shell("echo hi; exit 4", 10))).to_line();
+        let request = Op::Exec(shell("echo hi; exit 4", 10)).to_line();
         let frames = frames(&exchange(&processes, &request));
         let [reply] = frames.as_slice() else {
             panic!("{frames:?}");
@@ -573,7 +525,7 @@ mod tests {
     }
 
     #[test]
-    fn unknown_versions_and_ops_are_unsupported_and_malformed_calls_invalid() {
+    fn a_call_the_agent_cannot_serve_ends_with_why() {
         let (_guard, processes, _dir) = processes(64 << 20);
         let kind = |line: &[u8]| {
             let frames = frames(&exchange(&processes, line));
@@ -582,16 +534,12 @@ mod tests {
                 .unwrap()
                 .kind
         };
-        assert_eq!(kind(b"{\"v\":3,\"op\":\"exec\"}\n"), Kind::Unsupported);
-        assert_eq!(kind(b"{\"v\":2,\"op\":\"upload\"}\n"), Kind::Unsupported);
-        assert_eq!(kind(b"{\"v\":2,\"op\":\"exec\"}\n"), Kind::Invalid);
-        assert_eq!(kind(b"{\"v\":2,\"op\":\"get\",\"id\":99,\"wait_secs\":0,\"since\":0,\"max_output_bytes\":4096}\n"), Kind::NotFound);
+        assert_eq!(kind(b"{\"op\":\"upload\"}\n"), Kind::Invalid);
+        assert_eq!(kind(b"{\"op\":\"exec\"}\n"), Kind::Invalid);
+        assert_eq!(kind(b"{\"op\":\"get\",\"id\":99,\"wait_secs\":0,\"since\":0,\"max_output_bytes\":4096}\n"), Kind::NotFound);
         let mut empty = shell("", 1);
         empty.command = Command::Argv(vec![]);
-        assert_eq!(
-            kind(&Request::new(Op::Exec(empty)).to_line()),
-            Kind::Invalid
-        );
+        assert_eq!(kind(&Op::Exec(empty).to_line()), Kind::Invalid);
     }
 
     #[test]
@@ -602,10 +550,10 @@ mod tests {
         // Every byte value, over more than one frame.
         let bytes: Vec<u8> = (0..=255u8).cycle().take(150_000).collect();
 
-        let mut request = Request::new(Op::WriteFile(proto::WriteFile {
+        let mut request = Op::WriteFile(proto::WriteFile {
             path: path.clone(),
             mode: Some(0o755),
-        }))
+        })
         .to_line();
         proto::write_data(&mut request, &bytes).unwrap();
         request.extend(proto::encode_frame(FrameKind::End, b""));
@@ -617,7 +565,7 @@ mod tests {
         let info: proto::FileInfo = serde_json::from_slice(&reply.payload).unwrap();
         assert_eq!((info.size, info.mode), (150_000, 0o755));
 
-        let request = Request::new(Op::ReadFile(proto::FilePath { path })).to_line();
+        let request = Op::ReadFile(proto::FilePath { path }).to_line();
         let frames = frames(&exchange(&processes, &request));
         assert_eq!(frames.first().unwrap().kind, FrameKind::Reply);
         assert_eq!(frames.last().unwrap().kind, FrameKind::End);
@@ -634,12 +582,12 @@ mod tests {
         let (_guard, processes, _dir) = processes(64 << 20);
         let exec: Exec = shell("for i in 1 2 3; do echo $i; sleep 0.2; done", 0);
         let id = processes.spawn(&exec).unwrap();
-        let request = Request::new(Op::Output(proto::ReadOutput {
+        let request = Op::Output(proto::ReadOutput {
             id,
             offset: 0,
             limit: None,
             follow: true,
-        }))
+        })
         .to_line();
         let frames = frames(&exchange(&processes, &request));
         assert_eq!(frames.first().unwrap().kind, FrameKind::Reply);
@@ -657,12 +605,12 @@ mod tests {
         let (_guard, processes, _dir) = processes(64 << 20);
         let id = processes.spawn(&shell("printf 'abcdef'", 0)).unwrap();
         processes.wait(id, Duration::from_secs(5)).unwrap();
-        let request = Request::new(Op::Output(proto::ReadOutput {
+        let request = Op::Output(proto::ReadOutput {
             id,
             offset: -2,
             limit: None,
             follow: false,
-        }))
+        })
         .to_line();
         let frames = frames(&exchange(&processes, &request));
         let start: proto::OutputStart = serde_json::from_slice(&frames[0].payload).unwrap();
