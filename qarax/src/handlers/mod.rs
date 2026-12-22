@@ -37,6 +37,7 @@ mod guest;
 pub(crate) mod host;
 mod instance_type;
 mod job;
+mod journal;
 mod lifecycle_hook;
 mod network;
 mod processes;
@@ -149,6 +150,7 @@ pub struct BackupListQuery {
         files::vm_read_file,
         files::vm_stat_file,
         files::vm_write_file,
+        journal::vm_journal,
         vm::handler::list_disks,
         vm::handler::attach_disk,
         vm::handler::remove_disk,
@@ -241,6 +243,9 @@ pub struct BackupListQuery {
             crate::model::processes::ProcessSignal,
             crate::model::files::FileInfo,
             crate::model::files::FileKind,
+            crate::model::journal::JournalStep,
+            crate::model::journal::JournalCall,
+            crate::model::journal::JournalOutcome,
             crate::model::vms::VmStatus,
             crate::model::vms::Hypervisor,
             crate::model::vms::ErofsTransport,
@@ -563,6 +568,7 @@ fn vms() -> Router {
                 .head(files::vm_stat_file)
                 .put(files::vm_write_file),
         )
+        .route("/vms/{vm_id}/journal", get(journal::vm_journal))
         .route(
             "/vms/{vm_id}/disks",
             get(vm::handler::list_disks).post(vm::handler::attach_disk),

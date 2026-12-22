@@ -1412,11 +1412,11 @@ mod db_tests {
         let source = vms::create_tx(&mut tx, &resolved_vm("source", 1024, 1), Some(host_id))
             .await
             .expect("insert source");
-        let fork = vms::create_fork_tx(&mut tx, source, "fork", true)
+        let fork = vms::create_fork_tx(&mut tx, source, "fork", 0, true)
             .await
             .expect("insert fork");
         // A fork with a copy of its source's memory is charged in full.
-        vms::create_fork_tx(&mut tx, source, "copy", false)
+        vms::create_fork_tx(&mut tx, source, "copy", 0, false)
             .await
             .expect("insert copy");
         let idle = vms::create_tx(&mut tx, &resolved_vm("idle", 1024, 1), Some(host_id))

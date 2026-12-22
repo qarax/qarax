@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "\nSELECT id, vm_id, storage_object_id, name, status as \"status: _\", created_at\nFROM vm_snapshots\nWHERE id = $1\n        ",
+  "query": "\nSELECT id, vm_id, storage_object_id, name, status as \"status: _\", journal_step, created_at\nFROM vm_snapshots\nWHERE id = $1\n        ",
   "describe": {
     "columns": [
       {
@@ -71,6 +71,17 @@
       },
       {
         "ordinal": 5,
+        "name": "journal_step",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "vm_snapshots",
+            "name": "journal_step"
+          }
+        }
+      },
+      {
+        "ordinal": 6,
         "name": "created_at",
         "type_info": "Timestamptz",
         "origin": {
@@ -92,8 +103,9 @@
       false,
       false,
       false,
+      false,
       false
     ]
   },
-  "hash": "6a56f2bd4d7f73a8555508d0ab017ae9a31174e7b43273ecd08afe283e1eecbb"
+  "hash": "f0c763e74b615756138d70b0d1f3274ea1171f518eb6f65415b85682a5e13656"
 }

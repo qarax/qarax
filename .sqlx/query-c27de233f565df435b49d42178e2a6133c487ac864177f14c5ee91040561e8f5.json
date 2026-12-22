@@ -1,0 +1,23 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\nSELECT COALESCE(MAX(step), 0) AS \"step!\"\nFROM vm_journal\nWHERE vm_id = $1 AND outcome->>'state' <> 'pending'\n        ",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "step!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "c27de233f565df435b49d42178e2a6133c487ac864177f14c5ee91040561e8f5"
+}

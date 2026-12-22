@@ -1,8 +1,8 @@
 //! A qarax-node that forks VMs and does little else, for what the control
 //! plane does around a fork: it answers ForkVM and ForkSeed, keeping each
 //! request, pauses and resumes VMs, suspends and wakes them, keeping each
-//! request, refuses to snapshot them for
-//! [`SNAPSHOT_REFUSAL`], and refuses every other call. It also answers
+//! request, refuses to snapshot them for [`SNAPSHOT_REFUSAL`] unless told to
+//! take snapshots, restores them, and refuses every other call. It also answers
 //! ImportErofsImage with [`EROFS_PINNED_REF`], and keeps each CreateVM
 //! request, for what the control plane asks a node to boot, refusing it
 //! unless told to define VMs (it never boots one), each VM it is told to
@@ -17,6 +17,7 @@ use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
+use std::time::Duration;
 
 use futures::{Stream, StreamExt};
 use guest_protocol::{FrameDecoder, FrameKind, encode_frame};
@@ -36,7 +37,7 @@ use uuid::Uuid;
 
 use super::{TestApp, node_server_tls_for};
 
-/// Why the node refuses every snapshot, as a node refuses a VM with a disk it
+/// Why the node refuses snapshots, as a node refuses a VM with a disk it
 /// can't capture.
 pub const SNAPSHOT_REFUSAL: &str = "can't snapshot the VM with its disk vda: it is qcow2, whose metadata the hypervisor keeps in memory";
 
@@ -66,6 +67,7 @@ pub struct ForkingNode {
     defines_vms: Arc<AtomicBool>,
     forgot_vms: Arc<AtomicBool>,
     fails_probes: Arc<AtomicBool>,
+    takes_snapshots: Arc<AtomicBool>,
     server: Arc<Mutex<Option<Running>>>,
     guest: Arc<Mutex<GuestAgent>>,
 }
@@ -73,7 +75,8 @@ pub struct ForkingNode {
 /// What the node's guest agents answer, and the calls they took.
 #[derive(Default)]
 struct GuestAgent {
-    answers: VecDeque<Vec<u8>>,
+    /// Each with how long the agent takes to give it.
+    answers: VecDeque<(Duration, Vec<u8>)>,
     calls: Vec<GuestCall>,
 }
 
@@ -170,7 +173,12 @@ impl ForkingNode {
     /// A call with no answer given fails as one to an agent that doesn't
     /// answer.
     pub fn answer_guest_call(&self, bytes: Vec<u8>) {
-        self.guest.lock().unwrap().answers.push_back(bytes);
+        self.answer_guest_call_after(Duration::ZERO, bytes);
+    }
+
+    /// [`Self::answer_guest_call`], `delay` after the call comes.
+    pub fn answer_guest_call_after(&self, delay: Duration, bytes: Vec<u8>) {
+        self.guest.lock().unwrap().answers.push_back((delay, bytes));
     }
 
     /// The guest calls it has passed on, oldest first.
@@ -225,6 +233,11 @@ impl ForkingNode {
     /// of it timed out.
     pub fn fail_probes(&self) {
         self.fails_probes.store(true, Ordering::SeqCst);
+    }
+
+    /// Take the snapshots it is asked for.
+    pub fn take_snapshots(&self) {
+        self.takes_snapshots.store(true, Ordering::SeqCst);
     }
 
     fn serve(&self, listener: TcpListener) {
@@ -349,6 +362,7 @@ pub async fn add_forking_node_at(app: &TestApp, name: &str, address: &str) -> (U
         defines_vms: Default::default(),
         forgot_vms: Default::default(),
         fails_probes: Default::default(),
+        takes_snapshots: Default::default(),
         server: Default::default(),
         guest: Default::default(),
     };
@@ -435,8 +449,9 @@ vm_service! {
                 });
                 guest.answers.pop_front()
             };
-            let answer =
+            let (delay, answer) =
                 answer.ok_or_else(|| Status::unavailable("the guest agent did not answer"))?;
+            tokio::time::sleep(delay).await;
             // A few bytes at a time, as a node passes on what it reads, which
             // splits frames anywhere.
             let chunks: Vec<_> = answer
@@ -599,12 +614,21 @@ vm_service! {
             &self,
             _: Request<node::SnapshotVmRequest>,
         ) -> Result<Response<()>, Status> {
+            if self.takes_snapshots.load(Ordering::SeqCst) {
+                return Ok(Response::new(()));
+            }
             Err(Status::invalid_argument(SNAPSHOT_REFUSAL))
+        }
+
+        async fn restore_vm(
+            &self,
+            _: Request<node::RestoreVmRequest>,
+        ) -> Result<Response<()>, Status> {
+            Ok(Response::new(()))
         }
     }
     start_vm(node::VmId) -> ();
     stop_vm(node::VmId) -> ();
-    restore_vm(node::RestoreVmRequest) -> ();
     delete_snapshot(node::DeleteSnapshotRequest) -> ();
     get_vm_info(node::VmId) -> node::VmState;
     get_vm_counters(node::VmId) -> node::VmCounters;

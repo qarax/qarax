@@ -1,0 +1,67 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\nSELECT step, call AS \"call: Json<JournalCall>\", outcome AS \"outcome: Json<JournalOutcome>\",\n       started_at\nFROM vm_journal\nWHERE vm_id = $1 AND step > $2 AND ($3::text IS NULL OR step > $3::text::bigint)\nORDER BY step\nLIMIT $4\n        ",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "step",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "vm_journal",
+            "name": "step"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "call: Json<JournalCall>",
+        "type_info": "Jsonb",
+        "origin": {
+          "Table": {
+            "table": "vm_journal",
+            "name": "call"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "outcome: Json<JournalOutcome>",
+        "type_info": "Jsonb",
+        "origin": {
+          "Table": {
+            "table": "vm_journal",
+            "name": "outcome"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "started_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "vm_journal",
+            "name": "started_at"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Int8",
+        "Text",
+        "Int8"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false
+    ]
+  },
+  "hash": "18ce3a7824d88726fd4ef4493dc789c7b77b7ea6fd32446abcad3573fb7a1e05"
+}

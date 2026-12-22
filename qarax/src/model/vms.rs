@@ -242,6 +242,7 @@ pub struct VmRow {
     pub boot_mode: BootMode,
     pub description: Option<String>,
     pub forked_from: Option<Uuid>,
+    pub forked_at_step: Option<i64>,
 
     // CPU configuration
     pub boot_vcpus: i32,
@@ -285,6 +286,7 @@ impl From<VmRow> for Vm {
             boot_mode: row.boot_mode,
             description: row.description,
             forked_from: row.forked_from,
+            forked_at_step: row.forked_at_step,
             placement_policy: placement_policy_from_config(&row.config.0),
             guest_agent: guest_agent_enabled(&row.config.0),
             ha_enabled: ha_enabled(&row.config.0),
@@ -852,6 +854,7 @@ SELECT id,
         boot_mode as "boot_mode: _",
         description as "description?",
         forked_from as "forked_from?",
+        forked_at_step as "forked_at_step?",
         boot_vcpus,
         max_vcpus,
         cpu_topology as "cpu_topology: _",
@@ -906,6 +909,7 @@ SELECT id,
         boot_mode as "boot_mode: _",
         description as "description?",
         forked_from as "forked_from?",
+        forked_at_step as "forked_at_step?",
         boot_vcpus,
         max_vcpus,
         cpu_topology as "cpu_topology: _",
@@ -952,6 +956,7 @@ SELECT id,
         boot_mode as "boot_mode: _",
         description as "description?",
         forked_from as "forked_from?",
+        forked_at_step as "forked_at_step?",
         boot_vcpus,
         max_vcpus,
         cpu_topology as "cpu_topology: _",
@@ -1146,12 +1151,15 @@ VALUES (
 /// configuration and idle timeout, its image included, under a new name,
 /// `PENDING` until its node has started it. Its `forked_from` is
 /// `source_id`.
+/// `at_step`: the last step of the source's journal the fork continues from,
+/// which its own steps go on from.
 /// `memory_copy_on_write`: the fork's memory maps its source's memory image
 /// (see [`transition_tx`]).
 pub async fn create_fork_tx(
     tx: &mut Transaction<'_, Postgres>,
     source_id: Uuid,
     name: &str,
+    at_step: i64,
     memory_copy_on_write: bool,
 ) -> Result<Uuid, sqlx::Error> {
     let id = Uuid::new_v4();
@@ -1163,7 +1171,8 @@ INSERT INTO vms (
     memory_size, memory_hotplug_size, memory_mergeable, memory_shared,
     memory_hugepages, memory_hugepage_size, memory_prefault, memory_thp,
     idle_timeout_secs, memory_copy_on_write,
-    boot_source_id, boot_mode, description, forked_from, image_ref, image_resolved_ref,
+    boot_source_id, boot_mode, description, forked_from, forked_at_step, journal_step,
+    image_ref, image_resolved_ref,
     cloud_init_user_data, cloud_init_meta_data, cloud_init_network_config,
     config
 )
@@ -1173,7 +1182,8 @@ SELECT
     memory_size, memory_hotplug_size, memory_mergeable, memory_shared,
     memory_hugepages, memory_hugepage_size, memory_prefault, memory_thp,
     idle_timeout_secs, $4,
-    boot_source_id, boot_mode, description, id, image_ref, image_resolved_ref,
+    boot_source_id, boot_mode, description, id, $5, $5,
+    image_ref, image_resolved_ref,
     cloud_init_user_data, cloud_init_meta_data, cloud_init_network_config,
     config
 FROM vms
@@ -1182,7 +1192,8 @@ WHERE id = $3
         id,
         name,
         source_id,
-        memory_copy_on_write
+        memory_copy_on_write,
+        at_step
     )
     .execute(tx.as_mut())
     .await?
@@ -1429,6 +1440,7 @@ SELECT id,
         boot_mode as "boot_mode: _",
         description as "description?",
         forked_from as "forked_from?",
+        forked_at_step as "forked_at_step?",
         boot_vcpus,
         max_vcpus,
         cpu_topology as "cpu_topology: _",

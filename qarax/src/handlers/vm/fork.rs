@@ -18,7 +18,7 @@ use crate::{
     handlers::{ApiResponse, Result},
     model::{
         hosts::{self, Charge, Host, SchedulingRequest},
-        network_interfaces, networks, security_groups,
+        journal, network_interfaces, networks, security_groups,
         storage_objects::{self, StorageObject, StorageObjectType},
         storage_pools::{self, StoragePoolType},
         vm_disks,
@@ -115,7 +115,8 @@ pub(crate) struct PendingForks {
 /// The rows of forks of `vm`, one with each of `names`, made in `tx` with the
 /// capacity check that keeps their host from taking more than it holds. Each
 /// has a copy of its source's image object and writable data disks, NICs with
-/// addresses of their own and its source's security groups. The VMs stay
+/// addresses of their own, its source's security groups and its source's
+/// journal, up to the last step that has returned. The VMs stay
 /// PENDING, out of the VM monitor's way, until [`start_forks`] has started
 /// them.
 pub(crate) async fn create_forks_tx(
@@ -162,10 +163,13 @@ pub(crate) async fn create_forks_tx(
             "the VM's host is not up or has no room for {count} more VMs like it"
         ))
     })?;
+    let at_step = journal::last_returned(tx.as_mut(), vm.id).await?;
     let mut vm_ids = Vec::with_capacity(count);
     let mut copies = Vec::with_capacity(count);
     for name in names {
-        let fork_vm_id = vms::create_fork_tx(tx, vm.id, name, memory_copy_on_write).await?;
+        let fork_vm_id =
+            vms::create_fork_tx(tx, vm.id, name, at_step, memory_copy_on_write).await?;
+        journal::copy_for_fork(tx.as_mut(), vm.id, fork_vm_id, at_step).await?;
         let mut disk_copies = Vec::new();
         for disk in &disks {
             let object_id = match disk {

@@ -19,10 +19,15 @@ pub fn file_info(info: proto::FileInfo) -> FileInfo {
                 proto::FileKind::Other => FileKind::Other,
             },
             size: info.size,
-            mode: format!("{:04o}", info.mode),
+            mode: mode(info.mode),
             modified: DateTime::from_timestamp_millis(info.modified_ms as i64).unwrap_or_default(),
         }
     }
+}
+
+/// Permission bits as the API gives them.
+pub fn mode(bits: u32) -> String {
+    format!("{bits:04o}")
 }
 
 /// A file's raw bytes, as a request body.

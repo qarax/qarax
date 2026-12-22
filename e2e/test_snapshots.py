@@ -167,6 +167,12 @@ async def test_restore_brings_back_the_disk(client, hypervisor):
             f"/vms/{vm_id}/restore", json={"snapshot_id": snapshot["id"]}
         )
         assert restored["status"] == "running"
+        steps = (await client.get(f"/vms/{vm_id}/journal"))["items"]
+        assert steps[-1]["call"] == {
+            "kind": "restore",
+            "snapshot_id": snapshot["id"],
+            "journal_step": snapshot["journal_step"],
+        }
         result = await exec_when_ready(client, vm_id, read_disk_marker(6))
         assert result["exit_code"] == 0, result
         assert result["output"]["text"] == "before", result["output"]["text"]

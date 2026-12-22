@@ -23,5 +23,8 @@ pub struct Snapshot {
     pub storage_object_id: Uuid,
     pub name: String,
     pub status: SnapshotStatus,
+    /// The last step of the VM's journal that had returned when the snapshot
+    /// was taken: the snapshot holds what the steps up to it did.
+    pub journal_step: i64,
     pub created_at: DateTime<Utc>,
 }

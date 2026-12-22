@@ -29,6 +29,7 @@ use uuid::Uuid;
 use super::{
     Gpus, Placement,
     files::{self, FileCommand},
+    journal::{self, JournalArgs},
     parse_size,
     process::{self, ProcessCommand},
 };
@@ -146,6 +147,9 @@ enum VmCommand {
     Process(ProcessCommand),
     #[command(flatten)]
     Files(FileCommand),
+    /// List what was done in its guest through the API: commands run, files
+    /// written, signals sent and snapshots restored, oldest first
+    Journal(JournalArgs),
     /// Attach a storage object as a disk on a VM (local, NFS, or iSCSI)
     AttachDisk {
         /// VM name or ID
@@ -645,6 +649,10 @@ pub async fn run(args: VmArgs, client: &Client, output: OutputFormat) -> anyhow:
             let copy = command.copy()?;
             let id = resolve::<Vm>(client, &copy.target).await?;
             files::run(client, &format!("/vms/{id}"), copy, output).await
+        }
+        VmCommand::Journal(args) => {
+            let id = resolve::<Vm>(client, &args.vm).await?;
+            journal::run(client, &format!("/vms/{id}"), args, output).await
         }
         VmCommand::AttachDisk {
             vm,

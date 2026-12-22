@@ -1,5 +1,6 @@
 //! The files in a VM's guest, read and written through its guest agent.
 
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use axum::{
@@ -8,19 +9,26 @@ use axum::{
     extract::{Path, Query},
     response::Response,
 };
-use futures::StreamExt;
+use futures::{StreamExt, TryStreamExt};
 use guest_protocol as proto;
 use http::{StatusCode, header, response::Builder};
+use sha2::{Digest, Sha256};
 use tracing::instrument;
 use uuid::Uuid;
 
-use super::guest::{Activity, vm_guest};
+use super::{
+    guest::{Activity, vm_guest},
+    journal::step,
+};
 use crate::{
     App,
     errors::Error,
     guest::Guest,
     handlers::{ApiResponse, Result},
-    model::files::{self, FileBytes, FileInfo, FileQuery, WriteFileQuery},
+    model::{
+        files::{self, FileBytes, FileInfo, FileQuery, WriteFileQuery},
+        journal::{JournalCall, JournalOutcome},
+    },
 };
 
 /// The file's bytes; with `activity`, which lasts until they are sent.
@@ -47,9 +55,37 @@ async fn stat(guest: &Guest, query: FileQuery) -> Result<Response> {
         .map_err(response_error)
 }
 
-async fn write(guest: &Guest, query: WriteFileQuery, body: Body) -> Result<ApiResponse<FileInfo>> {
+async fn write(
+    env: &App,
+    guest: Guest,
+    activity: Activity,
+    query: WriteFileQuery,
+    body: Body,
+) -> Result<ApiResponse<FileInfo>> {
     let write = proto::WriteFile::try_from(query)?;
-    let info = guest.write_file(write, body.into_data_stream()).await?;
+    let call = JournalCall::WriteFile {
+        path: write.path.clone(),
+        mode: write.mode.map(files::mode),
+    };
+    let hash = Arc::new(Mutex::new(Sha256::new()));
+    let bytes = body.into_data_stream().inspect_ok({
+        let hash = hash.clone();
+        move |chunk| hash.lock().unwrap().update(chunk)
+    });
+    let info = step(
+        env,
+        guest.vm_id,
+        call,
+        async move {
+            let _activity = activity;
+            guest.write_file(write, bytes).await
+        },
+        move |info: &proto::FileInfo| JournalOutcome::Written {
+            size: info.size,
+            sha256: hex::encode(hash.lock().unwrap().finalize_reset()),
+        },
+    )
+    .await?;
     Ok(ApiResponse {
         data: files::file_info(info),
         code: StatusCode::OK,
@@ -170,6 +206,6 @@ pub async fn vm_write_file(
     Query(query): Query<WriteFileQuery>,
     body: Body,
 ) -> Result<ApiResponse<FileInfo>> {
-    let (guest, _activity) = vm_guest(&env, vm_id).await?;
-    write(&guest, query, body).await
+    let (guest, activity) = vm_guest(&env, vm_id).await?;
+    write(&env, guest, activity, query, body).await
 }

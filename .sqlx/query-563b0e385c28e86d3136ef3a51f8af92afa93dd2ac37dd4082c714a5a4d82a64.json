@@ -1,0 +1,30 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\nWITH next AS (\n    UPDATE vms SET journal_step = journal_step + 1 WHERE id = $1 RETURNING journal_step\n)\nINSERT INTO vm_journal (vm_id, step, call, outcome)\nSELECT $1, journal_step, $2, $3 FROM next\nRETURNING step\n        ",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "step",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "vm_journal",
+            "name": "step"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Jsonb",
+        "Jsonb"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "563b0e385c28e86d3136ef3a51f8af92afa93dd2ac37dd4082c714a5a4d82a64"
+}

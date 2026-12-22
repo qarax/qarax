@@ -245,13 +245,13 @@ mod db_tests {
         let source = vms::create_tx(&mut tx, &resolved_vm("source"), Some(host.id))
             .await
             .unwrap();
-        let fork = vms::create_fork_tx(&mut tx, source, "fork", true)
+        let fork = vms::create_fork_tx(&mut tx, source, "fork", 0, true)
             .await
             .unwrap();
         let other_source = vms::create_tx(&mut tx, &resolved_vm("other-source"), Some(other_host))
             .await
             .unwrap();
-        let elsewhere = vms::create_fork_tx(&mut tx, other_source, "elsewhere", true)
+        let elsewhere = vms::create_fork_tx(&mut tx, other_source, "elsewhere", 0, true)
             .await
             .unwrap();
         tx.commit().await.unwrap();

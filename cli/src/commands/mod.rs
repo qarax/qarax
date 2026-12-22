@@ -10,6 +10,7 @@ pub mod hook;
 pub mod host;
 pub mod instance_type;
 pub mod job;
+pub mod journal;
 pub mod network;
 pub mod process;
 pub mod security_group;

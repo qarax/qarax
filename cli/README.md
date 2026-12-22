@@ -310,6 +310,7 @@ qarax vm attach my-vm       # interactive WebSocket console (Ctrl-C to exit)
 # Guest exec (requires --guest-agent at create time and a compatible guest init/agent)
 qarax vm exec my-vm -- /bin/sh -c 'printf vm-exec && uname -s'
 qarax vm exec my-vm --user root -- id    # as root, not the image's user
+qarax vm journal my-vm      # what was done in its guest: commands, file writes, signals, restores
 ```
 
 ### Audit logs

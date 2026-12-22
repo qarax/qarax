@@ -502,9 +502,13 @@ async def test_vm_fork_continues_from_its_source(client, hypervisor):
 
         forks = await fork_vm(client, made, source, 2)
         assert len(forks) == 2
+        steps = (await client.get(f"/vms/{source['vm_id']}/journal"))["items"]
         for fork in forks:
             assert fork["status"] == "running", fork["status"]
             assert fork["forked_from"] == source["vm_id"]
+            assert fork["forked_at_step"] == steps[-1]["step"]
+            journal = await client.get(f"/vms/{fork['id']}/journal")
+            assert journal["items"] == steps
 
         randoms = set()
         for fork in forks:
@@ -966,6 +970,24 @@ async def test_a_vm_runs_processes_through_its_guest_agent(client, run_template)
         ]
         # The background command exited, whatever it left running.
         assert (await client.get(f"{guest}/processes?running=true"))["items"] == []
+
+        # The journal has them in order, each with its exit, whether its exec
+        # saw it or a later look at the process did.
+        steps = (await client.get(f"{guest}/journal"))["items"][-6:]
+        assert [step["call"]["kind"] for step in steps] == [
+            *["exec"] * 4,
+            "signal",
+            "exec",
+        ], steps
+        exits = [
+            (outcome["process_id"], outcome["exit_code"])
+            for step in steps
+            if (outcome := step["outcome"])["state"] == "exited"
+        ]
+        assert exits == [
+            (process["id"], process["exit_code"])
+            for process in (first, background, slow, sleeper, limited)
+        ], steps
     finally:
         await client.delete(guest)
 

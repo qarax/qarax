@@ -11,6 +11,7 @@ mod audit_logs;
 mod auth;
 mod files;
 mod hosts;
+mod journal;
 mod lifecycle_hooks;
 mod pagination;
 mod processes;
