@@ -255,7 +255,7 @@ pub(crate) fn identity_request(
 /// What gives a fork's guest its NICs' addresses, on one line:
 /// `{"readdress": [{"from": MAC, "mac": MAC, "ip": IP, "mask": MASK}]}`, each
 /// NIC by the source's MAC, which the guest still has. None for a fork without
-/// NICs, whose guest may run a qarax-init older than the request.
+/// NICs.
 pub(crate) fn readdress_request(
     source: &ProtoVmConfig,
     fork: &ProtoVmConfig,
@@ -517,16 +517,12 @@ async fn ask_guest(
             "invalid answer to {what} from the guest agent: {e}"
         ))
     })?;
-    if ack.exit_code != 0 {
-        // An older qarax-init answers a request it doesn't know as an
-        // invalid one.
-        return Err(VmmError::GuestAgentError(format!(
-            "the guest agent did not take {what} (exit {}): {}",
-            ack.exit_code,
-            ack.stderr.trim_end()
-        )));
+    match ack.error {
+        None => Ok(()),
+        Some(e) => Err(VmmError::GuestAgentError(format!(
+            "the guest agent did not take {what}: {e}"
+        ))),
     }
-    Ok(())
 }
 
 /// Tell a guest that resumed from a snapshot, a fork or a VM woken from
@@ -549,15 +545,12 @@ pub(crate) async fn send_fork_notice(vsock_path: &Path) -> Result<(), VmmError> 
                         "invalid answer to the fork notice from the guest agent: {e}"
                     ))
                 })?;
-                if ack.exit_code != 0 {
-                    // An older qarax-init answers it as an invalid exec request.
-                    return Err(VmmError::GuestAgentError(format!(
-                        "the guest agent refused the fork notice (exit {}): its \
-                         qarax-init may be older than forking",
-                        ack.exit_code
-                    )));
-                }
-                return Ok(());
+                return match ack.error {
+                    None => Ok(()),
+                    Some(e) => Err(VmmError::GuestAgentError(format!(
+                        "the guest agent did not take the fork notice: {e}"
+                    ))),
+                };
             }
             Err(e) if Instant::now() < deadline => {
                 debug!("FC: Fork notice not delivered yet: {}", e);

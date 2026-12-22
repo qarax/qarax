@@ -22,19 +22,13 @@ const MAX_RESPONSE_BYTES: u64 = 1024 * 1024;
 /// Asks the agent whether it is up.
 const PING: &[u8] = b"{\"ping\":{}}\n";
 
-/// The agent's answer to one of the node's requests: an exit code, 0 when
-/// it was done, with why it wasn't on stderr.
+/// The agent's answer to one of the node's requests.
 #[derive(serde::Deserialize)]
 pub(crate) struct Ack {
-    pub(crate) exit_code: i32,
-    #[serde(default)]
-    pub(crate) stderr: String,
-    /// In the answer to a ping: the protocol the agent speaks. Agents that
-    /// predate the protocols leave it out.
-    #[serde(default)]
-    pub(crate) protocol: u32,
-    /// In the answer to a ping: whether the guest's workload waits at its
-    /// fork point. Agents that predate fork points leave it out.
+    /// Why it wasn't done; None when it was.
+    pub(crate) error: Option<String>,
+    /// Whether the guest's workload waits at its fork point; only in the
+    /// answer to a ping.
     #[serde(default)]
     pub(crate) fork_point: bool,
 }
@@ -129,14 +123,14 @@ pub(crate) async fn request(
 }
 
 /// Wait until `vm_id`'s guest agent answers, and with `at_fork_point` until
-/// its workload waits at its fork point too, at most `timeout`, and return
-/// the protocol the agent speaks. Fails as soon as the VM stops running.
+/// its workload waits at its fork point too, at most `timeout`. Fails as soon
+/// as the VM stops running.
 pub(crate) async fn wait_until_up(
     manager: &dyn VmmManager,
     vm_id: &str,
     timeout: Duration,
     at_fork_point: bool,
-) -> Result<u32, VmmError> {
+) -> Result<(), VmmError> {
     // Until the agent listens, the VMM refuses a connection at once.
     const RETRY_INTERVAL: Duration = Duration::from_millis(50);
 
@@ -144,7 +138,7 @@ pub(crate) async fn wait_until_up(
     loop {
         let socket = manager.guest_agent_socket(vm_id).await?;
         match ping(&socket).await {
-            Ok(ack) if ack.fork_point || !at_fork_point => return Ok(ack.protocol),
+            Ok(ack) if ack.fork_point || !at_fork_point => return Ok(()),
             Ok(_) if Instant::now() < deadline => {
                 debug!("The workload of VM {vm_id} is not at its fork point yet");
                 tokio::time::sleep(RETRY_INTERVAL).await;
@@ -167,9 +161,8 @@ pub(crate) async fn wait_until_up(
     }
 }
 
-/// Whether the agent behind `socket` answers, with the protocol it speaks
-/// and whether its workload waits at its fork point. One older than the
-/// ping answers it as an invalid exec request: an answer all the same.
+/// Whether the agent behind `socket` answers, and whether its workload waits
+/// at its fork point.
 async fn ping(socket: &Path) -> Result<Ack, VmmError> {
     const TIMEOUT: Duration = Duration::from_secs(2);
 
@@ -204,23 +197,16 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn an_agent_answers_a_ping_whatever_its_version() {
-        let at_fork_point = r#"{"exit_code":0,"stdout":"","stderr":"","timed_out":false,"protocol":2,"fork_point":true}"#;
-        let before_fork_points =
-            r#"{"exit_code":0,"stdout":"","stderr":"","timed_out":false,"protocol":2}"#;
-        let ping_only = r#"{"exit_code":0,"stdout":"","stderr":"","timed_out":false}"#;
-        let older = r#"{"exit_code":2,"stdout":"","stderr":"invalid exec request: missing field `command`","timed_out":false}"#;
-        for (answer, protocol, fork_point) in [
-            (at_fork_point, 2, true),
-            (before_fork_points, 2, false),
-            (ping_only, 0, false),
-            (older, 0, false),
+    async fn an_agent_answers_a_ping_with_whether_its_workload_is_at_its_fork_point() {
+        for (answer, fork_point) in [
+            (r#"{"error":null,"fork_point":true}"#, true),
+            (r#"{"error":null,"fork_point":false}"#, false),
         ] {
             let dir = tempfile::tempdir().unwrap();
             let socket = dir.path().join("vsock");
             let served = agent(&socket, answer);
             let ack = ping(&socket).await.unwrap();
-            assert_eq!((ack.protocol, ack.fork_point), (protocol, fork_point));
+            assert_eq!(ack.fork_point, fork_point);
             assert_eq!(served.await.unwrap().as_bytes(), PING);
         }
     }

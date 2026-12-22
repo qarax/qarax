@@ -196,9 +196,8 @@ These need action if you ran a build from before them:
   isn't up yet answers 503 (it was 422), and `qarax vm|sandbox exec` exits
   with the command's exit code. The guest agent speaks a new protocol, and
   nodes call it with a new call (`GuestCall`): upgrade the nodes with the
-  control plane. A VM or sandbox booted by an earlier build answers 409 until
-  it is restarted or recreated, a sandbox whose agent is older doesn't become
-  ready, and the upgrade replaces the sandbox pools' members.
+  control plane, and recreate the VMs and sandboxes booted by an earlier
+  build. The upgrade replaces the sandbox pools' members.
 - Sandboxes are gone as objects of their own: a sandbox was a VM with the
   guest agent and an idle timeout, and is now just that VM. `/v1/sandboxes`
   and `qarax sandbox` are removed. In their place:

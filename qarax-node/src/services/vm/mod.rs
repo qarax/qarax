@@ -22,12 +22,12 @@ use crate::rpc::node::{
     AddDiskDeviceRequest, AddNetworkDeviceRequest, AttachNetworkRequest, AttachNetworkResponse,
     AttachStoragePoolRequest, AttachStoragePoolResponse, ConsoleInput, ConsoleLogResponse,
     ConsoleOutput, DeleteSnapshotRequest, DetachNetworkRequest, DetachNetworkResponse,
-    DetachStoragePoolRequest, DeviceCounters, ForkVmRequest, GpuInfo, GuestAgentInfo,
-    GuestCallInput, GuestCallOutput, HypervisorType, ImportErofsImageRequest,
-    ImportErofsImageResponse, NodeInfo, NumaNode, PreflightCheck, PreflightImageRequest,
-    PreflightImageResponse, ProbeImageFormatRequest, ProbeImageFormatResponse,
-    ReceiveMigrationRequest, ReceiveMigrationResponse, RemoveDeviceRequest, ResizeDiskRequest,
-    ResizeVmRequest, RestoreVmRequest, SendMigrationRequest, SnapshotVmRequest, StoragePoolKind,
+    DetachStoragePoolRequest, DeviceCounters, ForkVmRequest, GpuInfo, GuestCallInput,
+    GuestCallOutput, HypervisorType, ImportErofsImageRequest, ImportErofsImageResponse, NodeInfo,
+    NumaNode, PreflightCheck, PreflightImageRequest, PreflightImageResponse,
+    ProbeImageFormatRequest, ProbeImageFormatResponse, ReceiveMigrationRequest,
+    ReceiveMigrationResponse, RemoveDeviceRequest, ResizeDiskRequest, ResizeVmRequest,
+    RestoreVmRequest, SendMigrationRequest, SnapshotVmRequest, StoragePoolKind,
     SyncNetworkIsolationRequest, SyncVmFirewallRequest, SyncVpcOverlaysRequest, VmConfig,
     VmCounters, VmFirewallInterface, VmId, VmMemory, VmState, WaitForGuestAgentRequest,
     WakeVmRequest, guest_call_input, vm_service_server::VmService,
@@ -711,7 +711,7 @@ impl VmService for VmServiceImpl {
     async fn wait_for_guest_agent(
         &self,
         request: Request<WaitForGuestAgentRequest>,
-    ) -> Result<Response<GuestAgentInfo>, Status> {
+    ) -> Result<Response<()>, Status> {
         let req = request.into_inner();
         info!("Waiting for the guest agent of VM: {}", req.vm_id);
 
@@ -719,7 +719,7 @@ impl VmService for VmServiceImpl {
             .find_manager(&req.vm_id)
             .await
             .ok_or_else(|| Status::not_found(format!("VM {} not found", req.vm_id)))?;
-        let protocol = guest_agent::wait_until_up(
+        guest_agent::wait_until_up(
             manager.as_ref(),
             &req.vm_id,
             Duration::from_secs(req.timeout_secs),
@@ -730,7 +730,7 @@ impl VmService for VmServiceImpl {
             warn!("Guest agent of VM {} did not answer: {}", req.vm_id, e);
             map_vmm_error(e)
         })?;
-        Ok(Response::new(GuestAgentInfo { protocol }))
+        Ok(Response::new(()))
     }
 
     async fn add_network_device(
@@ -2026,13 +2026,13 @@ mod tests {
             tx,
         ));
 
-        caller.send(Ok(data(b"{\"v\":2,"))).await.unwrap();
-        caller.send(Ok(data(b"\"op\":\"list\"}\n"))).await.unwrap();
+        caller.send(Ok(data(b"{\"op\":"))).await.unwrap();
+        caller.send(Ok(data(b"\"list\"}\n"))).await.unwrap();
         // The caller has sent all it will, well before the agent answers.
         drop(caller);
-        let mut request = [0u8; 20];
+        let mut request = [0u8; 14];
         guest.read_exact(&mut request).await.unwrap();
-        assert_eq!(&request, b"{\"v\":2,\"op\":\"list\"}\n");
+        assert_eq!(&request, b"{\"op\":\"list\"}\n");
         tokio::time::sleep(Duration::from_millis(50)).await;
         guest.write_all(b"the answer").await.unwrap();
         drop(guest);

@@ -163,7 +163,7 @@ async fn output(
         (status = 404, description = "VM not found"),
         (status = 422, description = "Invalid command, or the vm has no guest agent"),
         (status = 429, description = "Too many processes run in the guest"),
-        (status = 409, description = "The VM is not running, or its guest agent is older than this qarax"),
+        (status = 409, description = "The VM is not running"),
         (status = 502, description = "The guest agent failed, or its node did"),
         (status = 503, description = "The guest agent doesn't answer yet, as while its VM boots: try again"),
         (status = 504, description = "The guest agent did not answer in time")
@@ -191,7 +191,7 @@ pub async fn vm_exec(
     responses(
         (status = 200, description = "A page of processes", body = ProcessPage),
         (status = 404, description = "VM not found"),
-        (status = 409, description = "The VM is not running, or its guest agent is older than this qarax"),
+        (status = 409, description = "The VM is not running"),
         (status = 502, description = "The guest agent failed, or its node did"),
         (status = 503, description = "The guest agent doesn't answer yet, as while its VM boots: try again"),
         (status = 504, description = "The guest agent did not answer in time")
@@ -224,7 +224,7 @@ pub async fn vm_list_processes(
     responses(
         (status = 200, description = "The process", body = Process),
         (status = 404, description = "VM or process not found"),
-        (status = 409, description = "The VM is not running, or its guest agent is older than this qarax"),
+        (status = 409, description = "The VM is not running"),
         (status = 502, description = "The guest agent failed, or its node did"),
         (status = 503, description = "The guest agent doesn't answer yet, as while its VM boots: try again"),
         (status = 504, description = "The guest agent did not answer in time")
@@ -261,7 +261,7 @@ pub async fn vm_get_process(
         (status = 200, description = "The output", content_type = "application/octet-stream", body = String),
         (status = 404, description = "VM or process not found"),
         (status = 410, description = "The output was deleted to make room for newer output"),
-        (status = 409, description = "The VM is not running, or its guest agent is older than this qarax"),
+        (status = 409, description = "The VM is not running"),
         (status = 502, description = "The guest agent failed, or its node did"),
         (status = 503, description = "The guest agent doesn't answer yet, as while its VM boots: try again"),
         (status = 504, description = "The guest agent did not answer in time")
@@ -294,7 +294,7 @@ pub async fn vm_process_output(
     responses(
         (status = 200, description = "The process, as it was when signalled", body = Process),
         (status = 404, description = "VM or process not found"),
-        (status = 409, description = "The VM is not running, or its guest agent is older than this qarax"),
+        (status = 409, description = "The VM is not running"),
         (status = 502, description = "The guest agent failed, or its node did"),
         (status = 503, description = "The guest agent doesn't answer yet, as while its VM boots: try again"),
         (status = 504, description = "The guest agent did not answer in time")

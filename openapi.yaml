@@ -2556,7 +2556,7 @@ paths:
         '404':
           description: VM not found
         '409':
-          description: The VM is not running, or its guest agent is older than this qarax
+          description: The VM is not running
         '422':
           description: Invalid command, or the vm has no guest agent
         '429':
@@ -2602,7 +2602,7 @@ paths:
         '404':
           description: VM not found, or nothing is at the path
         '409':
-          description: The VM is not running, the guest can't do it (a directory, a read-only filesystem, a full disk), or its guest agent is older than this qarax
+          description: The VM is not running, or the guest can't do it (a directory, a read-only filesystem, a full disk)
         '422':
           description: The path is not absolute, or the VM has no guest agent
         '502':
@@ -2665,7 +2665,7 @@ paths:
         '404':
           description: VM not found, or nothing is at the path
         '409':
-          description: The VM is not running, the guest can't do it (a directory, a read-only filesystem, a full disk), or its guest agent is older than this qarax
+          description: The VM is not running, or the guest can't do it (a directory, a read-only filesystem, a full disk)
         '422':
           description: The path is not absolute, or the VM has no guest agent
         '502':
@@ -2702,7 +2702,7 @@ paths:
         '404':
           description: VM not found, or nothing is at the path
         '409':
-          description: The VM is not running, the guest can't do it (a directory, a read-only filesystem, a full disk), or its guest agent is older than this qarax
+          description: The VM is not running, or the guest can't do it (a directory, a read-only filesystem, a full disk)
         '422':
           description: The path is not absolute, or the VM has no guest agent
         '502':
@@ -3029,7 +3029,7 @@ paths:
         '404':
           description: VM not found
         '409':
-          description: The VM is not running, or its guest agent is older than this qarax
+          description: The VM is not running
         '502':
           description: The guest agent failed, or its node did
         '503':
@@ -3099,7 +3099,7 @@ paths:
         '404':
           description: VM or process not found
         '409':
-          description: The VM is not running, or its guest agent is older than this qarax
+          description: The VM is not running
         '502':
           description: The guest agent failed, or its node did
         '503':
@@ -3165,7 +3165,7 @@ paths:
         '404':
           description: VM or process not found
         '409':
-          description: The VM is not running, or its guest agent is older than this qarax
+          description: The VM is not running
         '410':
           description: The output was deleted to make room for newer output
         '502':
@@ -3215,7 +3215,7 @@ paths:
         '404':
           description: VM or process not found
         '409':
-          description: The VM is not running, or its guest agent is older than this qarax
+          description: The VM is not running
         '502':
           description: The guest agent failed, or its node did
         '503':

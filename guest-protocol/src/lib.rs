@@ -1,8 +1,8 @@
 //! The protocol between qarax and its guest agent, qarax-init, which
 //! listens on vsock port [`PORT`] in every VM it boots.
 //!
-//! A connection carries one call. The caller writes a [`Request`]: one line
-//! of JSON. The agent answers with frames: a kind byte, the payload's length
+//! A connection carries one call. The caller writes an [`Op`]: one line of
+//! JSON. The agent answers with frames: a kind byte, the payload's length
 //! as a big-endian u32, and the payload. A call ends with a
 //! [`FrameKind::Reply`] or [`FrameKind::Error`] frame, whose payload is JSON,
 //! except [`Op::Output`] and [`Op::ReadFile`]: their reply comes first, then
@@ -11,10 +11,8 @@
 //! data frames, then an end frame.
 //!
 //! qarax-node's own requests to the agent (ping, shutdown, fork notices)
-//! predate this protocol and keep their one-line JSON answers, so that VMs
-//! still running an older agent can be stopped. An older agent answers a
-//! request of this protocol with such a line, whose first byte, `{`, is no
-//! frame kind: [`FrameDecoder`] reports it as [`DecodeError::OldAgent`].
+//! aren't calls of this protocol: they name no op, and the agent answers them
+//! with one line of JSON.
 
 use std::collections::BTreeMap;
 use std::io::{self, Read, Write};
@@ -22,10 +20,6 @@ use std::io::{self, Read, Write};
 use serde::{Deserialize, Serialize};
 
 pub mod user;
-
-/// This protocol's version. The agent reports it in its answer to the
-/// node's ping; agents before it answer without one.
-pub const VERSION: u32 = 2;
 
 /// The vsock port the agent listens on.
 pub const PORT: u32 = 7000;
@@ -53,40 +47,7 @@ pub const DEFAULT_OUTPUT_BYTES: u32 = 16 * 1024;
 /// more, which tells it whether another page follows.
 pub const MAX_LIST: u32 = 1000;
 
-/// A call: one line of JSON, `{"v": 2, "op": "exec", ...}`.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct Request {
-    pub v: u32,
-    #[serde(flatten)]
-    pub op: Op,
-}
-
-impl Request {
-    pub fn new(op: Op) -> Self {
-        Request { v: VERSION, op }
-    }
-
-    /// The request as the line the agent reads.
-    pub fn to_line(&self) -> Vec<u8> {
-        let mut line = serde_json::to_vec(self).expect("a request serializes");
-        line.push(b'\n');
-        line
-    }
-}
-
-/// The names of the ops, as requests carry them, so that the agent can tell
-/// an op it doesn't know from a malformed one.
-pub const OPS: [&str; 8] = [
-    "exec",
-    "get",
-    "list",
-    "signal",
-    "output",
-    "stat",
-    "read_file",
-    "write_file",
-];
-
+/// A call: one line of JSON, `{"op": "exec", ...}`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum Op {
@@ -111,6 +72,15 @@ pub enum Op {
     /// caller sends after the request. The file takes their place at once
     /// and only once the end frame arrives. Replies [`FileInfo`].
     WriteFile(WriteFile),
+}
+
+impl Op {
+    /// The call as the line the agent reads.
+    pub fn to_line(&self) -> Vec<u8> {
+        let mut line = serde_json::to_vec(self).expect("an op serializes");
+        line.push(b'\n');
+        line
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -434,8 +404,6 @@ pub enum ErrorKind {
     Evicted,
     /// Too many processes or connections.
     Busy,
-    /// The agent doesn't know this protocol version or op.
-    Unsupported,
     /// The guest can't do it as things are: a directory where a file was
     /// asked for, a read-only filesystem, a full disk.
     Refused,
@@ -532,19 +500,13 @@ pub fn write_data(writer: &mut impl Write, data: &[u8]) -> io::Result<()> {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DecodeError {
-    /// The answer is an older agent's one-line JSON, not a frame.
-    OldAgent,
     UnknownKind(u8),
-    TooLong {
-        kind: FrameKind,
-        len: usize,
-    },
+    TooLong { kind: FrameKind, len: usize },
 }
 
 impl std::fmt::Display for DecodeError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            DecodeError::OldAgent => write!(f, "the guest agent predates protocol {VERSION}"),
             DecodeError::UnknownKind(kind) => write!(f, "unknown frame kind {kind}"),
             DecodeError::TooLong { kind, len } => write!(f, "a {kind:?} frame of {len} bytes"),
         }
@@ -590,9 +552,6 @@ impl FrameDecoder {
 }
 
 fn frame_kind(byte: u8) -> Result<FrameKind, DecodeError> {
-    if byte == b'{' {
-        return Err(DecodeError::OldAgent);
-    }
     FrameKind::from_byte(byte).ok_or(DecodeError::UnknownKind(byte))
 }
 
@@ -689,7 +648,7 @@ mod tests {
 
     #[test]
     fn a_request_is_one_line_of_json() {
-        let request = Request::new(Op::Exec(Exec {
+        let request = Op::Exec(Exec {
             command: Command::Shell("make test".into()),
             cwd: Some("/src".into()),
             user: Some("app".into()),
@@ -698,37 +657,37 @@ mod tests {
             wait_secs: 30,
             kill_after_secs: Some(600),
             max_output_bytes: DEFAULT_OUTPUT_BYTES,
-        }));
+        });
         let line = request.to_line();
         assert_eq!(line.last(), Some(&b'\n'));
         assert_eq!(line.iter().filter(|&&b| b == b'\n').count(), 1);
         assert_eq!(
             serde_json::from_slice::<serde_json::Value>(&line).unwrap(),
             serde_json::json!({
-                "v": 2, "op": "exec", "command": {"shell": "make test"}, "cwd": "/src",
+                "op": "exec", "command": {"shell": "make test"}, "cwd": "/src",
                 "user": "app", "env": {"CI": "1"}, "wait_secs": 30, "kill_after_secs": 600,
                 "max_output_bytes": 16384,
             })
         );
-        assert_eq!(serde_json::from_slice::<Request>(&line).unwrap(), request);
+        assert_eq!(serde_json::from_slice::<Op>(&line).unwrap(), request);
     }
 
     #[test]
     fn file_ops_name_their_path_and_refuse_others() {
-        let write = Request::new(Op::WriteFile(WriteFile {
+        let write = Op::WriteFile(WriteFile {
             path: "/work/run.sh".into(),
             mode: Some(0o755),
-        }));
+        });
         assert_eq!(
             serde_json::from_slice::<serde_json::Value>(&write.to_line()).unwrap(),
-            serde_json::json!({"v": 2, "op": "write_file", "path": "/work/run.sh", "mode": 493})
+            serde_json::json!({"op": "write_file", "path": "/work/run.sh", "mode": 493})
         );
-        let read = Request::new(Op::ReadFile(FilePath {
+        let read = Op::ReadFile(FilePath {
             path: "/etc/hostname".into(),
-        }));
+        });
         assert_eq!(
             serde_json::from_slice::<serde_json::Value>(&read.to_line()).unwrap(),
-            serde_json::json!({"v": 2, "op": "read_file", "path": "/etc/hostname"})
+            serde_json::json!({"op": "read_file", "path": "/etc/hostname"})
         );
         assert!(check_path("/a/b").is_ok());
         assert!(check_path("a/b").is_err());
@@ -817,15 +776,6 @@ mod tests {
             ]
         );
         assert!(decoder.is_empty());
-    }
-
-    #[test]
-    fn an_older_agents_json_answer_is_told_apart_from_frames() {
-        let mut decoder = FrameDecoder::default();
-        decoder.push(
-            br#"{"exit_code":2,"stdout":"","stderr":"invalid exec request","timed_out":false}"#,
-        );
-        assert_eq!(decoder.next_frame(), Err(DecodeError::OldAgent));
     }
 
     #[test]

@@ -99,7 +99,6 @@ async fn exec_asks_the_guest_agent_and_returns_the_process() {
     assert_eq!(
         calls[0].request,
         json!({
-            "v": 2,
             "op": "exec",
             "command": { "shell": "sleep 100" },
             "user": "app",
@@ -190,15 +189,7 @@ async fn guest_agent_failures_have_their_own_statuses() {
             Some(agent_error("invalid")),
             StatusCode::UNPROCESSABLE_ENTITY,
         ),
-        (Some(agent_error("unsupported")), StatusCode::CONFLICT),
         (Some(agent_error("internal")), StatusCode::BAD_GATEWAY),
-        // An agent older than the protocol answers any line with JSON.
-        (
-            Some(
-                br#"{"exit_code":1,"stdout":"","stderr":"bad request","timed_out":false}"#.to_vec(),
-            ),
-            StatusCode::CONFLICT,
-        ),
         // One that closes the call mid-frame.
         (
             Some(reply(running_process(3))[..9].to_vec()),
@@ -225,7 +216,7 @@ async fn guest_agent_failures_have_their_own_statuses() {
     let calls = node.guest_calls();
     assert_eq!(
         calls[0].request,
-        json!({ "v": 2, "op": "get", "id": 3, "wait_secs": 0, "since": 0, "max_output_bytes": 16384 })
+        json!({ "op": "get", "id": 3, "wait_secs": 0, "since": 0, "max_output_bytes": 16384 })
     );
 }
 
@@ -274,8 +265,8 @@ async fn processes_list_in_pages_newest_first() {
     assert_eq!(
         requests,
         [
-            json!({ "v": 2, "op": "list", "running_only": true, "limit": 3 }),
-            json!({ "v": 2, "op": "list", "running_only": true, "before": 8, "limit": 3 }),
+            json!({ "op": "list", "running_only": true, "limit": 3 }),
+            json!({ "op": "list", "running_only": true, "before": 8, "limit": 3 }),
         ]
     );
 
@@ -320,7 +311,7 @@ async fn output_is_the_raw_bytes_the_agent_streams() {
 
     assert_eq!(
         node.guest_calls()[0].request,
-        json!({ "v": 2, "op": "output", "id": 4, "offset": -100, "follow": true })
+        json!({ "op": "output", "id": 4, "offset": -100, "follow": true })
     );
 }
 

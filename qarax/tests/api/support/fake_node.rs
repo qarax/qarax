@@ -609,7 +609,7 @@ vm_service! {
     get_vm_info(node::VmId) -> node::VmState;
     get_vm_counters(node::VmId) -> node::VmCounters;
     read_console_log(node::VmId) -> node::ConsoleLogResponse;
-    wait_for_guest_agent(node::WaitForGuestAgentRequest) -> node::GuestAgentInfo;
+    wait_for_guest_agent(node::WaitForGuestAgentRequest) -> ();
     attach_console(tonic::Streaming<node::ConsoleInput>) -> Self::AttachConsoleStream;
     add_network_device(node::AddNetworkDeviceRequest) -> ();
     remove_network_device(node::RemoveDeviceRequest) -> ();
