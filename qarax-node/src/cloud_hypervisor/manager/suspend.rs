@@ -51,7 +51,7 @@ impl VmManager {
         if vm.status() != VmStatus::Running {
             return Err(VmmError::ProcessError("VM is not running".into()));
         }
-        Self::send_api_request(&vm.socket_path, "PUT", "/api/v1/vm.pause", None).await?;
+        Self::pause_guest(&vm.socket_path).await?;
         let taken = self.write_snapshot(vm_id, &vm.socket_path).await;
         if taken.is_err() {
             Self::send_api_request(&vm.socket_path, "PUT", "/api/v1/vm.resume", None)
