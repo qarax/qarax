@@ -1,0 +1,52 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\nSELECT secrets AS \"secrets: Json<Vec<StoredSecret>>\", ca_certificate, ca_key\nFROM vm_secrets\nWHERE vm_id = $1\n        ",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "secrets: Json<Vec<StoredSecret>>",
+        "type_info": "Jsonb",
+        "origin": {
+          "Table": {
+            "table": "vm_secrets",
+            "name": "secrets"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "ca_certificate",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "vm_secrets",
+            "name": "ca_certificate"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "ca_key",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "vm_secrets",
+            "name": "ca_key"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false
+    ]
+  },
+  "hash": "9d07f004377199f9d56c4730c3fabe16c7b9c867468009fd4f8aa41cb8a350bc"
+}

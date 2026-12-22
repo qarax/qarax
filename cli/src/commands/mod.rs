@@ -21,7 +21,7 @@ pub mod vm_template;
 
 use anyhow::Context;
 use clap::Args;
-use qarax_api::vms::PlacementPolicy;
+use qarax_api::{vm_secrets::NewVmSecret, vms::PlacementPolicy};
 use serde::Serialize;
 
 /// A size in bytes, plain or with a unit: 10GiB, 20GB, 512MiB, 1073741824.
@@ -58,6 +58,22 @@ pub fn parse_label(s: &str) -> anyhow::Result<(String, String)> {
     anyhow::ensure!(!key.is_empty(), "label key cannot be empty");
     anyhow::ensure!(!value.is_empty(), "label value cannot be empty");
     Ok((key.to_string(), value.to_string()))
+}
+
+/// Parse a secret given as `NAME=REFERENCE@HOST[,HOST]`.
+pub fn parse_secret(s: &str) -> anyhow::Result<NewVmSecret> {
+    let (name, rest) = s
+        .split_once('=')
+        .with_context(|| format!("expected NAME=REFERENCE@HOST[,HOST], got '{s}'"))?;
+    // A file's path can have an @ in it, and a hostname can't.
+    let (credential_ref, hosts) = rest
+        .rsplit_once('@')
+        .with_context(|| format!("secret {name} names no hosts: end it with @HOST[,HOST]"))?;
+    Ok(NewVmSecret {
+        name: name.to_string(),
+        credential_ref: credential_ref.to_string(),
+        hosts: hosts.split(',').map(str::to_string).collect(),
+    })
 }
 
 /// A change to a field: keep it, clear it, or set it.
@@ -159,7 +175,7 @@ impl From<Placement> for PlacementPolicy {
 
 #[cfg(test)]
 mod tests {
-    use super::parse_size;
+    use super::{parse_secret, parse_size};
 
     #[test]
     fn sizes_are_bytes_or_have_a_unit() {
@@ -176,6 +192,18 @@ mod tests {
         }
         for size in ["", "GiB", "1.5GiB", "-1", "10TiB", "99999999999GiB"] {
             assert!(parse_size(size).is_err(), "{size}");
+        }
+    }
+
+    #[test]
+    fn a_secret_ends_with_its_hosts() {
+        let secret =
+            parse_secret("KEY=file:///run/me@home/a=b@api.example.com,*.example.org").unwrap();
+        assert_eq!(secret.name, "KEY");
+        assert_eq!(secret.credential_ref, "file:///run/me@home/a=b");
+        assert_eq!(secret.hosts, ["api.example.com", "*.example.org"]);
+        for secret in ["KEY", "KEY=env://KEY"] {
+            assert!(parse_secret(secret).is_err(), "{secret}");
         }
     }
 }

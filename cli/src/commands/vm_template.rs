@@ -4,11 +4,12 @@ use qarax_api::{
     networks::Network,
     storage_objects::StorageObject,
     template_pools::{ConfigureTemplatePoolRequest, TemplatePool},
+    vm_secrets::NewVmSecret,
     vm_templates::{CreateVmTemplateFromVmRequest, NewVmTemplate, VmTemplate},
     vms::{BootMode, Hypervisor, Vm},
 };
 
-use super::parse_size;
+use super::{parse_secret, parse_size};
 use crate::{
     client::{Call, Client, NO_QUERY, create, delete, get, list, resolve, resolve_opt},
     output::{OutputFormat, bytes, created, emit, emit_list, or_dash, row},
@@ -126,6 +127,9 @@ struct TemplateSpec {
     /// waits there, and its forks go on from it
     #[arg(long)]
     fork_point: bool,
+    /// A secret for the template's VMs, as in `qarax vm create --secret`
+    #[arg(long = "secret", value_name = "NAME=REFERENCE@HOST[,HOST]", value_parser = parse_secret)]
+    secrets: Vec<NewVmSecret>,
 }
 
 row!(TemplatePool, |pool| {
@@ -198,6 +202,7 @@ pub async fn run(
                 image_ref: spec.image_ref,
                 network_id: resolve_opt::<Network>(client, spec.network.as_deref()).await?,
                 fork_point: spec.fork_point,
+                secrets: spec.secrets,
                 ..NewVmTemplate::default()
             };
             created(

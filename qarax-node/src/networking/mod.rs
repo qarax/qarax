@@ -11,6 +11,7 @@ pub mod egress;
 pub mod firewall;
 pub mod gateway;
 pub mod iptables;
+pub mod secrets;
 pub mod vxlan;
 
 /// Validate a network interface name.

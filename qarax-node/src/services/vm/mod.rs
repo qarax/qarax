@@ -14,7 +14,7 @@ use crate::firecracker::FirecrackerManager;
 use crate::networking::{
     Ipv4Cidr,
     dhcp::{DhcpNetwork, Reservations},
-    egress::HostnameRules,
+    egress,
     firewall::{self, Nic},
     nic_mac, parse_mac,
 };
@@ -29,9 +29,9 @@ use crate::rpc::node::{
     PreflightImageResponse, ProbeImageFormatRequest, ProbeImageFormatResponse,
     ReceiveMigrationRequest, ReceiveMigrationResponse, RemoveDeviceRequest, ResizeDiskRequest,
     ResizeVmRequest, RestoreVmRequest, SendMigrationRequest, SnapshotVmRequest, StoragePoolKind,
-    SyncNetworkIsolationRequest, SyncVmFirewallRequest, SyncVpcOverlaysRequest, VmConfig,
-    VmCounters, VmFirewallInterface, VmId, VmMemory, VmState, WaitForGuestAgentRequest,
-    WakeVmRequest, guest_call_input, vm_service_server::VmService,
+    SyncNetworkIsolationRequest, SyncVmPolicyRequest, SyncVpcOverlaysRequest, VmConfig, VmCounters,
+    VmId, VmMemory, VmNetworkPolicy, VmState, WaitForGuestAgentRequest, WakeVmRequest,
+    guest_call_input, vm_service_server::VmService,
 };
 use crate::vmm::{VmmError, VmmManager, guest_agent};
 use common::cpu_list::expand_cpu_list;
@@ -57,7 +57,7 @@ fn assign_nic_macs(vm_id: &str, networks: &mut [NetConfig]) {
 struct NodeVms {
     ch: Arc<VmManager>,
     fc: Option<Arc<FirecrackerManager>>,
-    hostname_rules: Arc<HostnameRules>,
+    egress: Arc<egress::Policies>,
 }
 
 impl NodeVms {
@@ -106,7 +106,7 @@ impl NodeVms {
                 host_addrs.insert(bridge.to_string(), addrs);
             }
         }
-        firewall::sync_nics(&nics, &host_addrs, &self.hostname_rules).await
+        firewall::sync_nics(&nics, &host_addrs, &self.egress).await
     }
 
     /// `vm_id`'s config, from the node's own state: asking the hypervisor
@@ -120,20 +120,16 @@ impl NodeVms {
             .find(|config| config.vm_id == vm_id)
     }
 
-    /// Write `vm_id`'s security groups, `interfaces`, into its NICs' chains.
+    /// Hold `vm_id`'s NICs to `policy`, its security groups and secrets.
     #[allow(clippy::result_large_err)]
-    async fn sync_security_groups(
-        &self,
-        vm_id: &str,
-        interfaces: &[VmFirewallInterface],
-    ) -> Result<(), Status> {
+    async fn sync_policy(&self, vm_id: &str, policy: &VmNetworkPolicy) -> Result<(), Status> {
         let config = self
             .config(vm_id)
             .await
             .ok_or_else(|| Status::not_found(format!("VM {} not found", vm_id)))?;
         let nics = Nic::from_config(&config.networks)
             .map_err(|e| Status::internal(format!("Failed to sync VM firewall: {e:#}")))?;
-        firewall::sync_security_groups(&nics, interfaces, &self.hostname_rules)
+        firewall::sync_vm_policy(&nics, policy, &self.egress)
             .await
             .map_err(|e| Status::internal(format!("Failed to sync VM firewall: {e:#}")))
     }
@@ -184,7 +180,7 @@ pub struct VmServiceImpl {
     /// Firecracker manager (None if the binary is not configured / not found).
     fc_manager: Option<Arc<FirecrackerManager>>,
     /// What the gateways of the node's isolated networks hold its VMs to.
-    hostname_rules: Arc<HostnameRules>,
+    egress: Arc<egress::Policies>,
 }
 
 impl VmServiceImpl {
@@ -192,12 +188,12 @@ impl VmServiceImpl {
     pub fn new(
         ch_manager: Arc<VmManager>,
         fc_manager: Option<Arc<FirecrackerManager>>,
-        hostname_rules: Arc<HostnameRules>,
+        egress: Arc<egress::Policies>,
     ) -> Self {
         Self {
             ch_manager,
             fc_manager,
-            hostname_rules,
+            egress,
         }
     }
 
@@ -205,7 +201,7 @@ impl VmServiceImpl {
         NodeVms {
             ch: self.ch_manager.clone(),
             fc: self.fc_manager.clone(),
-            hostname_rules: self.hostname_rules.clone(),
+            egress: self.egress.clone(),
         }
     }
 
@@ -262,7 +258,7 @@ impl VmServiceImpl {
             }
             for fork in forks {
                 node_vms
-                    .sync_security_groups(&fork.vm_id, &fork.firewall)
+                    .sync_policy(&fork.vm_id, &fork.policy.clone().unwrap_or_default())
                     .await?;
             }
             manager
@@ -617,7 +613,7 @@ impl VmService for VmServiceImpl {
                 firewall_status(node_vms.sync_nic_firewall().await, true)?;
             }
             node_vms
-                .sync_security_groups(&req.vm_id, &req.firewall)
+                .sync_policy(&req.vm_id, &req.policy.unwrap_or_default())
                 .await?;
             manager
                 .resume_woken(&req.vm_id)
@@ -1453,13 +1449,11 @@ impl VmService for VmServiceImpl {
             crate::networking::iptables::setup_nat(&req.bridge_name, &req.subnet)
                 .await
                 .map_err(|e| Status::internal(format!("Failed to setup NAT: {}", e)))?;
-            crate::networking::gateway::start(
-                &req.bridge_name,
-                gateway,
-                self.hostname_rules.clone(),
-            )
-            .await
-            .map_err(|e| Status::internal(format!("Failed to start gateway services: {e:#}")))?;
+            crate::networking::gateway::start(&req.bridge_name, gateway, self.egress.clone())
+                .await
+                .map_err(|e| {
+                    Status::internal(format!("Failed to start gateway services: {e:#}"))
+                })?;
         }
 
         info!(
@@ -1541,13 +1535,13 @@ impl VmService for VmServiceImpl {
         Ok(Response::new(()))
     }
 
-    async fn sync_vm_firewall(
+    async fn sync_vm_policy(
         &self,
-        request: Request<SyncVmFirewallRequest>,
+        request: Request<SyncVmPolicyRequest>,
     ) -> Result<Response<()>, Status> {
         let req = request.into_inner();
         self.node_vms()
-            .sync_security_groups(&req.vm_id, &req.interfaces)
+            .sync_policy(&req.vm_id, &req.policy.unwrap_or_default())
             .await?;
         Ok(Response::new(()))
     }

@@ -3380,6 +3380,32 @@ paths:
           description: Internal server error
         '503':
           description: The suspended VM's host is down or has no room to wake it
+  /v1/vms/{vm_id}/secrets:
+    get:
+      tags:
+      - vms
+      operationId: list_secrets
+      parameters:
+      - name: vm_id
+        in: path
+        description: VM unique identifier
+        required: true
+        schema:
+          type: string
+          format: uuid
+      responses:
+        '200':
+          description: List the secrets the VM uses, by name
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/VmSecret'
+        '404':
+          description: VM not found
+        '500':
+          description: Internal server error
   /v1/vms/{vm_id}/security-groups:
     get:
       tags:
@@ -5891,6 +5917,17 @@ components:
           - string
           - 'null'
           format: uuid
+        secrets:
+          type:
+          - array
+          - 'null'
+          items:
+            $ref: '#/components/schemas/NewVmSecret'
+          description: |-
+            Secrets for the VM to use without seeing them, instead of its
+            template's. They need `image_ref`, and NICs whose traffic goes through
+            the VM's host, as those on isolated networks do. The VM's forks share
+            them.
         security_group_ids:
           type:
           - array
@@ -6020,6 +6057,33 @@ components:
           - boolean
           - 'null'
           description: Enable vhost-user networking
+    NewVmSecret:
+      type: object
+      description: |-
+        A secret for a VM to use without seeing it. The guest has a placeholder in
+        the environment variable `name`. In the headers of its HTTPS requests to
+        `hosts`, its host puts the value in the placeholder's place.
+      required:
+      - name
+      - credential_ref
+      - hosts
+      properties:
+        credential_ref:
+          type: string
+          description: |-
+            Where the control plane reads the value: `env://VARIABLE` or
+            `file:///path`, of its own environment and files. It is read each time
+            the VM starts, wakes, is forked, migrates or has its security groups
+            changed, and is never stored.
+        hosts:
+          type: array
+          items:
+            type: string
+          description: |-
+            Hostnames, or `*.example.com` for every name under one. They are
+            trusted with the value: what they answer goes to the guest as it is.
+        name:
+          type: string
     NewVmTemplate:
       type: object
       required:
@@ -6133,6 +6197,11 @@ components:
           - string
           - 'null'
           format: uuid
+        secrets:
+          type: array
+          items:
+            $ref: '#/components/schemas/NewVmSecret'
+          description: See [`NewVm::secrets`](crate::vms::NewVm::secrets).
     PlacementPolicy:
       type: object
       properties:
@@ -7358,6 +7427,21 @@ components:
           - 'null'
           format: int32
           description: Target vCPU count
+    VmSecret:
+      type: object
+      description: A secret a VM uses. Neither its value nor where that comes from.
+      required:
+      - name
+      - hosts
+      properties:
+        hosts:
+          type: array
+          items:
+            type: string
+          description: Where the secret may be sent.
+        name:
+          type: string
+          description: The guest's environment variable with the secret's placeholder.
     VmStartResponse:
       type: object
       required:
@@ -7384,6 +7468,7 @@ components:
       - id
       - name
       - fork_point
+      - secrets
       - config
       properties:
         boot_mode:
@@ -7502,6 +7587,11 @@ components:
           - string
           - 'null'
           format: uuid
+        secrets:
+          type: array
+          items:
+            $ref: '#/components/schemas/VmSecret'
+          description: Those of the template's VMs that don't name their own.
     VmTemplatePage:
       type: object
       description: |-

@@ -6,7 +6,7 @@
 //! queries, over UDP and TCP, to the resolvers in the host's
 //! /etc/resolv.conf, so guest names resolve the way the host's do. A NIC with
 //! hostname rules ([`super::egress`]) gets their answers for the names its
-//! rules allow only.
+//! rules allow only, and one with secrets the proxy's address for their hosts.
 
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
@@ -18,7 +18,7 @@ use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tokio::time::timeout;
 use tracing::{debug, warn};
 
-use super::egress::{HostnameRules, Restriction};
+use super::egress::{Lookup, NicEgress, Policies, SECRETS_ADDR};
 
 pub(super) const PORT: u16 = 53;
 const RESOLV_CONF: &str = "/etc/resolv.conf";
@@ -26,6 +26,15 @@ const RESOLV_CONF: &str = "/etc/resolv.conf";
 const UPSTREAM_TIMEOUT: Duration = Duration::from_secs(2);
 /// How long a TCP connection (for an answer truncated over UDP) may last.
 const TCP_SESSION_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Record types.
+const A: u16 = 1;
+const SVCB: u16 = 64;
+const HTTPS: u16 = 65;
+
+/// Response codes.
+const NO_ERROR: u8 = 0;
+const NO_SUCH_NAME: u8 = 3;
 
 /// The nameservers in a resolv.conf, in order.
 fn nameservers(resolv_conf: &str) -> Vec<IpAddr> {
@@ -53,6 +62,8 @@ async fn upstreams() -> Vec<SocketAddr> {
 /// What a query asks about.
 struct Question {
     name: String,
+    /// The type of record.
+    kind: u16,
     /// Where it ends in the query.
     end: usize,
 }
@@ -82,25 +93,30 @@ impl Question {
                 _ => return None,
             }
         }
-        // Its type and class.
-        let end = at + 4;
-        (end <= query.len()).then(|| Self {
+        let [kind @ .., _, _]: [u8; 4] = query.get(at..at + 4)?.try_into().ok()?;
+        Some(Self {
             name: labels.join("."),
-            end,
+            kind: u16::from_be_bytes(kind),
+            end: at + 4,
         })
     }
 
-    /// The answer to `query`, whose question this is, that the name doesn't
-    /// exist. Resolvers pass that on at once; musl's waits out its timeout on
-    /// a refusal.
-    fn no_such_name(&self, query: &[u8]) -> Vec<u8> {
+    /// An answer to `query`, whose question this is, with `code`, and `address` if
+    /// there is one.
+    fn answer(&self, query: &[u8], code: u8, address: Option<Ipv4Addr>) -> Vec<u8> {
         let mut answer = query[..self.end].to_vec();
         // A response, with the query's opcode and "recursion desired".
         answer[2] = 0x80 | (query[2] & 0x79);
-        // Recursion available, NXDOMAIN.
-        answer[3] = 0x83;
-        // One question and no records.
-        answer[4..12].copy_from_slice(&[0, 1, 0, 0, 0, 0, 0, 0]);
+        // Recursion available.
+        answer[3] = 0x80 | code;
+        // One question, and one record or none.
+        answer[4..12].copy_from_slice(&[0, 1, 0, address.is_some().into(), 0, 0, 0, 0]);
+        if let Some(address) = address {
+            // For the name in the question, at byte 12; an address of the
+            // internet class, for a minute.
+            answer.extend([0xc0, 12, 0, A as u8, 0, 1, 0, 0, 0, 60, 0, 4]);
+            answer.extend(address.octets());
+        }
         answer
     }
 }
@@ -112,15 +128,22 @@ enum Transport {
 }
 
 /// The answer to a guest's `query`, or None when there is none to give.
-async fn answer(
-    query: &[u8],
-    restriction: Option<&Restriction>,
-    transport: Transport,
-) -> Option<Vec<u8>> {
-    if let Some(restriction) = restriction {
+async fn answer(query: &[u8], egress: Option<&NicEgress>, transport: Transport) -> Option<Vec<u8>> {
+    if let Some(egress) = egress {
         let question = Question::of(query)?;
-        if !restriction.allows_lookup(&question.name) {
-            return Some(question.no_such_name(query));
+        match egress.lookup(&question.name) {
+            // Resolvers pass that on at once. A refusal, musl's waits out its
+            // timeout on.
+            Lookup::Refused => return Some(question.answer(query, NO_SUCH_NAME, None)),
+            Lookup::Secret => {
+                let address = (question.kind == A).then_some(SECRETS_ADDR);
+                return Some(question.answer(query, NO_ERROR, address));
+            }
+            // These can have a key that a client encrypts the server name with.
+            Lookup::ByName if [SVCB, HTTPS].contains(&question.kind) => {
+                return Some(question.answer(query, NO_ERROR, None));
+            }
+            Lookup::ByName | Lookup::Open => {}
         }
     }
     for upstream in upstreams().await {
@@ -172,16 +195,16 @@ async fn write_message(stream: &mut TcpStream, message: &[u8]) -> io::Result<()>
         .await
 }
 
-/// What holds the guest at `client` to hostnames, if anything.
-fn restriction(rules: &HostnameRules, bridge: &str, client: SocketAddr) -> Option<Restriction> {
+/// The policy of the guest at `client`, if it has one.
+fn egress(policies: &Policies, bridge: &str, client: SocketAddr) -> Option<NicEgress> {
     match client {
-        SocketAddr::V4(client) => rules.restriction(bridge, *client.ip()),
+        SocketAddr::V4(client) => policies.of(bridge, *client.ip()),
         // The sockets are IPv4.
         SocketAddr::V6(_) => None,
     }
 }
 
-pub(super) async fn serve_udp(socket: Arc<UdpSocket>, bridge: String, rules: Arc<HostnameRules>) {
+pub(super) async fn serve_udp(socket: Arc<UdpSocket>, bridge: String, policies: Arc<Policies>) {
     let mut buf = [0u8; 4096];
     loop {
         let (len, client) = match socket.recv_from(&mut buf).await {
@@ -192,10 +215,10 @@ pub(super) async fn serve_udp(socket: Arc<UdpSocket>, bridge: String, rules: Arc
             }
         };
         let query = buf[..len].to_vec();
-        let restriction = restriction(&rules, &bridge, client);
+        let egress = egress(&policies, &bridge, client);
         let socket = socket.clone();
         tokio::spawn(async move {
-            match answer(&query, restriction.as_ref(), Transport::Udp).await {
+            match answer(&query, egress.as_ref(), Transport::Udp).await {
                 Some(answer) => {
                     if let Err(e) = socket.send_to(&answer, client).await {
                         debug!("Failed to return a DNS answer to {client}: {e}");
@@ -207,7 +230,7 @@ pub(super) async fn serve_udp(socket: Arc<UdpSocket>, bridge: String, rules: Arc
     }
 }
 
-pub(super) async fn serve_tcp(listener: TcpListener, bridge: String, rules: Arc<HostnameRules>) {
+pub(super) async fn serve_tcp(listener: TcpListener, bridge: String, policies: Arc<Policies>) {
     loop {
         let (mut stream, client) = match listener.accept().await {
             Ok(accepted) => accepted,
@@ -216,12 +239,12 @@ pub(super) async fn serve_tcp(listener: TcpListener, bridge: String, rules: Arc<
                 return;
             }
         };
-        let restriction = restriction(&rules, &bridge, client);
+        let egress = egress(&policies, &bridge, client);
         tokio::spawn(async move {
             let session = async {
                 // Until the client closes it.
                 while let Ok(query) = read_message(&mut stream).await {
-                    let answer = answer(&query, restriction.as_ref(), Transport::Tcp).await;
+                    let answer = answer(&query, egress.as_ref(), Transport::Tcp).await;
                     let Some(answer) = answer else {
                         debug!("No answer to a TCP query from {client}");
                         return;
@@ -240,7 +263,6 @@ pub(super) async fn serve_tcp(listener: TcpListener, bridge: String, rules: Arc<
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::networking::egress::{HostnameRule, NicAddr};
 
     #[test]
     fn nameservers_are_read_in_order_and_junk_is_skipped() {
@@ -267,39 +289,39 @@ mod tests {
         query
     }
 
-    /// Whether a NIC with a rule for *.example.com may look a name up.
-    async fn asks_the_resolvers(query: &[u8]) -> bool {
-        let dir = tempfile::tempdir().unwrap();
-        let rules = HostnameRules::load(dir.path().join("rules")).unwrap();
-        let nic = NicAddr {
-            bridge: "br0".to_string(),
-            ip: Ipv4Addr::LOCALHOST,
-        };
-        let rule = HostnameRule {
-            hosts: "*.example.com".parse().unwrap(),
-            ports: 443..=443,
-        };
-        rules.set(vec![(nic, vec![rule])]).await.unwrap();
-        let restriction = rules.restriction("br0", Ipv4Addr::LOCALHOST).unwrap();
-        restriction.allows_lookup(&Question::of(query).unwrap().name)
+    /// The name in a query, as a NIC's policy is asked about it.
+    fn name(labels: &[&str]) -> String {
+        Question::of(&query(labels)).unwrap().name
     }
 
-    #[tokio::test]
-    async fn only_names_under_an_allowed_one_are_looked_up() {
-        assert!(asks_the_resolvers(&query(&["API", "example", "com"])).await);
-        assert!(!asks_the_resolvers(&query(&["secret", "evil", "com"])).await);
+    #[test]
+    fn a_name_is_its_labels() {
+        assert_eq!(name(&["API", "example", "com"]), "API.example.com");
         // This is under "com", whatever its text looks like.
-        assert!(!asks_the_resolvers(&query(&["a.example", "com"])).await);
+        assert_eq!(name(&["a.example", "com"]), "a\\.example.com");
     }
 
     #[test]
     fn a_name_that_is_not_allowed_does_not_exist() {
         let query = query(&["evil", "com"]);
-        let answer = Question::of(&query).unwrap().no_such_name(&query);
+        let question = Question::of(&query).unwrap();
         // Its ID, a response with recursion, NXDOMAIN, the question, no records.
         assert_eq!(
-            answer,
+            question.answer(&query, NO_SUCH_NAME, None),
             b"\xab\xcd\x81\x83\0\x01\0\0\0\0\0\0\x04evil\x03com\0\0\x01\0\x01"
+        );
+    }
+
+    #[test]
+    fn a_secrets_host_has_the_proxys_address() {
+        let query = query(&["api", "com"]);
+        let question = Question::of(&query).unwrap();
+        assert_eq!(question.kind, A);
+        // One record: for the name at byte 12, of type A, for 60 seconds.
+        assert_eq!(
+            question.answer(&query, NO_ERROR, Some(SECRETS_ADDR)),
+            b"\xab\xcd\x81\x80\0\x01\0\x01\0\0\0\0\x03api\x03com\0\0\x01\0\x01\
+              \xc0\x0c\0\x01\0\x01\0\0\0\x3c\0\x04\xc0\0\x02\x01"
         );
     }
 

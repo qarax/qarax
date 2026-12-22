@@ -7,6 +7,7 @@ use uuid::Uuid;
 use validator::Validate;
 
 use crate::network_interfaces::{InterfaceType, RateLimiterConfig, VhostMode};
+use crate::vm_secrets::NewVmSecret;
 
 #[derive(Serialize, Deserialize, Debug, Clone, ToSchema)]
 pub struct PlacementPolicy {
@@ -378,6 +379,12 @@ pub struct NewVm {
     #[serde(default)]
     #[schema(value_type = Option<Vec<String>>)]
     pub security_group_ids: Option<Vec<Uuid>>,
+
+    /// Secrets for the VM to use without seeing them, instead of its
+    /// template's. They need `image_ref`, and NICs whose traffic goes through
+    /// the VM's host, as those on isolated networks do. The VM's forks share
+    /// them.
+    pub secrets: Option<Vec<NewVmSecret>>,
 
     /// Accelerator (GPU) configuration. When set, GPU-aware scheduling picks a
     /// host with available GPUs matching these filters, and VFIO passthrough

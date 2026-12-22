@@ -13,6 +13,7 @@ use qarax_api::{
     storage_objects::StorageObject,
     storage_pools::StoragePool,
     vm_disks::VmDisk,
+    vm_secrets::{NewVmSecret, VmSecret},
     vm_templates::VmTemplate,
     vms::{
         AttachDiskRequest, AttachSecurityGroupRequest, BootMode, CommitVmRequest, CommitVmResponse,
@@ -30,7 +31,7 @@ use super::{
     Gpus, Placement,
     files::{self, FileCommand},
     journal::{self, JournalArgs},
-    parse_size,
+    parse_secret, parse_size,
     process::{self, ProcessCommand},
 };
 use crate::{
@@ -227,6 +228,11 @@ enum VmCommand {
         #[arg(long)]
         device_id: String,
     },
+    /// List the secrets a VM uses, by the variables with their placeholders
+    ListSecrets {
+        /// VM name or ID
+        vm: String,
+    },
     /// List security groups bound to a VM
     ListSecurityGroups {
         /// VM name or ID
@@ -382,6 +388,14 @@ struct CreateArgs {
     /// Security group name or ID to bind to the VM. Repeat to attach multiple groups.
     #[arg(long = "security-group")]
     security_groups: Vec<String>,
+    /// A secret the VM uses without seeing it, such as
+    /// API_KEY=env://API_KEY@api.example.com. The reference is one of the
+    /// control plane's: env://VARIABLE or file:///path. The guest gets a
+    /// placeholder in the variable, which the host replaces in requests to the
+    /// hosts given (*.example.com for all under one). Repeat for more; they
+    /// replace the template's. Needs --image-ref
+    #[arg(long = "secret", value_name = "NAME=REFERENCE@HOST[,HOST]", value_parser = parse_secret)]
+    secrets: Vec<NewVmSecret>,
     /// Enable TCP Segmentation Offload for the primary NIC (requires --ip)
     #[arg(long, requires = "ip")]
     offload_tso: Option<bool>,
@@ -491,6 +505,11 @@ enum Created {
     Accepted(CreateVmResponse),
     Id(Uuid),
 }
+
+row!(VmSecret, |secret| {
+    "Name": secret.name,
+    "Hosts": secret.hosts.join(", "),
+});
 
 row!(Vm, |vm| {
     "ID": vm.id,
@@ -746,6 +765,11 @@ pub async fn run(args: VmArgs, client: &Client, output: OutputFormat) -> anyhow:
             println!("Removed NIC {device_id} from VM {vm}");
             Ok(())
         }
+        VmCommand::ListSecrets { vm } => {
+            let id = resolve::<Vm>(client, &vm).await?;
+            let secrets: Vec<VmSecret> = client.get(&format!("/vms/{id}/secrets")).fetch().await?;
+            emit_list(&secrets, output)
+        }
         VmCommand::ListSecurityGroups { vm } => {
             let id = resolve::<Vm>(client, &vm).await?;
             let groups: Vec<SecurityGroup> = client
@@ -919,6 +943,7 @@ async fn create(client: &Client, args: CreateArgs, output: OutputFormat) -> anyh
         network_id,
         networks,
         security_group_ids: Some(security_group_ids),
+        secrets: (!args.secrets.is_empty()).then_some(args.secrets),
         cloud_init_user_data: read(args.cloud_init_user_data)?,
         cloud_init_meta_data: read(args.cloud_init_meta_data)?,
         cloud_init_network_config: read(args.cloud_init_network_config)?,

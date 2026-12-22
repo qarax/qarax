@@ -6,6 +6,7 @@ use crate::{
         hosts,
         hosts::HostStatus,
         networks::{self, IpAllocation, Ipv4Subnet, Network, NetworkHost, NewNetwork},
+        vm_secrets,
     },
     network_policy,
     pagination::{PageQuery, PageRequest},
@@ -271,8 +272,9 @@ async fn attach_on_node(
 /// Re-create every network attached to a host on its node, then its
 /// isolation and VPC overlay state. Host init calls this: a node restart loses
 /// its in-process DHCP servers, and a reboot its bridges and rules too.
-/// Failures are logged; one network that can't be restored shouldn't keep
-/// the others down.
+/// The VMs' secrets come before the networks: the node doesn't keep them, and
+/// must not answer the VMs' lookups without knowing them. Failures are logged;
+/// one network that can't be restored shouldn't keep the others down.
 pub async fn reattach_host_networks(env: &App, host_id: Uuid) {
     let host = match hosts::require_by_id(env.pool(), host_id).await {
         Ok(host) => host,
@@ -290,6 +292,16 @@ pub async fn reattach_host_networks(env: &App, host_id: Uuid) {
     };
     if attachments.is_empty() {
         return;
+    }
+    match vm_secrets::list_vms_up_on_host(env.pool(), host_id).await {
+        Ok(vm_ids) => {
+            for vm_id in vm_ids {
+                if let Err(e) = network_policy::sync_vm_policy_on_host(env, vm_id, host_id).await {
+                    warn!(host_id = %host_id, vm_id = %vm_id, error = %e, "Failed to resend a VM's secrets");
+                }
+            }
+        }
+        Err(e) => warn!(host_id = %host_id, error = %e, "Failed to list VMs with secrets"),
     }
     for attachment in &attachments {
         if attachment.network.network_type.as_deref() == Some("passt") {

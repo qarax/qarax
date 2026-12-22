@@ -109,6 +109,10 @@ message ImageBoot {
   // (e.g. HA failover) or migration destination preparation can pull cached
   // EROFS artifacts instead of rebuilding from the origin registry.
   optional string cache_registry = 5;
+  // Environment variables, on top of the image's.
+  map<string, string> env = 6;
+  // A CA (PEM) the guest's programs are to trust, besides the image's.
+  optional string trusted_ca = 7;
 }
 
 message VsockConfig {
@@ -514,23 +518,23 @@ message ForkSnapshotRequest {
 
 // One fork of a ForkVmRequest or ForkSnapshotRequest: its ID, a NIC for each
 // of the source's (by id) with the fork's own addresses, which its guest takes,
-// its security groups, which hold before it runs, a copy of each of the
+// its network policy, which holds before it runs, a copy of each of the
 // source's data disks, and its hostname, which its guest takes with a machine
 // ID and SSH host keys of its own.
 message Fork {
-  string vm_id                          = 1;
-  repeated NetConfig networks           = 2;
-  repeated VmFirewallInterface firewall = 3;
-  repeated DiskCopy disks               = 4;
-  string hostname                       = 5;
+  string vm_id                = 1;
+  repeated NetConfig networks = 2;
+  VmNetworkPolicy policy      = 3;
+  repeated DiskCopy disks     = 4;
+  string hostname             = 5;
 }
 
 // WakeVmRequest wakes a VM SuspendVM suspended, on its hypervisor, with its
-// security groups.
+// network policy.
 message WakeVmRequest {
-  string vm_id                          = 1;
-  HypervisorType hypervisor             = 2;
-  repeated VmFirewallInterface firewall = 3;
+  string vm_id              = 1;
+  HypervisorType hypervisor = 2;
+  VmNetworkPolicy policy    = 3;
 }
 
 // A fork's copy of the source's data disk drive_id: a new file at path, which
@@ -682,7 +686,7 @@ service VmService {
   rpc DetachNetwork(DetachNetworkRequest) returns (DetachNetworkResponse) {}
   rpc SyncNetworkIsolation(SyncNetworkIsolationRequest) returns (google.protobuf.Empty) {}
   rpc SyncVpcOverlays(SyncVpcOverlaysRequest) returns (google.protobuf.Empty) {}
-  rpc SyncVmFirewall(SyncVmFirewallRequest) returns (google.protobuf.Empty) {}
+  rpc SyncVmPolicy(SyncVmPolicyRequest) returns (google.protobuf.Empty) {}
 }
 
 // ============================================================================
@@ -933,9 +937,32 @@ message SyncVpcOverlaysRequest {
   repeated VpcOverlayConfig overlays = 1;
 }
 
-message SyncVmFirewallRequest {
+// What a VM's host holds its traffic to: its security groups, and the secrets
+// the host adds to what it sends.
+message VmNetworkPolicy {
+  repeated VmFirewallInterface interfaces = 1;
+  optional VmSecrets secrets              = 2;
+}
+
+// Secrets whose placeholders the VM has. The node keeps them in memory only, and
+// neither message has a Debug to log it by.
+message VmSecrets {
+  // The CA the guest trusts, whose certificates the node ends its connections to
+  // the secrets' hosts with. PEM.
+  string ca_certificate     = 1;
+  string ca_key             = 2;
+  repeated VmSecret secrets = 3;
+}
+
+message VmSecret {
+  string placeholder    = 1;
+  string value          = 2;
+  repeated string hosts = 3; // names, or *.example.com
+}
+
+message SyncVmPolicyRequest {
   string vm_id = 1;
-  repeated VmFirewallInterface interfaces = 2;
+  VmNetworkPolicy policy = 2;
 }
 
 

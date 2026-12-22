@@ -1,7 +1,7 @@
 #!/bin/sh
 # Entrypoint for qarax-node container (E2E testing).
-# Loads kernel modules, starts iscsid, links the ublk device nodes, then runs
-# qarax-node.
+# Loads kernel modules, starts iscsid, links the ublk device nodes, trusts the
+# tests' CA, then runs qarax-node.
 set -e
 
 # Kernel modules
@@ -34,5 +34,10 @@ if mount -t devtmpfs devtmpfs /run/host-dev; then
 else
 	echo "WARNING: could not mount devtmpfs; lazy EROFS images are disabled"
 fi
+
+# Trust the tests' CA, which the site that a VM's secret is for has its
+# certificate from: a node sends a secret only to a site it trusts.
+cp /var/lib/qarax/node-tls/ca-cert.pem /etc/pki/ca-trust/source/anchors/
+update-ca-trust
 
 exec /usr/local/bin/qarax-node --port 50051 "$@"

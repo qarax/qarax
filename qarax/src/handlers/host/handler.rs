@@ -572,7 +572,7 @@ pub async fn evacuate(
                 return;
             }
 
-            if let Err(msg) = execute_planned_vm_migration(db_pool.as_ref(), plan, None).await {
+            if let Err(msg) = execute_planned_vm_migration(&env_clone, plan, None).await {
                 let _ =
                     vms::transition(&db_pool, vm_id, &[VmStatus::Migrating], original_status).await;
                 fail_host_evacuation(

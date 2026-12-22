@@ -121,9 +121,9 @@ async fn the_node_gets_each_rule_with_its_peer() {
 
     let (status, body) = attach(&app, vm_id, &group).await;
     assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
-    let firewalls = node.firewalls();
-    let [nic] = &firewalls.last().unwrap().interfaces[..] else {
-        panic!("{firewalls:?}");
+    let policies = node.policies();
+    let [nic] = &policies.last().unwrap().policy.as_ref().unwrap().interfaces[..] else {
+        panic!("{policies:?}");
     };
     assert_eq!(
         (nic.bridge_name.as_str(), nic.ip.as_str()),

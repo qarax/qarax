@@ -58,6 +58,7 @@ pub(crate) async fn resolve_template_vm(
         network_id,
         networks: None,
         security_group_ids: None,
+        secrets: None,
         accelerator_config: None,
         numa_config: None,
         persistent_upper_pool_id: None,

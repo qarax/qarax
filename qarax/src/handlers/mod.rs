@@ -157,6 +157,7 @@ pub struct BackupListQuery {
         vm::handler::list_nics,
         vm::handler::add_nic,
         vm::handler::remove_nic,
+        vm::handler::list_secrets,
         vm::handler::list_security_groups,
         vm::handler::attach_security_group,
         vm::handler::detach_security_group,
@@ -307,6 +308,8 @@ pub struct BackupListQuery {
             crate::model::networks::IpAllocation,
             crate::model::networks::NetworkHost,
             crate::handlers::network::handler::AttachHostRequest,
+            crate::model::vm_secrets::NewVmSecret,
+            crate::model::vm_secrets::VmSecret,
             crate::model::security_groups::SecurityGroup,
             crate::model::security_groups::NewSecurityGroup,
             crate::model::security_groups::SecurityGroupRule,
@@ -586,6 +589,7 @@ fn vms() -> Router {
             "/vms/{vm_id}/nics/{device_id}",
             axum::routing::delete(vm::handler::remove_nic),
         )
+        .route("/vms/{vm_id}/secrets", get(vm::handler::list_secrets))
         .route(
             "/vms/{vm_id}/security-groups",
             get(vm::handler::list_security_groups).post(vm::handler::attach_security_group),

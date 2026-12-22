@@ -1,0 +1,28 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\nSELECT vm.id\nFROM vms vm\nJOIN vm_secrets ON vm_secrets.vm_id = vm.id\nWHERE vm.host_id = $1 AND vm.status IN ('RUNNING', 'PAUSED')\nORDER BY vm.id\n        ",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "vms",
+            "name": "id"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "f7658152e5e9ea3a4de2e249493a2150bce7ff011e49a0cbd9a8d3d14c024ea0"
+}

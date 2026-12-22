@@ -204,6 +204,13 @@ pub fn init_node_tls(tls: NodeTls) {
 #[allow(clippy::result_large_err)]
 pub mod node {
     tonic::include_proto!("node");
+
+    /// What keeps the values and the CA's key out of the logs.
+    impl std::fmt::Debug for VmSecrets {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("VmSecrets(..)")
+        }
+    }
 }
 
 // --- Trace context propagation for gRPC calls ---
@@ -289,8 +296,8 @@ use node::{
     NumaPlacement, PayloadConfig, PreflightImageRequest, PreflightImageResponse,
     ReceiveMigrationRequest, RemoveDeviceRequest, ResizeDiskRequest, ResizeVmRequest,
     RestoreVmRequest, SendMigrationRequest, SnapshotVmRequest, StoragePoolKind,
-    SyncNetworkIsolationRequest, SyncVmFirewallRequest, SyncVpcOverlaysRequest, TransferResponse,
-    UrlDiskSource, VfioDeviceConfig, VmConfig, VmCounters, VmFirewallInterface, VmId, VmState,
+    SyncNetworkIsolationRequest, SyncVmPolicyRequest, SyncVpcOverlaysRequest, TransferResponse,
+    UrlDiskSource, VfioDeviceConfig, VmConfig, VmCounters, VmId, VmNetworkPolicy, VmState,
     VpcOverlayConfig, VsockConfig, WaitForGuestAgentRequest, WakeVmRequest,
     file_transfer_service_client::FileTransferServiceClient, guest_call_input,
     vm_service_client::VmServiceClient,
@@ -844,21 +851,21 @@ impl NodeClient {
     }
 
     /// Wake a VM the node suspended: restored from its snapshot, its NICs
-    /// filtered by `firewall` before it runs, and running. A refusal is a
+    /// under `policy` before it runs, and running. A refusal is a
     /// 422 ([`refusal_error`]).
-    #[instrument(skip(self, firewall))]
+    #[instrument(skip(self, policy))]
     pub async fn wake_vm(
         &self,
         vm_id: Uuid,
         hypervisor: &crate::model::vms::Hypervisor,
-        firewall: Vec<VmFirewallInterface>,
+        policy: VmNetworkPolicy,
     ) -> Result<()> {
         let mut client = self.connect_vm_service().await?;
         client
             .wake_vm(WakeVmRequest {
                 vm_id: vm_id.to_string(),
                 hypervisor: hypervisor_type(hypervisor) as i32,
-                firewall,
+                policy: Some(policy),
             })
             .await
             .map_err(|status| refusal_error(status, "Failed to wake VM on qarax-node"))?;
@@ -1580,22 +1587,18 @@ impl NodeClient {
         Ok(())
     }
 
-    #[instrument(skip(self, interfaces))]
-    pub async fn sync_vm_firewall(
-        &self,
-        vm_id: Uuid,
-        interfaces: &[VmFirewallInterface],
-    ) -> Result<()> {
+    #[instrument(skip(self, policy))]
+    pub async fn sync_vm_policy(&self, vm_id: Uuid, policy: VmNetworkPolicy) -> Result<()> {
         let mut client = self.connect_vm_service().await?;
         client
-            .sync_vm_firewall(SyncVmFirewallRequest {
+            .sync_vm_policy(SyncVmPolicyRequest {
                 vm_id: vm_id.to_string(),
-                interfaces: interfaces.to_vec(),
+                policy: Some(policy),
             })
             .await
             .map_err(|s| {
                 anyhow::anyhow!(
-                    "gRPC sync_vm_firewall failed: code={:?} message={}",
+                    "gRPC sync_vm_policy failed: code={:?} message={}",
                     s.code(),
                     s.message()
                 )

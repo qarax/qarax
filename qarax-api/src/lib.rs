@@ -21,5 +21,6 @@ pub mod storage_pools;
 pub mod template_pools;
 pub mod transfers;
 pub mod vm_disks;
+pub mod vm_secrets;
 pub mod vm_templates;
 pub mod vms;

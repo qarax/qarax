@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\nINSERT INTO vm_secrets (vm_id, secrets, ca_certificate, ca_key)\nSELECT $2, secrets, ca_certificate, ca_key FROM vm_secrets WHERE vm_id = $1\n        ",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "8d8d9c706b3c152b9f631e94a22a151f5f34f74fdfcbc373392d8608f722f349"
+}

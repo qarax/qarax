@@ -33,8 +33,9 @@ use tracing::{debug, error, info, warn};
 use crate::erofs::CacheRegistry;
 use crate::image_boot::{ImageBoot, create_ext4_disk_file};
 use crate::rpc::node::{
-    CopyFileRequest, CreateDiskRequest, DownloadFileRequest, ErofsDiskSource, TransferResponse,
-    create_disk_request::Source, file_transfer_service_server::FileTransferService,
+    self, CopyFileRequest, CreateDiskRequest, DownloadFileRequest, ErofsDiskSource,
+    TransferResponse, create_disk_request::Source,
+    file_transfer_service_server::FileTransferService,
 };
 
 /// Implementation of the FileTransferService gRPC service.
@@ -315,7 +316,9 @@ async fn do_create_from_erofs(
         tokio::fs::copy(image_boot.qarax_init(), &init_dest).await?;
         tokio::fs::set_permissions(&init_dest, std::fs::Permissions::from_mode(0o755)).await?;
         let config_dest = inject_dir.join(".qarax-config.json");
-        tokio::fs::write(&config_dest, image.config.qarax_init_config().to_string()).await?;
+        // The image's alone: this disk isn't a VM's yet.
+        let config = image.config.qarax_init_config(&node::ImageBoot::default());
+        tokio::fs::write(&config_dest, config.to_string()).await?;
         tokio::fs::set_permissions(&config_dest, std::fs::Permissions::from_mode(0o644)).await?;
 
         guard

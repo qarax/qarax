@@ -103,6 +103,14 @@ With `--fork`, the pool makes its standbys by forking one booted VM of the templ
 qarax vm-template pool set ubuntu-base --min-ready 0 --fork
 ```
 
+With `--secret`, a VM uses an API key, say, that it can't read: its environment has a placeholder, which its host replaces in requests to the hosts given (see [docs/SECRETS.md](../docs/SECRETS.md)):
+
+```bash
+qarax vm create --name agent --image-ref docker.io/library/python:3.13 --vcpus 1 --memory 1GiB --network sandbox \
+  --secret 'API_KEY=env://API_KEY@api.example.com'
+qarax vm list-secrets agent
+```
+
 A template that boots an OCI image takes a pool too: its standbys have pulled and booted the image, so a run skips both. With `--fork`, the pool pulls the image once, for its seed.
 
 ## Provisioning a VM

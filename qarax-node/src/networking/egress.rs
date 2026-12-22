@@ -11,8 +11,13 @@
 //! NIC's lookups for the names its rules allow only, as a lookup can carry data
 //! out too.
 //!
+//! A VM can have secrets for some hosts ([`super::secrets`]). It may connect to
+//! those over TLS whatever its rules say, and its connections to them must come
+//! here, even if nothing else does: the forwarder gives [`SECRETS_ADDR`] as their
+//! address, and the firewall sends what goes there to the proxy.
+//!
 //! The rules in the kernel outlive this process and the VMs do too, so
-//! [`HostnameRules`] keeps the names in a file.
+//! [`Policies`] keeps the names in a file.
 
 use std::collections::HashMap;
 use std::io::ErrorKind;
@@ -24,7 +29,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
 use common::hostname::{Hostname, HostnamePattern};
-use rustls::server::Acceptor;
+use rustls::server::{Accepted, Acceptor};
 use serde::{Deserialize, Serialize};
 use socket2::{SockRef, TcpKeepalive};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt, copy_bidirectional};
@@ -33,12 +38,17 @@ use tokio::sync::{Semaphore, watch};
 use tokio::time::timeout;
 use tracing::{debug, warn};
 
+use super::secrets::{self, HOST_CAS, Secrets};
+
 /// The proxy's port on the gateway.
 pub const PROXY_PORT: u16 = 15443;
 /// Marks what may only go through the proxy: the packets a VM sends to it, as
 /// the firewall redirects them, and those the proxy sends for a VM, which the
 /// firewall keeps from the host itself and from other VMs.
 pub const MARK: u32 = 0x7178;
+/// Where a guest finds the hosts it has secrets for: at an address set aside for
+/// documentation, which nothing else uses.
+pub const SECRETS_ADDR: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 1);
 
 /// How long a client may take to name its host.
 const HELLO_TIMEOUT: Duration = Duration::from_secs(10);
@@ -46,7 +56,7 @@ const HELLO_TIMEOUT: Duration = Duration::from_secs(10);
 /// shares is ~2 KiB, a request's headers rarely over 8.
 const MAX_HELLO: usize = 64 * 1024;
 /// How long to look a host up, and to connect to one of its addresses.
-const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+pub(super) const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// Proxied connections a NIC may have open, each two of the node's files.
 const MAX_CONNECTIONS: usize = 1024;
 /// Lookups at a time for all NICs. Each holds one of the threads the node's
@@ -76,19 +86,66 @@ pub struct HostnameRule {
     pub ports: RangeInclusive<u16>,
 }
 
-/// The hostname rules of a NIC that has any.
+/// What a NIC may reach by name. The default is for one that has nothing to do
+/// with this proxy.
+#[derive(Clone, Default)]
+pub struct Policy {
+    /// With any, those are the names it may look up and connect to, whatever
+    /// address they have.
+    pub rules: Vec<HostnameRule>,
+    /// What the proxy adds to its requests to some hosts.
+    pub secrets: Option<Arc<Secrets>>,
+}
+
+impl Policy {
+    fn is_default(&self) -> bool {
+        self.rules.is_empty() && self.secrets.is_none()
+    }
+
+    /// The secrets, if there are any for `host`.
+    pub(super) fn secrets_for(&self, host: &Hostname) -> Option<Arc<Secrets>> {
+        let secrets = self.secrets.as_ref()?;
+        secrets.are_for(host).then(|| secrets.clone())
+    }
+}
+
+/// What a NIC gets for a name it looks up.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Lookup {
+    /// What the host's resolvers have.
+    Open,
+    /// The same, for a name the proxy is to read in what the guest sends.
+    ByName,
+    /// [`SECRETS_ADDR`].
+    Secret,
+    /// That there is no such name.
+    Refused,
+}
+
+/// The policy of a NIC that has one.
 #[derive(Clone)]
-pub struct Restriction {
-    rules: watch::Receiver<Vec<HostnameRule>>,
+pub struct NicEgress {
+    policy: watch::Receiver<Policy>,
     connections: Arc<Semaphore>,
 }
 
-impl Restriction {
-    pub fn allows_lookup(&self, name: &str) -> bool {
-        name.parse().is_ok_and(|name| {
-            let rules = self.rules.borrow();
-            rules.iter().any(|rule| rule.hosts.matches(&name))
-        })
+impl NicEgress {
+    pub fn lookup(&self, name: &str) -> Lookup {
+        let policy = self.policy.borrow();
+        // One that no host has: a service's, "_ldap._tcp.example.com", say.
+        let host: Option<Hostname> = name.parse().ok();
+        if host
+            .as_ref()
+            .is_some_and(|h| policy.secrets_for(h).is_some())
+        {
+            Lookup::Secret
+        } else if policy.rules.is_empty() {
+            Lookup::Open
+        } else if host.is_some_and(|h| policy.rules.iter().any(|rule| rule.hosts.matches(&h))) {
+            Lookup::ByName
+        } else {
+            Lookup::Refused
+        }
     }
 }
 
@@ -99,41 +156,38 @@ fn allow(rules: &[HostnameRule], host: &Hostname, port: u16) -> bool {
 }
 
 struct Nic {
-    rules: watch::Sender<Vec<HostnameRule>>,
+    policy: watch::Sender<Policy>,
     connections: Arc<Semaphore>,
 }
 
-/// The hostname rules of this node's NICs.
-pub struct HostnameRules {
+/// What this node's NICs may reach by name.
+pub struct Policies {
     file: PathBuf,
     state: Mutex<State>,
 }
 
 #[derive(Default)]
 struct State {
-    /// The NICs that have any.
+    /// The NICs with a policy.
     nics: HashMap<NicAddr, Nic>,
-    /// Whether they aren't what the file says.
+    /// Whether their rules aren't what the file says.
     unsaved: bool,
 }
 
 impl State {
-    /// Make `rules` those of `nic`. Its open connections to hosts they don't
+    /// Make `policy` that of `nic`. Its open connections to hosts it doesn't
     /// allow end.
-    fn put(&mut self, nic: NicAddr, rules: Vec<HostnameRule>) {
-        if rules.is_empty() {
+    fn put(&mut self, nic: NicAddr, policy: Policy) {
+        if policy.is_default() {
             self.unsaved |= self.nics.remove(&nic).is_some();
             return;
         }
         let nic = self.nics.entry(nic).or_insert_with(|| Nic {
-            rules: watch::Sender::new(Vec::new()),
+            policy: watch::Sender::default(),
             connections: Arc::new(Semaphore::new(MAX_CONNECTIONS)),
         });
-        self.unsaved |= nic.rules.send_if_modified(|current| {
-            let changed = *current != rules;
-            *current = rules;
-            changed
-        });
+        self.unsaved |= nic.policy.borrow().rules != policy.rules;
+        nic.policy.send_replace(policy);
     }
 }
 
@@ -145,8 +199,9 @@ struct SavedRule {
     ports: (u16, u16),
 }
 
-impl HostnameRules {
-    /// The rules in `file`, as the node's last run left them.
+impl Policies {
+    /// The rules in `file`, as the node's last run left them. The
+    /// control plane sends the secrets again.
     pub fn load(file: PathBuf) -> Result<Self> {
         let saved: Vec<SavedRule> = match std::fs::read(&file) {
             Ok(bytes) => serde_json::from_slice(&bytes)
@@ -163,7 +218,8 @@ impl HostnameRules {
         }
         let mut state = State::default();
         for (nic, rules) in by_nic {
-            state.put(nic, rules);
+            let secrets = None;
+            state.put(nic, Policy { rules, secrets });
         }
         state.unsaved = false;
         Ok(Self {
@@ -172,13 +228,13 @@ impl HostnameRules {
         })
     }
 
-    /// Give each of `nics` its rules. Once this returns they hold, now and
-    /// after a restart. The firewall calls it, one call at a time.
-    pub(super) async fn set(&self, nics: Vec<(NicAddr, Vec<HostnameRule>)>) -> Result<()> {
+    /// Give each of `nics` its policy. Once this returns it holds, and its rules
+    /// do after a restart too. The firewall calls it, one call at a time.
+    pub(super) async fn set(&self, nics: Vec<(NicAddr, Policy)>) -> Result<()> {
         {
             let mut state = self.state.lock().unwrap();
-            for (nic, rules) in nics {
-                state.put(nic, rules);
+            for (nic, policy) in nics {
+                state.put(nic, policy);
             }
         }
         self.save().await
@@ -204,7 +260,7 @@ impl HostnameRules {
                 return Ok(());
             }
             let rules = state.nics.iter().flat_map(|(addr, nic)| {
-                let rules = nic.rules.borrow().clone();
+                let rules = nic.policy.borrow().rules.clone();
                 rules.into_iter().map(|rule| SavedRule {
                     nic: addr.clone(),
                     hosts: rule.hosts.to_string(),
@@ -229,22 +285,22 @@ impl HostnameRules {
         Ok(())
     }
 
-    /// What holds the NIC with `ip` on `bridge` to hostnames, if anything.
-    pub fn restriction(&self, bridge: &str, ip: Ipv4Addr) -> Option<Restriction> {
+    /// The policy of the NIC with `ip` on `bridge`, if it has one.
+    pub fn of(&self, bridge: &str, ip: Ipv4Addr) -> Option<NicEgress> {
         let nic = NicAddr {
             bridge: bridge.to_string(),
             ip,
         };
         let state = self.state.lock().unwrap();
-        state.nics.get(&nic).map(|nic| Restriction {
-            rules: nic.rules.subscribe(),
+        state.nics.get(&nic).map(|nic| NicEgress {
+            policy: nic.policy.subscribe(),
             connections: nic.connections.clone(),
         })
     }
 }
 
 /// Proxy the connections the firewall redirects to `listener`, on `bridge`.
-pub(super) async fn serve(listener: TcpListener, bridge: String, rules: Arc<HostnameRules>) {
+pub(super) async fn serve(listener: TcpListener, bridge: String, policies: Arc<Policies>) {
     loop {
         let (client, peer) = match listener.accept().await {
             Ok(accepted) => accepted,
@@ -256,8 +312,8 @@ pub(super) async fn serve(listener: TcpListener, bridge: String, rules: Arc<Host
             }
         };
         let SocketAddr::V4(peer) = peer else { continue };
-        // Only a NIC with hostname rules is sent here.
-        let Some(nic) = rules.restriction(&bridge, *peer.ip()) else {
+        // Only a NIC with a policy is sent here.
+        let Some(nic) = policies.of(&bridge, *peer.ip()) else {
             continue;
         };
         let Ok(permit) = nic.connections.try_acquire_owned() else {
@@ -265,7 +321,7 @@ pub(super) async fn serve(listener: TcpListener, bridge: String, rules: Arc<Host
             continue;
         };
         tokio::spawn(async move {
-            if let Err(e) = proxy(client, nic.rules).await {
+            if let Err(e) = proxy(client, nic.policy).await {
                 debug!("Egress from {peer}: {e:#}");
             }
             drop(permit);
@@ -273,7 +329,7 @@ pub(super) async fn serve(listener: TcpListener, bridge: String, rules: Arc<Host
     }
 }
 
-async fn proxy(mut client: TcpStream, rules: watch::Receiver<Vec<HostnameRule>>) -> Result<()> {
+async fn proxy(mut client: TcpStream, policy: watch::Receiver<Policy>) -> Result<()> {
     // The port the guest dialed, from before the redirect.
     let port = SockRef::from(&client)
         .original_dst_v4()?
@@ -283,11 +339,19 @@ async fn proxy(mut client: TcpStream, rules: watch::Receiver<Vec<HostnameRule>>)
     let hello = timeout(HELLO_TIMEOUT, Hello::read(&mut client))
         .await
         .context("named no host in time")??;
-    if !allow(&rules.borrow(), &hello.host, port) {
-        client.write_all(hello.refusal()).await?;
-        bail!("{} port {port} is not allowed", hello.host);
+    let Hello {
+        greeting,
+        host,
+        bytes,
+    } = hello;
+    // They go out encrypted only.
+    let is_secret =
+        matches!(greeting, Greeting::Tls(_)) && policy.borrow().secrets_for(&host).is_some();
+    if !is_secret && !allow(&policy.borrow().rules, &host, port) {
+        client.write_all(greeting.refusal()).await?;
+        bail!("{host} port {port} is not allowed");
     }
-    let mut server = connect(&hello.host, port).await?;
+    let mut server = connect(&host, port).await?;
     // A VM that is gone, or a server that is, doesn't close its connection.
     let keepalive = TcpKeepalive::new()
         .with_time(Duration::from_secs(60))
@@ -295,11 +359,15 @@ async fn proxy(mut client: TcpStream, rules: watch::Receiver<Vec<HostnameRule>>)
     for socket in [&client, &server] {
         SockRef::from(socket).set_tcp_keepalive(&keepalive)?;
     }
-    server.write_all(&hello.bytes).await?;
-    tunnel(client, server, rules, |rules| {
-        allow(rules, &hello.host, port)
-    })
-    .await
+    match greeting {
+        Greeting::Tls(hello) if is_secret => {
+            secrets::relay(client, *hello, host, server, HOST_CAS.clone(), policy).await
+        }
+        Greeting::Tls(_) | Greeting::Http => {
+            server.write_all(&bytes).await?;
+            tunnel(client, server, policy, |rules| allow(rules, &host, port)).await
+        }
+    }
 }
 
 /// Copy between `client` and `server` until both are done, or the client's
@@ -307,12 +375,13 @@ async fn proxy(mut client: TcpStream, rules: watch::Receiver<Vec<HostnameRule>>)
 async fn tunnel(
     mut client: TcpStream,
     mut server: TcpStream,
-    mut rules: watch::Receiver<Vec<HostnameRule>>,
+    mut policy: watch::Receiver<Policy>,
     allowed: impl Fn(&[HostnameRule]) -> bool,
 ) -> Result<()> {
     let revoked = async {
-        // An error: the NIC has no hostname rules any more, or is gone.
-        if rules.wait_for(|rules| !allowed(rules)).await.is_err() {
+        // An error: the NIC has no policy any more, or is gone.
+        let mut is_revoked = |policy: &Policy| !allowed(&policy.rules);
+        if policy.wait_for(&mut is_revoked).await.is_err() {
             std::future::pending::<()>().await;
         }
     };
@@ -350,16 +419,15 @@ async fn connect(host: &Hostname, port: u16) -> Result<TcpStream> {
     Err(failure)
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
-enum Protocol {
-    Tls,
+/// What a client starts with.
+enum Greeting {
+    Tls(Box<Accepted>),
     Http,
 }
 
 /// What a client said up to naming its host.
-#[derive(Debug)]
 struct Hello {
-    protocol: Protocol,
+    greeting: Greeting,
     host: Hostname,
     bytes: Vec<u8>,
 }
@@ -374,14 +442,15 @@ impl Hello {
             if client.read_buf(&mut bytes).await? == 0 {
                 bail!("closed before it named a host");
             }
-            let (protocol, host) = if bytes[0] == TLS_HANDSHAKE {
-                (Protocol::Tls, tls_host(&mut acceptor, &bytes[read..])?)
+            let named = if bytes[0] == TLS_HANDSHAKE {
+                tls_host(&mut acceptor, &bytes[read..])?
+                    .map(|(hello, host)| (Greeting::Tls(Box::new(hello)), host))
             } else {
-                (Protocol::Http, http_host(&bytes)?)
+                http_host(&bytes)?.map(|host| (Greeting::Http, host))
             };
-            if let Some(host) = host {
+            if let Some((greeting, host)) = named {
                 return Ok(Self {
-                    protocol,
+                    greeting,
                     host,
                     bytes,
                 });
@@ -389,19 +458,21 @@ impl Hello {
         }
         bail!("named no host in its first {MAX_HELLO} bytes")
     }
+}
 
+impl Greeting {
     /// What tells the client that its host isn't allowed.
     fn refusal(&self) -> &'static [u8] {
-        match self.protocol {
-            Protocol::Tls => TLS_ACCESS_DENIED,
-            Protocol::Http => HTTP_FORBIDDEN,
+        match self {
+            Self::Tls(_) => TLS_ACCESS_DENIED,
+            Self::Http => HTTP_FORBIDDEN,
         }
     }
 }
 
-/// The server name in the ClientHello that `acceptor` has the start of and
-/// `more` goes on with, once it is whole.
-fn tls_host(acceptor: &mut Acceptor, mut more: &[u8]) -> Result<Option<Hostname>> {
+/// The ClientHello that `acceptor` has the start of and `more` goes on with, and
+/// the server name in it, once it is whole.
+fn tls_host(acceptor: &mut Acceptor, mut more: &[u8]) -> Result<Option<(Accepted, Hostname)>> {
     while !more.is_empty() {
         acceptor.read_tls(&mut more)?;
         match acceptor.accept() {
@@ -409,7 +480,8 @@ fn tls_host(acceptor: &mut Acceptor, mut more: &[u8]) -> Result<Option<Hostname>
             Ok(Some(accepted)) => {
                 let hello = accepted.client_hello();
                 let name = hello.server_name().context("TLS without a server name")?;
-                return Ok(Some(name.parse()?));
+                let host = name.parse()?;
+                return Ok(Some((accepted, host)));
             }
             Err((e, _)) => return Err(e).context("not a ClientHello"),
         }
@@ -436,9 +508,16 @@ fn http_host(bytes: &[u8]) -> Result<Option<Hostname>> {
     let (Some(host), None) = (hosts.next(), hosts.next()) else {
         bail!("an HTTP request without one Host");
     };
-    let host = std::str::from_utf8(host.value)?;
-    let name = host.rsplit_once(':').map_or(host, |(name, _port)| name);
-    Ok(Some(name.parse()?))
+    host_of_authority(host.value).map(Some)
+}
+
+/// The host in `host[:port]`, as in a `Host` header.
+pub(super) fn host_of_authority(authority: &[u8]) -> Result<Hostname> {
+    let authority = std::str::from_utf8(authority)?;
+    let host = authority
+        .rsplit_once(':')
+        .map_or(authority, |(host, _port)| host);
+    Ok(host.parse()?)
 }
 
 #[cfg(test)]
@@ -453,6 +532,11 @@ mod tests {
             hosts: hosts.parse().unwrap(),
             ports,
         }
+    }
+
+    fn policy(rules: Vec<HostnameRule>) -> Policy {
+        let secrets = None;
+        Policy { rules, secrets }
     }
 
     fn nic(last: u8) -> NicAddr {
@@ -491,7 +575,7 @@ mod tests {
         let bytes = client_hello("API.example.com");
         for size in [1, 7, 4096] {
             let hello = read_hello(&bytes, size).await.unwrap();
-            assert_eq!(hello.protocol, Protocol::Tls);
+            assert!(matches!(hello.greeting, Greeting::Tls(_)));
             assert_eq!(hello.host.to_string(), "api.example.com");
             // The server gets all of it.
             assert_eq!(hello.bytes, bytes);
@@ -503,7 +587,7 @@ mod tests {
         for host in ["example.com", "Example.com:8080"] {
             let request = format!("GET / HTTP/1.1\r\nUser-Agent: x\r\nHost: {host}\r\n\r\nbody");
             let hello = read_hello(request.as_bytes(), 5).await.unwrap();
-            assert_eq!(hello.protocol, Protocol::Http);
+            assert!(matches!(hello.greeting, Greeting::Http));
             assert_eq!(hello.host.to_string(), "example.com");
             assert!(request.as_bytes().starts_with(&hello.bytes));
         }
@@ -544,29 +628,29 @@ mod tests {
     async fn rules_outlive_the_node_and_go_with_their_nic() {
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("rules");
-        let rules = HostnameRules::load(file.clone()).unwrap();
+        let rules = Policies::load(file.clone()).unwrap();
         rules
             .set(vec![
-                (nic(2), vec![rule("*.example.com", 443..=443)]),
-                (nic(3), vec![rule("a.test", 80..=90)]),
-                (nic(4), Vec::new()),
+                (nic(2), policy(vec![rule("*.example.com", 443..=443)])),
+                (nic(3), policy(vec![rule("a.test", 80..=90)])),
+                (nic(4), policy(Vec::new())),
             ])
             .await
             .unwrap();
 
-        let rules = HostnameRules::load(file.clone()).unwrap();
-        let of = |rules: &HostnameRules, last| {
+        let rules = Policies::load(file.clone()).unwrap();
+        let of = |rules: &Policies, last| {
             rules
-                .restriction("br0", nic(last).ip)
-                .map(|nic| nic.rules.borrow().clone())
+                .of("br0", nic(last).ip)
+                .map(|nic| nic.policy.borrow().rules.clone())
         };
         assert_eq!(of(&rules, 2), Some(vec![rule("*.example.com", 443..=443)]));
         assert_eq!(of(&rules, 3), Some(vec![rule("a.test", 80..=90)]));
         assert_eq!(of(&rules, 4), None);
-        assert!(rules.restriction("br1", nic(2).ip).is_none());
+        assert!(rules.of("br1", nic(2).ip).is_none());
 
         rules.retain(&[nic(3)]).await.unwrap();
-        let rules = HostnameRules::load(file).unwrap();
+        let rules = Policies::load(file).unwrap();
         assert_eq!(of(&rules, 2), None);
         assert!(of(&rules, 3).is_some());
     }
@@ -582,9 +666,9 @@ mod tests {
     async fn an_open_connection_ends_once_its_rule_is_gone() {
         let (mut guest, client) = connected().await;
         let (server, mut site) = connected().await;
-        let rules = watch::Sender::new(vec![rule("a.test", 443..=443)]);
+        let policy = watch::Sender::new(policy(vec![rule("a.test", 443..=443)]));
         let host: Hostname = "a.test".parse().unwrap();
-        let tunnel = tokio::spawn(tunnel(client, server, rules.subscribe(), move |rules| {
+        let tunnel = tokio::spawn(tunnel(client, server, policy.subscribe(), move |rules| {
             allow(rules, &host, 443)
         }));
 
@@ -592,13 +676,13 @@ mod tests {
         guest.write_all(b"hello").await.unwrap();
         site.read_exact(&mut buf).await.unwrap();
         // Another rule: this connection's is still there.
-        rules.send_modify(|rules| rules.push(rule("b.test", 443..=443)));
+        policy.send_modify(|policy| policy.rules.push(rule("b.test", 443..=443)));
         site.write_all(b"world").await.unwrap();
         guest.read_exact(&mut buf).await.unwrap();
         assert_eq!(&buf, b"world");
 
-        rules.send_modify(|rules| {
-            rules.remove(0);
+        policy.send_modify(|policy| {
+            policy.rules.remove(0);
         });
         assert!(tunnel.await.unwrap().is_err());
         assert_eq!(guest.read(&mut buf).await.unwrap(), 0);

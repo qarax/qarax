@@ -1,5 +1,5 @@
 """Guest networking on one node: DHCP, DNS, filtering between VMs, egress by
-hostname, and isolation between VPCs.
+hostname, secrets, and isolation between VPCs.
 
 The guests boot the test initramfs; commands run in them over SSH from the
 node that hosts them (guest-ssh), since guest subnets are only routable there.
@@ -7,6 +7,7 @@ Those that fetch over TLS boot Alpine, with the guest agent.
 """
 
 import asyncio
+import contextlib
 import re
 import subprocess
 import time
@@ -29,6 +30,8 @@ GUEST_READY_TIMEOUT = 60
 # The names of https_site.
 ALLOWED_SITE = "allowed.e2e.test"
 OTHER_SITE = "other.e2e.test"
+# The name of secret_site.
+SECRET_SITE = "secrets.e2e.test"
 
 
 def _result(cmd, output, returncode):
@@ -105,9 +108,10 @@ class GuestNetwork:
         await self.wait_for_ssh(address)
         return vm_id, address
 
-    async def image_vm(self, image_ref):
+    async def image_vm(self, image_ref, **fields):
         """Create and start a VM with a NIC on the network that boots
-        image_ref, with the guest agent; return its id."""
+        image_ref, with the guest agent, and these other fields; return its
+        id."""
         created = await self.client.post(
             "/vms",
             json={
@@ -119,6 +123,7 @@ class GuestNetwork:
                 "image_ref": image_ref,
                 "guest_agent": True,
                 "network_id": self.network_id,
+                **fields,
             },
             expect=202,
         )
@@ -211,31 +216,58 @@ async def guest_network(client):
         await network.delete()
 
 
-@pytest.fixture(scope="module")
-def https_site():
-    """An HTTPS server on the nodes' network with two names and one address,
-    like sites behind a CDN: a registry, which answers GET /v2/ with {}.
-    Yields its address."""
-    name = f"e2e-https-site-{uuid.uuid4().hex[:8]}"
-    # Any certificate will do: the guests don't check it.
-    tls = "/node-tls/nodes/qarax-node/server"
+@contextlib.contextmanager
+def _site(names, certificate, options=(), command=()):
+    """An HTTPS server on the nodes' network with these names, one address and
+    the certificate that gen-node-tls made for `certificate`: a registry, which
+    answers GET /v2/ with {}. Yields its address."""
+    name = f"e2e-site-{uuid.uuid4().hex[:8]}"
+    tls = f"/node-tls/nodes/{certificate}/server"
     docker(
         "run",
         "--detach",
         f"--name={name}",
         f"--network={COMPOSE_PROJECT}_default",
-        f"--network-alias={ALLOWED_SITE}",
-        f"--network-alias={OTHER_SITE}",
+        *(f"--network-alias={alias}" for alias in names),
         f"--volume={COMPOSE_PROJECT}_node_tls:/node-tls:ro",
         f"--env=REGISTRY_HTTP_TLS_CERTIFICATE={tls}-cert.pem",
         f"--env=REGISTRY_HTTP_TLS_KEY={tls}-key.pem",
+        *options,
         "registry:3",
+        *command,
     )
     try:
         address = "{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}"
         yield docker("inspect", f"--format={address}", name).stdout.strip()
     finally:
         docker("rm", "--force", "--volumes", name, check=False)
+
+
+@pytest.fixture(scope="module")
+def https_site():
+    """A site with two names and one address, like sites behind a CDN. Yields
+    its address."""
+    # Any certificate will do: the guests don't check it.
+    with _site([ALLOWED_SITE, OTHER_SITE], "qarax-node") as address:
+        yield address
+
+
+@pytest.fixture(scope="module")
+def secret_site():
+    """A site that answers only the user "agent" with the control plane's
+    E2E_SITE_PASSWORD (docker-compose.yml). Yields its address."""
+    # From `htpasswd -nbB agent e2e-site-password`.
+    user = "agent:$2y$05$2uxfmNB0Yl5LzZQXFAOBI.tK9Dul4ug4R9vM2unCIoux75R.jkOi2"
+    options = [
+        "--env=REGISTRY_AUTH=htpasswd",
+        "--env=REGISTRY_AUTH_HTPASSWD_REALM=e2e",
+        "--env=REGISTRY_AUTH_HTPASSWD_PATH=/htpasswd",
+        "--entrypoint=sh",
+    ]
+    serve = "exec registry serve /etc/distribution/config.yml"
+    command = ["-c", f"echo '{user}' > /htpasswd && {serve}"]
+    with _site([SECRET_SITE], SECRET_SITE, options, command) as address:
+        yield address
 
 
 async def test_dhcp_answers_each_nic_with_its_ipam_address_and_mask(guest_network):
@@ -391,6 +423,51 @@ async def test_a_vm_reaches_only_the_hosts_its_rules_name(
         assert exit_code == 0 and "{}" in output, output
         exit_code, output = await fetch(held, OTHER_SITE)
         assert exit_code != 0 and "{}" not in output, output
+
+
+async def test_a_vm_uses_a_secret_it_never_sees(
+    client, guest_network, secret_site, bootable_oci_image_ref
+):
+    """A VM has a placeholder for its secret, and the site the secret is for
+    gets the value, over TLS that both the VM and its host check. So it goes
+    for a fork. No other host is asked for with it, and the site itself gets
+    the placeholder from a VM that goes around its host."""
+    net = await guest_network("10.150.0.0/24", "10.150.0.1")
+    secret = {
+        "name": "SITE_PASSWORD",
+        "credential_ref": "env://E2E_SITE_PASSWORD",
+        "hosts": [SECRET_SITE],
+    }
+    vm_id = await net.image_vm(bootable_oci_image_ref, secrets=[secret])
+    [fork] = await client.post(f"/vms/{vm_id}/fork", json={"count": 1}, expect=201)
+    net.vm_ids.append(fork["id"])
+
+    async def fetch(vm_id, *options):
+        """What a VM gets from the site, logging in with its secret, or the
+        error it ends with."""
+        fetched = await exec_when_ready(
+            client,
+            vm_id,
+            "login=$(printf 'agent:%s' \"$SITE_PASSWORD\" | base64 -w 0); "
+            'wget -T 10 -O- --header "Authorization: Basic $login" '
+            f"{' '.join(options)} https://{SECRET_SITE}:5000/v2/ 2>&1",
+        )
+        return fetched["exit_code"], fetched["output"]["text"]
+
+    for holder in (vm_id, fork["id"]):
+        shown = await exec_when_ready(client, holder, "echo $SITE_PASSWORD")
+        assert shown["output"]["text"].startswith("qarax-secret-"), shown
+        exit_code, output = await fetch(holder)
+        assert exit_code == 0 and "{}" in output, output
+        exit_code, output = await fetch(holder, f"--header 'Host: {OTHER_SITE}'")
+        assert exit_code != 0 and "421" in output, output
+
+    hosts = await exec_when_ready(
+        client, vm_id, f"echo {secret_site} {SECRET_SITE} >> /etc/hosts"
+    )
+    assert hosts["exit_code"] == 0, hosts
+    exit_code, output = await fetch(vm_id, "--no-check-certificate")
+    assert exit_code != 0 and "401" in output, output
 
 
 async def test_vpc_networks_drop_traffic_from_other_vpcs(guest_network):

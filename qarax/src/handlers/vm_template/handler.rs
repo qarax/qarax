@@ -2,7 +2,7 @@ use super::*;
 use crate::{
     App,
     model::{
-        template_pools,
+        template_pools, vm_secrets,
         vm_templates::{self, NewVmTemplate, VmTemplate},
     },
     pagination::{PageQuery, PageRequest},
@@ -79,7 +79,7 @@ pub async fn get(
 #[instrument(skip(env))]
 pub async fn create(
     Extension(env): Extension<App>,
-    Json(new_vm_template): Json<NewVmTemplate>,
+    Json(mut new_vm_template): Json<NewVmTemplate>,
 ) -> Result<(StatusCode, String)> {
     // The check a VM create makes of how it boots its image, for the VMs the
     // template makes.
@@ -87,6 +87,7 @@ pub async fn create(
         new_vm_template.image_ref.as_deref(),
         new_vm_template.boot_mode.as_ref(),
     )?;
+    new_vm_template.secrets = vm_secrets::validate(new_vm_template.secrets)?;
     let id = vm_templates::create(env.pool(), new_vm_template).await?;
     Ok((StatusCode::CREATED, id.to_string()))
 }

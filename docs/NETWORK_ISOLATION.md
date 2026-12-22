@@ -233,6 +233,12 @@ The address the guest dialed doesn't matter. Nothing is decrypted.
   handshake, not the `Host` inside, and over HTTP only the first request's. A
   site on the same CDN as an allowed one may be reachable that way, if the CDN
   lets it.
+- **Encrypted names.** Browsers and some other clients encrypt the server name
+  if DNS gives them a key for it (ECH). The DNS server of a VM with a hostname
+  rule doesn't pass such keys on (`HTTPS` and `SVCB` records), so the names stay
+  readable.
+
+To let a VM use an API key it can't read, see [SECRETS.md](SECRETS.md).
 
 ## Example: isolate environments across hosts
 

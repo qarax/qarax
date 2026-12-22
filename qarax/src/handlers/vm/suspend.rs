@@ -211,10 +211,9 @@ async fn wake(env: &App, vm: &Vm) -> Result<()> {
     info!(vm_id = %vm.id, host_id = %host.id, "Waking VM");
 
     let woken = async {
-        let firewall =
-            network_policy::firewall_interfaces_for_vm(env.pool(), vm.id, host.id).await?;
+        let policy = network_policy::policy_for_vm(env, vm.id, host.id).await?;
         NodeClient::new(&host.address, host.port as u16)
-            .wake_vm(vm.id, &vm.hypervisor, firewall)
+            .wake_vm(vm.id, &vm.hypervisor, policy)
             .await
             .map_err(|e| node_error(vm.id, "wake", e))
     }

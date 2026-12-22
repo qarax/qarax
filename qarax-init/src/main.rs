@@ -3,6 +3,7 @@ mod files;
 mod fork_point;
 mod identity;
 mod processes;
+mod trust;
 mod user;
 
 use std::ffi::CString;
@@ -70,6 +71,9 @@ struct Config {
     /// as.
     #[serde(default)]
     user: Option<String>,
+    /// A CA for the guest's programs to trust, in PEM.
+    #[serde(default)]
+    trusted_ca: Option<String>,
 }
 
 fn log(msg: impl AsRef<str>) {
@@ -945,6 +949,15 @@ fn main() {
     for var in &config.env {
         if let Some((key, val)) = var.split_once('=') {
             unsafe { std::env::set_var(key, val) };
+        }
+    }
+    if let Some(ca) = &config.trusted_ca {
+        let (variables, problems) = trust::trust(ca, Path::new("/"), |name| std::env::var_os(name));
+        for (key, val) in variables {
+            unsafe { std::env::set_var(key, val) };
+        }
+        for problem in problems {
+            log(format!("warning: {problem}"));
         }
     }
 

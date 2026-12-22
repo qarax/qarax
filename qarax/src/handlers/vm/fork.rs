@@ -22,7 +22,7 @@ use crate::{
         snapshots::{self, Snapshot},
         storage_objects::{self, StorageObject, StorageObjectType},
         storage_pools::{self, StoragePoolType},
-        vm_disks,
+        vm_disks, vm_secrets,
         vms::{self, ForkVmRequest, Hypervisor, Vm, VmStatus},
     },
     network_policy,
@@ -248,6 +248,7 @@ pub(crate) async fn create_forks_tx(
                 .await?;
         }
         security_groups::copy_for_fork_tx(tx, vm.id, fork_vm_id).await?;
+        vm_secrets::copy_for_fork_tx(tx, vm.id, fork_vm_id).await?;
         vm_ids.push(fork_vm_id);
     }
     Ok(PendingForks {
@@ -350,12 +351,11 @@ async fn node_forks(env: &App, forks: &PendingForks) -> Result<Vec<Fork>> {
     for ((vm_id, disks), hostname) in forks.vm_ids.iter().zip(&forks.copies).zip(&forks.hostnames) {
         let nics = network_interfaces::list_by_vm(env.pool(), *vm_id).await?;
         let (networks, _) = net_configs_on_host(env, &nics, Some(host.id)).await?;
-        let firewall =
-            network_policy::firewall_interfaces_for_vm(env.pool(), *vm_id, host.id).await?;
+        let policy = network_policy::policy_for_vm(env, *vm_id, host.id).await?;
         node_forks.push(Fork {
             vm_id: vm_id.to_string(),
             networks,
-            firewall,
+            policy: Some(policy),
             disks: disks.clone(),
             hostname: hostname.clone(),
         });

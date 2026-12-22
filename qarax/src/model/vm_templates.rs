@@ -4,6 +4,7 @@ use uuid::Uuid;
 use crate::{
     model::{
         network_interfaces, vm_disks,
+        vm_secrets::{self, NewVmSecret},
         vms::{self, BootMode, CpuTopology, Hypervisor, NewVmNetwork},
     },
     pagination::PageRequest,
@@ -37,6 +38,7 @@ struct VmTemplateRow {
     pub network_id: Option<Uuid>,
     pub networks: Option<Json<Vec<NewVmNetwork>>>,
     pub fork_point: bool,
+    pub secrets: Json<Vec<NewVmSecret>>,
     pub config: Json<serde_json::Value>,
 }
 
@@ -69,6 +71,7 @@ impl From<VmTemplateRow> for VmTemplate {
             network_id: row.network_id,
             networks: row.networks.map(|value| value.0),
             fork_point: row.fork_point,
+            secrets: row.secrets.0.into_iter().map(Into::into).collect(),
             config: row.config.0,
         }
     }
@@ -109,6 +112,7 @@ SELECT id,
        network_id,
        networks AS "networks: _",
        fork_point,
+       secrets AS "secrets: _",
        config AS "config: _"
 FROM vm_templates
 WHERE ($1::text IS NULL OR name = $1)
@@ -157,6 +161,7 @@ SELECT id,
        network_id,
        networks AS "networks: _",
        fork_point,
+       secrets AS "secrets: _",
        config AS "config: _"
 FROM vm_templates
 WHERE id = $1
@@ -167,6 +172,18 @@ WHERE id = $1
     .await?;
 
     Ok(row.into())
+}
+
+/// A template's secrets, with where their values come from, which
+/// [`VmTemplate`] doesn't tell.
+pub async fn secrets(pool: &PgPool, vm_template_id: Uuid) -> Result<Vec<NewVmSecret>, sqlx::Error> {
+    let secrets = sqlx::query_scalar!(
+        r#"SELECT secrets AS "secrets: Json<Vec<NewVmSecret>>" FROM vm_templates WHERE id = $1"#,
+        vm_template_id
+    )
+    .fetch_one(pool)
+    .await?;
+    Ok(secrets.0)
 }
 
 pub async fn create(pool: &PgPool, new_vm_template: NewVmTemplate) -> Result<Uuid, sqlx::Error> {
@@ -202,13 +219,14 @@ INSERT INTO vm_templates (
     network_id,
     networks,
     fork_point,
+    secrets,
     config
 )
 VALUES (
     $1, $2, $3, $4, $5, $6, $7, $8,
     $9, $10, $11, $12, $13, $14, $15, $16,
     $17, $18, $19, $20, $21, $22, $23, $24, $25,
-    $26, $27
+    $26, $27, $28
 )
         "#,
         id,
@@ -237,6 +255,7 @@ VALUES (
         new_vm_template.network_id,
         networks as _,
         new_vm_template.fork_point,
+        Json(new_vm_template.secrets) as _,
         new_vm_template.config
     )
     .execute(pool)
@@ -289,6 +308,10 @@ pub async fn create_from_vm(
         network_id: inferred_network_id,
         networks: None,
         fork_point: false,
+        secrets: vm_secrets::get(pool, vm_id)
+            .await?
+            .map(|vm| vm.secrets.into_iter().map(|stored| stored.secret).collect())
+            .unwrap_or_default(),
         config: vm.config.clone(),
     };
 

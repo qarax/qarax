@@ -73,6 +73,10 @@ The first release.
   connections a VM makes to hosts by name, `*.example.com` say, which its
   host's proxy checks, and its DNS lookups to those names
   ([docs/NETWORK_ISOLATION.md](docs/NETWORK_ISOLATION.md#egress-by-hostname)).
+  A VM that boots an OCI image can use secrets it never sees, an API key say:
+  it has a placeholder, which its host replaces in the headers of its HTTPS
+  requests to the hosts the secret is for
+  ([docs/SECRETS.md](docs/SECRETS.md)).
   A guest booted from a kernel with a NIC on such a network is named after its
   VM.
 - Hosts: deployment and upgrades as bootc appliances over SSH, maintenance and
