@@ -15,6 +15,10 @@ inputs:
     description: Install musl-tools and protobuf-compiler (set to "false" for xtask-only jobs).
     required: false
     default: "true"
+  workspaces:
+    description: Cargo workspaces whose target/ to cache, one per line.
+    required: false
+    default: "."
 runs:
   using: composite
   steps:
@@ -31,3 +35,4 @@ runs:
     - uses: Swatinem/rust-cache@v2
       with:
         shared-key: ${{ inputs.cache-key }}
+        workspaces: ${{ inputs.workspaces }}

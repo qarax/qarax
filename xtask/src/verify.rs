@@ -94,6 +94,7 @@ pub fn execute(args: VerifyArgs) -> Result<()> {
             &mut outcomes,
         ),
         Tier::Kvm => run_kvm(&root, &args, &checks, &mut outcomes),
+        Tier::Ui => run_ui(&root, &checks, &mut outcomes),
     };
 
     print_summary(args.tier, &outcomes);
@@ -586,4 +587,40 @@ fn check_kvm_e2e(root: &Path, args: &VerifyArgs) -> Result<()> {
 
     cmd.args(&args.pytest_args);
     run(&mut cmd)
+}
+
+// ---------------------------------------------------------------------------
+// Tier::Ui (the desktop app, a Cargo workspace of its own)
+// ---------------------------------------------------------------------------
+
+fn run_ui(root: &Path, checks: &[Check], outcomes: &mut Vec<CheckOutcome>) -> Result<()> {
+    // From inside it, so that its own .cargo/config.toml builds it for the host.
+    let ui = root.join("ui");
+    let cargo = |args: &[&str]| run(command_in("cargo", &ui).args(args));
+    for &check in checks {
+        run_step(outcomes, check, || match check {
+            Check::UiFmt => cargo(&["+nightly", "fmt", "--", "--check"]),
+            // --locked: a new dependency of qarax-api changes ui/Cargo.lock too.
+            Check::UiClippy => cargo(&[
+                "clippy",
+                "--locked",
+                "--all-targets",
+                "--",
+                "-D",
+                "warnings",
+            ]),
+            Check::UiTest => cargo(&["test", "--locked"]),
+            // Every page, rendered offscreen: a page that panics fails it.
+            Check::UiSnapshot => cargo(&[
+                "run",
+                "--locked",
+                "--example",
+                "snapshot",
+                "--",
+                "target/snapshots",
+            ]),
+            _ => unreachable!("non-ui check routed to run_ui: {check}"),
+        })?;
+    }
+    Ok(())
 }

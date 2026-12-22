@@ -11,6 +11,9 @@ pub enum Tier {
     Integration,
     /// The Compose/VMM E2E suite (requires /dev/kvm).
     Kvm,
+    /// The desktop app in `ui/` (requires the host's display libraries and a
+    /// Vulkan driver).
+    Ui,
 }
 
 /// Individual checks, selectable with `--only` / `--skip`.
@@ -27,6 +30,10 @@ pub enum Check {
     DbTests,
     Sqlx,
     E2e,
+    UiFmt,
+    UiClippy,
+    UiTest,
+    UiSnapshot,
 }
 
 impl Check {
@@ -48,6 +55,7 @@ impl Check {
             ],
             Tier::Integration => &[Self::DbTests, Self::Sqlx],
             Tier::Kvm => &[Self::E2e],
+            Tier::Ui => &[Self::UiFmt, Self::UiClippy, Self::UiTest, Self::UiSnapshot],
         }
     }
 }
