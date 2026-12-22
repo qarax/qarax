@@ -72,18 +72,41 @@ fn log(msg: impl AsRef<str>) {
     eprintln!("qarax-init: {}", msg.as_ref());
 }
 
-fn try_mount(source: &str, target: &str, fstype: &str) {
-    let result = mount(
-        Some(source),
-        target,
-        Some(fstype),
-        MsFlags::empty(),
-        None::<&str>,
-    );
+fn try_mount(fstype: &str, target: &str, flags: MsFlags, options: Option<&str>) {
+    let result = mount(Some(fstype), target, Some(fstype), flags, options);
     if let Err(e) = result
         && e != nix::errno::Errno::EBUSY
     {
         log(format!("warning: mount {fstype} on {target} failed: {e}"));
+    }
+}
+
+/// Mount what container runtimes give a container besides /proc, /sys and
+/// /dev, with their options, for the software in images that counts on it:
+/// pseudo-terminals, POSIX shared memory and semaphores, POSIX message queues
+/// and cgroups. A VM's own kernel may lack some, so a failure is only logged.
+///
+/// /dev/ptmx needs no link to pts/ptmx: devtmpfs has the kernel's own node,
+/// which opens the devpts mounted beside it. /dev/shm is not held to Docker's
+/// 64 MiB, too little for Chromium, but to the tmpfs default of half the
+/// guest's memory.
+fn mount_container_filesystems() {
+    let no_exec = MsFlags::MS_NOSUID | MsFlags::MS_NOEXEC;
+    let no_dev = no_exec | MsFlags::MS_NODEV;
+    for (fstype, target, flags, options) in [
+        (
+            "devpts",
+            "/dev/pts",
+            no_exec,
+            Some("ptmxmode=0666,mode=0620,gid=5"),
+        ),
+        ("tmpfs", "/dev/shm", no_dev, Some("mode=1777")),
+        ("mqueue", "/dev/mqueue", no_dev, None),
+        ("cgroup2", "/sys/fs/cgroup", no_dev, None),
+    ] {
+        // Without the directory, the mount fails and says so.
+        let _ = std::fs::create_dir_all(target);
+        try_mount(fstype, target, flags, options);
     }
 }
 
@@ -846,9 +869,9 @@ fn main() {
         fork_point::helper(std::env::args_os().skip(1).collect());
     }
 
-    try_mount("proc", "/proc", "proc");
-    try_mount("sysfs", "/sys", "sysfs");
-    try_mount("devtmpfs", "/dev", "devtmpfs");
+    try_mount("proc", "/proc", MsFlags::empty(), None);
+    try_mount("sysfs", "/sys", MsFlags::empty(), None);
+    try_mount("devtmpfs", "/dev", MsFlags::empty(), None);
 
     let _ = std::os::unix::fs::symlink("/proc/self/fd", "/dev/fd");
     let _ = std::os::unix::fs::symlink("/proc/self/fd/0", "/dev/stdin");
@@ -856,6 +879,7 @@ fn main() {
     let _ = std::os::unix::fs::symlink("/proc/self/fd/2", "/dev/stderr");
 
     maybe_switch_root();
+    mount_container_filesystems();
     setup_loopback();
     raise_pid_max();
     configure_name_resolution();

@@ -184,6 +184,21 @@ build, the memory for it, or a disk.
 
 ---
 
+## Filesystems in the guest
+
+Before it starts the workload, qarax-init mounts what container runtimes give a container
+besides `/proc`, `/sys` and `/dev`:
+
+- `/dev/pts`, for pseudo-terminals.
+- `/dev/shm`, for POSIX shared memory and semaphores, which Python's `multiprocessing` and
+  Chromium use. It takes guest memory, up to half of it, where Docker stops at 64 MiB.
+- `/dev/mqueue`, for POSIX message queues.
+- `/sys/fs/cgroup`, the cgroup v2 hierarchy, which the guest can write.
+
+A VM whose kernel lacks one of them boots without it, with a warning on its console.
+
+---
+
 ## Name resolution in the guest
 
 An image's `/etc/resolv.conf` and `/etc/hosts` are whatever its build left there, since
