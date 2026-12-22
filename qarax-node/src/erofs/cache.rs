@@ -4,9 +4,10 @@
 //!
 //! The image built from the manifest `sha256:<hex>` of `<registry>/<repository>`
 //! is kept as `<cache>/<repository>:sha256-<hex>.erofs`, an OCI artifact
-//! ([`ARTIFACT_TYPE`]) with two layers: the image, padded for virtio-pmem, and
-//! its config. The tag names the source manifest, so an image of one
-//! manifest pulled from two registries is cached once, as it is the same image.
+//! ([`ARTIFACT_TYPE`]) with three layers: the image, padded for virtio-pmem,
+//! its config and the digests of its chunks. The tag names the source manifest,
+//! so an image of one manifest pulled from two registries is cached once, as it
+//! is the same image.
 //!
 //! Beside it, `<cache>/<repository>:sha256-<hex>.boot-trace` is the image's
 //! boot trace ([`BootTrace`]), an artifact ([`BOOT_TRACE_ARTIFACT_TYPE`])
@@ -118,8 +119,8 @@ impl fmt::Display for CacheRegistry {
 pub(super) struct Artifact {
     pub(super) image: OciDescriptor,
     config: OciDescriptor,
-    /// Optional per-chunk SHA-256 table (absent on artifacts pushed by older nodes).
-    pub(super) chunk_digests: Option<OciDescriptor>,
+    /// The SHA-256 digests of the image's chunks ([`ChunkDigests`]).
+    pub(super) chunk_digests: OciDescriptor,
 }
 
 /// The cached image `reference` names, if the cache has it.
@@ -133,11 +134,7 @@ pub(super) async fn lookup(
     Ok(Some(Artifact {
         image: layer(reference, &manifest, IMAGE_MEDIA_TYPE)?,
         config: layer(reference, &manifest, CONFIG_MEDIA_TYPE)?,
-        chunk_digests: manifest
-            .layers
-            .iter()
-            .find(|layer| layer.media_type == CHUNK_DIGESTS_MEDIA_TYPE)
-            .cloned(),
+        chunk_digests: layer(reference, &manifest, CHUNK_DIGESTS_MEDIA_TYPE)?,
     }))
 }
 
@@ -293,7 +290,7 @@ pub(super) async fn config(
     Ok(serde_json::from_slice(&config)?)
 }
 
-/// The per-chunk SHA-256 digests of the cached image, if its artifact has them.
+/// The per-chunk SHA-256 digests of the cached image.
 pub(super) async fn chunk_digests(
     client: &Client,
     reference: &Reference,

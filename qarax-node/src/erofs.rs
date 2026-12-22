@@ -202,8 +202,7 @@ struct SourceRecord {
     cache: String,
     reference: String,
     layer: OciDescriptor,
-    #[serde(default)]
-    chunk_digests: Option<OciDescriptor>,
+    chunk_digests: OciDescriptor,
 }
 
 /// The files of an image.
@@ -1254,10 +1253,10 @@ async fn boot_trace(source: &Source, digest: &str) -> Option<lazy::BootTrace> {
         })
 }
 
-/// Per-chunk SHA-256 digests of `source`, if its cached artifact provides them.
+/// Per-chunk SHA-256 digests of `source`: none if they can't be got, and the
+/// image is only verified once it is all here then.
 async fn chunk_digests(source: &Source) -> Option<lazy::ChunkDigests> {
-    let descriptor = source.chunk_digests.as_ref()?;
-    match cache::chunk_digests(&source.client, &source.reference, descriptor).await {
+    match cache::chunk_digests(&source.client, &source.reference, &source.chunk_digests).await {
         Ok(digests) => Some(digests),
         Err(e) => {
             warn!(

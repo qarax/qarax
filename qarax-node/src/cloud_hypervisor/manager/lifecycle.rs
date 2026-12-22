@@ -462,19 +462,19 @@ impl VmManager {
     ///
     /// The guest gets the ACPI power button and `graceful_stop_timeout` to
     /// power off. A guest that is still up then, or that can't take the button
-    /// (paused, never booted, or served by a Cloud Hypervisor that would exit
-    /// with it), is stopped with `vm.shutdown`, which halts it without telling
-    /// it. Both leave the VM defined in Cloud Hypervisor, ready for `start_vm`.
+    /// (paused, or never booted), is stopped with `vm.shutdown`, which halts it
+    /// without telling it. Both leave the VM defined in Cloud Hypervisor, ready
+    /// for `start_vm`.
     pub async fn stop_vm(&self, vm_id: &str) -> Result<(), VmManagerError> {
         info!("Stopping VM: {}", vm_id);
 
         let socket_path = self.lock_vm(vm_id).await?.socket_path.clone();
 
-        let takes_power_button = matches!(
+        let running = matches!(
             Self::query_vm_state(&socket_path).await,
             Ok(models::VmState::Running)
-        ) && Self::keeps_vm_after_guest_power_off(&socket_path).await;
-        if !(takes_power_button && self.power_off_guest(vm_id, &socket_path).await) {
+        );
+        if !(running && self.power_off_guest(vm_id, &socket_path).await) {
             // Best-effort: if CH is already gone (socket missing, connection refused),
             // log a warning and continue — the VM is effectively stopped. One
             // that doesn't answer may still run the guest, which a force stop ends.

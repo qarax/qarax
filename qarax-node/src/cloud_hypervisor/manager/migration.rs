@@ -433,12 +433,8 @@ impl VmManager {
 
         let socket_path = self.lock_vm(vm_id).await?.socket_path.clone();
 
-        // A VMM started by an older qarax-node has no event monitor.
         let events_path = self.events_path(vm_id);
-        let earlier_migrations = match tokio::fs::read(&events_path).await {
-            Ok(events) => Some(migration_events(&events).len()),
-            Err(_) => None,
-        };
+        let earlier_migrations = read_migration_events(&events_path).await?.len();
 
         let body = serde_json::to_string(&models::SendMigrationData {
             tls_dir: self.migration_tls_dir(),
@@ -465,13 +461,8 @@ impl VmManager {
         .await
         .map_err(|e| VmManagerError::MigrationError(format!("vm.send-migration failed: {}", e)))?;
 
-        match earlier_migrations {
-            Some(earlier) => {
-                self.wait_for_migration_outcome(vm_id, &socket_path, &events_path, earlier)
-                    .await?
-            }
-            None => Self::wait_for_vmm_exit(vm_id, &socket_path, req.timeout_secs).await?,
-        }
+        self.wait_for_migration_outcome(vm_id, &socket_path, &events_path, earlier_migrations)
+            .await?;
 
         // Mark the source instance as Shutdown.  We keep it in the map so
         // the control plane can call delete_vm() to clean up TAP devices and
@@ -500,13 +491,8 @@ impl VmManager {
             // Checked before reading the events: the VMM exits right after
             // reporting success.
             let vmm_alive = Self::vmm_is_up(socket_path).await;
-            let events = tokio::fs::read(events_path).await.map_err(|e| {
-                VmManagerError::MigrationError(format!(
-                    "failed to read {}: {e}",
-                    events_path.display()
-                ))
-            })?;
-            let failure = match migration_events(&events).into_iter().nth(earlier) {
+            let migrations = read_migration_events(events_path).await?;
+            let failure = match migrations.into_iter().nth(earlier) {
                 Some(MigrationEvent::Finished) => return Ok(()),
                 Some(MigrationEvent::Ended(event)) => format!("Cloud Hypervisor reported {event}"),
                 Some(MigrationEvent::Started) | None if vmm_alive => {
@@ -522,29 +508,6 @@ impl VmManager {
                 self.log_path(vm_id).display()
             )));
         }
-    }
-
-    /// Wait for a VMM without the event monitor to exit, which it does once a
-    /// migration out succeeds. One that fails leaves the VM running here, which
-    /// only shows as the VMM outliving the migration's timeout.
-    async fn wait_for_vmm_exit(
-        vm_id: &str,
-        socket_path: &PathBuf,
-        timeout_secs: Option<i64>,
-    ) -> Result<(), VmManagerError> {
-        // Cloud Hypervisor's default migration timeout is an hour.
-        let timeout_secs = timeout_secs.unwrap_or(3600);
-        let deadline =
-            tokio::time::Instant::now() + Duration::from_secs(timeout_secs.unsigned_abs() + 60);
-        while Self::vmm_is_up(socket_path).await {
-            if tokio::time::Instant::now() >= deadline {
-                return Err(VmManagerError::MigrationError(format!(
-                    "VM {vm_id} is still on this node {timeout_secs}s after its migration started"
-                )));
-            }
-            sleep(MIGRATION_POLL_INTERVAL).await;
-        }
-        Ok(())
     }
 
     /// Whether the Cloud Hypervisor at `socket_path` is still up: one that has
@@ -573,6 +536,14 @@ enum MigrationEvent {
     Finished,
     /// `migration-failed` or `migration-cancelled`.
     Ended(String),
+}
+
+/// The [`migration_events`] in the event monitor output at `path`.
+async fn read_migration_events(path: &Path) -> Result<Vec<MigrationEvent>, VmManagerError> {
+    let events = tokio::fs::read(path).await.map_err(|e| {
+        VmManagerError::MigrationError(format!("failed to read {}: {e}", path.display()))
+    })?;
+    Ok(migration_events(&events))
 }
 
 /// One item per migration out the event monitor output in `events` lists, in

@@ -347,39 +347,6 @@ impl VmManager {
         serde_json::from_str(&body)
             .map_err(|e| VmManagerError::ProcessError(format!("unexpected vm.info: {e}")))
     }
-
-    /// Whether the Cloud Hypervisor serving `socket_path` was started with
-    /// `--no-shutdown`. Every process this node starts is (see
-    /// [`Self::spawn_cloud_hypervisor`]), but one that survived a restart from
-    /// an older qarax-node may not be: powering its guest off would end the
-    /// process, so the VM could not be started again.
-    pub(super) async fn keeps_vm_after_guest_power_off(socket_path: &PathBuf) -> bool {
-        let ping = match Self::send_api_request(socket_path, "GET", "/api/v1/vmm.ping", None)
-            .await
-            .and_then(|body| {
-                serde_json::from_str::<models::VmmPingResponse>(&body)
-                    .map_err(|e| VmManagerError::ProcessError(format!("unexpected vmm.ping: {e}")))
-            }) {
-            Ok(ping) => ping,
-            Err(e) => {
-                warn!(
-                    "Cloud Hypervisor at {} did not answer vmm.ping: {e}",
-                    socket_path.display()
-                );
-                return false;
-            }
-        };
-        let pid = ping.pid;
-        match tokio::fs::read(format!("/proc/{pid}/cmdline")).await {
-            Ok(cmdline) => cmdline
-                .split(|b| *b == 0)
-                .any(|arg| arg == b"--no-shutdown"),
-            Err(e) => {
-                warn!("Failed to read the command line of Cloud Hypervisor PID {pid}: {e}");
-                false
-            }
-        }
-    }
 }
 
 /// Whether a TCP socket listens on `port`, per /proc/net/tcp and, on a

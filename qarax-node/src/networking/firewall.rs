@@ -314,8 +314,7 @@ struct Rule {
 impl TryFrom<&VmFirewallRule> for Rule {
     type Error = anyhow::Error;
 
-    /// Anything not understood is an error, never a broader rule: a control
-    /// plane newer than this node may send values it doesn't know.
+    /// Anything not understood is an error, never a broader rule.
     fn try_from(rule: &VmFirewallRule) -> Result<Self> {
         let direction = match FirewallDirection::try_from(rule.direction) {
             Ok(FirewallDirection::Ingress) => Direction::Ingress,

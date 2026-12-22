@@ -238,10 +238,6 @@ fn refusal(status: tonic::Status) -> Error {
     match status.code() {
         // The node doesn't run the VM, or it doesn't run.
         tonic::Code::NotFound | tonic::Code::FailedPrecondition => Error::Conflict(message),
-        // Nodes upgrade separately from the control plane.
-        tonic::Code::Unimplemented => Error::Conflict(
-            "the VM's node is older than this qarax: upgrade qarax-node on its host".into(),
-        ),
         // The agent isn't listening yet, as while its VM boots, or the node
         // can't be reached.
         tonic::Code::Unavailable => Error::ServiceUnavailable(message),

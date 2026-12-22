@@ -141,13 +141,6 @@ pub(crate) fn data_disks(
 /// of the source's (by id), each with the addresses its guest is to take, its
 /// copies of the source's data disks, and its hostname.
 pub(crate) fn fork_config(source: &ProtoVmConfig, fork: &Fork) -> Result<ProtoVmConfig, VmmError> {
-    // A control plane older than the fork's identity sends none.
-    if fork.hostname.is_empty() {
-        return Err(VmmError::InvalidConfig(format!(
-            "fork {} has no hostname: upgrade qarax",
-            fork.vm_id
-        )));
-    }
     let ids = |networks: &[ProtoNetConfig]| {
         let mut ids: Vec<String> = networks.iter().map(|net| net.id.clone()).collect();
         ids.sort();
@@ -657,15 +650,6 @@ mod tests {
                 Err(VmmError::InvalidConfig(_))
             ));
         }
-        // From a control plane that names no fork.
-        let unnamed = Fork {
-            hostname: String::new(),
-            ..fork(own)
-        };
-        assert!(matches!(
-            fork_config(&source, &unnamed),
-            Err(VmmError::InvalidConfig(_))
-        ));
     }
 
     #[test]
