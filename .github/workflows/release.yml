@@ -1,8 +1,9 @@
 name: Release
 
 # Publishes a version: pushing a tag vX.Y.Z (matching the crates' version)
-# builds the release binaries, publishes them with checksums as the GitHub
-# release vX.Y.Z (notes from CHANGELOG.md), and pushes the control-plane image
+# builds the release binaries and the CLI for macOS, publishes them with
+# checksums as the GitHub release vX.Y.Z (notes from CHANGELOG.md), and pushes
+# the control-plane image
 # ghcr.io/<owner>/qarax:vX.Y.Z. appliance-release.yml publishes the node
 # appliance image for the same tag.
 on:
@@ -16,8 +17,13 @@ env:
   TARGET_TRIPLE: x86_64-unknown-linux-musl
 
 jobs:
+  cli-macos:
+    name: CLI for macOS
+    uses: ./.github/workflows/cli-macos.yml
+
   release:
     name: Publish release
+    needs: cli-macos
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -46,6 +52,11 @@ jobs:
       - name: Build release binaries
         run: make build-release
 
+      - uses: actions/download-artifact@v8
+        with:
+          name: cli-macos
+          path: cli-macos
+
       - name: Package
         run: |
           name="qarax-${GITHUB_REF_NAME}-x86_64-linux-musl"
@@ -58,6 +69,9 @@ jobs:
             deployments/qarax-node.service "dist/${name}/"
           tar -C dist -czf "dist/${name}.tar.gz" "${name}"
           rm -r "dist/${name}"
+          # Artifacts lose the executable bit.
+          chmod +x cli-macos/qarax
+          tar -C cli-macos -czf "dist/qarax-cli-${GITHUB_REF_NAME}-aarch64-apple-darwin.tar.gz" qarax
           (cd dist && sha256sum -- * > SHA256SUMS)
 
       - uses: docker/setup-buildx-action@v4

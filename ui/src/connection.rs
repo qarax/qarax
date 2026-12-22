@@ -12,13 +12,17 @@ impl Connection {
     /// `QARAX_SERVER` and `QARAX_TOKEN` over `~/.config/qarax/config.toml`,
     /// and the CLI's default server without either.
     pub fn from_cli_config() -> anyhow::Result<Self> {
+        use etcetera::BaseStrategy;
+
         #[derive(serde::Deserialize, Default)]
         struct Config {
             server: Option<String>,
             token: Option<String>,
         }
 
-        let path = dirs::config_dir().map(|dir| dir.join("qarax").join("config.toml"));
+        let path = etcetera::choose_base_strategy()
+            .ok()
+            .map(|base| base.config_dir().join("qarax").join("config.toml"));
         let config = match path {
             Some(path) if path.exists() => {
                 let text = std::fs::read_to_string(&path)?;

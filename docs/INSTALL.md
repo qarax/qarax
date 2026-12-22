@@ -13,13 +13,15 @@ database, and the nodes that run VMs. For a local stack on one machine, use
   with `qarax-node` (gRPC, port 50051), Cloud Hypervisor, Firecracker and
   erofs-utils. The control plane installs and upgrades it over SSH. Nodes reach
   each other on port 10809 (NBD) to copy backups between hosts.
-- **The CLI**, `qarax`, wherever you manage qarax from.
+- **The CLI**, `qarax`, wherever you manage qarax from: Linux, or a Mac with
+  Apple silicon.
 
 Each release `vX.Y.Z` publishes:
 
 | Artifact | Where |
 |---|---|
 | `qarax-vX.Y.Z-x86_64-linux-musl.tar.gz`: the four static binaries (`bin/`), `configuration/`, `gen-node-tls.sh`, the systemd units and the changelog | GitHub release `vX.Y.Z`, with `SHA256SUMS` |
+| `qarax-cli-vX.Y.Z-aarch64-apple-darwin.tar.gz`: the CLI for Macs with Apple silicon (see the [CLI README](../cli/README.md#install)) | The same GitHub release |
 | Control-plane image | `ghcr.io/qarax/qarax:vX.Y.Z` |
 | Node appliance image | `ghcr.io/qarax/qarax-vmm-host:vX.Y.Z` |
 
