@@ -273,7 +273,6 @@ pub struct BackupListQuery {
             crate::model::jobs::JobStatus,
             crate::model::jobs::JobType,
             crate::model::backups::Backup,
-            crate::model::backups::BackupStatus,
             crate::model::backups::BackupType,
             crate::model::snapshots::Snapshot,
             crate::model::snapshots::SnapshotStatus,

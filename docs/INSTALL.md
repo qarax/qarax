@@ -40,8 +40,7 @@ from them, on a machine you trust:
 `node-tls/control-plane/` goes to the control plane (step 3), and
 `node-tls/nodes/ADDRESS/` to each node (step 4). Keep `node-tls/ca-key.pem`
 off the hosts. To add a node later, run the script again with its address:
-it reuses the CA, and issues what is missing (such as client certificates, to
-a directory made before nodes had them) without touching the rest.
+it issues the node's certificates from the same CA without touching the rest.
 
 ## 2. Database
 

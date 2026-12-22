@@ -3,17 +3,15 @@ use sqlx::PgPool;
 use uuid::Uuid;
 
 use crate::pagination::PageRequest;
-pub use qarax_api::backups::{Backup, BackupStatus, BackupType};
+pub use qarax_api::backups::{Backup, BackupType};
 
 struct BackupRow {
     pub id: Uuid,
     pub name: String,
     pub backup_type: BackupType,
-    pub status: BackupStatus,
     pub vm_id: Option<Uuid>,
     pub snapshot_id: Option<Uuid>,
     pub storage_object_id: Uuid,
-    pub error_message: Option<String>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
 }
@@ -24,11 +22,9 @@ impl From<BackupRow> for Backup {
             id: row.id,
             name: row.name,
             backup_type: row.backup_type,
-            status: row.status,
             vm_id: row.vm_id,
             snapshot_id: row.snapshot_id,
             storage_object_id: row.storage_object_id,
-            error_message: row.error_message,
             created_at: row.created_at,
             updated_at: row.updated_at,
         }
@@ -43,23 +39,19 @@ pub struct NewBackup {
     pub storage_object_id: Uuid,
 }
 
-/// Record a backup whose data is already stored. Backups are only recorded
-/// once complete, so this version writes every one as `READY`: `CREATING`,
-/// `FAILED` and `error_message` stay in the schema and API for compatibility.
+/// Record a backup whose data is already stored.
 pub async fn create(pool: &PgPool, new_backup: &NewBackup) -> Result<Backup, sqlx::Error> {
     let row = sqlx::query_as!(
         BackupRow,
         r#"
-INSERT INTO backups (id, name, backup_type, status, vm_id, snapshot_id, storage_object_id)
-VALUES ($1, $2, $3, 'READY', $4, $5, $6)
+INSERT INTO backups (id, name, backup_type, vm_id, snapshot_id, storage_object_id)
+VALUES ($1, $2, $3, $4, $5, $6)
 RETURNING id,
           name,
           backup_type AS "backup_type: _",
-          status AS "status: _",
           vm_id,
           snapshot_id,
           storage_object_id,
-          error_message,
           created_at,
           updated_at
         "#,
@@ -83,11 +75,9 @@ pub async fn get(pool: &PgPool, backup_id: Uuid) -> Result<Backup, sqlx::Error> 
 SELECT id,
        name,
        backup_type AS "backup_type: _",
-       status AS "status: _",
        vm_id,
        snapshot_id,
        storage_object_id,
-       error_message,
        created_at,
        updated_at
 FROM backups
@@ -189,8 +179,8 @@ ON CONFLICT (id) DO NOTHING
     .await?;
     sqlx::query!(
         r#"
-INSERT INTO backups (id, name, backup_type, status, storage_object_id, created_at)
-VALUES ($1, $2, 'DATABASE', 'READY', $3, $4)
+INSERT INTO backups (id, name, backup_type, storage_object_id, created_at)
+VALUES ($1, $2, 'DATABASE', $3, $4)
 ON CONFLICT (id) DO NOTHING
         "#,
         record.id,
@@ -216,11 +206,9 @@ pub async fn list(
 SELECT id,
        name,
        backup_type AS "backup_type: _",
-       status AS "status: _",
        vm_id,
        snapshot_id,
        storage_object_id,
-       error_message,
        created_at,
        updated_at
 FROM backups

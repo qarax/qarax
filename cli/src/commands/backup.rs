@@ -105,7 +105,6 @@ row!(Backup, |backup| {
     "ID": backup.id,
     "Name": backup.name,
     "Type": backup.backup_type,
-    "Status": backup.status,
     "VM": or_dash(backup.vm_id),
     "Created": backup.created_at,
 });

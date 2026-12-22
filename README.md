@@ -107,8 +107,7 @@ its CA. Each node needs a server certificate for the address its host is
 registered under (`--address`) and a client certificate for reaching other
 nodes, and the control plane needs a client certificate.
 `scripts/gen-node-tls.sh` makes them all; run it again with more nodes to issue
-theirs from the same CA, or on a directory made before nodes had client
-certificates to add them:
+theirs from the same CA:
 
 ```bash
 scripts/gen-node-tls.sh ./node-tls 10.0.0.42 node-02.example.com

@@ -199,8 +199,6 @@ paths:
           description: Backup and its stored data deleted
         '404':
           description: Backup not found
-        '409':
-          description: Backup is still being created
         '422':
           description: No UP host can reach the VM snapshot
         '500':
@@ -241,7 +239,7 @@ paths:
         '404':
           description: Backup or storage pool not found
         '422':
-          description: Not a ready VM backup, or a storage pool it can't be copied to
+          description: Not a VM backup, or a storage pool it can't be copied to
         '500':
           description: Internal server error
   /v1/backups/{backup_id}/restore:
@@ -3787,11 +3785,11 @@ components:
       - backup
     Backup:
       type: object
+      description: 'A finished backup: one is only recorded once its data is stored.'
       required:
       - id
       - name
       - backup_type
-      - status
       - storage_object_id
       - created_at
       - updated_at
@@ -3801,10 +3799,6 @@ components:
         created_at:
           type: string
           format: date-time
-        error_message:
-          type:
-          - string
-          - 'null'
         id:
           type: string
           format: uuid
@@ -3815,8 +3809,6 @@ components:
           - string
           - 'null'
           format: uuid
-        status:
-          $ref: '#/components/schemas/BackupStatus'
         storage_object_id:
           type: string
           format: uuid
@@ -3844,12 +3836,6 @@ components:
           type:
           - string
           - 'null'
-    BackupStatus:
-      type: string
-      enum:
-      - creating
-      - ready
-      - failed
     BackupType:
       type: string
       enum:
@@ -4654,12 +4640,10 @@ components:
     HostStatus:
       type: string
       enum:
-      - unknown
       - down
       - fenced
       - installing
       - installation_failed
-      - initializing
       - maintenance
       - up
     Hypervisor:

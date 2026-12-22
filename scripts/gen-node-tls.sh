@@ -4,9 +4,8 @@
 # client certificate and, for each NODE, a server certificate valid for that
 # address (the one the host is registered under, a DNS name or an IP address)
 # and a client certificate, which it presents to other nodes' NBD servers when
-# it copies a backup from them. Run again with more nodes, or on a directory
-# from before nodes had client certificates, it issues what is missing from the
-# same CA and leaves what exists alone.
+# it copies a backup from them. Run again with more nodes, it issues theirs from
+# the same CA and leaves what exists alone.
 #
 #   DIR/ca-cert.pem, DIR/ca-key.pem   the CA; keep the key off the hosts
 #   DIR/control-plane/                the control plane's node_tls_dir
@@ -65,8 +64,6 @@ for node in "$@"; do
 		sign "nodes/$node/server-cert.pem" "nodes/$node/server-key.pem" "$node" \
 			"basicConstraints=CA:FALSE\nkeyUsage=critical,digitalSignature\nextendedKeyUsage=serverAuth\nsubjectAltName=$san"
 		cp ca-cert.pem "nodes/$node/"
-	fi
-	if [ ! -f "nodes/$node/client-key.pem" ]; then
 		key "nodes/$node/client-key.pem"
 		sign "nodes/$node/client-cert.pem" "nodes/$node/client-key.pem" "$node" \
 			'basicConstraints=CA:FALSE\nkeyUsage=critical,digitalSignature\nextendedKeyUsage=clientAuth'

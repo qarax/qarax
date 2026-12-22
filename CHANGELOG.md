@@ -166,9 +166,11 @@ These need action if you ran a build from before them:
 - Each node has a client certificate (`client-cert.pem` and `client-key.pem`
   in its TLS directory), which it presents to other nodes, and serves NBD on
   port 10809, which the other nodes must reach, to copy backups between hosts.
-  Run `scripts/gen-node-tls.sh` again on your certificate directory with the
-  same nodes: it adds their client certificates and leaves the rest alone.
-  Then copy each node's two new files to its TLS directory.
+  Make new certificates with `scripts/gen-node-tls.sh` in a new directory, and
+  replace the control plane's and the nodes' with them.
+- Backups have no `status` or `error_message`: one is only recorded once its
+  data is stored. No host is `unknown` or `initializing`, so hosts no longer
+  have those statuses.
 - The control plane's database pool follows `database.max_connections` (50
   in `production.yaml`) and `database_name`. It was 10 connections whatever
   the setting said, on the database named after the user. Postgres's own

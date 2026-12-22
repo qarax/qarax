@@ -116,12 +116,7 @@ async fn test_update_host_status_is_limited_to_operator_statuses() {
             .send()
     };
 
-    for status in [
-        "installing",
-        "installation_failed",
-        "initializing",
-        "unknown",
-    ] {
+    for status in ["installing", "installation_failed"] {
         let response = set_status(status).await.unwrap();
         assert_eq!(
             response.status(),

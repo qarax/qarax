@@ -103,7 +103,6 @@ async def test_vm_backup_lifecycle(client, backup_storage_pool):
             client, vm_id, backup_storage_pool, f"e2e-vm-backup-{uuid.uuid4().hex[:8]}"
         )
         assert backup["backup_type"] == "vm"
-        assert backup["status"] == "ready"
         assert backup["vm_id"] == vm_id
         assert backup["snapshot_id"] is not None
 
@@ -148,7 +147,6 @@ async def test_database_backup_restore(client, backup_storage_pool):
             client, backup_storage_pool, f"e2e-db-backup-{uuid.uuid4().hex[:8]}"
         )
         assert backup["backup_type"] == "database"
-        assert backup["status"] == "ready"
 
         after_id = await client.post(
             "/instance-types",
@@ -253,7 +251,6 @@ async def _backup_and_copy(client, vm_id, from_pool, to_pool, copy_name):
     )
     await wait_for_job(client, accepted["job_id"])
     (copy,) = (await client.get(f"/backups?name={copy_name}"))["items"]
-    assert copy["status"] == "ready", copy
     assert copy["vm_id"] == vm_id
     assert copy["id"] != backup["id"]
     return backup, copy

@@ -27,14 +27,12 @@
             "name": "host_status",
             "kind": {
               "Enum": [
-                "UNKNOWN",
                 "DOWN",
+                "FENCED",
                 "INSTALLING",
                 "INSTALLATION_FAILED",
-                "INITIALIZING",
-                "UP",
                 "MAINTENANCE",
-                "FENCED"
+                "UP"
               ]
             }
           }
