@@ -677,7 +677,7 @@ service VmService {
   // through VmConfig.image.
   rpc ImportErofsImage(ImportErofsImageRequest) returns (ImportErofsImageResponse) {}
 
-  // Storage pool lifecycle (mount NFS, log in to an iSCSI target, create a local dir)
+  // Storage pool lifecycle (mount NFS, connect to an iSCSI or NVMe/TCP target, create a local dir)
   rpc AttachStoragePool(AttachStoragePoolRequest) returns (AttachStoragePoolResponse) {}
   rpc DetachStoragePool(DetachStoragePoolRequest) returns (google.protobuf.Empty) {}
 
@@ -840,7 +840,8 @@ enum StoragePoolKind {
 // The config_json field carries pool-type-specific configuration:
 //   LOCAL:     {"path": "/var/lib/qarax/storage/..."}
 //   NFS:       {"url": "nfs-server:/export/path"}
-//   BLOCK:     {"portal": "10.0.0.5:3260", "iqn": "iqn.2024-01.qarax:target0"}
+//   BLOCK:     {"transport": "iscsi", "portal": "10.0.0.5:3260", "iqn": "iqn.2024-01.qarax:target0"}
+//              {"transport": "nvme_tcp", "portal": "10.0.0.5:4420", "nqn": "nqn.2024-01.qarax:subsystem0"}
 message AttachStoragePoolRequest {
   string pool_id    = 1;   // UUID of the storage pool
   StoragePoolKind pool_kind = 2;

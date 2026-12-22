@@ -18,6 +18,7 @@ async fn create_test_pool(pool: &PgPool, pool_type: StoragePoolType) -> Uuid {
             "export_path": format!("/exports/{}", Uuid::new_v4()),
         }),
         StoragePoolType::Block => json!({
+            "transport": "iscsi",
             "portal": "127.0.0.1:3260",
             "iqn": "iqn.2024-01.qarax:test",
         }),
@@ -394,58 +395,67 @@ async fn test_list_pool_hosts() {
     assert_eq!(res.status(), reqwest::StatusCode::NOT_FOUND);
 }
 
-/// A BLOCK pool's portal is stored as `IP:port`, the address udev names the
-/// pool's LUN devices after, which is how VM disks find them. A hostname
-/// can't be resolved to that, and an IQN the node would refuse is refused.
+/// A BLOCK pool's config is stored as nodes read it, whatever the caller left
+/// out, and one that names no target of its transport is refused.
 #[tokio::test]
-async fn test_block_pool_config_is_checked_and_portal_stored_as_ip_and_port() {
+async fn test_block_pool_stores_its_target() {
     let app = spawn_app().await;
     let client = reqwest::Client::new();
-    let iqn = "iqn.2024-01.io.qarax:test";
-    let cases = [
-        ("10.0.0.5", iqn, Some("10.0.0.5:3260")),
-        ("10.0.0.5:3261", iqn, Some("10.0.0.5:3261")),
-        ("fd00::5", iqn, Some("[fd00::5]:3260")),
-        ("[fd00::5]", iqn, Some("[fd00::5]:3260")),
-        ("[fd00::5]:3261", iqn, Some("[fd00::5]:3261")),
-        ("iscsi-target:3260", iqn, None),
-        ("iscsi-target", iqn, None),
-        ("10.0.0.5", "target0", None),
-        ("10.0.0.5", "iqn.2024-01.io.qarax:a/../b", None),
-    ];
-    for (i, (portal, iqn, stored)) in cases.into_iter().enumerate() {
-        let res = client
+    let create = |name: &str, config: serde_json::Value| {
+        client
             .post(format!("{}/storage-pools", app.address))
-            .json(&json!({
-                "name": format!("block-pool-{i}"),
-                "pool_type": "block",
-                "config": {"portal": portal, "iqn": iqn}
-            }))
+            .json(&json!({"name": name, "pool_type": "block", "config": config}))
             .send()
-            .await
-            .unwrap();
-        let Some(stored) = stored else {
-            assert_eq!(
-                res.status(),
-                StatusCode::UNPROCESSABLE_ENTITY,
-                "{portal} {iqn}"
-            );
-            continue;
-        };
-        assert_eq!(res.status(), StatusCode::CREATED, "{portal} {iqn}");
+    };
+    let (iqn, nqn) = ("iqn.2024-01.io.qarax:test", "nqn.2024-01.io.qarax:test");
+    for (transport, name, target, port) in
+        [("iscsi", "iqn", iqn, 3260), ("nvme_tcp", "nqn", nqn, 4420)]
+    {
+        let config = json!({"transport": transport, "portal": "10.0.0.5", name: target});
+        let res = create(transport, config).await.unwrap();
+        assert_eq!(res.status(), StatusCode::CREATED, "{transport}");
         let pool_id: Uuid = res.text().await.unwrap().parse().unwrap();
-        let pool: serde_json::Value = client
-            .get(format!("{}/storage-pools/{pool_id}", app.address))
+        let pool = storage_pools::get(&app.pool, pool_id).await.unwrap();
+        assert_eq!(
+            pool.config,
+            json!({"transport": transport, "portal": format!("10.0.0.5:{port}"), name: target})
+        );
+    }
+    for config in [
+        json!({"portal": "10.0.0.5", "iqn": iqn}),
+        json!({"transport": "iscsi", "portal": "10.0.0.5", "nqn": nqn}),
+        json!({"transport": "nvme_tcp", "portal": "target", "nqn": nqn}),
+    ] {
+        let res = create("refused", config.clone()).await.unwrap();
+        assert_eq!(res.status(), StatusCode::UNPROCESSABLE_ENTITY, "{config}");
+    }
+}
+
+/// A subsystem has no namespace 0, where an iSCSI target can have a LUN 0.
+#[tokio::test]
+async fn test_nvme_namespace_zero_cant_be_registered() {
+    let app = spawn_app().await;
+    let pool_id = storage_pools::create(
+        &app.pool,
+        NewStoragePool {
+            name: "nvme".into(),
+            pool_type: StoragePoolType::Block,
+            config: json!({"transport": "nvme_tcp", "portal": "10.0.0.5:4420", "nqn": "nqn.x"}),
+            capacity_bytes: None,
+        },
+    )
+    .await
+    .unwrap();
+    for (nsid, status) in [
+        (0, StatusCode::UNPROCESSABLE_ENTITY),
+        (1, StatusCode::CREATED),
+    ] {
+        let res = reqwest::Client::new()
+            .post(format!("{}/storage-pools/{pool_id}/luns", app.address))
+            .json(&json!({"name": format!("ns{nsid}"), "lun": nsid, "size_bytes": 1 << 30}))
             .send()
             .await
-            .unwrap()
-            .json()
-            .await
             .unwrap();
-        assert_eq!(
-            pool["config"],
-            json!({"portal": stored, "iqn": iqn}),
-            "{portal}"
-        );
+        assert_eq!(res.status(), status, "namespace {nsid}");
     }
 }

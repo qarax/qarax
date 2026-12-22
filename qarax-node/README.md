@@ -45,7 +45,7 @@ Env vars: `RUST_LOG` (tracing filter), `INSECURE_REGISTRIES` (`--insecure-regist
 | `mkfs.erofs`, `dump.erofs`, `fsck.erofs` (erofs-utils 1.9.4 or later) | For OCI images | Flatten an image into EROFS, preflight and commit it |
 | `iptables`, `nft`, `ip` | For networking | NAT, VPC isolation and VM firewall rules; TAP and VXLAN devices |
 
-Kernel modules: `kvm`, `kvm_intel` (or `kvm_amd`), `vhost_net`, `tap`, `tun`. For lazy OCI images: `ublk_drv`.
+Kernel modules: `kvm`, `kvm_intel` (or `kvm_amd`), `vhost_net`, `tap`, `tun`. For lazy OCI images: `ublk_drv`. For NVMe/TCP storage pools: `nvme_tcp`.
 
 ## Storage backends
 
@@ -53,7 +53,9 @@ Three pool types, each implementing attach/detach:
 
 - **local** -- Creates a directory at the configured path or `/var/lib/qarax/pools/{pool_id}`. Files are served directly.
 - **nfs** -- Mounts an NFS share at `/var/lib/qarax/pools/{pool_id}`.
-- **block** -- Logs in to an iSCSI target, whose LUNs VMs open as `/dev/disk/by-path` devices.
+- **block** -- Connects to a target, whose disks VMs open as block devices. The pool's config has its `transport`:
+  - `iscsi`: `iscsiadm` logs in to the target. VMs open its LUNs by the `/dev/disk/by-path` links udev makes.
+  - `nvme_tcp`: the kernel connects to the subsystem, without `nvme-cli`. VMs open its namespaces by `/dev/disk/by-nqn` links, which take the udev rule [`nvme-namespaces.rules`](../deployments/nvme-namespaces.rules): the appliance image has it, install it on any other host. When the target goes away, the guests' I/O waits until it is back. For a target that lists the hosts it lets in, the node logs its host NQN when it attaches the pool: it is made from `/etc/machine-id`, and stays the same.
 
 ## Networking
 

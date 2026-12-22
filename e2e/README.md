@@ -12,8 +12,8 @@ persistence round trips belong in `qarax/tests/api/*.rs`, which run on every PR.
 
 `run_e2e_tests.sh` starts these compose services and registers both nodes as
 UP hosts (`setup_host.sh`) before pytest runs. `nfs-server`, `qarax-node-2`,
-`bootc-vm` and `iscsi-target` sit behind compose profiles, so `make run-local`
-(same compose project) leaves them out; the runner names them, which enables
+`bootc-vm`, `iscsi-target` and `nvme-target` sit behind compose profiles, so
+`make run-local` (same compose project) leaves them out; the runner names them, which enables
 them:
 
 - **qarax**: control plane on `:8000`, with API token auth enabled
@@ -29,6 +29,9 @@ them:
 - **iscsi-target** (with `bootc-vm`): a LIO iSCSI target for BLOCK storage
   pools. Only `bootc-vm` can log in to it: the kernel's iSCSI initiator works
   only in the host network namespace, not in the node containers'
+- **nvme-target** (with `bootc-vm`): an NVMe/TCP target for BLOCK storage pools,
+  from the host kernel's `nvmet`. The node containers have no udev to name its
+  namespaces, so only `bootc-vm` uses it
 
 VMs boot the Cloud Hypervisor test kernel with a BusyBox initramfs that runs
 `qarax-init` and dropbear, built in `Dockerfile.qarax-node`.
@@ -82,7 +85,7 @@ locally: `E2E_SHARD=2/5 ./run_e2e_tests.sh`.
 |------|--------|
 | `test_auth.py` | The deployed API rejects requests without a token |
 | `test_backups.py` | VM and database backups: create, restore, delete removes stored data |
-| `test_block_storage.py` | A BLOCK (iSCSI) pool attaches to the bootc microVM node, and a VM there boots with a LUN as its disk (`ENABLE_BOOTC_UPGRADE_E2E=1`; CI's `bootc` shard) |
+| `test_block_storage.py` | A BLOCK pool, over iSCSI and over NVMe/TCP, attaches to the bootc microVM node, a VM there boots with one of its disks, and detaching the pool takes the disk from the node (`ENABLE_BOOTC_UPGRADE_E2E=1`; CI's `bootc` shard) |
 | `test_console.py` | A VM's console connection, with the token as a WebSocket subprotocol as a browser sends it, reaches its serial console, or its virtio console when the guest's console is hvc0 |
 | `test_cloud_init.py` | Cloud-init seed image written on start and removed on delete (Cloud Hypervisor) |
 | `test_disk_resize.py` | Disk resize on a Shutdown VM grows the backing file on the node |

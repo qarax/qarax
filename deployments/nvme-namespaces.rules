@@ -1,0 +1,4 @@
+# Name an NVMe namespace after its subsystem and its ID there, which are the same
+# on every host, unlike nvme0n1. VMs open the namespaces of an NVMe/TCP storage
+# pool by this name.
+ACTION!="remove", SUBSYSTEM=="block", ENV{DEVTYPE}=="disk", KERNEL=="nvme*[0-9]n*[0-9]", ATTRS{subsysnqn}=="nqn.*", ATTR{nsid}=="?*", SYMLINK+="disk/by-nqn/$attr{subsysnqn}-ns-$attr{nsid}"

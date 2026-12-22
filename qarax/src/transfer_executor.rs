@@ -50,7 +50,7 @@ pub trait TransferExecutor: Send + Sync {
 /// to download or copy files on any host attached to the pool.
 pub struct FilesystemTransferExecutor;
 
-/// Executor for BLOCK pools, whose objects are iSCSI LUNs rather than files.
+/// Executor for BLOCK pools, whose objects are disks of a target rather than files.
 pub struct UnsupportedTransferExecutor;
 
 #[async_trait]

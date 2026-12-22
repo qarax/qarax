@@ -24,6 +24,8 @@ qarax uses **bootc** (bootable containers) to deploy VMM hosts. This provides:
   ublk_drv, which CentOS Stream 10 marks a technology preview (it taints the kernel); load it,
   with a file in `/etc/modules-load.d`, for qarax-node to serve lazy EROFS images
   ([docs/OCI_IMAGES.md](../docs/OCI_IMAGES.md#lazy-loading))
+- `nvme-namespaces.rules`: udev rule that names NVMe namespaces after their subsystem, as VMs open
+  those of NVMe/TCP storage pools
 - `README.md`: This file
 
 ## Building the Image

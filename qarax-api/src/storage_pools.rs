@@ -30,7 +30,8 @@ impl StoragePoolType {
     /// Whether this pool type represents shared storage accessible from multiple hosts.
     ///
     /// NFS pools are accessible from multiple hosts at the same path.
-    /// BLOCK pools are iSCSI targets, reachable from any initiator on the network.
+    /// BLOCK pools are iSCSI targets or NVMe/TCP subsystems, reachable from any
+    /// host on the network.
     /// Local pools are host-specific and must be attached explicitly.
     pub fn is_shared(&self) -> bool {
         matches!(self, StoragePoolType::Nfs | StoragePoolType::Block)
@@ -105,8 +106,9 @@ pub struct CreateDiskResponse {
 pub struct RegisterLunRequest {
     /// Human-readable name for the resulting storage object.
     pub name: String,
-    /// LUN number exported by the iSCSI target for this disk.
+    /// The disk's number on the pool's target: its LUN on an iSCSI target, its
+    /// namespace ID in an NVMe subsystem.
     pub lun: u32,
-    /// Logical size of the LUN in bytes. Informational (reported back to clients).
+    /// Logical size of the disk in bytes. Informational (reported back to clients).
     pub size_bytes: i64,
 }

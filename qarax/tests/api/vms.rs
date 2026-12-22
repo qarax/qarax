@@ -793,7 +793,7 @@ async fn test_block_disk_has_one_writer_even_with_concurrent_attachments() {
         storage_pools::NewStoragePool {
             name: "block-pool".into(),
             pool_type: storage_pools::StoragePoolType::Block,
-            config: json!({"portal": "127.0.0.1:3260", "iqn": "iqn.2026-10.qarax:test"}),
+            config: json!({"transport": "iscsi", "portal": "127.0.0.1:3260", "iqn": "iqn.2026-10.qarax:test"}),
             capacity_bytes: None,
         },
     )

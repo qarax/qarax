@@ -1386,7 +1386,7 @@ impl NodeClient {
         Ok(())
     }
 
-    /// Attach a storage pool on the node (mount NFS, log in to an iSCSI target, create a local dir).
+    /// Attach a storage pool on the node (mount NFS, connect to an iSCSI or NVMe/TCP target, create a local dir).
     /// Returns an error if the pool kind is unrecognised or the underlying operation fails.
     #[instrument(skip(self))]
     pub async fn attach_storage_pool(

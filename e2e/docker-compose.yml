@@ -3,7 +3,7 @@
 #   e2e         nfs-server (NFS storage-pool tests)
 #   multi-node  qarax-node-2 (two-host tests)
 #   bootc       bootc-vm (node upgrade and BLOCK storage tests)
-#   block       iscsi-target (BLOCK storage tests)
+#   block       iscsi-target, nvme-target (BLOCK storage tests)
 # Tear everything down with: docker compose --profile '*' down -v
 services:
   nfs-server:
@@ -44,6 +44,27 @@ services:
     # target starts, unhealthy after ~45 s.
     healthcheck:
       test: [ "CMD", "sh", "-c", "ss -ltn | grep -q :3260" ]
+      start_period: 30s
+      start_interval: 1s
+      interval: 5s
+      timeout: 5s
+      retries: 3
+
+  # The same over NVMe/TCP, from the host kernel's nvmet (configfs).
+  nvme-target:
+    profiles: [ block ]
+    build:
+      context: ..
+      dockerfile: e2e/Dockerfile.nvme-target
+    privileged: true
+    volumes:
+      - nvme_target_storage:/var/lib/qarax-block
+      - /lib/modules:/lib/modules:ro
+      - /sys/kernel/config:/sys/kernel/config
+    environment:
+      SUBSYSTEM_NQN: nqn.2024-01.io.qarax:e2e
+    healthcheck:
+      test: [ "CMD", "sh", "-c", "netstat -ltn | grep -q :4420" ]
       start_period: 30s
       start_interval: 1s
       interval: 5s
@@ -298,3 +319,4 @@ volumes:
   node_tls:
   nfs_export:
   iscsi_target_storage:
+  nvme_target_storage:

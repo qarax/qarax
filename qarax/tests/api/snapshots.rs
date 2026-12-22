@@ -381,7 +381,7 @@ async fn test_backup_copy_refusals() {
     let block = create_pool(json!({
         "name": "copy-block",
         "pool_type": "block",
-        "config": {"portal": "10.0.0.1:3260", "iqn": "iqn.2024-01.qarax:copy"}
+        "config": {"transport": "iscsi", "portal": "10.0.0.1:3260", "iqn": "iqn.2024-01.qarax:copy"}
     }))
     .await;
     let unattached = create_pool(json!({

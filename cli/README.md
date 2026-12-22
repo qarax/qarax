@@ -163,7 +163,8 @@ qarax host gpus node-01
 
 Storage pools group directories where images live on hypervisor hosts.
 
-Pool types: `local`, `nfs`, `block`
+Pool types: `local`, `nfs`, and `block`, which is an iSCSI target (`create iscsi`) or an
+NVMe/TCP subsystem (`create nvme-tcp`)
 
 ```bash
 # Local pool (host-specific, must specify --host)
@@ -173,6 +174,12 @@ qarax storage-pool create local --name local-images \
 # Shared pools (nfs, block) auto-attach all UP hosts
 qarax storage-pool create nfs --name shared-pool \
   --url nfs://10.0.0.5/export/vms
+qarax storage-pool create nvme-tcp --name fast-pool \
+  --portal 10.0.0.5 --nqn nqn.2024-01.com.example:vms
+
+# A block pool's disks are made on its target, then registered: a LUN by its
+# number, a namespace by its ID
+qarax storage-pool register-lun --pool fast-pool --name db-disk --lun 1 --size 100GiB
 ```
 
 ### Networks

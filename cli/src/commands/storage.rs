@@ -86,7 +86,8 @@ enum StoragePoolCommand {
         #[arg(long)]
         preallocate: bool,
     },
-    /// Register a pre-provisioned LUN on a BLOCK pool as a disk storage object
+    /// Register a pre-provisioned LUN of an iSCSI pool, or namespace of an
+    /// NVMe/TCP one, as a disk storage object
     RegisterLun {
         /// Pool name or ID
         #[arg(long)]
@@ -94,10 +95,10 @@ enum StoragePoolCommand {
         /// Name for the resulting disk storage object
         #[arg(long)]
         name: String,
-        /// LUN number on the iSCSI target
+        /// LUN number, or namespace ID
         #[arg(long)]
         lun: u32,
-        /// LUN size (e.g. 1GiB)
+        /// Its size (e.g. 1GiB)
         #[arg(long, value_parser = parse_size)]
         size: i64,
     },
@@ -126,8 +127,8 @@ enum NewPool {
         #[arg(long)]
         url: String,
     },
-    /// An iSCSI target
-    Block {
+    /// An iSCSI target, a BLOCK pool
+    Iscsi {
         #[command(flatten)]
         pool: PoolArgs,
         /// The target portal: an IP address, optionally with a port (default 3260)
@@ -136,6 +137,17 @@ enum NewPool {
         /// The target's IQN
         #[arg(long)]
         iqn: String,
+    },
+    /// An NVMe/TCP subsystem, a BLOCK pool
+    NvmeTcp {
+        #[command(flatten)]
+        pool: PoolArgs,
+        /// The subsystem's portal: an IP address, optionally with a port (default 4420)
+        #[arg(long)]
+        portal: String,
+        /// The subsystem's NQN
+        #[arg(long)]
+        nqn: String,
     },
 }
 
@@ -257,10 +269,16 @@ pub async fn run_pool(
                     serde_json::json!({ "url": url }),
                     None,
                 ),
-                NewPool::Block { pool, portal, iqn } => (
+                NewPool::Iscsi { pool, portal, iqn } => (
                     pool,
                     StoragePoolType::Block,
-                    serde_json::json!({ "portal": portal, "iqn": iqn }),
+                    serde_json::json!({ "transport": "iscsi", "portal": portal, "iqn": iqn }),
+                    None,
+                ),
+                NewPool::NvmeTcp { pool, portal, nqn } => (
+                    pool,
+                    StoragePoolType::Block,
+                    serde_json::json!({ "transport": "nvme_tcp", "portal": portal, "nqn": nqn }),
                     None,
                 ),
             };
