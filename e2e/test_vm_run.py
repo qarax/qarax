@@ -29,6 +29,7 @@ from helpers import (
     qarax_cli,
     remove_file_from_nodes,
     shell,
+    snapshot_pool,
     start_vm,
     up_hosts,
     vm_diagnostics,
@@ -270,12 +271,12 @@ async def claim(client, made, name, template_id):
     return created
 
 
-async def fork_vm(client, made, source, count):
+async def fork_vm(client, made, source, count, **request):
     """Fork the VM run_vm made count times and add the forks to made; returns
     the forks, running VMs. A failure shows what the source's node knows of
     its VM."""
     response = await client.http.post(
-        f"/vms/{source['vm_id']}/fork", json={"count": count}
+        f"/vms/{source['vm_id']}/fork", json={"count": count, **request}
     )
     assert response.status_code == 201, (
         f"{response.text}\n{vm_diagnostics(source['vm_id'])}"
@@ -616,7 +617,8 @@ async def test_a_vm_booted_from_erofs_forks_with_its_files_and_processes(
     each fork runs on its source's pinned image under an overlay root, with
     the files its source wrote there and the processes it ran as they were at
     the fork, since those writes are in guest memory. Its forks outlive it,
-    and forked again it forks from where it is then."""
+    and forked again it forks from where it is then, or from a snapshot, which
+    its forks outlive too."""
     test_id = uuid.uuid4().hex[:8]
     # Each count is renamed into place, so a reader never sees it half written.
     counter = (
@@ -624,8 +626,9 @@ async def test_a_vm_booted_from_erofs_forks_with_its_files_and_processes(
         "mv /root/counter.new /root/counter; sleep 0.1; done' </dev/null >/dev/null 2>&1 &"
     )
 
-    # From its EROFS image, which its host makes: no storage pool.
+    # The pool is the snapshot's: the image is an EROFS one its host makes.
     async with (
+        snapshot_pool(client) as pool_id,
         vm_template(
             client,
             "e2e-run-erofs",
@@ -671,6 +674,20 @@ async def test_a_vm_booted_from_erofs_forks_with_its_files_and_processes(
         # from its memory as it has changed since the first round.
         [again] = await fork_vm(client, made, source, 1)
         assert await sh(client, again["id"], "cat /root/after") == "after"
+
+        snapshots = f"/vms/{source['vm_id']}/snapshots"
+        snapshot = await client.post(
+            snapshots, json={"storage_pool_id": pool_id}, expect=201
+        )
+        await sh(client, source["vm_id"], "echo since > /root/after")
+        [past] = await fork_vm(client, made, source, 1, snapshot_id=snapshot["id"])
+        await client.delete(f"{snapshots}/{snapshot['id']}")
+        assert await sh(client, past["id"], "cat /root/after") == "after"
+        before = int(await sh(client, past["id"], "cat /root/counter"))
+        await asyncio.sleep(1)
+        assert int(await sh(client, past["id"], "cat /root/counter")) > before
+        await sh(client, past["id"], f"echo {past['id']} > /root/state")
+        forks.append(past)
 
         await client.delete(f"/vms/{source['vm_id']}")
         made.remove(f"/vms/{source['vm_id']}")

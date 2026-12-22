@@ -167,9 +167,8 @@ These need action if you ran a build from before them:
   them), and a restore puts them back. Earlier builds restored the memory over
   the disks as they were at the restore, which a guest's page cache and
   filesystems don't match. A VM with a writable disk that can't be copied
-  whole while it runs (qcow2, an OCI image's, or one on an iSCSI pool) can't
-  be snapshotted for now (422). A snapshot taken by an earlier build can't be
-  restored.
+  whole while it runs (qcow2, or one on an iSCSI pool) can't be snapshotted
+  for now (422). A snapshot taken by an earlier build can't be restored.
 - Each node has a client certificate (`client-cert.pem` and `client-key.pem`
   in its TLS directory), which it presents to other nodes, and serves NBD on
   port 10809, which the other nodes must reach, to copy backups between hosts.

@@ -1932,7 +1932,7 @@ pub(crate) async fn create_vm_snapshot(
 /// VM is paused while its disks are copied (a reflink where their filesystem
 /// has them); a paused one stays paused.
 /// Refused for a VM with a writable disk that can't be copied whole while it
-/// runs: a qcow2 disk, an OCI image's, or one on an iSCSI pool.
+/// runs: a qcow2 disk, or one on an iSCSI pool.
 #[utoipa::path(
     post,
     path = "/v1/vms/{vm_id}/snapshots",

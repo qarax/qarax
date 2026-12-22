@@ -3501,7 +3501,7 @@ paths:
         VM is paused while its disks are copied (a reflink where their filesystem
         has them); a paused one stays paused.
         Refused for a VM with a writable disk that can't be copied whole while it
-        runs: a qcow2 disk, an OCI image's, or one on an iSCSI pool.
+        runs: a qcow2 disk, or one on an iSCSI pool.
       operationId: create_snapshot
       parameters:
       - name: vm_id
