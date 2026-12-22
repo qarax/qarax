@@ -18,13 +18,8 @@ env:
   TARGET_TRIPLE: x86_64-unknown-linux-musl
 
 jobs:
-  cli-macos:
-    name: CLI for macOS
-    uses: ./.github/workflows/cli-macos.yml
-
   latest:
     name: Build and Publish Latest Artifacts
-    needs: cli-macos
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -53,14 +48,6 @@ jobs:
           cp target/${TARGET_TRIPLE}/release/qarax-init artifacts/
           cp target/${TARGET_TRIPLE}/release/qarax artifacts/
 
-      - uses: actions/download-artifact@v8
-        with:
-          name: cli-macos
-          path: cli-macos
-
-      - name: Name the macOS CLI after its target
-        run: mv cli-macos/qarax artifacts/qarax-aarch64-apple-darwin
-
       - name: Delete existing latest release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -78,9 +65,32 @@ jobs:
           **Commit:** \`${{ github.sha }}\`
           **Built:** $(date -u +%Y-%m-%dT%H:%M:%SZ)
 
-          \`qarax-aarch64-apple-darwin\` is the CLI for Macs with Apple silicon. The others are static musl binaries for \`${TARGET_TRIPLE}\`." \
+          \`qarax-aarch64-apple-darwin\` is the CLI for Macs with Apple silicon, added once it is built. The others are static musl binaries for \`${TARGET_TRIPLE}\`." \
             artifacts/qarax-server \
             artifacts/qarax-node \
             artifacts/qarax-init \
-            artifacts/qarax \
-            artifacts/qarax-aarch64-apple-darwin
+            artifacts/qarax
+
+  cli-macos:
+    name: CLI for macOS
+    uses: ./.github/workflows/cli-macos.yml
+
+  # On its own, so that the Linux binaries don't wait for a Mac.
+  publish-cli-macos:
+    name: Publish the CLI for macOS
+    needs: [latest, cli-macos]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: cli-macos
+
+      - name: Add it to the latest release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          mv qarax qarax-aarch64-apple-darwin
+          gh release upload latest qarax-aarch64-apple-darwin

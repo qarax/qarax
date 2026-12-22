@@ -144,10 +144,6 @@ jobs:
           path: ui/target/snapshots
           retention-days: 5
 
-  cli-macos:
-    name: CLI for macOS
-    uses: ./.github/workflows/cli-macos.yml
-
   build:
     name: Build
     runs-on: ubuntu-latest

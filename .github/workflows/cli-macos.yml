@@ -1,10 +1,23 @@
 name: CLI for macOS
 
 # Builds and tests the CLI for Apple silicon on a Mac, and keeps it as the
-# `cli-macos` artifact. Rust CI calls this to check the CLI, and the release
-# workflows to get the binary they publish. The rest of qarax is for Linux.
+# `cli-macos` artifact, which the release workflows call this for. PRs run it
+# only when they change what the CLI is built from: GitHub is often short of
+# Macs, and cancels a job that has waited 15 minutes for one (rerun it then).
+# The rest of qarax is for Linux.
 on:
   workflow_call:
+  pull_request:
+    branches: [master]
+    paths:
+      - cli/**
+      - qarax-api/**
+      - Cargo.toml
+      - Cargo.lock
+      - rust-toolchain.toml
+      - .cargo/**
+      - .github/actions/setup-rust/**
+      - .github/workflows/cli-macos.yml
 
 jobs:
   cli:
