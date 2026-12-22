@@ -28,6 +28,7 @@ pub fn exec_command(req: ExecRequest) -> Result<proto::Exec, Error> {
         let exec = proto::Exec {
             command,
             cwd: req.cwd,
+            user: req.user,
             env: req.env,
             stdin: req.stdin,
             wait_secs: req.wait_secs.unwrap_or(DEFAULT_WAIT_SECS),

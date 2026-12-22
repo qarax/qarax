@@ -3,11 +3,13 @@ mod files;
 mod fork_point;
 mod identity;
 mod processes;
+mod user;
 
 use std::ffi::CString;
 use std::io::Read;
 use std::net::Ipv4Addr;
-use std::os::fd::{AsRawFd, RawFd};
+use std::os::fd::{AsFd, AsRawFd, RawFd};
+use std::os::unix::fs::fchown;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -64,6 +66,10 @@ struct Config {
     /// processes start.
     #[serde(default)]
     working_dir: Option<String>,
+    /// The image's user, whom the entrypoint and the agent's processes run
+    /// as.
+    #[serde(default)]
+    user: Option<String>,
 }
 
 fn log(msg: impl AsRef<str>) {
@@ -705,6 +711,19 @@ fn raise_pid_max() {
     }
 }
 
+/// Let users other than root bind ports below 1024 and ping, as container
+/// runtimes do: images whose user isn't root count on it.
+fn open_network_to_users() {
+    for (sysctl, value) in [
+        ("ip_unprivileged_port_start", "0"),
+        ("ping_group_range", "0 2147483647"),
+    ] {
+        if let Err(e) = std::fs::write(format!("/proc/sys/net/ipv4/{sysctl}"), value) {
+            log(format!("warning: setting {sysctl}: {e}"));
+        }
+    }
+}
+
 /// Where the kernel shows what it made of the VM's `ip=` parameters, in
 /// resolv.conf's syntax: a `nameserver` line for each DNS server.
 const KERNEL_IP_CONFIG: &str = "/proc/net/pnp";
@@ -864,6 +883,29 @@ fn reap_children(entrypoint: Pid, processes: &Processes) -> ! {
     }
 }
 
+/// Become the image's workload: run `argv` in `working_dir` as `user`.
+/// Returns only when it can't, with why.
+fn run_workload(argv: &[String], working_dir: &Path, user: &str) -> String {
+    let user = match user::find(user) {
+        Ok(user) => user,
+        Err(e) => return e,
+    };
+    // The workload has to own its console to open it anew, as /dev/stdout.
+    for stream in [
+        std::io::stdin().as_fd(),
+        std::io::stdout().as_fd(),
+        std::io::stderr().as_fd(),
+    ] {
+        if let Err(e) = fchown(stream, Some(user.uid), None) {
+            log(format!("warning: giving the workload its console: {e}"));
+        }
+    }
+    let mut command = Command::new(&argv[0]);
+    command.args(&argv[1..]).current_dir(working_dir);
+    user::run_as(&mut command, &user);
+    command.exec().to_string()
+}
+
 fn main() {
     if fork_point::run_as_helper() {
         fork_point::helper(std::env::args_os().skip(1).collect());
@@ -882,6 +924,7 @@ fn main() {
     mount_container_filesystems();
     setup_loopback();
     raise_pid_max();
+    open_network_to_users();
     configure_name_resolution();
     if let Err(e) = fork_point::install_helper() {
         log(format!("warning: {e}"));
@@ -896,6 +939,9 @@ fn main() {
         .and_then(|s| serde_json::from_str(&s).ok())
         .unwrap_or_default();
 
+    // The kernel starts init with HOME=/, which is no one's. Unless the image
+    // sets it, each process gets its user's.
+    unsafe { std::env::remove_var("HOME") };
     for var in &config.env {
         if let Some((key, val)) = var.split_once('=') {
             unsafe { std::env::set_var(key, val) };
@@ -906,6 +952,8 @@ fn main() {
     // Made if missing, as container runtimes do.
     let _ = std::fs::create_dir_all(&working_dir);
 
+    // An image that names no user runs as root.
+    let user = config.user.unwrap_or_else(|| "0".to_string());
     let mut argv = config.entrypoint;
     argv.extend(config.cmd);
     if argv.is_empty() {
@@ -916,10 +964,7 @@ fn main() {
 
     match unsafe { fork() } {
         Ok(ForkResult::Child) => {
-            let err = Command::new(&argv[0])
-                .args(&argv[1..])
-                .current_dir(&working_dir)
-                .exec();
+            let err = run_workload(&argv, &working_dir, &user);
             log(format!("failed to exec '{}': {}", argv[0], err));
             std::process::exit(1);
         }
@@ -927,9 +972,13 @@ fn main() {
             let output_space = mount_output_space();
             // epoll and eventfd, which can't fail at boot but for a kernel
             // built without them.
-            let processes =
-                Processes::start(PathBuf::from(PROCESSES_DIR), output_space, working_dir)
-                    .expect("starting the guest agent's processes");
+            let processes = Processes::start(
+                PathBuf::from(PROCESSES_DIR),
+                output_space,
+                working_dir,
+                user,
+            )
+            .expect("starting the guest agent's processes");
             let fork_point = Arc::new(ForkPoint::default());
             if let Some(listener) = fork_point_listener {
                 fork_point::serve(Arc::clone(&fork_point), listener);

@@ -13,6 +13,9 @@ pub struct ExecRequest {
     pub argv: Option<Vec<String>>,
     /// The working directory: the image's working directory when unset.
     pub cwd: Option<String>,
+    /// The user to run as: `user`, `uid`, `user:group` or `uid:gid`. The
+    /// image's user when unset.
+    pub user: Option<String>,
     /// Environment variables, on top of the image's.
     #[serde(default)]
     pub env: BTreeMap<String, String>,

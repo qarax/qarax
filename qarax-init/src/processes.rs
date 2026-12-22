@@ -17,7 +17,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, ErrorKind, Read, Write};
 use std::os::fd::AsRawFd;
-use std::os::unix::fs::{FileExt, OpenOptionsExt};
+use std::os::unix::fs::{FileExt, OpenOptionsExt, fchown};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -31,6 +31,8 @@ use nix::sys::eventfd::{EfdFlags, EventFd};
 use nix::sys::signal::{Signal, kill};
 use nix::sys::wait::{WaitPidFlag, WaitStatus, waitpid};
 use nix::unistd::Pid;
+
+use crate::user;
 
 /// The most processes running at once.
 const MAX_RUNNING: usize = 256;
@@ -53,6 +55,9 @@ pub struct Processes {
     budget: u64,
     /// The working directory of a process that doesn't name one.
     default_cwd: PathBuf,
+    /// Who a process that doesn't name a user runs as, and who owns new files:
+    /// the image's user.
+    default_user: String,
     table: Mutex<Table>,
     /// Notified when a process has finished, or its output grows.
     changed: Condvar,
@@ -153,9 +158,14 @@ impl Table {
 
 impl Processes {
     /// Processes whose logs go under `dir`, which they may fill to `budget`
-    /// bytes, and which start in `default_cwd` unless told otherwise; with the
-    /// threads that copy their output and time them out.
-    pub fn start(dir: PathBuf, budget: u64, default_cwd: PathBuf) -> io::Result<Arc<Self>> {
+    /// bytes, and which start in `default_cwd` as `default_user` unless told
+    /// otherwise; with the threads that copy their output and time them out.
+    pub fn start(
+        dir: PathBuf,
+        budget: u64,
+        default_cwd: PathBuf,
+        default_user: String,
+    ) -> io::Result<Arc<Self>> {
         let epoll = Epoll::new(EpollCreateFlags::EPOLL_CLOEXEC)?;
         let wake =
             EventFd::from_value_and_flags(0, EfdFlags::EFD_CLOEXEC | EfdFlags::EFD_NONBLOCK)?;
@@ -164,6 +174,7 @@ impl Processes {
             dir,
             budget,
             default_cwd,
+            default_user,
             table: Mutex::new(Table {
                 next_id: 1,
                 ..Table::default()
@@ -177,6 +188,10 @@ impl Processes {
         let timers = Arc::clone(&processes);
         thread::spawn(move || timers.run_timers());
         Ok(processes)
+    }
+
+    pub fn default_user(&self) -> &str {
+        &self.default_user
     }
 
     /// A thread that dies mid-update leaves the table as consistent as each
@@ -216,6 +231,8 @@ impl Processes {
             .as_ref()
             .map(PathBuf::from)
             .unwrap_or_else(|| self.default_cwd.clone());
+        let user = user::find(exec.user.as_deref().unwrap_or(&self.default_user))
+            .map_err(|message| err(Kind::Invalid, message))?;
 
         let mut table = self.table();
         let running = table
@@ -256,6 +273,8 @@ impl Processes {
         // Both ends close on exec; the process gets the write end as its
         // stdout and stderr.
         let (output, output_writer) = io::pipe().map_err(|e| internal("making a pipe", e))?;
+        // The process has to own it to open it anew, as /dev/stdout.
+        fchown(&output_writer, Some(user.uid), None).map_err(|e| internal("making a pipe", e))?;
         let stderr = output_writer
             .try_clone()
             .map_err(|e| internal("making a pipe", e))?;
@@ -266,11 +285,12 @@ impl Processes {
         command
             .args(&argv[1..])
             .current_dir(&cwd)
-            .envs(&exec.env)
             .stdin(stdin)
             .stdout(output_writer)
             .stderr(stderr)
             .process_group(0);
+        user::run_as(&mut command, &user);
+        command.envs(&exec.env);
 
         let started_at = SystemTime::now();
         let started = Instant::now();
@@ -921,8 +941,13 @@ pub(crate) mod tests {
         let guard = ONE_AT_A_TIME.lock().unwrap_or_else(PoisonError::into_inner);
         let dir = tempdir::Dir::new();
         fs::create_dir(dir.path().join("processes")).unwrap();
-        let processes =
-            Processes::start(dir.path().join("processes"), budget, PathBuf::from("/")).unwrap();
+        let processes = Processes::start(
+            dir.path().join("processes"),
+            budget,
+            PathBuf::from("/"),
+            own_user(),
+        )
+        .unwrap();
         *CURRENT.lock().unwrap() = Some(Arc::clone(&processes));
         REAPER.call_once(|| {
             std::thread::spawn(|| {
@@ -946,6 +971,11 @@ pub(crate) mod tests {
             });
         });
         (guard, processes, dir)
+    }
+
+    /// Who the tests run as: only root can run a process as another user.
+    pub(crate) fn own_user() -> String {
+        format!("{}:{}", nix::unistd::geteuid(), nix::unistd::getegid())
     }
 
     /// A temporary directory, removed when dropped.
@@ -982,6 +1012,7 @@ pub(crate) mod tests {
         Exec {
             command: Command::Shell(script.into()),
             cwd: None,
+            user: None,
             env: BTreeMap::new(),
             stdin: None,
             wait_secs,
@@ -1020,6 +1051,16 @@ pub(crate) mod tests {
         );
         assert_eq!(exit_code(&process), 3);
         assert_eq!(text(&process), "out\nerr\nout again\n");
+    }
+
+    #[test]
+    fn a_user_the_guest_lacks_is_refused() {
+        let (_guard, processes, _dir) = processes(64 << 20);
+        let mut exec = shell("true", 10);
+        exec.user = Some("no-such-user".into());
+        let refused = processes.spawn(&exec).unwrap_err();
+        assert_eq!(refused.kind, Kind::Invalid);
+        assert!(refused.message.contains("no-such-user"), "{refused:?}");
     }
 
     #[test]

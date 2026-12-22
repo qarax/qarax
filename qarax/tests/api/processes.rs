@@ -60,7 +60,12 @@ async fn exec_asks_the_guest_agent_and_returns_the_process() {
 
     let res = client
         .post(format!("{}/vms/{vm_id}/exec", app.address))
-        .json(&json!({ "command": "sleep 100", "kill_after_secs": 5, "env": { "A": "1" } }))
+        .json(&json!({
+            "command": "sleep 100",
+            "kill_after_secs": 5,
+            "env": { "A": "1" },
+            "user": "app",
+        }))
         .send()
         .await
         .unwrap();
@@ -97,6 +102,7 @@ async fn exec_asks_the_guest_agent_and_returns_the_process() {
             "v": 2,
             "op": "exec",
             "command": { "shell": "sleep 100" },
+            "user": "app",
             "env": { "A": "1" },
             "wait_secs": 30,
             "kill_after_secs": 5,
