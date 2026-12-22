@@ -113,6 +113,37 @@ jobs:
       # shellcheck comes with the runner image.
       - run: cargo xtask verify --tier fast --only audit,shell,conventions
 
+  # The desktop app, a Cargo workspace of its own that builds for the host:
+  # GPUI links the display libraries, and its pages render on Mesa's software
+  # Vulkan, since the runner has no GPU.
+  ui:
+    name: UI
+    runs-on: ubuntu-latest
+    env:
+      CARGO_PROFILE_DEV_DEBUG: line-tables-only
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install display libraries and a software Vulkan driver
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libfontconfig-dev libxkbcommon-dev libxkbcommon-x11-dev libvulkan1 mesa-vulkan-drivers
+      - uses: ./.github/actions/setup-rust
+        with:
+          cache-key: ui
+          components: clippy
+          install-sys-deps: "false"
+          workspaces: |
+            .
+            ui
+      - uses: dtolnay/rust-toolchain@nightly
+        with:
+          components: rustfmt
+      - run: cargo xtask verify --tier ui
+      - name: Upload the rendered pages
+        uses: actions/upload-artifact@v7
+        with:
+          name: ui-snapshots
+          path: ui/target/snapshots
+          retention-days: 7
+
   build:
     name: Build
     runs-on: ubuntu-latest
