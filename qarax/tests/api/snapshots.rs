@@ -327,9 +327,9 @@ async fn test_delete_vm_deletes_its_snapshots() {
 }
 
 /// A backup copy is refused, before any job, for what it can't do: copy a
-/// backup that isn't there, isn't a VM's or isn't ready, or copy to a pool
-/// that isn't there, isn't Local or NFS, is the backup's own, or has no UP
-/// host to write the copy.
+/// backup that isn't there or isn't a VM's, or copy to a pool that isn't
+/// there, isn't Local or NFS, is the backup's own, or has no UP host to write
+/// the copy.
 #[tokio::test]
 async fn test_backup_copy_refusals() {
     let app = spawn_app().await;
@@ -348,8 +348,8 @@ async fn test_backup_copy_refusals() {
         .unwrap();
     let backup_id = Uuid::new_v4();
     sqlx::query(
-        "INSERT INTO backups (id, name, backup_type, status, vm_id, snapshot_id, storage_object_id) \
-         VALUES ($1, 'backup', 'VM', 'READY', $2, $3, $4)",
+        "INSERT INTO backups (id, name, backup_type, vm_id, snapshot_id, storage_object_id) \
+         VALUES ($1, 'backup', 'VM', $2, $3, $4)",
     )
     .bind(backup_id)
     .bind(vm_id)
@@ -420,14 +420,6 @@ async fn test_backup_copy_refusals() {
         assert!(body["message"].as_str().unwrap().contains(why), "{body}");
     }
 
-    sqlx::query("UPDATE backups SET status = 'CREATING' WHERE id = $1")
-        .bind(backup_id)
-        .execute(&app.pool)
-        .await
-        .unwrap();
-    let res = copy(backup_id, unattached).await.unwrap();
-    assert_eq!(res.status(), StatusCode::UNPROCESSABLE_ENTITY, "not ready");
-
     let dump_id = Uuid::new_v4();
     sqlx::query(
         "INSERT INTO storage_objects (id, name, storage_pool_id, object_type, size_bytes, config) \
@@ -440,8 +432,8 @@ async fn test_backup_copy_refusals() {
     .unwrap();
     let database_backup = Uuid::new_v4();
     sqlx::query(
-        "INSERT INTO backups (id, name, backup_type, status, storage_object_id) \
-         VALUES ($1, 'dump', 'DATABASE', 'READY', $2)",
+        "INSERT INTO backups (id, name, backup_type, storage_object_id) \
+         VALUES ($1, 'dump', 'DATABASE', $2)",
     )
     .bind(database_backup)
     .bind(dump_id)

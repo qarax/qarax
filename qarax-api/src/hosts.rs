@@ -70,8 +70,6 @@ impl std::fmt::Debug for Host {
 #[serde(rename_all = "snake_case")]
 #[strum(serialize_all = "snake_case")]
 pub enum HostStatus {
-    /// Not written by this version; kept for rows and clients that have it.
-    Unknown,
     /// Registered but not probed yet, or a probe of an `Up` host failed.
     Down,
     /// An operator confirmed that the host is off, or cut off from its shared
@@ -84,8 +82,6 @@ pub enum HostStatus {
     Installing,
     /// The last deploy or upgrade failed; `installation_error` says why.
     InstallationFailed,
-    /// Not written by this version; kept for rows and clients that have it.
-    Initializing,
     Maintenance,
     Up,
 }
@@ -94,11 +90,9 @@ impl HostStatus {
     /// Every status but `Installing`: what any writer other than the running
     /// deploy may move a host from.
     pub const NOT_INSTALLING: &[HostStatus] = &[
-        HostStatus::Unknown,
         HostStatus::Down,
         HostStatus::Fenced,
         HostStatus::InstallationFailed,
-        HostStatus::Initializing,
         HostStatus::Maintenance,
         HostStatus::Up,
     ];
@@ -113,10 +107,7 @@ impl HostStatus {
             }
             // A host that still answers can't be off.
             HostStatus::Fenced => Some(&[HostStatus::Down]),
-            HostStatus::Unknown
-            | HostStatus::Installing
-            | HostStatus::InstallationFailed
-            | HostStatus::Initializing => None,
+            HostStatus::Installing | HostStatus::InstallationFailed => None,
         }
     }
 }

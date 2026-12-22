@@ -21,7 +21,6 @@ pub use qarax_api::vms::{
 use validator::Validate;
 
 pub const GUEST_AGENT_CONFIG_KEY: &str = "guest_agent";
-const LEGACY_SANDBOX_EXEC_CONFIG_KEY: &str = "sandbox_exec";
 pub const HA_ENABLED_CONFIG_KEY: &str = "ha_enabled";
 pub const FAILED_OVER_FROM_CONFIG_KEY: &str = "failed_over_from";
 pub const DISK_RATE_LIMITER_CONFIG_KEY: &str = "disk_rate_limiter";
@@ -98,11 +97,6 @@ pub fn guest_agent_enabled(config: &serde_json::Value) -> bool {
     config
         .get(GUEST_AGENT_CONFIG_KEY)
         .and_then(|value| value.as_bool())
-        .or_else(|| {
-            config
-                .get(LEGACY_SANDBOX_EXEC_CONFIG_KEY)
-                .and_then(|value| value.as_bool())
-        })
         .unwrap_or(false)
 }
 
@@ -116,7 +110,6 @@ pub fn set_guest_agent_config(config: &mut serde_json::Value, enabled: bool) {
             GUEST_AGENT_CONFIG_KEY.to_string(),
             serde_json::Value::Bool(enabled),
         );
-        map.remove(LEGACY_SANDBOX_EXEC_CONFIG_KEY);
     }
 }
 

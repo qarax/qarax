@@ -83,9 +83,7 @@ pub fn nbd_server_config(dir: &Path) -> Result<rustls::ServerConfig> {
 }
 
 /// TLS config from the files in `dir` for copying from another node's NBD
-/// server: trusts the node CA, and presents this node's client certificate,
-/// which `scripts/gen-node-tls.sh` issues to directories from before nodes had
-/// one when run again.
+/// server: trusts the node CA, and presents this node's client certificate.
 pub fn nbd_client_config(dir: &Path) -> Result<rustls::ClientConfig> {
     let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
     rustls::ClientConfig::builder_with_provider(provider)

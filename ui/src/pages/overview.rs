@@ -64,15 +64,9 @@ fn needs_attention(fleet: &Fleet) -> Vec<Attention> {
                         .unwrap_or("Its last deploy or upgrade failed.")
                 ),
             )),
-            HostStatus::Unknown => Some((
-                Tone::Unknown,
-                format!("{} reports no state", host.name),
-                format!("qarax hasn't heard from it yet. {affected}"),
-            )),
             HostStatus::Up
             | HostStatus::Fenced
             | HostStatus::Installing
-            | HostStatus::Initializing
             | HostStatus::Maintenance => None,
         };
         if let Some((tone, title, detail)) = item {

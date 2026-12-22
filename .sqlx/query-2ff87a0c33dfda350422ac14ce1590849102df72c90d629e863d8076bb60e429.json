@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "\nINSERT INTO backups (id, name, backup_type, status, vm_id, snapshot_id, storage_object_id)\nVALUES ($1, $2, $3, 'READY', $4, $5, $6)\nRETURNING id,\n          name,\n          backup_type AS \"backup_type: _\",\n          status AS \"status: _\",\n          vm_id,\n          snapshot_id,\n          storage_object_id,\n          error_message,\n          created_at,\n          updated_at\n        ",
+  "query": "\nSELECT id,\n       name,\n       backup_type AS \"backup_type: _\",\n       vm_id,\n       snapshot_id,\n       storage_object_id,\n       created_at,\n       updated_at\nFROM backups\nWHERE ($1::text IS NULL OR name = $1)\n  AND ($2::backup_type IS NULL OR backup_type = $2)\n  AND ($3::text IS NULL OR (created_at, id) < ($3::timestamptz, $4::uuid))\nORDER BY created_at DESC, id DESC\nLIMIT $5\n        ",
   "describe": {
     "columns": [
       {
@@ -48,28 +48,6 @@
       },
       {
         "ordinal": 3,
-        "name": "status: _",
-        "type_info": {
-          "Custom": {
-            "name": "backup_status",
-            "kind": {
-              "Enum": [
-                "CREATING",
-                "READY",
-                "FAILED"
-              ]
-            }
-          }
-        },
-        "origin": {
-          "Table": {
-            "table": "backups",
-            "name": "status"
-          }
-        }
-      },
-      {
-        "ordinal": 4,
         "name": "vm_id",
         "type_info": "Uuid",
         "origin": {
@@ -80,7 +58,7 @@
         }
       },
       {
-        "ordinal": 5,
+        "ordinal": 4,
         "name": "snapshot_id",
         "type_info": "Uuid",
         "origin": {
@@ -91,7 +69,7 @@
         }
       },
       {
-        "ordinal": 6,
+        "ordinal": 5,
         "name": "storage_object_id",
         "type_info": "Uuid",
         "origin": {
@@ -102,18 +80,7 @@
         }
       },
       {
-        "ordinal": 7,
-        "name": "error_message",
-        "type_info": "Text",
-        "origin": {
-          "Table": {
-            "table": "backups",
-            "name": "error_message"
-          }
-        }
-      },
-      {
-        "ordinal": 8,
+        "ordinal": 6,
         "name": "created_at",
         "type_info": "Timestamptz",
         "origin": {
@@ -124,7 +91,7 @@
         }
       },
       {
-        "ordinal": 9,
+        "ordinal": 7,
         "name": "updated_at",
         "type_info": "Timestamptz",
         "origin": {
@@ -137,7 +104,6 @@
     ],
     "parameters": {
       "Left": [
-        "Uuid",
         "Text",
         {
           "Custom": {
@@ -150,23 +116,21 @@
             }
           }
         },
+        "Text",
         "Uuid",
-        "Uuid",
-        "Uuid"
+        "Int8"
       ]
     },
     "nullable": [
       false,
       false,
       false,
-      false,
       true,
       true,
       false,
-      true,
       false,
       false
     ]
   },
-  "hash": "78d00ea5a2d15b5f212fba33ae69fff6010accd5ee8ace127912bbb1a84c0ba9"
+  "hash": "2ff87a0c33dfda350422ac14ce1590849102df72c90d629e863d8076bb60e429"
 }

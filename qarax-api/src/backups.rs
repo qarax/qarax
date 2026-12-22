@@ -20,28 +20,15 @@ pub enum BackupType {
     Database,
 }
 
-#[derive(Deserialize, Serialize, Debug, Clone, Eq, PartialEq, EnumString, Display, ToSchema)]
-#[cfg_attr(feature = "sqlx", derive(sqlx::Type))]
-#[cfg_attr(feature = "sqlx", sqlx(rename_all = "SCREAMING_SNAKE_CASE"))]
-#[cfg_attr(feature = "sqlx", sqlx(type_name = "backup_status"))]
-#[serde(rename_all = "snake_case")]
-#[strum(serialize_all = "snake_case")]
-pub enum BackupStatus {
-    Creating,
-    Ready,
-    Failed,
-}
-
+/// A finished backup: one is only recorded once its data is stored.
 #[derive(Serialize, Deserialize, Debug, Clone, ToSchema)]
 pub struct Backup {
     pub id: Uuid,
     pub name: String,
     pub backup_type: BackupType,
-    pub status: BackupStatus,
     pub vm_id: Option<Uuid>,
     pub snapshot_id: Option<Uuid>,
     pub storage_object_id: Uuid,
-    pub error_message: Option<String>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
 }

@@ -20,7 +20,7 @@ use crate::{
     },
     model::{
         audit_log::{AuditAction, AuditResourceType},
-        backups::{self, Backup, BackupStatus, BackupType, NewBackup},
+        backups::{self, Backup, BackupType, NewBackup},
         hosts::{self, Host, HostStatus},
         jobs::{self, JobType, NewJob},
         snapshots::{self, NewSnapshot, SnapshotStatus},
@@ -362,11 +362,6 @@ pub async fn restore(
     Path(backup_id): Path<Uuid>,
 ) -> Result<axum::response::Response> {
     let backup = backups::get(env.pool(), backup_id).await?;
-    if backup.status != BackupStatus::Ready {
-        return Err(crate::errors::Error::UnprocessableEntity(
-            "backup is not in ready state".into(),
-        ));
-    }
 
     let response = match backup.backup_type {
         BackupType::Vm => {
@@ -445,7 +440,6 @@ pub async fn restore(
     responses(
         (status = 204, description = "Backup and its stored data deleted"),
         (status = 404, description = "Backup not found"),
-        (status = 409, description = "Backup is still being created"),
         (status = 422, description = "No UP host can reach the VM snapshot"),
         (status = 500, description = "Internal server error")
     ),
@@ -457,11 +451,6 @@ pub async fn delete(
     Path(backup_id): Path<Uuid>,
 ) -> Result<axum::response::Response> {
     let backup = backups::get(env.pool(), backup_id).await?;
-    if backup.status == BackupStatus::Creating {
-        return Err(crate::errors::Error::Conflict(
-            "backup is still being created".into(),
-        ));
-    }
 
     // Remove the stored data first, so a failure leaves the record in place
     // and the delete can be retried.
@@ -523,7 +512,7 @@ pub async fn delete(
     responses(
         (status = 202, description = "Copy job accepted", body = CopyBackupResponse),
         (status = 404, description = "Backup or storage pool not found"),
-        (status = 422, description = "Not a ready VM backup, or a storage pool it can't be copied to"),
+        (status = 422, description = "Not a VM backup, or a storage pool it can't be copied to"),
         (status = 500, description = "Internal server error")
     ),
     tag = "backups"
@@ -538,9 +527,6 @@ pub async fn copy(
     let backup = backups::get(env.pool(), backup_id).await?;
     if backup.backup_type != BackupType::Vm {
         return Err(refuse("only VM backups are copied"));
-    }
-    if backup.status != BackupStatus::Ready {
-        return Err(refuse("the backup isn't ready"));
     }
     // A VM backup is recorded with its VM and snapshot.
     let (Some(vm_id), Some(snapshot_id)) = (backup.vm_id, backup.snapshot_id) else {

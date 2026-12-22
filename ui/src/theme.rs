@@ -232,7 +232,5 @@ pub fn host_status(status: &HostStatus) -> (Tone, &'static str) {
         HostStatus::Installing => (Tone::Busy, "Installing"),
         HostStatus::InstallationFailed => (Tone::Fault, "Installation failed"),
         HostStatus::Maintenance => (Tone::Hold, "Maintenance"),
-        HostStatus::Initializing => (Tone::Busy, "Initializing"),
-        HostStatus::Unknown => (Tone::Unknown, "Unknown"),
     }
 }
