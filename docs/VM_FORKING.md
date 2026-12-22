@@ -36,6 +36,8 @@ qarax vm fork my-vm --count 3
   the VMs it forks on request, have their seed's. It stays once the source is
   deleted, so the forks of a deleted VM still show as siblings. A booted VM
   has none.
+- A fork's journal starts with its source's (see
+  [GUEST_JOURNAL.md](GUEST_JOURNAL.md)), up to its `forked_at_step`.
 
 ## How it works
 

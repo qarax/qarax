@@ -33,7 +33,10 @@ use crate::{
             VhostMode, VsockConfig,
         },
     },
-    handlers::audit::{AuditEvent, AuditEventExt},
+    handlers::{
+        audit::{AuditEvent, AuditEventExt},
+        journal::step,
+    },
     model::{
         audit_log::{AuditAction, AuditResourceType},
         backups,
@@ -41,6 +44,7 @@ use crate::{
         boot_sources, host_gpus, host_numa, hosts,
         hosts::{Host, HostStatus},
         jobs::{self, JobType, NewJob},
+        journal::{self, JournalCall, JournalOutcome},
         lifecycle_hooks,
         network_interfaces::{self, NetworkInterface},
         networks, security_groups, snapshots,
@@ -1896,6 +1900,7 @@ pub(crate) async fn create_vm_snapshot(
             vm_id,
             storage_object_id: so_id,
             name,
+            journal_step: journal::last_returned(env.pool(), vm_id).await?,
         },
     )
     .await?;
@@ -1995,14 +2000,28 @@ pub(crate) async fn restore_vm_from_snapshot(
 
     // The node handles the full restore flow: kills any existing CH process,
     // spawns a fresh one, and calls vm.restore directly (no vm.create needed).
-    if let Err(e) = node_client
-        .restore_vm(vm_id, &snapshot_url, &vm.hypervisor)
-        .await
-    {
-        let msg = format!("restore_vm failed: {:#}", e);
-        tracing::error!(vm_id = %vm_id, error = %msg);
+    let restored = step(
+        env,
+        vm_id,
+        JournalCall::Restore {
+            snapshot_id,
+            journal_step: snapshot.journal_step,
+        },
+        async move {
+            node_client
+                .restore_vm(vm_id, &snapshot_url, &vm.hypervisor)
+                .await
+                .map_err(|e| {
+                    tracing::error!(vm_id = %vm_id, error = %format!("{e:#}"), "restore_vm failed");
+                    crate::errors::Error::InternalServerError
+                })
+        },
+        |()| JournalOutcome::Done,
+    )
+    .await;
+    if let Err(e) = restored {
         let _ = vms::transition(env.pool(), vm_id, &[VmStatus::Pending], VmStatus::Unknown).await;
-        return Err(crate::errors::Error::InternalServerError);
+        return Err(e);
     }
 
     vms::transition(env.pool(), vm_id, &[VmStatus::Pending], VmStatus::Running).await?;

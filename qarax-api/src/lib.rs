@@ -9,6 +9,7 @@ pub mod host_gpus;
 pub mod hosts;
 pub mod instance_types;
 pub mod jobs;
+pub mod journal;
 pub mod lifecycle_hooks;
 pub mod network_interfaces;
 pub mod networks;

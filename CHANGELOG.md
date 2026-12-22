@@ -43,6 +43,12 @@ The first release.
   standard input or output). A write replaces the file only once all of it
   has arrived, keeping the replaced file's mode and owner unless given a
   `mode`; a symlink at the path is followed.
+- A journal of what was done in each VM's guest through the API
+  (`GET /v1/vms/{id}/journal`, `qarax vm journal`): each command run, file
+  written, signal sent and snapshot restored is a numbered step with what came
+  of it, without the values of environment variables, standard input or file
+  contents. A fork's journal starts with its source's, and a snapshot says which
+  step it was taken after ([docs/GUEST_JOURNAL.md](docs/GUEST_JOURNAL.md)).
 - Images: OCI images (on Cloud Hypervisor and Firecracker), cloud and disk
   images, kernel boot sources, instance types and VM templates. A VM boots
   its OCI image from a read-only EROFS image its host makes from it: the

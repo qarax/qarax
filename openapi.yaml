@@ -2529,6 +2529,9 @@ paths:
         in the background, and the reply has it running: follow it with
         `GET .../processes/{process_id}`. What a command leaves running in the
         background doesn't hold up its reply.
+
+        The VM's journal keeps the command's `argv` as given: pass secrets in
+        `env` or `stdin`, whose values it leaves out.
       operationId: exec
       parameters:
       - name: vm_id
@@ -2780,6 +2783,64 @@ paths:
           description: VM not found
         '422':
           description: The VM can't be forked, or its host has no room for the forks
+        '500':
+          description: Internal server error
+  /v1/vms/{vm_id}/journal:
+    get:
+      tags:
+      - vms
+      summary: Read a VM's journal
+      description: |-
+        The calls made through this API that changed the VM's guest, oldest first:
+        the commands run, files written and signals sent, and the snapshots the VM
+        was restored from. Each is a step, numbered before it went to the guest,
+        with what came of it; one refused before it went to the guest, such as an
+        invalid command, is none. A step whose command ran on when its exec
+        returned gets the command's exit once a `GET .../processes/{process_id}`
+        sees it. A fork's journal starts with its source's steps up to the fork
+        (`forked_at_step`). What changes the guest some other way, such as an SSH
+        session or a reboot, isn't in it. It goes with the VM.
+      operationId: read_journal
+      parameters:
+      - name: vm_id
+        in: path
+        description: VM unique identifier
+        required: true
+        schema:
+          type: string
+          format: uuid
+      - name: after_step
+        in: query
+        description: 'Only the steps after this one (default 0: all)'
+        required: false
+        schema:
+          type: integer
+          format: int64
+      - name: limit
+        in: query
+        description: Maximum number of items to return, 1 to 1000 (default 100)
+        required: false
+        schema:
+          type: integer
+          format: int32
+          minimum: 0
+      - name: cursor
+        in: query
+        description: The `next_cursor` of the previous page; omit it for the first page
+        required: false
+        schema:
+          type: string
+      responses:
+        '200':
+          description: A page of steps, oldest first
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/JournalStepPage'
+        '404':
+          description: VM not found
+        '422':
+          description: Invalid limit or cursor
         '500':
           description: Internal server error
   /v1/vms/{vm_id}/keepalive:
@@ -4843,6 +4904,241 @@ components:
       - disk_create
       - vm_commit
       - backup_copy
+    JournalCall:
+      oneOf:
+      - type: object
+        description: |-
+          A command was run. The values of its environment variables and its
+          standard input are not kept, as they may be secrets; `argv` is kept as
+          it was given.
+        required:
+        - argv
+        - env
+        - kind
+        properties:
+          argv:
+            type: array
+            items:
+              type: string
+            description: |-
+              The program and its arguments; `/bin/sh -c` and the command line
+              for a `command`.
+          cwd:
+            type:
+            - string
+            - 'null'
+          env:
+            type: array
+            items:
+              type: string
+            description: The names of the environment variables given.
+          kill_after_secs:
+            type:
+            - integer
+            - 'null'
+            format: int32
+            minimum: 0
+          kind:
+            type: string
+            enum:
+            - exec
+          stdin_bytes:
+            type:
+            - integer
+            - 'null'
+            format: int64
+            description: The size of the standard input given, if any was.
+            minimum: 0
+          user:
+            type:
+            - string
+            - 'null'
+      - type: object
+        description: A file was written, whole.
+        required:
+        - path
+        - kind
+        properties:
+          kind:
+            type: string
+            enum:
+            - write_file
+          mode:
+            type:
+            - string
+            - 'null'
+            description: The permission bits asked for, in octal, if any were.
+          path:
+            type: string
+      - type: object
+        description: A process, and what it started, was sent a signal.
+        required:
+        - process_id
+        - signal
+        - kind
+        properties:
+          kind:
+            type: string
+            enum:
+            - signal
+          process_id:
+            type: integer
+            format: int64
+            minimum: 0
+          signal:
+            $ref: '#/components/schemas/ProcessSignal'
+      - type: object
+        description: |-
+          The VM went back to a snapshot: the steps after `journal_step` and
+          before this one are undone.
+        required:
+        - snapshot_id
+        - journal_step
+        - kind
+        properties:
+          journal_step:
+            type: integer
+            format: int64
+            description: The snapshot's.
+          kind:
+            type: string
+            enum:
+            - restore
+          snapshot_id:
+            type: string
+            format: uuid
+      description: What was asked of the guest.
+    JournalOutcome:
+      oneOf:
+      - type: object
+        description: |-
+          The call has not returned. It never will if the control plane stopped
+          during it, nor in the journal of a fork made during it.
+        required:
+        - state
+        properties:
+          state:
+            type: string
+            enum:
+            - pending
+      - type: object
+        description: The process an exec started ran on when it was last looked at.
+        required:
+        - process_id
+        - state
+        properties:
+          process_id:
+            type: integer
+            format: int64
+            minimum: 0
+          state:
+            type: string
+            enum:
+            - running
+      - type: object
+        description: The process an exec started has exited; see `Process`.
+        required:
+        - process_id
+        - exit_code
+        - timed_out
+        - state
+        properties:
+          exit_code:
+            type: integer
+            format: int32
+          process_id:
+            type: integer
+            format: int64
+            minimum: 0
+          signal:
+            type:
+            - string
+            - 'null'
+          state:
+            type: string
+            enum:
+            - exited
+          timed_out:
+            type: boolean
+      - type: object
+        description: The file was written.
+        required:
+        - size
+        - sha256
+        - state
+        properties:
+          sha256:
+            type: string
+            description: The SHA-256 of its content, in hex.
+          size:
+            type: integer
+            format: int64
+            minimum: 0
+          state:
+            type: string
+            enum:
+            - written
+      - type: object
+        description: The signal was sent, or the snapshot restored.
+        required:
+        - state
+        properties:
+          state:
+            type: string
+            enum:
+            - done
+      - type: object
+        description: |-
+          The call failed. The guest may have acted on it all the same, as when
+          its answer was lost.
+        required:
+        - error
+        - state
+        properties:
+          error:
+            type: string
+          state:
+            type: string
+            enum:
+            - failed
+      description: What came of a call.
+    JournalStep:
+      type: object
+      description: 'A step of a VM''s journal: a call that changed its guest.'
+      required:
+      - step
+      - call
+      - outcome
+      - started_at
+      properties:
+        call:
+          $ref: '#/components/schemas/JournalCall'
+        outcome:
+          $ref: '#/components/schemas/JournalOutcome'
+        started_at:
+          type: string
+          format: date-time
+          description: When the call was made, by the control plane's clock.
+        step:
+          type: integer
+          format: int64
+          description: Its number, from 1, in the order the calls were made.
+    JournalStepPage:
+      type: object
+      description: |-
+        One page of a list. Pass `next_cursor` as `cursor` to get the next
+        page; it is null on the last one.
+      required:
+      - items
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/JournalStep'
+        next_cursor:
+          type:
+          - string
+          - 'null'
     LifecycleHook:
       type: object
       required:
@@ -6226,6 +6522,7 @@ components:
       - storage_object_id
       - name
       - status
+      - journal_step
       - created_at
       properties:
         created_at:
@@ -6234,6 +6531,12 @@ components:
         id:
           type: string
           format: uuid
+        journal_step:
+          type: integer
+          format: int64
+          description: |-
+            The last step of the VM's journal that had returned when the snapshot
+            was taken: the snapshot holds what the steps up to it did.
         name:
           type: string
         status:
@@ -6703,6 +7006,14 @@ components:
           - $ref: '#/components/schemas/RateLimiterConfig'
             description: See [`NewVm::disk_rate_limiter`].
           - type: 'null'
+        forked_at_step:
+          type:
+          - integer
+          - 'null'
+          format: int64
+          description: |-
+            For a fork, the last step of its source's journal that it continues
+            from. Its own journal starts with copies of the steps up to it.
         forked_from:
           type:
           - string

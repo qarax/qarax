@@ -157,6 +157,7 @@ page_types! {
     InstanceTypePage(crate::model::instance_types::InstanceType),
     LifecycleHookPage(crate::model::lifecycle_hooks::LifecycleHook),
     HookExecutionPage(crate::model::lifecycle_hooks::HookExecution),
+    JournalStepPage(crate::model::journal::JournalStep),
     NetworkPage(crate::model::networks::Network),
     TemplatePoolPage(crate::model::template_pools::TemplatePool),
     SecurityGroupPage(crate::model::security_groups::SecurityGroup),

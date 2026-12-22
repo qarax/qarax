@@ -538,6 +538,7 @@ fn vm(
         boot_mode: BootMode::Kernel,
         description: None,
         forked_from: None,
+        forked_at_step: None,
         placement_policy: None,
         guest_agent: true,
         ha_enabled: n == 10,

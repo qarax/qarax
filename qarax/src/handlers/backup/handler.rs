@@ -581,6 +581,7 @@ pub async fn copy(
             vm_id,
             storage_object_id: object.id,
             name: name.clone(),
+            journal_step: snapshot.journal_step,
         },
     )
     .await?;

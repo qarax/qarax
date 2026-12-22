@@ -6,19 +6,21 @@ pub struct NewSnapshot {
     pub vm_id: Uuid,
     pub storage_object_id: Uuid,
     pub name: String,
+    pub journal_step: i64,
 }
 
 pub async fn create(pool: &PgPool, new: &NewSnapshot) -> Result<Uuid, sqlx::Error> {
     let id = Uuid::new_v4();
     sqlx::query!(
         r#"
-INSERT INTO vm_snapshots (id, vm_id, storage_object_id, name)
-VALUES ($1, $2, $3, $4)
+INSERT INTO vm_snapshots (id, vm_id, storage_object_id, name, journal_step)
+VALUES ($1, $2, $3, $4, $5)
         "#,
         id,
         new.vm_id,
         new.storage_object_id,
-        &new.name
+        &new.name,
+        new.journal_step
     )
     .execute(pool)
     .await?;
@@ -30,7 +32,7 @@ pub async fn get(pool: &PgPool, snapshot_id: Uuid) -> Result<Snapshot, sqlx::Err
     sqlx::query_as!(
         Snapshot,
         r#"
-SELECT id, vm_id, storage_object_id, name, status as "status: _", created_at
+SELECT id, vm_id, storage_object_id, name, status as "status: _", journal_step, created_at
 FROM vm_snapshots
 WHERE id = $1
         "#,
@@ -48,7 +50,7 @@ pub async fn list_for_vm(
     sqlx::query_as!(
         Snapshot,
         r#"
-SELECT id, vm_id, storage_object_id, name, status as "status: _", created_at
+SELECT id, vm_id, storage_object_id, name, status as "status: _", journal_step, created_at
 FROM vm_snapshots
 WHERE vm_id = $1 AND ($2::text IS NULL OR name = $2)
 ORDER BY created_at ASC

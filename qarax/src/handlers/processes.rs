@@ -14,31 +14,57 @@ use http::{StatusCode, header};
 use tracing::instrument;
 use uuid::Uuid;
 
-use super::guest::{Activity, vm_guest};
+use super::{
+    guest::{Activity, vm_guest},
+    journal::step,
+};
 use crate::{
     App,
     errors::Error,
     guest::Guest,
     handlers::{ApiResponse, Result},
-    model::processes::{
-        self, ExecRequest, GetProcessQuery, ListProcessesQuery, Process, ProcessOutputQuery,
-        ProcessPage, SignalProcessRequest,
+    model::{
+        journal::{self, JournalCall, JournalOutcome},
+        processes::{
+            self, ExecRequest, GetProcessQuery, ListProcessesQuery, Process, ProcessOutputQuery,
+            ProcessPage, SignalProcessRequest,
+        },
     },
 };
 
 const DEFAULT_LIST_LIMIT: u32 = 100;
 
-async fn exec(guest: &Guest, req: ExecRequest) -> Result<ApiResponse<Process>> {
+async fn exec(
+    env: &App,
+    guest: Guest,
+    activity: Activity,
+    req: ExecRequest,
+) -> Result<ApiResponse<Process>> {
     let exec = processes::exec_command(req)?;
     let wait = Duration::from_secs(exec.wait_secs.into());
-    let process: proto::Process = guest.call(proto::Op::Exec(exec), wait).await?;
+    let process: proto::Process = step(
+        env,
+        guest.vm_id,
+        journal::exec_call(&exec),
+        async move {
+            let _activity = activity;
+            guest.call(proto::Op::Exec(exec), wait).await
+        },
+        journal::process_outcome,
+    )
+    .await?;
     Ok(ApiResponse {
         data: processes::process(process),
         code: StatusCode::OK,
     })
 }
 
-async fn get(guest: &Guest, id: u64, query: GetProcessQuery) -> Result<ApiResponse<Process>> {
+async fn get(
+    env: &App,
+    guest: &Guest,
+    id: u64,
+    query: GetProcessQuery,
+) -> Result<ApiResponse<Process>> {
     let get = proto::Get {
         id,
         wait_secs: query.wait_secs,
@@ -51,6 +77,7 @@ async fn get(guest: &Guest, id: u64, query: GetProcessQuery) -> Result<ApiRespon
     proto::check_output_bytes(get.max_output_bytes).map_err(Error::UnprocessableEntity)?;
     let wait = Duration::from_secs(get.wait_secs.into());
     let process: proto::Process = guest.call(proto::Op::Get(get), wait).await?;
+    journal::process_seen(env.pool(), guest.vm_id, &process).await?;
     Ok(ApiResponse {
         data: processes::process(process),
         code: StatusCode::OK,
@@ -97,14 +124,31 @@ async fn list(guest: &Guest, query: ListProcessesQuery) -> Result<ApiResponse<Pr
     })
 }
 
-async fn signal(guest: &Guest, id: u64, req: SignalProcessRequest) -> Result<ApiResponse<Process>> {
+async fn signal(
+    env: &App,
+    guest: Guest,
+    activity: Activity,
+    id: u64,
+    req: SignalProcessRequest,
+) -> Result<ApiResponse<Process>> {
     let signal = proto::SignalProcess {
         id,
         signal: processes::signal(req.signal),
     };
-    let process: proto::Process = guest
-        .call(proto::Op::Signal(signal), Duration::ZERO)
-        .await?;
+    let process: proto::Process = step(
+        env,
+        guest.vm_id,
+        JournalCall::Signal {
+            process_id: id,
+            signal: req.signal,
+        },
+        async move {
+            let _activity = activity;
+            guest.call(proto::Op::Signal(signal), Duration::ZERO).await
+        },
+        |_: &proto::Process| JournalOutcome::Done,
+    )
+    .await?;
     Ok(ApiResponse {
         data: processes::process(process),
         code: StatusCode::OK,
@@ -152,6 +196,9 @@ async fn output(
 /// in the background, and the reply has it running: follow it with
 /// `GET .../processes/{process_id}`. What a command leaves running in the
 /// background doesn't hold up its reply.
+///
+/// The VM's journal keeps the command's `argv` as given: pass secrets in
+/// `env` or `stdin`, whose values it leaves out.
 #[utoipa::path(
     post,
     path = "/v1/vms/{vm_id}/exec",
@@ -176,8 +223,8 @@ pub async fn vm_exec(
     Path(vm_id): Path<Uuid>,
     Json(req): Json<ExecRequest>,
 ) -> Result<ApiResponse<Process>> {
-    let (guest, _activity) = vm_guest(&env, vm_id).await?;
-    exec(&guest, req).await
+    let (guest, activity) = vm_guest(&env, vm_id).await?;
+    exec(&env, guest, activity, req).await
 }
 
 /// List processes
@@ -238,7 +285,7 @@ pub async fn vm_get_process(
     Query(query): Query<GetProcessQuery>,
 ) -> Result<ApiResponse<Process>> {
     let (guest, _activity) = vm_guest(&env, vm_id).await?;
-    get(&guest, process_id, query).await
+    get(&env, &guest, process_id, query).await
 }
 
 /// Read a process's output
@@ -307,6 +354,6 @@ pub async fn vm_signal_process(
     Path((vm_id, process_id)): Path<(Uuid, u64)>,
     Json(req): Json<SignalProcessRequest>,
 ) -> Result<ApiResponse<Process>> {
-    let (guest, _activity) = vm_guest(&env, vm_id).await?;
-    signal(&guest, process_id, req).await
+    let (guest, activity) = vm_guest(&env, vm_id).await?;
+    signal(&env, guest, activity, process_id, req).await
 }

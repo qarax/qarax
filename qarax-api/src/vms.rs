@@ -70,6 +70,9 @@ pub struct Vm {
     /// VM, the pool's seed. That VM may since have been deleted. A booted VM
     /// has none.
     pub forked_from: Option<Uuid>,
+    /// For a fork, the last step of its source's journal that it continues
+    /// from. Its own journal starts with copies of the steps up to it.
+    pub forked_at_step: Option<i64>,
     pub placement_policy: Option<PlacementPolicy>,
     pub guest_agent: bool,
     pub ha_enabled: bool,
