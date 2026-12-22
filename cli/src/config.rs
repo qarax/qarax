@@ -1,9 +1,11 @@
 //! The CLI's settings, which `qarax configure` saves in
-//! `~/.config/qarax/config.toml`.
+//! `~/.config/qarax/config.toml` (under `$XDG_CONFIG_HOME` if it's set), on
+//! macOS too.
 
 use std::path::{Path, PathBuf};
 
 use anyhow::Context;
+use etcetera::{BaseStrategy, choose_base_strategy};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Default, Deserialize, Serialize)]
@@ -14,7 +16,8 @@ pub struct Config {
 
 /// Where the settings are kept: nowhere without a home directory.
 pub fn path() -> Option<PathBuf> {
-    dirs::config_dir().map(|dir| dir.join("qarax").join("config.toml"))
+    let base = choose_base_strategy().ok()?;
+    Some(base.config_dir().join("qarax").join("config.toml"))
 }
 
 pub fn load() -> anyhow::Result<Config> {

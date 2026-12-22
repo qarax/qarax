@@ -1,0 +1,55 @@
+name: CLI for macOS
+
+# Builds and tests the CLI for Apple silicon on a Mac, and keeps it as the
+# `cli-macos` artifact, which the release workflows call this for. PRs run it
+# only when they change what the CLI is built from: GitHub is often short of
+# Macs, and cancels a job that has waited 15 minutes for one (rerun it then).
+# The rest of qarax is for Linux.
+on:
+  workflow_call:
+  pull_request:
+    branches: [master]
+    paths:
+      - cli/**
+      - qarax-api/**
+      - Cargo.toml
+      - Cargo.lock
+      - rust-toolchain.toml
+      - .cargo/**
+      - .github/actions/setup-rust/**
+      - .github/workflows/cli-macos.yml
+
+jobs:
+  cli:
+    name: Build and test
+    runs-on: macos-latest
+    env:
+      CARGO_TERM_COLOR: always
+      TARGET_TRIPLE: aarch64-apple-darwin
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: ./.github/actions/setup-rust
+        with:
+          cache-key: cli-macos
+          install-sys-deps: "false"
+
+      # With --target, since the workspace builds for Linux by default. The
+      # tests run in release too, so both steps share the dependencies.
+      - name: Test
+        run: cargo test --locked --release -p cli --target "$TARGET_TRIPLE"
+
+      - name: Build
+        run: cargo build --locked --release -p cli --target "$TARGET_TRIPLE"
+
+      - name: Run it
+        run: |
+          file "target/$TARGET_TRIPLE/release/qarax"
+          "target/$TARGET_TRIPLE/release/qarax" --version
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: cli-macos
+          path: target/aarch64-apple-darwin/release/qarax
+          if-no-files-found: error
+          retention-days: 5

@@ -117,7 +117,7 @@ The first release.
   host too loaded to fork a seed isn't given a booted VM instead.
 - Lifecycle hooks (webhooks), a Server-Sent Events stream of VM changes, an
   audit log of API mutations, OpenTelemetry traces and metrics.
-- A CLI (`qarax`).
+- A CLI (`qarax`), for Linux and for Macs with Apple silicon.
 - A desktop app (`ui/`, built on GPUI): the fleet as a rack of hosts with
   their VMs; VMs with their actions (start, stop, pause, suspend, resume,
   force stop, fork, keep alive, delete), which VM each was forked from, and

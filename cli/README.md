@@ -4,9 +4,28 @@ Command-line interface for the qarax VM management API.
 
 ## Install
 
+The CLI runs on Linux (x86_64) and on Macs with Apple silicon. Every push to
+master publishes both builds in the
+[latest release](https://github.com/qarax/qarax/releases/tag/latest). On a Mac:
+
+```bash
+curl -fLo qarax https://github.com/qarax/qarax/releases/download/latest/qarax-aarch64-apple-darwin
+sudo install -d /usr/local/bin
+sudo install -m 0755 qarax /usr/local/bin/
+```
+
+The binary isn't notarized by Apple, so macOS blocks a copy that a browser
+downloaded. `curl` doesn't mark its downloads; for one that is marked, run
+`xattr -d com.apple.quarantine qarax`.
+
+From source, on Linux and on a Mac:
+
 ```bash
 cargo build -p cli --release
-# binary: target/release/qarax
+# binary: target/x86_64-unknown-linux-musl/release/qarax
+
+cargo build -p cli --release --target aarch64-apple-darwin
+# binary: target/aarch64-apple-darwin/release/qarax
 ```
 
 ## Configure
@@ -18,7 +37,8 @@ qarax configure --server http://192.168.1.10:8000
 The server URL is resolved in this order:
 
 1. `--server` flag or `QARAX_SERVER` env var
-2. `~/.config/qarax/config.toml`
+2. `~/.config/qarax/config.toml`, on a Mac too (under `$XDG_CONFIG_HOME` if
+   it's set)
 3. `http://localhost:8000`
 
 Use `-o json` or `-o yaml` to change output format.
