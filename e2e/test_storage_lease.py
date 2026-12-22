@@ -123,17 +123,18 @@ async def leased_vm(client, two_hosts):
             expect=201,
         )
         disk_id = disk["storage_object_id"]
+        # On host1: host2 is in maintenance while the VM is created, which is
+        # when it gets its host.
+        await client.patch(f"/hosts/{host2_id}", json={"status": "maintenance"})
+        host2_in_maintenance = True
         vm_id = await create_vm(client, name, ha_enabled=True)
+        await client.patch(f"/hosts/{host2_id}", json={"status": "up"})
+        host2_in_maintenance = False
         await client.post(
             f"/vms/{vm_id}/disks", json={"storage_object_id": disk_id}, expect=201
         )
-        # On host1: host2 is in maintenance while the VM starts.
-        await client.patch(f"/hosts/{host2_id}", json={"status": "maintenance"})
-        host2_in_maintenance = True
         vm = await start_vm(client, vm_id)
         assert vm["host_id"] == host1_id, f"VM {vm_id} started on {vm['host_id']}"
-        await client.patch(f"/hosts/{host2_id}", json={"status": "up"})
-        host2_in_maintenance = False
         yield vm_id, name
     finally:
         if host2_in_maintenance:
