@@ -48,13 +48,28 @@ pub enum SecurityGroupProtocol {
     Icmp,
 }
 
+/// Whom a rule lets a VM exchange traffic with.
+#[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq, Eq, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum SecurityGroupPeer {
+    #[default]
+    Any,
+    /// The addresses in an IPv4 CIDR.
+    Cidr(String),
+    /// A host by its name, `api.example.com`, or every one under a name,
+    /// `*.example.com`. For TCP egress: the host's proxy lets the VM connect
+    /// to them over TLS or HTTP, going by the name it gives. A VM with such a
+    /// rule can look up the names its rules allow and no others.
+    Hostname(String),
+}
+
 #[derive(Serialize, Deserialize, Debug, Clone, ToSchema)]
 pub struct SecurityGroupRule {
     pub id: Uuid,
     pub security_group_id: Uuid,
     pub direction: SecurityGroupDirection,
     pub protocol: SecurityGroupProtocol,
-    pub cidr: Option<String>,
+    pub peer: SecurityGroupPeer,
     pub port_start: Option<i32>,
     pub port_end: Option<i32>,
     pub description: Option<String>,
@@ -71,8 +86,9 @@ pub struct NewSecurityGroup {
 pub struct NewSecurityGroupRule {
     pub direction: SecurityGroupDirection,
     pub protocol: SecurityGroupProtocol,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub cidr: Option<String>,
+    /// Anyone, when it isn't given.
+    #[serde(default)]
+    pub peer: SecurityGroupPeer,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub port_start: Option<i32>,
     #[serde(skip_serializing_if = "Option::is_none")]

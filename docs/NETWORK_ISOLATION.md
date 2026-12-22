@@ -4,7 +4,8 @@ This guide covers the network-isolation features added on top of Qarax managed
 networks:
 
 - **VPC-style subnet grouping** with `vpc_name`
-- **Security groups** attached to VMs
+- **Security groups** attached to VMs, with rules on addresses and, for egress,
+  on hostnames
 
 These features are designed to work with Qarax-managed networks and managed VM
 NICs. When the same VPC spans multiple hosts, Qarax now uses a VXLAN transport
@@ -34,6 +35,8 @@ Current behavior is intentionally narrow:
 - security groups apply to **managed routed traffic** on managed NICs
 - empty security groups still take effect and give you **default-deny ingress**
 - if a VM has no explicit egress rules, egress remains allowed
+- rules on hostnames need isolated networks: see
+  [Egress by hostname](#egress-by-hostname)
 - networks using passt/manual unmanaged paths are outside this enforcement path
 
 ## Quick start
@@ -103,6 +106,8 @@ Rule fields:
 - `--direction`: `ingress` or `egress`
 - `--protocol`: `any`, `tcp`, `udp`, or `icmp`
 - `--cidr`: optional source/destination CIDR
+- `--hostname`: instead of a CIDR, the host a VM may connect to, for
+  `egress` and `tcp`
 - `--port-start` / `--port-end`: for TCP/UDP rules
 
 ### 5. Create VMs and bind security groups
@@ -181,6 +186,53 @@ That sync happens when:
 - a NIC is added or removed
 - a security group is attached or detached
 - a security-group rule is created or deleted
+
+### Egress by hostname
+
+A site's addresses change, and on a CDN they are shared with other sites, so a
+CIDR can't say "this VM may use `api.example.com`". A hostname can:
+
+```bash
+qarax security-group add-rule \
+  --security-group agents \
+  --direction egress \
+  --protocol tcp \
+  --hostname '*.example.com' \
+  --port-start 443 \
+  --port-end 443
+```
+
+`*.example.com` is every name under `example.com`, at any depth, but not
+`example.com` itself, which takes a rule of its own.
+
+The host sends the VM's TCP connections that no CIDR rule allows to a proxy on
+the network's gateway. It reads the name the client gives, a TLS server name or
+an HTTP `Host`, checks it against the rules, looks it up itself and connects.
+The address the guest dialed doesn't matter. Nothing is decrypted.
+
+- **DNS.** A VM with a hostname rule can look up the names its rules allow, and
+  no others: they don't exist as far as it can tell. That goes for any DNS
+  server it asks, unless a CIDR rule allows it to reach that server.
+- **Protocols.** The client has to give a name first. SSH and most databases
+  don't, and need a CIDR rule; if the VM looks their names up too, add a
+  hostname rule for them. QUIC is dropped like other UDP, and clients fall back
+  to TCP.
+- **Refusals.** A connection to another host ends with a TLS `access_denied`
+  alert or an HTTP 403.
+- **What names can't reach.** A name that resolves to the host itself, a
+  link-local address such as a cloud's metadata service, or a VM on a managed
+  network isn't connected to. Use a CIDR rule for another VM.
+- **Networks.** Every NIC of the VM must be on a network whose gateway is the
+  host, that is, one attached without a parent interface. Other VMs are refused
+  hostname rules (422).
+- **Changes.** Removing a rule also closes the connections it allowed. A
+  restart of the node's agent closes all of them, and new ones are refused until
+  it is back and the host initialized, which the node's DHCP and DNS need too.
+  Live migration closes them as well.
+- **Domain fronting** isn't detected: the proxy sees the name in the TLS
+  handshake, not the `Host` inside, and over HTTP only the first request's. A
+  site on the same CDN as an allowed one may be reachable that way, if the CDN
+  lets it.
 
 ## Example: isolate environments across hosts
 

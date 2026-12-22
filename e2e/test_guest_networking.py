@@ -1,8 +1,9 @@
-"""Guest networking on one node: DHCP, DNS, filtering between VMs, and
-isolation between VPCs.
+"""Guest networking on one node: DHCP, DNS, filtering between VMs, egress by
+hostname, and isolation between VPCs.
 
 The guests boot the test initramfs; commands run in them over SSH from the
 node that hosts them (guest-ssh), since guest subnets are only routable there.
+Those that fetch over TLS boot Alpine, with the guest agent.
 """
 
 import asyncio
@@ -13,9 +14,21 @@ import uuid
 
 import pytest
 
-from helpers import compose_container, create_vm, start_vm
+from helpers import (
+    COMPOSE_PROJECT,
+    MIB,
+    compose_container,
+    create_vm,
+    docker,
+    exec_when_ready,
+    start_vm,
+    wait_for_job,
+)
 
 GUEST_READY_TIMEOUT = 60
+# The names of https_site.
+ALLOWED_SITE = "allowed.e2e.test"
+OTHER_SITE = "other.e2e.test"
 
 
 def _result(cmd, output, returncode):
@@ -91,6 +104,28 @@ class GuestNetwork:
         address = nics[0]["ip_address"].split("/")[0]
         await self.wait_for_ssh(address)
         return vm_id, address
+
+    async def image_vm(self, image_ref):
+        """Create and start a VM with a NIC on the network that boots
+        image_ref, with the guest agent; return its id."""
+        created = await self.client.post(
+            "/vms",
+            json={
+                "name": f"{self.name}-vm{len(self.vm_ids)}",
+                "hypervisor": "cloud_hv",
+                "boot_vcpus": 1,
+                "max_vcpus": 1,
+                "memory_size": 256 * MIB,
+                "image_ref": image_ref,
+                "guest_agent": True,
+                "network_id": self.network_id,
+            },
+            expect=202,
+        )
+        self.vm_ids.append(created["vm_id"])
+        await wait_for_job(self.client, created["job_id"], timeout=120)
+        await start_vm(self.client, created["vm_id"], timeout=GUEST_READY_TIMEOUT)
+        return created["vm_id"]
 
     def guest(self, address, *cmd, timeout=25):
         """Run cmd in the guest at address; never raises on a timeout."""
@@ -176,6 +211,33 @@ async def guest_network(client):
         await network.delete()
 
 
+@pytest.fixture(scope="module")
+def https_site():
+    """An HTTPS server on the nodes' network with two names and one address,
+    like sites behind a CDN: a registry, which answers GET /v2/ with {}.
+    Yields its address."""
+    name = f"e2e-https-site-{uuid.uuid4().hex[:8]}"
+    # Any certificate will do: the guests don't check it.
+    tls = "/node-tls/nodes/qarax-node/server"
+    docker(
+        "run",
+        "--detach",
+        f"--name={name}",
+        f"--network={COMPOSE_PROJECT}_default",
+        f"--network-alias={ALLOWED_SITE}",
+        f"--network-alias={OTHER_SITE}",
+        f"--volume={COMPOSE_PROJECT}_node_tls:/node-tls:ro",
+        f"--env=REGISTRY_HTTP_TLS_CERTIFICATE={tls}-cert.pem",
+        f"--env=REGISTRY_HTTP_TLS_KEY={tls}-key.pem",
+        "registry:3",
+    )
+    try:
+        address = "{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}"
+        yield docker("inspect", f"--format={address}", name).stdout.strip()
+    finally:
+        docker("rm", "--force", "--volumes", name, check=False)
+
+
 async def test_dhcp_answers_each_nic_with_its_ipam_address_and_mask(guest_network):
     # A /23 and an address that isn't the first free one: a server handing
     # out leases from a pool, or assuming /24, gets both wrong.
@@ -234,7 +296,8 @@ async def test_security_groups_filter_traffic_between_vms_on_one_network(guest_n
     await net.expect_ping_loss(b, a, 0)
 
     await net.add_rule(
-        sg_id, {"direction": "ingress", "protocol": "icmp", "cidr": "10.143.0.0/24"}
+        sg_id,
+        {"direction": "ingress", "protocol": "icmp", "peer": {"cidr": "10.143.0.0/24"}},
     )
     await net.expect_ping_loss(a, b, 0)
 
@@ -264,9 +327,70 @@ async def test_security_groups_see_through_the_hosts_masquerade(guest_network):
     await net_a.expect_ping_loss(a, b, 100)
 
     await net_b.add_rule(
-        sg_id, {"direction": "ingress", "protocol": "icmp", "cidr": "10.145.0.0/24"}
+        sg_id,
+        {"direction": "ingress", "protocol": "icmp", "peer": {"cidr": "10.145.0.0/24"}},
     )
     await net_a.expect_ping_loss(a, b, 0)
+
+
+async def test_a_vm_reaches_only_the_hosts_its_rules_name(
+    client, guest_network, https_site, bootable_oci_image_ref
+):
+    """A VM with an egress rule on a hostname connects to that host, wherever
+    it thinks it is, and not to another at the same address, which it can't
+    look up either. A fork is held to its source's rules."""
+    net = await guest_network("10.149.0.0/24", "10.149.0.1")
+    vm_id = await net.image_vm(bootable_oci_image_ref)
+
+    async def fetch(vm_id, site):
+        """What a VM gets from site, or the error it ends with."""
+        fetched = await exec_when_ready(
+            client,
+            vm_id,
+            f"wget -T 10 -O- --no-check-certificate https://{site}:5000/v2/ 2>&1",
+        )
+        return fetched["exit_code"], fetched["output"]["text"]
+
+    # Both answer before it has rules.
+    for site in (ALLOWED_SITE, OTHER_SITE):
+        exit_code, output = await fetch(vm_id, site)
+        assert exit_code == 0 and "{}" in output, output
+
+    await net.security_group(
+        vm_id,
+        [
+            {
+                "direction": "egress",
+                "protocol": "tcp",
+                "peer": {"hostname": ALLOWED_SITE},
+                "port_start": 5000,
+                "port_end": 5000,
+            }
+        ],
+    )
+    exit_code, output = await fetch(vm_id, ALLOWED_SITE)
+    assert exit_code == 0 and "{}" in output, output
+    lookup = await exec_when_ready(client, vm_id, f"nslookup {OTHER_SITE} 2>&1")
+    assert "NXDOMAIN" in lookup["output"]["text"], lookup
+    ping = await exec_when_ready(client, vm_id, f"ping -c 1 -W 2 {https_site}")
+    assert "100% packet loss" in ping["output"]["text"], ping
+
+    # Names the guest resolves itself: the other site to its address, and the
+    # allowed one to an address nobody has.
+    hosts = await exec_when_ready(
+        client,
+        vm_id,
+        f"echo {https_site} {OTHER_SITE} >> /etc/hosts && "
+        f"echo 203.0.113.1 {ALLOWED_SITE} >> /etc/hosts",
+    )
+    assert hosts["exit_code"] == 0, hosts
+    [fork] = await client.post(f"/vms/{vm_id}/fork", json={"count": 1}, expect=201)
+    net.vm_ids.append(fork["id"])
+    for held in (vm_id, fork["id"]):
+        exit_code, output = await fetch(held, ALLOWED_SITE)
+        assert exit_code == 0 and "{}" in output, output
+        exit_code, output = await fetch(held, OTHER_SITE)
+        assert exit_code != 0 and "{}" not in output, output
 
 
 async def test_vpc_networks_drop_traffic_from_other_vpcs(guest_network):

@@ -15,6 +15,7 @@ use qarax_node::cloud_hypervisor::{MigrationTlsDir, VmManager};
 use qarax_node::erofs::{ErofsImages, LazyImages, check_mkfs_erofs};
 use qarax_node::firecracker::FirecrackerManager;
 use qarax_node::image_boot::ImageBoot;
+use qarax_node::networking::egress::HostnameRules;
 use qarax_node::rpc::node::StoragePoolKind;
 use qarax_node::rpc::node::file_transfer_service_server::FileTransferServiceServer;
 use qarax_node::rpc::node::snapshot_copy_service_server::SnapshotCopyServiceServer;
@@ -321,7 +322,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     tokio::spawn(qarax_node::storage::lease::fence_vms(fenced));
 
     // Create the VM service with all available backends
-    let vm_service = VmServiceImpl::new(vm_manager, fc_manager);
+    let hostname_rules = HostnameRules::load(args.runtime_dir.join("hostname-rules"))?;
+    let vm_service = VmServiceImpl::new(vm_manager, fc_manager, Arc::new(hostname_rules));
     // Without it, recovered VMs run unfiltered until their next change; new
     // VMs and NICs fail to come up rather than run unfiltered.
     if let Err(e) = vm_service.init_firewall().await {

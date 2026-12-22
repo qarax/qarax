@@ -11,12 +11,12 @@ use crate::{
         NodeClient,
         node::{
             FirewallDirection, FirewallProtocol, VmFirewallInterface, VmFirewallRule,
-            VpcOverlayConfig, VpcOverlayRoute,
+            VpcOverlayConfig, VpcOverlayRoute, vm_firewall_rule,
         },
     },
     model::{
         hosts, network_interfaces, networks,
-        security_groups::{self, SecurityGroupDirection, SecurityGroupProtocol},
+        security_groups::{self, SecurityGroupDirection, SecurityGroupPeer, SecurityGroupProtocol},
         vms::{self, VmStatus},
     },
 };
@@ -34,6 +34,14 @@ fn firewall_protocol_to_proto(protocol: SecurityGroupProtocol) -> i32 {
         SecurityGroupProtocol::Tcp => FirewallProtocol::Tcp as i32,
         SecurityGroupProtocol::Udp => FirewallProtocol::Udp as i32,
         SecurityGroupProtocol::Icmp => FirewallProtocol::Icmp as i32,
+    }
+}
+
+fn firewall_peer_to_proto(peer: SecurityGroupPeer) -> Option<vm_firewall_rule::Peer> {
+    match peer {
+        SecurityGroupPeer::Any => None,
+        SecurityGroupPeer::Cidr(cidr) => Some(vm_firewall_rule::Peer::Cidr(cidr)),
+        SecurityGroupPeer::Hostname(name) => Some(vm_firewall_rule::Peer::Hostname(name)),
     }
 }
 
@@ -386,6 +394,23 @@ async fn resolve_underlay_ip(
     Ok(resolved)
 }
 
+/// Refuse a VM hostname rules that one of its NICs would get around. On
+/// `host_id`, or the VM's host.
+pub(crate) async fn check_hostname_rules(
+    executor: impl sqlx::PgExecutor<'_>,
+    vm_id: Uuid,
+    host_id: Option<Uuid>,
+) -> Result<(), Error> {
+    match security_groups::nic_past_the_gateway(executor, vm_id, host_id).await? {
+        None => Ok(()),
+        Some(nic) => Err(Error::UnprocessableEntity(format!(
+            "VM {vm_id} can't have security-group rules on hostnames: its NIC {nic} doesn't \
+             send its traffic through its host, which checks them. Its networks must be \
+             isolated ones."
+        ))),
+    }
+}
+
 /// The VM's NICs to filter on `host_id` (where it runs, or is migrating to),
 /// with its security-group rules; none when it has no security groups.
 pub(crate) async fn firewall_interfaces_for_vm(
@@ -397,6 +422,7 @@ pub(crate) async fn firewall_interfaces_for_vm(
         return Ok(Vec::new());
     }
 
+    check_hostname_rules(pool, vm_id, Some(host_id)).await?;
     let rules = security_groups::rule_set_for_vm(pool, vm_id).await?;
 
     let proto_rules: Vec<VmFirewallRule> = rules
@@ -404,7 +430,7 @@ pub(crate) async fn firewall_interfaces_for_vm(
         .map(|rule| VmFirewallRule {
             direction: firewall_direction_to_proto(rule.direction),
             protocol: firewall_protocol_to_proto(rule.protocol),
-            cidr: rule.cidr.unwrap_or_default(),
+            peer: firewall_peer_to_proto(rule.peer),
             port_start: rule.port_start,
             port_end: rule.port_end,
         })

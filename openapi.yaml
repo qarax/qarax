@@ -3429,6 +3429,8 @@ paths:
           description: Security group bound to VM
         '404':
           description: VM or security group not found
+        '422':
+          description: It has rules on hostnames, and the VM a NIC that isn't on an isolated network
         '500':
           description: Internal server error
   /v1/vms/{vm_id}/security-groups/{security_group_id}:
@@ -5601,16 +5603,15 @@ components:
       - direction
       - protocol
       properties:
-        cidr:
-          type:
-          - string
-          - 'null'
         description:
           type:
           - string
           - 'null'
         direction:
           $ref: '#/components/schemas/SecurityGroupDirection'
+        peer:
+          $ref: '#/components/schemas/SecurityGroupPeer'
+          description: Anyone, when it isn't given.
         port_end:
           type:
           - integer
@@ -6476,6 +6477,36 @@ components:
           type:
           - string
           - 'null'
+    SecurityGroupPeer:
+      oneOf:
+      - type: string
+        enum:
+        - any
+      - type: object
+        description: The addresses in an IPv4 CIDR.
+        required:
+        - cidr
+        properties:
+          cidr:
+            type: string
+            description: The addresses in an IPv4 CIDR.
+      - type: object
+        description: |-
+          A host by its name, `api.example.com`, or every one under a name,
+          `*.example.com`. For TCP egress: the host's proxy lets the VM connect
+          to them over TLS or HTTP, going by the name it gives. A VM with such a
+          rule can look up the names its rules allow and no others.
+        required:
+        - hostname
+        properties:
+          hostname:
+            type: string
+            description: |-
+              A host by its name, `api.example.com`, or every one under a name,
+              `*.example.com`. For TCP egress: the host's proxy lets the VM connect
+              to them over TLS or HTTP, going by the name it gives. A VM with such a
+              rule can look up the names its rules allow and no others.
+      description: Whom a rule lets a VM exchange traffic with.
     SecurityGroupProtocol:
       type: string
       enum:
@@ -6490,11 +6521,8 @@ components:
       - security_group_id
       - direction
       - protocol
+      - peer
       properties:
-        cidr:
-          type:
-          - string
-          - 'null'
         description:
           type:
           - string
@@ -6504,6 +6532,8 @@ components:
         id:
           type: string
           format: uuid
+        peer:
+          $ref: '#/components/schemas/SecurityGroupPeer'
         port_end:
           type:
           - integer

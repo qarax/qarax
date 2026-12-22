@@ -15,6 +15,7 @@ mod journal;
 mod lifecycle_hooks;
 mod pagination;
 mod processes;
+mod security_groups;
 mod snapshots;
 mod storage_cleanup;
 mod storage_pools;

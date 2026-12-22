@@ -297,7 +297,11 @@ async def test_vpc_routing_and_security_group_updates(client, ensure_host_regist
 
         await client.post(
             f"/security-groups/{sg_id}/rules",
-            json={"direction": "ingress", "protocol": "icmp", "cidr": "10.121.1.0/24"},
+            json={
+                "direction": "ingress",
+                "protocol": "icmp",
+                "peer": {"cidr": "10.121.1.0/24"},
+            },
             expect=201,
         )
         result = await _ping_until(

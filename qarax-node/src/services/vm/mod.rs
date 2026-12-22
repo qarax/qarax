@@ -14,6 +14,7 @@ use crate::firecracker::FirecrackerManager;
 use crate::networking::{
     Ipv4Cidr,
     dhcp::{DhcpNetwork, Reservations},
+    egress::HostnameRules,
     firewall::{self, Nic},
     nic_mac, parse_mac,
 };
@@ -56,6 +57,7 @@ fn assign_nic_macs(vm_id: &str, networks: &mut [NetConfig]) {
 struct NodeVms {
     ch: Arc<VmManager>,
     fc: Option<Arc<FirecrackerManager>>,
+    hostname_rules: Arc<HostnameRules>,
 }
 
 impl NodeVms {
@@ -104,7 +106,7 @@ impl NodeVms {
                 host_addrs.insert(bridge.to_string(), addrs);
             }
         }
-        firewall::sync_nics(&nics, &host_addrs).await
+        firewall::sync_nics(&nics, &host_addrs, &self.hostname_rules).await
     }
 
     /// `vm_id`'s config, from the node's own state: asking the hypervisor
@@ -131,7 +133,7 @@ impl NodeVms {
             .ok_or_else(|| Status::not_found(format!("VM {} not found", vm_id)))?;
         let nics = Nic::from_config(&config.networks)
             .map_err(|e| Status::internal(format!("Failed to sync VM firewall: {e:#}")))?;
-        firewall::sync_security_groups(&nics, interfaces)
+        firewall::sync_security_groups(&nics, interfaces, &self.hostname_rules)
             .await
             .map_err(|e| Status::internal(format!("Failed to sync VM firewall: {e:#}")))
     }
@@ -181,14 +183,21 @@ pub struct VmServiceImpl {
     ch_manager: Arc<VmManager>,
     /// Firecracker manager (None if the binary is not configured / not found).
     fc_manager: Option<Arc<FirecrackerManager>>,
+    /// What the gateways of the node's isolated networks hold its VMs to.
+    hostname_rules: Arc<HostnameRules>,
 }
 
 impl VmServiceImpl {
     /// Create a VmServiceImpl with both CH and FC support.
-    pub fn new(ch_manager: Arc<VmManager>, fc_manager: Option<Arc<FirecrackerManager>>) -> Self {
+    pub fn new(
+        ch_manager: Arc<VmManager>,
+        fc_manager: Option<Arc<FirecrackerManager>>,
+        hostname_rules: Arc<HostnameRules>,
+    ) -> Self {
         Self {
             ch_manager,
             fc_manager,
+            hostname_rules,
         }
     }
 
@@ -196,6 +205,7 @@ impl VmServiceImpl {
         NodeVms {
             ch: self.ch_manager.clone(),
             fc: self.fc_manager.clone(),
+            hostname_rules: self.hostname_rules.clone(),
         }
     }
 
@@ -1437,15 +1447,19 @@ impl VmService for VmServiceImpl {
         .await
         .map_err(|e| Status::internal(format!("Failed to start DHCP server: {}", e)))?;
 
-        // NAT and DNS are only needed in isolated mode: on a bridged network
-        // the gateway is the LAN's router, which serves both.
+        // NAT and the gateway's services are only needed in isolated mode: on
+        // a bridged network the gateway is the LAN's router.
         if !bridged {
             crate::networking::iptables::setup_nat(&req.bridge_name, &req.subnet)
                 .await
                 .map_err(|e| Status::internal(format!("Failed to setup NAT: {}", e)))?;
-            crate::networking::dns::start_dns_forwarder(&req.bridge_name, gateway)
-                .await
-                .map_err(|e| Status::internal(format!("Failed to start DNS forwarder: {e}")))?;
+            crate::networking::gateway::start(
+                &req.bridge_name,
+                gateway,
+                self.hostname_rules.clone(),
+            )
+            .await
+            .map_err(|e| Status::internal(format!("Failed to start gateway services: {e:#}")))?;
         }
 
         info!(
@@ -1466,7 +1480,7 @@ impl VmService for VmServiceImpl {
         if let Err(e) = crate::networking::dhcp::stop_dhcp_server(&req.bridge_name).await {
             warn!("Failed to stop DHCP server for {}: {}", req.bridge_name, e);
         }
-        crate::networking::dns::stop_dns_forwarder(&req.bridge_name).await;
+        crate::networking::gateway::stop(&req.bridge_name).await;
 
         if let Err(e) =
             crate::networking::iptables::teardown_network_isolation(&req.bridge_name).await

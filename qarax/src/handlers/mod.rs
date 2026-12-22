@@ -313,6 +313,7 @@ pub struct BackupListQuery {
             crate::model::security_groups::NewSecurityGroupRule,
             crate::model::security_groups::SecurityGroupDirection,
             crate::model::security_groups::SecurityGroupProtocol,
+            crate::model::security_groups::SecurityGroupPeer,
             crate::handlers::vm::handler::AttachSecurityGroupRequest,
             crate::model::lifecycle_hooks::LifecycleHook,
             crate::model::lifecycle_hooks::NewLifecycleHook,

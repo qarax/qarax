@@ -4,7 +4,7 @@ use anyhow::{Context, Result};
 
 use crate::rpc::node::VpcOverlayConfig;
 
-const QARAX_VXLAN_PREFIX: &str = "qvx";
+pub(super) const QARAX_VXLAN_PREFIX: &str = "qvx";
 const VXLAN_FDB_MAC: &str = "00:00:00:00:00:00";
 const VXLAN_PORT: u16 = 4789;
 /// What VXLAN over IPv4 adds to a packet: the outer IP (20) and UDP (8)

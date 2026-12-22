@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "\nSELECT sgr.id,\n       sgr.security_group_id,\n       sgr.direction AS \"direction: _\",\n       sgr.protocol AS \"protocol: _\",\n       sgr.cidr::text,\n       sgr.port_start,\n       sgr.port_end,\n       sgr.description\nFROM security_group_rules sgr\nJOIN vm_security_groups vsg ON vsg.security_group_id = sgr.security_group_id\nWHERE vsg.vm_id = $1\nORDER BY sgr.direction, sgr.protocol, sgr.cidr NULLS FIRST, sgr.port_start NULLS FIRST, sgr.id\n        ",
+  "query": "\nSELECT sgr.id,\n       sgr.security_group_id,\n       sgr.direction AS \"direction: _\",\n       sgr.protocol AS \"protocol: _\",\n       sgr.cidr::text,\n       sgr.hostname,\n       sgr.port_start,\n       sgr.port_end,\n       sgr.description\nFROM security_group_rules sgr\nJOIN vm_security_groups vsg ON vsg.security_group_id = sgr.security_group_id\nWHERE vsg.vm_id = $1\nORDER BY sgr.direction, sgr.protocol, sgr.cidr NULLS FIRST, sgr.hostname NULLS FIRST,\n         sgr.port_start NULLS FIRST, sgr.id\n        ",
   "describe": {
     "columns": [
       {
@@ -77,6 +77,17 @@
       },
       {
         "ordinal": 5,
+        "name": "hostname",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "security_group_rules",
+            "name": "hostname"
+          }
+        }
+      },
+      {
+        "ordinal": 6,
         "name": "port_start",
         "type_info": "Int4",
         "origin": {
@@ -87,7 +98,7 @@
         }
       },
       {
-        "ordinal": 6,
+        "ordinal": 7,
         "name": "port_end",
         "type_info": "Int4",
         "origin": {
@@ -98,7 +109,7 @@
         }
       },
       {
-        "ordinal": 7,
+        "ordinal": 8,
         "name": "description",
         "type_info": "Text",
         "origin": {
@@ -122,8 +133,9 @@
       null,
       true,
       true,
+      true,
       true
     ]
   },
-  "hash": "e8eee9a219e7aab536c9d18480c855785db2a2e8ada01f49e316d0a9bef4a751"
+  "hash": "511d028cdf4b074b0972c7827e247e0db307cc7d29ceced92f857f8708ae2782"
 }

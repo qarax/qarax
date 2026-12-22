@@ -1,5 +1,6 @@
 pub mod architecture;
 pub mod cpu_list;
+pub mod hostname;
 pub mod telemtry;
 
 #[cfg(feature = "otel")]

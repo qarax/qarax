@@ -1,17 +1,21 @@
 use super::*;
 use crate::{
     App,
+    errors::Error,
     handlers::audit::{AuditEvent, AuditEventExt},
     model::{
         audit_log::{AuditAction, AuditResourceType},
+        networks::Ipv4Subnet,
         security_groups::{
-            self, NewSecurityGroup, NewSecurityGroupRule, SecurityGroup, SecurityGroupRule,
+            self, NewSecurityGroup, NewSecurityGroupRule, SecurityGroup, SecurityGroupDirection,
+            SecurityGroupPeer, SecurityGroupProtocol, SecurityGroupRule,
         },
     },
     network_policy,
     pagination::{PageQuery, PageRequest},
 };
 use axum::{Extension, Json, extract::Path};
+use common::hostname::HostnamePattern;
 use http::StatusCode;
 use tracing::instrument;
 use uuid::Uuid;
@@ -178,9 +182,49 @@ pub async fn create_rule(
     Json(rule): Json<NewSecurityGroupRule>,
 ) -> Result<(StatusCode, String)> {
     security_groups::get(env.pool(), security_group_id).await?;
-    let id = security_groups::create_rule(env.pool(), security_group_id, rule).await?;
+    let peer = peer_to_store(&rule)?;
+    let members = security_groups::list_vm_ids(env.pool(), security_group_id).await?;
+
+    let mut tx = env.pool().begin().await?;
+    let rule = NewSecurityGroupRule { peer, ..rule };
+    let id = security_groups::create_rule(&mut tx, security_group_id, rule).await?;
+    for vm_id in members {
+        network_policy::check_hostname_rules(tx.as_mut(), vm_id, None).await?;
+    }
+    tx.commit().await?;
+
     network_policy::sync_security_group_members(&env, security_group_id).await?;
     Ok((StatusCode::CREATED, id.to_string()))
+}
+
+/// The peer of `rule`, with a hostname in the form names are compared in.
+fn peer_to_store(rule: &NewSecurityGroupRule) -> Result<SecurityGroupPeer> {
+    match &rule.peer {
+        SecurityGroupPeer::Any => Ok(SecurityGroupPeer::Any),
+        // Not one with host bits set: 10.0.0.5/24 may have been meant as one
+        // address, and would allow 256.
+        SecurityGroupPeer::Cidr(cidr) => {
+            if Ipv4Subnet::parse(cidr).is_none_or(|subnet| subnet.to_string() != *cidr) {
+                return Err(Error::UnprocessableEntity(format!(
+                    "{cidr:?} isn't an IPv4 network such as 10.0.0.0/24, or 10.0.0.5/32 for \
+                     one address"
+                )));
+            }
+            Ok(SecurityGroupPeer::Cidr(cidr.clone()))
+        }
+        SecurityGroupPeer::Hostname(hostname) => {
+            let pattern: HostnamePattern = hostname
+                .parse()
+                .map_err(|e| Error::UnprocessableEntity(format!("{e}")))?;
+            let to = (rule.direction, rule.protocol);
+            if to != (SecurityGroupDirection::Egress, SecurityGroupProtocol::Tcp) {
+                return Err(Error::UnprocessableEntity(
+                    "a rule on a hostname must be for TCP egress".into(),
+                ));
+            }
+            Ok(SecurityGroupPeer::Hostname(pattern.to_string()))
+        }
+    }
 }
 
 #[utoipa::path(
