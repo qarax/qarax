@@ -501,10 +501,7 @@ pub fn write_data(writer: &mut impl Write, data: &[u8]) -> io::Result<()> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DecodeError {
     UnknownKind(u8),
-    TooLong {
-        kind: FrameKind,
-        len: usize,
-    },
+    TooLong { kind: FrameKind, len: usize },
 }
 
 impl std::fmt::Display for DecodeError {
