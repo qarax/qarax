@@ -580,7 +580,7 @@ impl VmManager {
 
         let socket_path = self.lock_vm(vm_id).await?.socket_path.clone();
 
-        Self::send_api_request(&socket_path, "PUT", "/api/v1/vm.pause", None).await?;
+        Self::pause_guest(&socket_path).await?;
 
         if let Ok(instance) = self.lock_vm(vm_id).await {
             instance.set_status(VmStatus::Paused);
@@ -588,6 +588,29 @@ impl VmManager {
 
         info!("VM {} paused successfully", vm_id);
         Ok(())
+    }
+
+    /// Pause the guest of the Cloud Hypervisor that serves `socket_path`,
+    /// asking again if it refuses.
+    ///
+    /// Cloud Hypervisor gives a pause up when a vCPU doesn't stop within a
+    /// second, and (as of v55) its pause can itself hold the vCPU up: one that
+    /// activates a virtio device or reads the CPU hotplug registers, as a
+    /// booting guest does, waits for the thread that waits for it. Given up,
+    /// the pause lets the vCPU go on and stop, in a VM that Cloud Hypervisor
+    /// still calls running and so won't resume. A second pause finds the vCPU
+    /// stopped and completes.
+    pub(super) async fn pause_guest(socket_path: &PathBuf) -> Result<(), VmManagerError> {
+        let pause = || Self::send_api_request(socket_path, "PUT", "/api/v1/vm.pause", None);
+        let mut answer = pause().await;
+        if let Err(VmManagerError::ProcessError(refusal)) = &answer {
+            warn!(
+                "Cloud Hypervisor at {} refused a pause, asking again: {refusal}",
+                socket_path.display()
+            );
+            answer = pause().await;
+        }
+        answer.map(drop)
     }
 
     /// Resume a VM
@@ -621,7 +644,7 @@ impl VmManager {
             _ => return Err(VmmError::ProcessError("VM is not running".into())),
         };
         if was_running {
-            Self::send_api_request(&vm.socket_path, "PUT", "/api/v1/vm.pause", None).await?;
+            Self::pause_guest(&vm.socket_path).await?;
         }
         let done = work().await;
         if was_running {

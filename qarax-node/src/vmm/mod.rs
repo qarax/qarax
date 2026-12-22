@@ -374,6 +374,8 @@ pub(crate) mod testing {
     #[derive(Default)]
     pub(crate) struct PausableVm {
         pub(crate) paused: AtomicBool,
+        /// Whether the VMM refuses the next pause, though the VM runs.
+        pub(crate) refuse_next_pause: AtomicBool,
         /// Notified when the VMM is asked for a snapshot, which it answers
         /// once `finish_snapshot` is notified.
         pub(crate) snapshot_asked: Notify,
@@ -409,6 +411,9 @@ pub(crate) mod testing {
                         read_request(&mut stream, &mut received).await
                     {
                         let answer = match asked(&method, &path, &body) {
+                            Asked::Pause if vm.refuse_next_pause.swap(false, Ordering::SeqCst) => {
+                                Err(false)
+                            }
                             Asked::Pause => vm
                                 .paused
                                 .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)

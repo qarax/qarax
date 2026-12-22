@@ -1123,6 +1123,24 @@ async fn a_snapshot_leaves_a_paused_vm_paused() {
     assert_eq!(info.status(), VmStatus::Paused);
 }
 
+/// Cloud Hypervisor gives up a pause that a booting guest's vCPU can't follow
+/// in time, and a second one completes.
+#[tokio::test]
+async fn a_pause_that_cloud_hypervisor_gives_up_is_asked_for_again() {
+    let directory = TempDir::new().unwrap();
+    let manager = test_manager(&directory);
+    let vm_id = Uuid::new_v4().to_string();
+    let vmm = serve_pausable_cloud_hypervisor(&manager, &vm_id);
+    add_running_vm(&manager, &vm_id).await;
+    vmm.refuse_next_pause.store(true, Ordering::SeqCst);
+
+    manager.pause_vm(&vm_id).await.unwrap();
+
+    assert!(vmm.paused.load(Ordering::SeqCst));
+    let info = manager.get_vm_info(&vm_id).await.unwrap();
+    assert_eq!(info.status(), VmStatus::Paused);
+}
+
 /// A TCP socket is found by its port while it listens, and not after.
 #[tokio::test]
 async fn a_listening_socket_is_found_by_its_port() {
