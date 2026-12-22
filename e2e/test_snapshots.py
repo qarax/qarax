@@ -150,10 +150,13 @@ async def test_restore_brings_back_the_disk(client, hypervisor):
     disk, the VM is snapshotted, the guest overwrites the marker and the VM
     stops; once restored, the guest reads the first marker off the disk, past
     its page cache.
+
+    Before that, the stopped VM is forked from the snapshot: the fork continues
+    from it, with its own copy of the disk as it was.
     """
     async with running_vm_with_disk(client, hypervisor, "raw") as vm_id:
-        result = await exec_when_ready(client, vm_id, write_disk_marker("before"))
-        assert result["exit_code"] == 0, result
+        before = await exec_when_ready(client, vm_id, write_disk_marker("before"))
+        assert before["exit_code"] == 0, before
 
         snapshot = await client.post(f"/vms/{vm_id}/snapshots", json={}, expect=201)
         assert snapshot["status"] == "ready"
@@ -162,6 +165,25 @@ async def test_restore_brings_back_the_disk(client, hypervisor):
         assert result["exit_code"] == 0, result
         await client.post(f"/vms/{vm_id}/stop")
         await wait_for_status(client, vm_id, "shutdown", timeout=VM_OPERATION_TIMEOUT)
+
+        (fork,) = await client.post(
+            f"/vms/{vm_id}/fork", json={"snapshot_id": snapshot["id"]}, expect=201
+        )
+        try:
+            assert fork["status"] == "running"
+            assert fork["forked_at_step"] == snapshot["journal_step"]
+            # Its guest agent has run what the source's had at the snapshot.
+            processes = await client.get(f"/vms/{fork['id']}/processes")
+            assert before["id"] == max(p["id"] for p in processes["items"]), processes
+            result = await exec_when_ready(client, fork["id"], read_disk_marker(6))
+            assert result["exit_code"] == 0, result
+            assert result["output"]["text"] == "before", result["output"]["text"]
+            result = await exec_when_ready(
+                client, fork["id"], write_disk_marker("forked")
+            )
+            assert result["exit_code"] == 0, result
+        finally:
+            await client.delete(f"/vms/{fork['id']}")
 
         restored = await client.post(
             f"/vms/{vm_id}/restore", json={"snapshot_id": snapshot["id"]}

@@ -52,9 +52,8 @@ impl crate::vmm::VmmManager for VmManager {
         &self,
         vm_id: &str,
         destination_url: &str,
-        disks: Vec<String>,
     ) -> Result<(), crate::vmm::VmmError> {
-        VmManager::snapshot_vm(self, vm_id, destination_url, disks).await
+        VmManager::snapshot_vm(self, vm_id, destination_url).await
     }
 
     async fn restore_vm(&self, vm_id: &str, source_url: &str) -> Result<(), crate::vmm::VmmError> {
@@ -179,7 +178,7 @@ impl crate::vmm::VmmManager for VmManager {
         &self,
         source_id: &str,
         forks: &[crate::rpc::node::Fork],
-    ) -> Result<(), crate::vmm::VmmError> {
+    ) -> Result<ProtoVmConfig, crate::vmm::VmmError> {
         self.fork(source_id, forks).await
     }
 
@@ -187,16 +186,25 @@ impl crate::vmm::VmmManager for VmManager {
         &self,
         seed_id: &str,
         forks: &[crate::rpc::node::Fork],
-    ) -> Result<(), crate::vmm::VmmError> {
+    ) -> Result<ProtoVmConfig, crate::vmm::VmmError> {
         VmManager::fork_seed(self, seed_id, forks).await
+    }
+
+    async fn fork_snapshot(
+        &self,
+        source_id: &str,
+        snapshot: &Path,
+        forks: &[crate::rpc::node::Fork],
+    ) -> Result<ProtoVmConfig, crate::vmm::VmmError> {
+        VmManager::fork_snapshot(self, source_id, snapshot, forks).await
     }
 
     async fn resume_forks(
         &self,
-        source_id: &str,
+        source: &ProtoVmConfig,
         forks: &[crate::rpc::node::Fork],
     ) -> Result<(), crate::vmm::VmmError> {
-        VmManager::resume_forks(self, source_id, forks).await
+        VmManager::resume_forks(self, source, forks).await
     }
 
     async fn guest_agent_socket(&self, vm_id: &str) -> Result<PathBuf, crate::vmm::VmmError> {

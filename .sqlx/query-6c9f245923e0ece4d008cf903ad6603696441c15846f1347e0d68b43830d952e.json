@@ -1,0 +1,17 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\nINSERT INTO vm_snapshots (id, vm_id, storage_object_id, name, journal_step, shape)\nSELECT $1, vm_id, $3, $4, journal_step, shape\nFROM vm_snapshots\nWHERE id = $2\n        ",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Uuid",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "6c9f245923e0ece4d008cf903ad6603696441c15846f1347e0d68b43830d952e"
+}

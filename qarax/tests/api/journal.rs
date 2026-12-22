@@ -56,6 +56,22 @@ impl Guest {
         assert_eq!(status, StatusCode::OK, "{body}");
     }
 
+    /// Add a storage pool for snapshots.
+    async fn add_snapshot_pool(&self) {
+        let res = self
+            .client
+            .post(format!("{}/storage-pools", self.app.address))
+            .json(&json!({
+                "name": "journal-pool",
+                "pool_type": "local",
+                "config": { "path": "/tmp/journal-pool" }
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::CREATED);
+    }
+
     async fn page(&self, vm_id: Uuid, query: &str) -> Value {
         let res = self
             .client
@@ -365,6 +381,29 @@ async fn a_fork_goes_on_from_its_sources_journal() {
     assert_eq!(source_steps[1]["call"]["argv"], json!(["sleep"]));
 }
 
+/// A fork from a snapshot starts with its source's steps up to the snapshot's,
+/// not those since.
+#[tokio::test]
+async fn a_fork_from_a_snapshot_goes_on_from_its_step() {
+    let guest = Guest::new().await;
+    let source = guest.vm_id;
+    guest.node.take_snapshots();
+    guest.add_snapshot_pool().await;
+    guest.exec(source, exited(1)).await;
+    let (_, snapshot) = guest.post(source, "snapshots", json!({})).await;
+    guest.exec(source, exited(2)).await;
+
+    let body = json!({ "snapshot_id": snapshot["id"] });
+    let (status, forks) = guest.post(source, "fork", body).await;
+    assert_eq!(status, StatusCode::CREATED, "{forks}");
+    assert_eq!(forks[0]["forked_at_step"], 1);
+    let fork_id: Uuid = forks[0]["id"].as_str().unwrap().parse().unwrap();
+    assert_eq!(
+        guest.journal(fork_id).await,
+        guest.journal(source).await[..1]
+    );
+}
+
 /// A snapshot says which step it was taken after, and restoring it is a step
 /// that says which steps it undid.
 #[tokio::test]
@@ -372,18 +411,7 @@ async fn a_restore_is_a_step_back_to_its_snapshots_step() {
     let guest = Guest::new().await;
     let vm_id = guest.vm_id;
     guest.node.take_snapshots();
-    let res = guest
-        .client
-        .post(format!("{}/storage-pools", guest.app.address))
-        .json(&json!({
-            "name": "journal-pool",
-            "pool_type": "local",
-            "config": { "path": "/tmp/journal-pool" }
-        }))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(res.status(), StatusCode::CREATED);
+    guest.add_snapshot_pool().await;
 
     guest.exec(vm_id, exited(1)).await;
     let (status, snapshot) = guest.post(vm_id, "snapshots", json!({})).await;

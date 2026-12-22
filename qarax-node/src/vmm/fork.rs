@@ -63,7 +63,7 @@ pub(crate) struct DataDisk {
 /// If `source` has a node-local ephemeral EROFS upper disk (`IMAGE_UPPER_DISK_ID`
 /// with no corresponding control-plane `DiskCopy` entry), append a synthetic
 /// `DiskCopy` for each fork targeting `upper_path(&fork.vm_id)` so the standard
-/// `ForkDisks` / `SeedSnapshot` reflink path copies and rewires it cleanly.
+/// `ForkDisks` / `KeptSnapshot` reflink path copies and rewires it cleanly.
 pub(crate) fn with_ephemeral_upper_copies(
     source: &ProtoVmConfig,
     forks: &[Fork],

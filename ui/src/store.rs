@@ -477,7 +477,10 @@ async fn run(api: &Api, vm: Uuid, action: VmAction, cx: &mut AsyncApp) -> Result
             return api
                 .post_json(
                     &format!("/vms/{vm}/fork"),
-                    &ForkVmRequest { count: Some(count) },
+                    &ForkVmRequest {
+                        count: Some(count),
+                        snapshot_id: None,
+                    },
                 )
                 .await
                 .map_err(|error| error.to_string());

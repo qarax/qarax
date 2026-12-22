@@ -7,7 +7,7 @@ use tracing::instrument;
 use uuid::Uuid;
 
 use super::{
-    fork::{create_forks_tx, start_seed_forks},
+    fork::{ForkFrom, create_forks_tx, start_seed_forks},
     handler::{
         CreateVmResponse, create_vm_internal, create_vm_with_image_internal, start_vm_internal,
     },
@@ -195,7 +195,14 @@ async fn fork_pool_seed(
 async fn start_seed_fork(env: &App, req: &RunVmRequest, seed_vm_id: Uuid) -> Result<Uuid> {
     let seed = vms::get(env.pool(), seed_vm_id).await?;
     let mut tx = env.pool().begin().await?;
-    let forks = create_forks_tx(env, &mut tx, &seed, std::slice::from_ref(&req.name)).await?;
+    let forks = create_forks_tx(
+        env,
+        &mut tx,
+        &seed,
+        ForkFrom::Now,
+        std::slice::from_ref(&req.name),
+    )
+    .await?;
     let vm_id = forks.vm_ids[0];
     tx.commit().await?;
     start_seed_forks(env, forks).await?;

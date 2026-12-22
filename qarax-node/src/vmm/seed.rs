@@ -12,6 +12,12 @@
 //! holds it until its forks have loaded. The forks don't need them after that:
 //! a Firecracker fork maps the memory image, which outlives its name; a Cloud
 //! Hypervisor fork and a data disk copy have files of their own.
+//!
+//! The forks of a snapshot taken through the API load a [`KeptSnapshot`] too:
+//! a copy of it, for as long as they take to load. They could load the
+//! snapshot's own files, but would map its memory for as long as they run, on
+//! its storage pool: deleting it, or losing the pool, would then take them
+//! with it.
 
 use std::path::{Path, PathBuf};
 
@@ -40,10 +46,10 @@ pub async fn remove_stale_snapshots(runtime_dir: &Path) {
 }
 
 /// The directory of a seed's snapshot, removed with it: one being taken, and
-/// then the [`SeedSnapshot`]'s.
-pub(crate) struct SeedDir(PathBuf);
+/// then the [`KeptSnapshot`]'s.
+pub(crate) struct KeptDir(PathBuf);
 
-impl SeedDir {
+impl KeptDir {
     /// A new directory for a snapshot of `seed_id`, in `runtime_dir`.
     pub(crate) async fn new(runtime_dir: &Path, seed_id: &str) -> Result<Self, VmmError> {
         let dir = runtime_dir
@@ -57,7 +63,7 @@ impl SeedDir {
                     dir.display()
                 ))
             })?;
-        Ok(SeedDir(dir))
+        Ok(KeptDir(dir))
     }
 
     /// Where the hypervisor writes its snapshot of the seed.
@@ -87,8 +93,8 @@ impl SeedDir {
     /// The snapshot of the seed, whose config was `config`, once the
     /// hypervisor has written it here; `data` are the copies [`Self::disks`]
     /// made.
-    pub(crate) fn keep(self, config: ProtoVmConfig, data: Vec<DataDisk>) -> SeedSnapshot {
-        SeedSnapshot {
+    pub(crate) fn keep(self, config: ProtoVmConfig, data: Vec<DataDisk>) -> KeptSnapshot {
+        KeptSnapshot {
             config,
             dir: self,
             data,
@@ -96,7 +102,7 @@ impl SeedDir {
     }
 }
 
-impl Drop for SeedDir {
+impl Drop for KeptDir {
     fn drop(&mut self) {
         if let Err(e) = std::fs::remove_dir_all(&self.0)
             && e.kind() != std::io::ErrorKind::NotFound
@@ -106,23 +112,49 @@ impl Drop for SeedDir {
     }
 }
 
-/// A seed's snapshot (see the module's docs).
-pub(crate) struct SeedSnapshot {
-    /// The seed's config when it was taken: its forks' configs are made from
+/// The snapshot a seed's forks load, or a VM's forks from a snapshot of it (see
+/// the module's docs).
+pub(crate) struct KeptSnapshot {
+    /// The source's config when it was taken: its forks' configs are made from
     /// it.
     pub(crate) config: ProtoVmConfig,
-    dir: SeedDir,
-    /// Its data disks, each the copy in `dir`.
+    dir: KeptDir,
+    /// The source's data disks, each a copy: in `dir`, or in the snapshot this
+    /// is a copy of.
     data: Vec<DataDisk>,
 }
 
-impl SeedSnapshot {
-    /// The hypervisor's snapshot of the seed.
+impl KeptSnapshot {
+    /// A copy of the snapshot of `source_id` in `snapshot`, a directory
+    /// `SnapshotVM` wrote.
+    pub(crate) async fn copy_of(
+        runtime_dir: &Path,
+        source_id: &str,
+        snapshot: &Path,
+    ) -> Result<Self, VmmError> {
+        let (config, disks) = crate::snapshot::captured(snapshot)?;
+        let data = disks
+            .into_iter()
+            .map(|disk| DataDisk {
+                drive_id: disk.drive_id,
+                path: disk.copy,
+            })
+            .collect();
+        let dir = KeptDir::new(runtime_dir, source_id).await?;
+        let (from, to) = (snapshot.to_path_buf(), dir.vm());
+        blocking("copying the snapshot", move || {
+            crate::snapshot::copy_vm_files(&from, &to)
+        })
+        .await?;
+        Ok(dir.keep(config, data))
+    }
+
+    /// The hypervisor's snapshot of the source.
     pub(crate) fn vm(&self) -> PathBuf {
         self.dir.vm()
     }
 
-    /// The seed's data disks, each fork's copied from the snapshot's.
+    /// The source's data disks, each fork's copied from the snapshot's.
     pub(crate) fn data(&self) -> &[DataDisk] {
         &self.data
     }
@@ -142,7 +174,7 @@ impl SeedSnapshot {
         let copied = ids(&data_disks(&self.config, forks)?);
         if copied != ids(&self.data) {
             return Err(VmmError::InvalidConfig(format!(
-                "the forks copy disks {copied:?}, and the seed's snapshot has {:?}",
+                "the forks copy disks {copied:?}, and the snapshot has {:?}",
                 ids(&self.data)
             )));
         }
@@ -215,7 +247,7 @@ mod tests {
             path: disk.clone(),
         }];
 
-        let seed_dir = SeedDir::new(dir.path(), "seed").await.unwrap();
+        let seed_dir = KeptDir::new(dir.path(), "seed").await.unwrap();
         let (disks, kept) = seed_dir.disks(&data);
         // What the pause does, after the hypervisor's snapshot.
         disks.freeze().await.unwrap();
@@ -251,6 +283,45 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn forks_of_a_snapshot_need_nothing_of_it_once_they_have_their_disks() {
+        let dir = tempfile::tempdir().unwrap();
+        let disk = dir.path().join("disk");
+        std::fs::write(&disk, b"at the snapshot").unwrap();
+        let config = seed_config(&disk);
+        let snapshot = dir.path().join("snapshot");
+        std::fs::create_dir(&snapshot).unwrap();
+        std::fs::write(snapshot.join("mem.snap"), b"memory").unwrap();
+        std::fs::write(snapshot.join("vm.snap"), b"devices").unwrap();
+        crate::snapshot::capture(snapshot.to_str().unwrap(), config.clone())
+            .await
+            .unwrap();
+        std::fs::write(&disk, b"since").unwrap();
+
+        let copy = KeptSnapshot::copy_of(dir.path(), "source", &snapshot)
+            .await
+            .unwrap();
+        assert_eq!(copy.config, config);
+        let own_disk = dir.path().join("fork-disk");
+        let forks = [fork("fork", &[("data", &own_disk)])];
+        let configs = [fork_config(&copy.config, &forks[0]).unwrap()];
+        copy.give_disks(&forks, &configs).await.unwrap();
+        std::fs::remove_dir_all(&snapshot).unwrap();
+
+        assert_eq!(std::fs::read(&own_disk).unwrap(), b"at the snapshot");
+        let mut files: Vec<_> = std::fs::read_dir(copy.vm())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        files.sort();
+        // The hypervisor's files alone: a Cloud Hypervisor fork links them all.
+        assert_eq!(files, ["mem.snap", "vm.snap"]);
+        assert_eq!(
+            std::fs::read(copy.vm().join("mem.snap")).unwrap(),
+            b"memory"
+        );
+    }
+
+    #[tokio::test]
     async fn a_seeds_snapshot_files_go_with_it() {
         let runtime = tempfile::tempdir().unwrap();
         let disk = runtime.path().join("seed-disk");
@@ -262,11 +333,11 @@ mod tests {
         let seeds = runtime.path().join(SEEDS_DIR);
 
         // One that failed before it was kept.
-        let failed = SeedDir::new(runtime.path(), "seed").await.unwrap();
+        let failed = KeptDir::new(runtime.path(), "seed").await.unwrap();
         drop(failed);
         assert_eq!(std::fs::read_dir(&seeds).unwrap().count(), 0);
 
-        let seed_dir = SeedDir::new(runtime.path(), "seed").await.unwrap();
+        let seed_dir = KeptDir::new(runtime.path(), "seed").await.unwrap();
         let (disks, kept) = seed_dir.disks(&data);
         disks.freeze().await.unwrap();
         std::fs::write(seed_dir.vm().join("mem.snap"), b"memory").unwrap();
@@ -277,7 +348,7 @@ mod tests {
         assert_eq!(std::fs::read_dir(&seeds).unwrap().count(), 0);
 
         // Those of the node's last run.
-        let stale = SeedDir::new(runtime.path(), "seed").await.unwrap();
+        let stale = KeptDir::new(runtime.path(), "seed").await.unwrap();
         std::mem::forget(stale);
         remove_stale_snapshots(runtime.path()).await;
         assert!(!seeds.exists());

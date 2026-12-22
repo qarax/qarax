@@ -1,5 +1,5 @@
-//! Forking a running VM: the rows of its forks, and having their node start
-//! them from the source's state.
+//! Forking a VM: the rows of its forks, and having their node start them from
+//! the source's current state or a snapshot of it.
 
 use axum::{Extension, Json, extract::Path};
 use http::StatusCode;
@@ -7,7 +7,7 @@ use sqlx::{Postgres, Transaction};
 use tracing::instrument;
 use uuid::Uuid;
 
-use super::handler::{guest_hostname, net_configs_on_host};
+use super::handler::{guest_hostname, net_configs_on_host, ready_snapshot};
 use crate::{
     App,
     errors::Error,
@@ -19,6 +19,7 @@ use crate::{
     model::{
         hosts::{self, Charge, Host, SchedulingRequest},
         journal, network_interfaces, networks, security_groups,
+        snapshots::{self, Snapshot},
         storage_objects::{self, StorageObject, StorageObjectType},
         storage_pools::{self, StoragePoolType},
         vm_disks,
@@ -33,11 +34,13 @@ pub(crate) const MAX_FORKS: u32 = 16;
 /// `vms.name` is VARCHAR(50).
 const MAX_VM_NAME_CHARS: usize = 50;
 
-/// Fork a running VM
+/// Fork a VM
 ///
 /// Makes `count` new VMs that continue from this one's current state: its
 /// memory, its running processes and its files. They run on the same host and
-/// are running when this returns; this one keeps running. Each fork's random
+/// are running when this returns; this one keeps running. With a
+/// `snapshot_id`, they continue from that snapshot of it instead, and this
+/// one is left alone, running or not. Each fork's random
 /// generator is reseeded and its clock set. A fork of a VM booted from an OCI
 /// image gets the image and the VM's changes to it as they were, and a copy of
 /// each of its writable disks on local and NFS pools, of its own; read-only
@@ -51,7 +54,10 @@ const MAX_VM_NAME_CHARS: usize = 50;
 /// of the forks returned) and `QARAX_FORK_COUNT` in its environment.
 /// Only VMs with the guest agent, no network interface outside a managed
 /// bridge or isolated network (nor one whose network config comes from
-/// cloud-init) and no writable disk on another kind of pool fork.
+/// cloud-init) and no writable disk on another kind of pool fork, and only a
+/// running one from its current state. A VM resized since a snapshot, or with
+/// a disk or network interface added, removed or resized, doesn't fork from
+/// that snapshot.
 #[utoipa::path(
     post,
     path = "/v1/vms/{vm_id}/fork",
@@ -61,7 +67,7 @@ const MAX_VM_NAME_CHARS: usize = 50;
     request_body = ForkVmRequest,
     responses(
         (status = 201, description = "The forks, running", body = Vec<Vm>),
-        (status = 404, description = "VM not found"),
+        (status = 404, description = "VM not found, or it has no such snapshot"),
         (status = 422, description = "The VM can't be forked, or its host has no room for the forks"),
         (status = 500, description = "Internal server error")
     ),
@@ -84,12 +90,25 @@ pub async fn fork(
     let names: Vec<String> = (0..count)
         .map(|_| fork_name(&vm.name, Uuid::new_v4()))
         .collect();
+    let snapshot = match req.snapshot_id {
+        Some(id) => Some(ready_snapshot(&env, vm_id, id).await?),
+        None => None,
+    };
+    let from = match &snapshot {
+        Some((snapshot, _)) => ForkFrom::Snapshot(snapshot),
+        None => ForkFrom::Now,
+    };
     let mut tx = env.pool().begin().await?;
-    let forks = create_forks_tx(&env, &mut tx, &vm, &names).await?;
+    let forks = create_forks_tx(&env, &mut tx, &vm, from, &names).await?;
     tx.commit().await?;
-    vms::touch_activity(env.pool(), vm_id).await?;
     let fork_ids = forks.vm_ids.clone();
-    start_forks(&env, forks).await?;
+    match snapshot {
+        Some((_, url)) => start_snapshot_forks(&env, forks, &vm.hypervisor, &url).await?,
+        None => {
+            vms::touch_activity(env.pool(), vm_id).await?;
+            start_forks(&env, forks).await?;
+        }
+    }
 
     let mut forked = Vec::with_capacity(fork_ids.len());
     for fork_id in fork_ids {
@@ -99,6 +118,16 @@ pub async fn fork(
         data: forked,
         code: StatusCode::CREATED,
     })
+}
+
+/// What a VM's forks continue from.
+#[derive(Clone, Copy)]
+pub(crate) enum ForkFrom<'a> {
+    /// The running VM as it is now, or as its node keeps it if it is a pool's
+    /// seed.
+    Now,
+    /// A snapshot of it, whatever became of it since.
+    Snapshot(&'a Snapshot),
 }
 
 /// Forks whose rows [`create_forks_tx`] made, for [`start_forks`] to start.
@@ -116,16 +145,18 @@ pub(crate) struct PendingForks {
 /// capacity check that keeps their host from taking more than it holds. Each
 /// has a copy of its source's image object and writable data disks, NICs with
 /// addresses of their own, its source's security groups and its source's
-/// journal, up to the last step that has returned. The VMs stay
+/// journal, up to the last step that had returned at the point `from` that
+/// they continue from. The VMs stay
 /// PENDING, out of the VM monitor's way, until [`start_forks`] has started
 /// them.
 pub(crate) async fn create_forks_tx(
     env: &App,
     tx: &mut Transaction<'_, Postgres>,
     vm: &Vm,
+    from: ForkFrom<'_>,
     names: &[String],
 ) -> Result<PendingForks> {
-    ensure_forkable(vm)?;
+    ensure_forkable(tx, vm, from).await?;
     let disks = forkable_disks(tx, vm).await?;
     let nics = forkable_nics(tx, vm).await?;
     let host_id = vm
@@ -163,7 +194,10 @@ pub(crate) async fn create_forks_tx(
             "the VM's host is not up or has no room for {count} more VMs like it"
         ))
     })?;
-    let at_step = journal::last_returned(tx.as_mut(), vm.id).await?;
+    let at_step = match from {
+        ForkFrom::Now => journal::last_returned(tx.as_mut(), vm.id).await?,
+        ForkFrom::Snapshot(snapshot) => snapshot.journal_step,
+    };
     let mut vm_ids = Vec::with_capacity(count);
     let mut copies = Vec::with_capacity(count);
     for name in names {
@@ -261,6 +295,27 @@ pub(crate) async fn start_seed_forks(env: &App, forks: PendingForks) -> Result<(
     settle_forks(env, &forks, started).await
 }
 
+/// Have the forks' node start them from the snapshot of their source, a
+/// `hypervisor` VM, at `snapshot_url`, and move their VMs to RUNNING. All of
+/// them start or none does, as with [`start_forks`].
+async fn start_snapshot_forks(
+    env: &App,
+    forks: PendingForks,
+    hypervisor: &Hypervisor,
+    snapshot_url: &str,
+) -> Result<()> {
+    let started = async {
+        let node_forks = node_forks(env, &forks).await?;
+        forks
+            .client()
+            .fork_snapshot(forks.source_vm_id, hypervisor, snapshot_url, node_forks)
+            .await
+            .map_err(|e| node_fork_error(forks.source_vm_id, e))
+    }
+    .await;
+    settle_forks(env, &forks, started).await
+}
+
 impl PendingForks {
     fn client(&self) -> NodeClient {
         NodeClient::new(&self.host.address, self.host.port as u16)
@@ -328,17 +383,36 @@ fn forks_share_memory(vm: &Vm) -> bool {
     }
 }
 
-/// Only a running VM with the guest agent forks. Its disks are
-/// [`forkable_disks`]'s, its NICs [`forkable_nics`]'.
-fn ensure_forkable(vm: &Vm) -> Result<()> {
-    let refusal = if vm.status != VmStatus::Running {
-        format!("VM {} is not running", vm.id)
-    } else if !vm.guest_agent {
-        "a VM without the guest agent can't be forked: the agent reseeds each fork's \
-         random generator"
-            .to_string()
-    } else {
-        return Ok(());
+/// Only a VM with the guest agent forks: a running one as it is now, and one
+/// with the size and devices it had at a snapshot, which the forks' rows copy
+/// from its own, from that snapshot. Its disks are [`forkable_disks`]'s, its
+/// NICs [`forkable_nics`]'.
+async fn ensure_forkable(
+    tx: &mut Transaction<'_, Postgres>,
+    vm: &Vm,
+    from: ForkFrom<'_>,
+) -> Result<()> {
+    if !vm.guest_agent {
+        return Err(Error::UnprocessableEntity(
+            "a VM without the guest agent can't be forked: the agent reseeds each fork's \
+             random generator"
+                .into(),
+        ));
+    }
+    let refusal = match from {
+        ForkFrom::Now if vm.status != VmStatus::Running => {
+            format!("VM {} is not running", vm.id)
+        }
+        ForkFrom::Snapshot(snapshot)
+            if !snapshots::vm_kept_its_shape(tx.as_mut(), snapshot.id).await? =>
+        {
+            format!(
+                "the VM was resized, or had a disk or network interface added, removed or \
+                 resized, since snapshot {}: it can't be forked from it",
+                snapshot.name
+            )
+        }
+        ForkFrom::Now | ForkFrom::Snapshot(_) => return Ok(()),
     };
     Err(Error::UnprocessableEntity(refusal))
 }

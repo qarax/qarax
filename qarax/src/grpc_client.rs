@@ -115,6 +115,13 @@ impl AsyncWrite for NodeStream {
     }
 }
 
+fn hypervisor_type(hypervisor: &crate::model::vms::Hypervisor) -> HypervisorType {
+    match hypervisor {
+        crate::model::vms::Hypervisor::Firecracker => HypervisorType::Firecracker,
+        crate::model::vms::Hypervisor::CloudHv => HypervisorType::CloudHv,
+    }
+}
+
 /// What a node's refusal means to the caller: what the node can't do for what
 /// the request asks (a fork it can't make, a snapshot of a VM with a disk it
 /// can't capture) is the request's to fix (422); anything else is the node's
@@ -276,14 +283,15 @@ use node::{
     AddDiskDeviceRequest, AddNetworkDeviceRequest, AttachNetworkRequest, AttachStoragePoolRequest,
     BlankDiskSource, CloudInitConfig, ConsoleConfig, ConsoleInput, ConsoleLogResponse,
     CopyFileRequest, CpusConfig, CreateDiskRequest, DeleteSnapshotRequest, DetachNetworkRequest,
-    DetachStoragePoolRequest, DiskConfig, DownloadFileRequest, Fork, ForkVmRequest, GuestCallInput,
-    GuestCallOpen, GuestCallOutput, HypervisorType, ImageBoot, ImportErofsImageRequest,
-    ImportErofsImageResponse, MemoryConfig, NetConfig, NodeInfo, NumaPlacement, PayloadConfig,
-    PreflightImageRequest, PreflightImageResponse, ReceiveMigrationRequest, RemoveDeviceRequest,
-    ResizeDiskRequest, ResizeVmRequest, RestoreVmRequest, SendMigrationRequest, SnapshotVmRequest,
-    StoragePoolKind, SyncNetworkIsolationRequest, SyncVmFirewallRequest, SyncVpcOverlaysRequest,
-    TransferResponse, UrlDiskSource, VfioDeviceConfig, VmConfig, VmCounters, VmFirewallInterface,
-    VmId, VmState, VpcOverlayConfig, VsockConfig, WaitForGuestAgentRequest, WakeVmRequest,
+    DetachStoragePoolRequest, DiskConfig, DownloadFileRequest, Fork, ForkSnapshotRequest,
+    ForkVmRequest, GuestCallInput, GuestCallOpen, GuestCallOutput, HypervisorType, ImageBoot,
+    ImportErofsImageRequest, ImportErofsImageResponse, MemoryConfig, NetConfig, NodeInfo,
+    NumaPlacement, PayloadConfig, PreflightImageRequest, PreflightImageResponse,
+    ReceiveMigrationRequest, RemoveDeviceRequest, ResizeDiskRequest, ResizeVmRequest,
+    RestoreVmRequest, SendMigrationRequest, SnapshotVmRequest, StoragePoolKind,
+    SyncNetworkIsolationRequest, SyncVmFirewallRequest, SyncVpcOverlaysRequest, TransferResponse,
+    UrlDiskSource, VfioDeviceConfig, VmConfig, VmCounters, VmFirewallInterface, VmId, VmState,
+    VpcOverlayConfig, VsockConfig, WaitForGuestAgentRequest, WakeVmRequest,
     file_transfer_service_client::FileTransferServiceClient, guest_call_input,
     vm_service_client::VmServiceClient,
 };
@@ -382,10 +390,7 @@ impl From<CreateVmRequest> for VmConfig {
 
         VmConfig {
             vm_id: vm_id.to_string(),
-            hypervisor: match hypervisor {
-                crate::model::vms::Hypervisor::Firecracker => HypervisorType::Firecracker as i32,
-                crate::model::vms::Hypervisor::CloudHv => HypervisorType::CloudHv as i32,
-            },
+            hypervisor: hypervisor_type(&hypervisor) as i32,
             cpus: Some(CpusConfig {
                 boot_vcpus,
                 max_vcpus,
@@ -852,12 +857,7 @@ impl NodeClient {
         client
             .wake_vm(WakeVmRequest {
                 vm_id: vm_id.to_string(),
-                hypervisor: match hypervisor {
-                    crate::model::vms::Hypervisor::Firecracker => {
-                        HypervisorType::Firecracker as i32
-                    }
-                    crate::model::vms::Hypervisor::CloudHv => HypervisorType::CloudHv as i32,
-                },
+                hypervisor: hypervisor_type(hypervisor) as i32,
                 firewall,
             })
             .await
@@ -968,16 +968,12 @@ impl NodeClient {
         source_url: &str,
         hypervisor: &crate::model::vms::Hypervisor,
     ) -> Result<()> {
-        let proto_hypervisor = match hypervisor {
-            crate::model::vms::Hypervisor::Firecracker => HypervisorType::Firecracker as i32,
-            _ => HypervisorType::CloudHv as i32,
-        };
         let mut client = self.connect_vm_service().await?;
         client
             .restore_vm(RestoreVmRequest {
                 vm_id: vm_id.to_string(),
                 source_url: source_url.to_string(),
-                hypervisor: proto_hypervisor,
+                hypervisor: hypervisor_type(hypervisor) as i32,
             })
             .await
             .map_err(NodeError)
@@ -1013,6 +1009,32 @@ impl NodeClient {
             })
             .await
             .map_err(|status| refusal_error(status, "Failed to fork seed on qarax-node"))?;
+        Ok(())
+    }
+
+    /// Start `forks` of `source_id`, a `hypervisor` VM, on the node: new VMs
+    /// that continue from the snapshot of it at `snapshot_url`. Either all of
+    /// them start or none does.
+    #[instrument(skip(self, forks))]
+    pub async fn fork_snapshot(
+        &self,
+        source_id: Uuid,
+        hypervisor: &crate::model::vms::Hypervisor,
+        snapshot_url: &str,
+        forks: Vec<Fork>,
+    ) -> Result<()> {
+        let mut client = self.connect_vm_service().await?;
+        client
+            .fork_snapshot(ForkSnapshotRequest {
+                source_vm_id: source_id.to_string(),
+                hypervisor: hypervisor_type(hypervisor) as i32,
+                snapshot_url: snapshot_url.to_string(),
+                forks,
+            })
+            .await
+            .map_err(|status| {
+                refusal_error(status, "Failed to fork VM from a snapshot on qarax-node")
+            })?;
         Ok(())
     }
 

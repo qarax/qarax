@@ -54,6 +54,7 @@ pub struct ForkingNode {
     force_stopped: Arc<Mutex<Vec<String>>>,
     forks: Arc<Mutex<Vec<node::ForkVmRequest>>>,
     seed_forks: Arc<Mutex<Vec<node::ForkVmRequest>>>,
+    snapshot_forks: Arc<Mutex<Vec<node::ForkSnapshotRequest>>>,
     erofs_imports: Arc<Mutex<Vec<node::ImportErofsImageRequest>>>,
     erofs_image_sha256: Arc<Mutex<String>>,
     preflights: Arc<Mutex<Vec<node::PreflightImageRequest>>>,
@@ -132,6 +133,11 @@ impl ForkingNode {
     /// The ForkSeed requests it has answered, oldest first.
     pub fn seed_forks(&self) -> Vec<node::ForkVmRequest> {
         self.seed_forks.lock().unwrap().clone()
+    }
+
+    /// The ForkSnapshot requests it has answered, oldest first.
+    pub fn snapshot_forks(&self) -> Vec<node::ForkSnapshotRequest> {
+        self.snapshot_forks.lock().unwrap().clone()
     }
 
     /// The ImportErofsImage requests it has answered, oldest first.
@@ -349,6 +355,7 @@ pub async fn add_forking_node_at(app: &TestApp, name: &str, address: &str) -> (U
         force_stopped: Default::default(),
         forks: Default::default(),
         seed_forks: Default::default(),
+        snapshot_forks: Default::default(),
         erofs_imports: Default::default(),
         erofs_image_sha256: Arc::new(Mutex::new(format!("sha256:{}", "aa".repeat(32)))),
         preflights: Default::default(),
@@ -476,6 +483,17 @@ vm_service! {
             request: Request<node::ForkVmRequest>,
         ) -> Result<Response<()>, Status> {
             self.seed_forks.lock().unwrap().push(request.into_inner());
+            Ok(Response::new(()))
+        }
+
+        async fn fork_snapshot(
+            &self,
+            request: Request<node::ForkSnapshotRequest>,
+        ) -> Result<Response<()>, Status> {
+            self.snapshot_forks
+                .lock()
+                .unwrap()
+                .push(request.into_inner());
             Ok(Response::new(()))
         }
 

@@ -291,7 +291,7 @@ async def test_vm_backup_copies_to_another_host(client, two_hosts):
             )
             copy_dir = await _backup_data_path(client, copy)
             target_node = compose_container(hosts[other]["address"])
-            assert "./disks/0.img" in source and "./disks.json" in source, source
+            assert "./disks/0.img" in source and "./vm.pb" in source, source
             assert _digests(target_node, copy_dir) == source
             # 64 MiB of disk, of which the guest wrote a marker.
             allocated = docker(

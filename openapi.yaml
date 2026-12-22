@@ -2736,11 +2736,13 @@ paths:
     post:
       tags:
       - vms
-      summary: Fork a running VM
+      summary: Fork a VM
       description: |-
         Makes `count` new VMs that continue from this one's current state: its
         memory, its running processes and its files. They run on the same host and
-        are running when this returns; this one keeps running. Each fork's random
+        are running when this returns; this one keeps running. With a
+        `snapshot_id`, they continue from that snapshot of it instead, and this
+        one is left alone, running or not. Each fork's random
         generator is reseeded and its clock set. A fork of a VM booted from an OCI
         image gets the image and the VM's changes to it as they were, and a copy of
         each of its writable disks on local and NFS pools, of its own; read-only
@@ -2754,7 +2756,10 @@ paths:
         of the forks returned) and `QARAX_FORK_COUNT` in its environment.
         Only VMs with the guest agent, no network interface outside a managed
         bridge or isolated network (nor one whose network config comes from
-        cloud-init) and no writable disk on another kind of pool fork.
+        cloud-init) and no writable disk on another kind of pool fork, and only a
+        running one from its current state. A VM resized since a snapshot, or with
+        a disk or network interface added, removed or resized, doesn't fork from
+        that snapshot.
       operationId: fork
       parameters:
       - name: vm_id
@@ -2780,7 +2785,7 @@ paths:
                 items:
                   $ref: '#/components/schemas/Vm'
         '404':
-          description: VM not found
+          description: VM not found, or it has no such snapshot
         '422':
           description: The VM can't be forked, or its host has no room for the forks
         '500':
@@ -4329,6 +4334,14 @@ components:
           format: int32
           description: How many forks to make, from 1 to 16 (default 1).
           minimum: 0
+        snapshot_id:
+          type:
+          - string
+          - 'null'
+          format: uuid
+          description: |-
+            A snapshot of the VM for the forks to continue from, rather than from
+            its current state.
     HookExecution:
       type: object
       required:

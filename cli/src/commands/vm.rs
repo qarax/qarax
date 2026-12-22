@@ -124,14 +124,17 @@ enum VmCommand {
     /// memory or vCPUs until a call to its guest, a keepalive or a resume
     /// wakes it where it left off
     Suspend(Power),
-    /// Fork a running VM: new VMs on its host that continue from its current
-    /// state (memory, processes, files)
+    /// Fork a VM: new VMs on its host that continue from its current state
+    /// (memory, processes, files), or from a snapshot of it
     Fork {
         /// VM name or ID
         vm: String,
         /// How many forks to make, from 1 to 16
         #[arg(long, default_value_t = 1)]
         count: u32,
+        /// Snapshot name or ID to continue from; the VM needn't be running
+        #[arg(long)]
+        snapshot: Option<String>,
     },
     /// Print the VM's console log
     Console {
@@ -611,11 +614,25 @@ pub async fn run(args: VmArgs, client: &Client, output: OutputFormat) -> anyhow:
                 .run(client, "suspend", VmStatus::Suspended, "Suspended")
                 .await
         }
-        VmCommand::Fork { vm, count } => {
+        VmCommand::Fork {
+            vm,
+            count,
+            snapshot,
+        } => {
             let id = resolve::<Vm>(client, &vm).await?;
+            let snapshot_id = match snapshot {
+                Some(snapshot) => {
+                    let (_, snapshots) = snapshots(client, &vm).await?;
+                    Some(pick(snapshots, &snapshot)?.id)
+                }
+                None => None,
+            };
             let forks: Vec<Vm> = client
                 .post(&format!("/vms/{id}/fork"))
-                .json(&ForkVmRequest { count: Some(count) })
+                .json(&ForkVmRequest {
+                    count: Some(count),
+                    snapshot_id,
+                })
                 .fetch()
                 .await?;
             emit_list(&forks, output)
