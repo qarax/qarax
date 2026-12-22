@@ -7,7 +7,7 @@ use uuid::Uuid;
 
 use crate::{
     errors::Error,
-    model::{instance_types, vm_templates},
+    model::{instance_types, vm_secrets, vm_secrets::NewVmSecret, vm_templates},
     pagination::PageRequest,
 };
 
@@ -441,6 +441,7 @@ pub struct ResolvedNewVm {
     pub network_id: Option<Uuid>,
     pub networks: Option<Vec<NewVmNetwork>>,
     pub security_group_ids: Option<Vec<Uuid>>,
+    pub secrets: Vec<NewVmSecret>,
     pub accelerator_config: Option<serde_json::Value>,
     pub numa_config: Option<serde_json::Value>,
     pub persistent_upper_pool_id: Option<Uuid>,
@@ -498,6 +499,7 @@ pub async fn resolve_create_request(pool: &PgPool, request: NewVm) -> Result<Res
         network_id,
         networks,
         security_group_ids,
+        secrets,
         accelerator_config,
         numa_config,
         persistent_upper_pool_id,
@@ -627,6 +629,16 @@ pub async fn resolve_create_request(pool: &PgPool, request: NewVm) -> Result<Res
         }
         set_image_transport(&mut config, Some(transport));
     }
+    let secrets = match (secrets, vm_template_id) {
+        (Some(secrets), _) => vm_secrets::validate(secrets)?,
+        (None, Some(template)) => vm_templates::secrets(pool, template).await?,
+        (None, None) => Vec::new(),
+    };
+    if !secrets.is_empty() && image_ref.is_none() {
+        return Err(Error::UnprocessableEntity(
+            "secrets need an image_ref: qarax's init in the guest sets them up".into(),
+        ));
+    }
 
     let vm = ResolvedNewVm {
         name,
@@ -746,6 +758,7 @@ pub async fn resolve_create_request(pool: &PgPool, request: NewVm) -> Result<Res
                 .and_then(|template| template.networks.clone())
         }),
         security_group_ids,
+        secrets,
         accelerator_config: accelerator_config.or_else(|| {
             instance_type.as_ref().and_then(|it| {
                 let v = &it.accelerator_config;

@@ -53,6 +53,8 @@ tonic = { version = "0.14.0", features = ["tls-aws-lc"] }
 # tonic builds its TLS configs from rustls' process-wide crypto provider (see
 # grpc_client::NodeTls): aws-lc-rs's, as ring's has no post-quantum key exchange.
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std"] }
+# The CA of a VM with secrets.
+rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "pem"] }
 prost = "0.14.0"
 tonic-prost = "0.14.0"
 russh = "0.66.0"

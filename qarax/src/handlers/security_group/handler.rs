@@ -123,7 +123,7 @@ pub async fn delete(
     let vm_ids = security_groups::list_vm_ids(env.pool(), security_group_id).await?;
     security_groups::delete(env.pool(), security_group_id).await?;
     for vm_id in vm_ids {
-        network_policy::sync_vm_firewall(&env, vm_id).await?;
+        network_policy::sync_vm_policy(&env, vm_id).await?;
     }
     Ok(StatusCode::NO_CONTENT.with_audit_event(AuditEvent {
         action: AuditAction::Delete,
@@ -189,7 +189,7 @@ pub async fn create_rule(
     let rule = NewSecurityGroupRule { peer, ..rule };
     let id = security_groups::create_rule(&mut tx, security_group_id, rule).await?;
     for vm_id in members {
-        network_policy::check_hostname_rules(tx.as_mut(), vm_id, None).await?;
+        network_policy::check_nics_use_the_gateway(tx.as_mut(), vm_id, None).await?;
     }
     tx.commit().await?;
 

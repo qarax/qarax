@@ -52,6 +52,7 @@ use crate::{
         storage_objects::{self, NewStorageObject, StorageObject, StorageObjectType},
         storage_pools,
         vm_disks::{self, NewVmDisk},
+        vm_secrets::{self, VmSecret, VmSecrets},
         vm_templates::{self, CreateVmTemplateFromVmRequest},
         vms::{
             self, BootMode, ErofsTransport, Hypervisor, MigrationMemoryMode, MigrationOptions,
@@ -884,7 +885,8 @@ pub(crate) async fn create_vm_internal(
     for security_group_id in vm.security_group_ids.as_deref().unwrap_or(&[]) {
         security_groups::add_to_vm(&mut tx, id, *security_group_id).await?;
     }
-    network_policy::check_hostname_rules(tx.as_mut(), id, None).await?;
+    vm_secrets::create_tx(&mut tx, id, &vm.secrets).await?;
+    network_policy::check_nics_use_the_gateway(tx.as_mut(), id, None).await?;
 
     if let Some(ref accel) = accel_config {
         allocate_vm_gpus(&mut tx, host.id, id, accel).await?;
@@ -1069,7 +1071,8 @@ pub(crate) async fn create_vm_with_image_internal(
     for security_group_id in vm.security_group_ids.as_deref().unwrap_or(&[]) {
         security_groups::add_to_vm(&mut tx, vm_id, *security_group_id).await?;
     }
-    network_policy::check_hostname_rules(tx.as_mut(), vm_id, None).await?;
+    vm_secrets::create_tx(&mut tx, vm_id, &vm.secrets).await?;
+    network_policy::check_nics_use_the_gateway(tx.as_mut(), vm_id, None).await?;
     if let Some(root_disk_object_id) = vm.root_disk_object_id {
         create_root_disk_record(&mut tx, vm_id, root_disk_object_id).await?;
     }
@@ -1508,9 +1511,9 @@ pub(crate) async fn begin_vm_start(env: &App, vm_id: Uuid) -> Result<VmStart> {
         let booted = async {
             ensure_vm_start_allowed(&db_pool, vm_id).await?;
             // Before boot, so the guest never runs without its security groups.
-            network_policy::sync_vm_firewall_on_host(env_for_start.pool(), vm_id, host.id)
+            network_policy::sync_vm_policy_on_host(&env_for_start, vm_id, host.id)
                 .await
-                .map_err(|e| format!("sync_vm_firewall failed: {e}"))?;
+                .map_err(|e| format!("sync_vm_policy failed: {e}"))?;
             node_client
                 .start_vm(vm_id)
                 .await
@@ -2772,12 +2775,15 @@ async fn build_create_vm_request(env: &App, vm: &Vm) -> Result<CreateVmRequest> 
         None
     };
 
+    let secrets = vm_secrets::get(env.pool(), vm_id).await?;
     let image = image_boot_ref(vm)?.map(|image_ref| ProtoImageBoot {
         image_ref: image_ref.to_string(),
         transport,
         upper_disk_id,
         ephemeral_upper_size_bytes,
         cache_registry: env.images().registry_url.clone(),
+        env: secrets.as_ref().map(VmSecrets::env).unwrap_or_default(),
+        trusted_ca: secrets.map(|secrets| secrets.ca_certificate),
     });
 
     // Choose cmdline based on what's attached. A VM booting an image gets no
@@ -3485,7 +3491,7 @@ pub async fn add_nic(
             req
         };
         let nic_id = network_interfaces::create(&mut tx, vm_id, &req).await?;
-        network_policy::check_hostname_rules(tx.as_mut(), vm_id, None).await?;
+        network_policy::check_nics_use_the_gateway(tx.as_mut(), vm_id, None).await?;
         tx.commit().await?;
         nic_id
     };
@@ -3510,7 +3516,7 @@ pub async fn add_nic(
         }
     }
 
-    network_policy::sync_vm_firewall(&env, vm_id).await?;
+    network_policy::sync_vm_policy(&env, vm_id).await?;
 
     Ok(ApiResponse {
         data: nic,
@@ -3594,11 +3600,38 @@ pub async fn remove_nic(
     }
 
     delete_nic_and_release_ip(env.pool(), &nic).await?;
-    network_policy::sync_vm_firewall(&env, vm_id).await?;
+    network_policy::sync_vm_policy(&env, vm_id).await?;
 
     Ok(ApiResponse {
         data: (),
         code: StatusCode::NO_CONTENT,
+    })
+}
+
+#[utoipa::path(
+    get,
+    path = "/v1/vms/{vm_id}/secrets",
+    params(
+        ("vm_id" = uuid::Uuid, Path, description = "VM unique identifier")
+    ),
+    responses(
+        (status = 200, description = "List the secrets the VM uses, by name", body = Vec<VmSecret>),
+        (status = 404, description = "VM not found"),
+        (status = 500, description = "Internal server error")
+    ),
+    tag = "vms"
+)]
+#[instrument(skip(env))]
+pub async fn list_secrets(
+    Extension(env): Extension<App>,
+    Path(vm_id): Path<Uuid>,
+) -> Result<ApiResponse<Vec<VmSecret>>> {
+    vms::get(env.pool(), vm_id).await?;
+    let secrets = vm_secrets::get(env.pool(), vm_id).await?;
+    let stored = secrets.map(|vm| vm.secrets).unwrap_or_default();
+    Ok(ApiResponse {
+        data: stored.into_iter().map(|one| one.secret.into()).collect(),
+        code: StatusCode::OK,
     })
 }
 
@@ -3654,10 +3687,10 @@ pub async fn attach_security_group(
 
     let mut tx = env.pool().begin().await?;
     security_groups::add_to_vm(&mut tx, vm_id, body.security_group_id).await?;
-    network_policy::check_hostname_rules(tx.as_mut(), vm_id, None).await?;
+    network_policy::check_nics_use_the_gateway(tx.as_mut(), vm_id, None).await?;
     tx.commit().await?;
 
-    network_policy::sync_vm_firewall(&env, vm_id).await?;
+    network_policy::sync_vm_policy(&env, vm_id).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -3687,7 +3720,7 @@ pub async fn detach_security_group(
     security_groups::remove_from_vm(&mut tx, vm_id, security_group_id).await?;
     tx.commit().await?;
 
-    network_policy::sync_vm_firewall(&env, vm_id).await?;
+    network_policy::sync_vm_policy(&env, vm_id).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -3869,10 +3902,11 @@ pub(crate) async fn claim_for_migration(
 }
 
 pub(crate) async fn execute_planned_vm_migration(
-    db_pool: &PgPool,
+    env: &App,
     plan: PlannedVmMigration,
     job_id: Option<Uuid>,
 ) -> std::result::Result<(), String> {
+    let db_pool = env.pool();
     let PlannedVmMigration {
         vm_id,
         source_host,
@@ -3936,9 +3970,9 @@ pub(crate) async fn execute_planned_vm_migration(
     // and the VM's id, which would refuse the next migration there.
 
     // The destination filters the VM from its first packet there.
-    if let Err(e) = network_policy::sync_vm_firewall_on_host(db_pool, vm_id, target_host.id).await {
+    if let Err(e) = network_policy::sync_vm_policy_on_host(env, vm_id, target_host.id).await {
         discard_incoming_vm(&dest_client, vm_id).await;
-        return Err(format!("sync_vm_firewall on the destination failed: {e}"));
+        return Err(format!("sync_vm_policy on the destination failed: {e}"));
     }
 
     if let Some(job_id) = job_id {
@@ -4100,7 +4134,7 @@ pub async fn migrate(
         tracing::info!(vm_id = %vm_id, job_id = %job_id, "Starting async VM migration");
 
         let result = match jobs::mark_running(&db_pool, job_id).await {
-            Ok(()) => execute_planned_vm_migration(db_pool.as_ref(), plan, Some(job_id)).await,
+            Ok(()) => execute_planned_vm_migration(&env, plan, Some(job_id)).await,
             Err(e) => Err(format!("failed to mark job as running: {e}")),
         };
         if let Err(msg) = result {

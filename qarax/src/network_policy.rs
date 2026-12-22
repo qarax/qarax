@@ -1,6 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use futures::future::try_join_all;
+use secrecy::ExposeSecret;
 use sqlx::PgPool;
 use uuid::Uuid;
 
@@ -10,13 +11,14 @@ use crate::{
     grpc_client::{
         NodeClient,
         node::{
-            FirewallDirection, FirewallProtocol, VmFirewallInterface, VmFirewallRule,
-            VpcOverlayConfig, VpcOverlayRoute, vm_firewall_rule,
+            self, FirewallDirection, FirewallProtocol, VmFirewallInterface, VmFirewallRule,
+            VmNetworkPolicy, VpcOverlayConfig, VpcOverlayRoute, vm_firewall_rule,
         },
     },
     model::{
         hosts, network_interfaces, networks,
         security_groups::{self, SecurityGroupDirection, SecurityGroupPeer, SecurityGroupProtocol},
+        vm_secrets::{self, NewVmSecret},
         vms::{self, VmStatus},
     },
 };
@@ -394,9 +396,9 @@ async fn resolve_underlay_ip(
     Ok(resolved)
 }
 
-/// Refuse a VM hostname rules that one of its NICs would get around. On
+/// Refuse a VM hostname rules or secrets that one of its NICs would go past. On
 /// `host_id`, or the VM's host.
-pub(crate) async fn check_hostname_rules(
+pub(crate) async fn check_nics_use_the_gateway(
     executor: impl sqlx::PgExecutor<'_>,
     vm_id: Uuid,
     host_id: Option<Uuid>,
@@ -404,16 +406,59 @@ pub(crate) async fn check_hostname_rules(
     match security_groups::nic_past_the_gateway(executor, vm_id, host_id).await? {
         None => Ok(()),
         Some(nic) => Err(Error::UnprocessableEntity(format!(
-            "VM {vm_id} can't have security-group rules on hostnames: its NIC {nic} doesn't \
-             send its traffic through its host, which checks them. Its networks must be \
-             isolated ones."
+            "VM {vm_id} can't have secrets or security-group rules on hostnames: its NIC {nic} \
+             doesn't send its traffic through its host, which sees to both. Its networks \
+             must be isolated ones."
         ))),
     }
 }
 
-/// The VM's NICs to filter on `host_id` (where it runs, or is migrating to),
-/// with its security-group rules; none when it has no security groups.
-pub(crate) async fn firewall_interfaces_for_vm(
+/// What `host_id` (where the VM runs, or is about to) enforces on its traffic.
+pub(crate) async fn policy_for_vm(
+    env: &App,
+    vm_id: Uuid,
+    host_id: Uuid,
+) -> Result<VmNetworkPolicy, Error> {
+    check_nics_use_the_gateway(env.pool(), vm_id, Some(host_id)).await?;
+    Ok(VmNetworkPolicy {
+        interfaces: firewall_interfaces_for_vm(env.pool(), vm_id, host_id).await?,
+        secrets: secrets_for_vm(env, vm_id).await?,
+    })
+}
+
+/// The VM's secrets, with their values as they are now.
+async fn secrets_for_vm(env: &App, vm_id: Uuid) -> Result<Option<node::VmSecrets>, Error> {
+    let Some(vm) = vm_secrets::get(env.pool(), vm_id).await? else {
+        return Ok(None);
+    };
+    let secrets = vm.secrets.into_iter().map(|stored| {
+        let NewVmSecret {
+            name,
+            credential_ref,
+            hosts,
+        } = stored.secret;
+        let value = env
+            .secret_provider()
+            .resolve(&credential_ref)
+            .map_err(|e| {
+                Error::UnprocessableEntity(format!("secret {name:?} of VM {vm_id}: {e}"))
+            })?;
+        Ok(node::VmSecret {
+            placeholder: stored.placeholder,
+            value: value.expose_secret().to_string(),
+            hosts,
+        })
+    });
+    Ok(Some(node::VmSecrets {
+        secrets: secrets.collect::<Result<_, Error>>()?,
+        ca_certificate: vm.ca_certificate,
+        ca_key: vm.ca_key,
+    }))
+}
+
+/// The VM's NICs to filter on `host_id`, with its security-group rules; none
+/// when it has no security groups.
+async fn firewall_interfaces_for_vm(
     pool: &PgPool,
     vm_id: Uuid,
     host_id: Uuid,
@@ -422,7 +467,6 @@ pub(crate) async fn firewall_interfaces_for_vm(
         return Ok(Vec::new());
     }
 
-    check_hostname_rules(pool, vm_id, Some(host_id)).await?;
     let rules = security_groups::rule_set_for_vm(pool, vm_id).await?;
 
     let proto_rules: Vec<VmFirewallRule> = rules
@@ -472,28 +516,25 @@ pub(crate) async fn firewall_interfaces_for_vm(
     Ok(interfaces)
 }
 
-/// Send the VM's security groups to `host_id`, where it runs or is about to.
-pub async fn sync_vm_firewall_on_host(
-    pool: &PgPool,
-    vm_id: Uuid,
-    host_id: Uuid,
-) -> Result<(), Error> {
-    let host = hosts::require_by_id(pool, host_id).await?;
+/// Send the VM's security groups and secrets to `host_id`, where it runs or is
+/// about to.
+pub async fn sync_vm_policy_on_host(env: &App, vm_id: Uuid, host_id: Uuid) -> Result<(), Error> {
+    let host = hosts::require_by_id(env.pool(), host_id).await?;
     let node_client = NodeClient::new(&host.address, host.port as u16);
-    let interfaces = firewall_interfaces_for_vm(pool, vm_id, host_id).await?;
+    let policy = policy_for_vm(env, vm_id, host_id).await?;
 
     node_client
-        .sync_vm_firewall(vm_id, &interfaces)
+        .sync_vm_policy(vm_id, policy)
         .await
         .map_err(|e| {
             Error::UnprocessableEntity(format!(
-                "Failed to sync VM firewall for {} on host {}: {e}",
+                "Failed to sync the network policy of VM {} to host {}: {e}",
                 vm_id, host.name
             ))
         })
 }
 
-pub async fn sync_vm_firewall(env: &App, vm_id: Uuid) -> Result<(), Error> {
+pub async fn sync_vm_policy(env: &App, vm_id: Uuid) -> Result<(), Error> {
     let vm = vms::get(env.pool(), vm_id).await?;
     let Some(host_id) = vm.host_id else {
         return Ok(());
@@ -503,12 +544,12 @@ pub async fn sync_vm_firewall(env: &App, vm_id: Uuid) -> Result<(), Error> {
         return Ok(());
     }
 
-    sync_vm_firewall_on_host(env.pool(), vm_id, host_id).await
+    sync_vm_policy_on_host(env, vm_id, host_id).await
 }
 
 pub async fn sync_security_group_members(env: &App, security_group_id: Uuid) -> Result<(), Error> {
     for vm_id in security_groups::list_vm_ids(env.pool(), security_group_id).await? {
-        sync_vm_firewall(env, vm_id).await?;
+        sync_vm_policy(env, vm_id).await?;
     }
     Ok(())
 }

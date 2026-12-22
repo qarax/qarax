@@ -21,6 +21,7 @@ mod storage_cleanup;
 mod storage_pools;
 mod template_pools;
 mod vm_fork;
+mod vm_secrets;
 mod vm_suspend;
 mod vm_templates;
 mod vms;

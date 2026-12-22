@@ -318,8 +318,8 @@ pub async fn list_vm_ids(pool: &PgPool, security_group_id: Uuid) -> Result<Vec<U
     .await
 }
 
-/// A NIC of a VM with hostname rules, by device ID, whose traffic doesn't go
-/// through its host's gateway, which holds it to them: one that isn't on a
+/// A NIC of a VM with hostname rules or secrets, by device ID, whose traffic
+/// doesn't go through its host's gateway, which sees to them: one that isn't on a
 /// managed network with an address of its own, or is on a passt network or one
 /// bridged to the LAN. On `host_id`, or the VM's host.
 pub async fn nic_past_the_gateway(
@@ -341,10 +341,11 @@ WHERE nic.vm_id = $1
        OR nic.ip_address IS NULL
        OR network.type = 'passt'
        OR attachment.parent_interface IS NOT NULL)
-  AND EXISTS (
-      SELECT FROM security_group_rules rule
-      JOIN vm_security_groups bound ON bound.security_group_id = rule.security_group_id
-      WHERE bound.vm_id = $1 AND rule.hostname IS NOT NULL)
+  AND (EXISTS (SELECT FROM vm_secrets WHERE vm_secrets.vm_id = $1)
+       OR EXISTS (
+           SELECT FROM security_group_rules rule
+           JOIN vm_security_groups bound ON bound.security_group_id = rule.security_group_id
+           WHERE bound.vm_id = $1 AND rule.hostname IS NOT NULL))
 ORDER BY nic.device_id
 LIMIT 1
         "#,

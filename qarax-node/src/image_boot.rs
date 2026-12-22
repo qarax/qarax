@@ -19,7 +19,7 @@ use tracing::{info, warn};
 
 use crate::erofs::{CacheRegistry, ErofsError, ErofsImages, ImagePin};
 use crate::oci_config::OciImageConfigDetails;
-use crate::rpc::node::{DiskConfig, ErofsTransport, ImageFormat, PmemConfig, VmConfig};
+use crate::rpc::node::{self, DiskConfig, ErofsTransport, ImageFormat, PmemConfig, VmConfig};
 
 /// The id of the pmem device an image boot adds (`/dev/pmem0`).
 pub const IMAGE_PMEM_ID: &str = "image";
@@ -105,6 +105,7 @@ impl ImageBoot {
         &self,
         initramfs: &Path,
         config: &OciImageConfigDetails,
+        boot: &node::ImageBoot,
     ) -> Result<(), ImageBootError> {
         let init =
             tokio::fs::read(&self.qarax_init)
@@ -113,7 +114,7 @@ impl ImageBoot {
                     context: format!("read qarax-init at {}", self.qarax_init.display()),
                     source,
                 })?;
-        tokio::fs::write(initramfs, initramfs_archive(&init, config))
+        tokio::fs::write(initramfs, initramfs_archive(&init, config, boot))
             .await
             .map_err(|source| ImageBootError::Io {
                 context: format!("write the initramfs {}", initramfs.display()),
@@ -173,7 +174,8 @@ impl ImageBoot {
             }
         }
 
-        self.write_initramfs(initramfs, &image.config).await?;
+        self.write_initramfs(initramfs, &image.config, &image_cfg)
+            .await?;
 
         config.payload.get_or_insert_default().initramfs = Some(initramfs.display().to_string());
 
@@ -518,10 +520,15 @@ pub fn active_erofs_digest(config: &VmConfig) -> Option<String> {
 }
 
 /// A newc cpio archive, the format the kernel unpacks an initramfs from:
-/// `init` as /init, the image's `config` as the /.qarax-config.json
-/// qarax-init reads, and the directories it mounts /dev, /proc and /sys on.
-fn initramfs_archive(init: &[u8], config: &OciImageConfigDetails) -> Vec<u8> {
-    let config = config.qarax_init_config().to_string();
+/// `init` as /init, the image's `config` and what `boot` adds to it as the
+/// /.qarax-config.json qarax-init reads, and the directories it mounts /dev,
+/// /proc and /sys on.
+fn initramfs_archive(
+    init: &[u8],
+    config: &OciImageConfigDetails,
+    boot: &node::ImageBoot,
+) -> Vec<u8> {
+    let config = config.qarax_init_config(boot).to_string();
     let mut archive = Vec::with_capacity(init.len() + config.len() + 1024);
     let entries: [(&str, u32, &[u8]); 5] = [
         ("dev", 0o040755, &[]),
@@ -588,9 +595,14 @@ mod tests {
             working_dir: Some("/app".to_string()),
             user: Some("app:staff".to_string()),
         };
+        let boot = node::ImageBoot {
+            env: [("API_KEY".to_string(), "placeholder".to_string())].into(),
+            trusted_ca: Some("a certificate".to_string()),
+            ..Default::default()
+        };
         let dir = tempfile::tempdir().unwrap();
         let archive = dir.path().join("initramfs.cpio");
-        std::fs::write(&archive, initramfs_archive(init, &config)).unwrap();
+        std::fs::write(&archive, initramfs_archive(init, &config, &boot)).unwrap();
         let root = dir.path().join("root");
         std::fs::create_dir(&root).unwrap();
 
@@ -616,9 +628,10 @@ mod tests {
             serde_json::json!({
                 "entrypoint": ["python3"],
                 "cmd": ["-c", "print(1)"],
-                "env": ["PATH=/usr/bin"],
+                "env": ["PATH=/usr/bin", "API_KEY=placeholder"],
                 "working_dir": "/app",
                 "user": "app:staff",
+                "trusted_ca": "a certificate",
             })
         );
         for dir in ["dev", "proc", "sys"] {

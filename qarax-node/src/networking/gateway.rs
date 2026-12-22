@@ -12,13 +12,13 @@ use tokio::task::JoinHandle;
 use tracing::info;
 
 use super::dns;
-use super::egress::{self, HostnameRules};
+use super::egress::{self, Policies};
 
 static GATEWAYS: LazyLock<Mutex<HashMap<String, Vec<JoinHandle<()>>>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
 /// Start (or restart) the services on `bridge`, at `gateway`, its address.
-pub async fn start(bridge: &str, gateway: Ipv4Addr, rules: Arc<HostnameRules>) -> Result<()> {
+pub async fn start(bridge: &str, gateway: Ipv4Addr, policies: Arc<Policies>) -> Result<()> {
     info!("Serving DNS and egress by hostname on {bridge} ({gateway})");
     // A re-attach restarts them: the old listeners must be closed before their
     // ports can be bound again.
@@ -30,9 +30,9 @@ pub async fn start(bridge: &str, gateway: Ipv4Addr, rules: Arc<HostnameRules>) -
 
     let name = bridge.to_string();
     let services = vec![
-        tokio::spawn(dns::serve_udp(udp, name.clone(), rules.clone())),
-        tokio::spawn(dns::serve_tcp(tcp, name.clone(), rules.clone())),
-        tokio::spawn(egress::serve(proxy, name, rules)),
+        tokio::spawn(dns::serve_udp(udp, name.clone(), policies.clone())),
+        tokio::spawn(dns::serve_tcp(tcp, name.clone(), policies.clone())),
+        tokio::spawn(egress::serve(proxy, name, policies)),
     ];
     GATEWAYS
         .lock()

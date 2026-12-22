@@ -1,0 +1,29 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\nSELECT nic.device_id\nFROM network_interfaces nic\nJOIN vms vm ON vm.id = nic.vm_id\nLEFT JOIN networks network ON network.id = nic.network_id\nLEFT JOIN host_networks attachment\n       ON attachment.network_id = nic.network_id\n      AND attachment.host_id = COALESCE($2, vm.host_id)\nWHERE nic.vm_id = $1\n  AND (nic.network_id IS NULL\n       OR nic.ip_address IS NULL\n       OR network.type = 'passt'\n       OR attachment.parent_interface IS NOT NULL)\n  AND (EXISTS (SELECT FROM vm_secrets WHERE vm_secrets.vm_id = $1)\n       OR EXISTS (\n           SELECT FROM security_group_rules rule\n           JOIN vm_security_groups bound ON bound.security_group_id = rule.security_group_id\n           WHERE bound.vm_id = $1 AND rule.hostname IS NOT NULL))\nORDER BY nic.device_id\nLIMIT 1\n        ",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "device_id",
+        "type_info": "Varchar",
+        "origin": {
+          "Table": {
+            "table": "network_interfaces",
+            "name": "device_id"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "41663f57f3577ba225d35b99276e53c1ac1e604255e6fd40b3cc10c8ee2537e6"
+}

@@ -145,6 +145,7 @@ pub(crate) fn resolved_vm(name: &str) -> ResolvedNewVm {
         network_id: None,
         networks: None,
         security_group_ids: None,
+        secrets: vec![],
         accelerator_config: None,
         numa_config: None,
         persistent_upper_pool_id: None,

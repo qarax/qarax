@@ -1,0 +1,28 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT secrets AS \"secrets: Json<Vec<NewVmSecret>>\" FROM vm_templates WHERE id = $1",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "secrets: Json<Vec<NewVmSecret>>",
+        "type_info": "Jsonb",
+        "origin": {
+          "Table": {
+            "table": "vm_templates",
+            "name": "secrets"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "b22e45d3e28be90af0736d4898485ccac90ab579ed1e1ad6113e107052c8ca67"
+}

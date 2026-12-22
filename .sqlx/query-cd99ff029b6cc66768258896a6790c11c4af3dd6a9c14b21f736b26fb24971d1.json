@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "\nSELECT id,\n       name,\n       description,\n       hypervisor AS \"hypervisor: _\",\n       boot_vcpus,\n       max_vcpus,\n       cpu_topology AS \"cpu_topology: _\",\n       kvm_hyperv,\n       memory_size,\n       memory_hotplug_size,\n       memory_mergeable,\n       memory_shared,\n       memory_hugepages,\n       memory_hugepage_size,\n       memory_prefault,\n       memory_thp,\n       boot_source_id,\n       root_disk_object_id,\n       boot_mode AS \"boot_mode: _\",\n       image_ref,\n       cloud_init_user_data,\n       cloud_init_meta_data,\n       cloud_init_network_config,\n       network_id,\n       networks AS \"networks: _\",\n       fork_point,\n       config AS \"config: _\"\nFROM vm_templates\nWHERE id = $1\n        ",
+  "query": "\nSELECT id,\n       name,\n       description,\n       hypervisor AS \"hypervisor: _\",\n       boot_vcpus,\n       max_vcpus,\n       cpu_topology AS \"cpu_topology: _\",\n       kvm_hyperv,\n       memory_size,\n       memory_hotplug_size,\n       memory_mergeable,\n       memory_shared,\n       memory_hugepages,\n       memory_hugepage_size,\n       memory_prefault,\n       memory_thp,\n       boot_source_id,\n       root_disk_object_id,\n       boot_mode AS \"boot_mode: _\",\n       image_ref,\n       cloud_init_user_data,\n       cloud_init_meta_data,\n       cloud_init_network_config,\n       network_id,\n       networks AS \"networks: _\",\n       fork_point,\n       secrets AS \"secrets: _\",\n       config AS \"config: _\"\nFROM vm_templates\nWHERE ($1::text IS NULL OR name = $1)\n  AND ($2::text IS NULL OR (name, id) > ($2, $3::uuid))\nORDER BY name, id\nLIMIT $4\n        ",
   "describe": {
     "columns": [
       {
@@ -312,6 +312,17 @@
       },
       {
         "ordinal": 26,
+        "name": "secrets: _",
+        "type_info": "Jsonb",
+        "origin": {
+          "Table": {
+            "table": "vm_templates",
+            "name": "secrets"
+          }
+        }
+      },
+      {
+        "ordinal": 27,
         "name": "config: _",
         "type_info": "Jsonb",
         "origin": {
@@ -324,7 +335,10 @@
     ],
     "parameters": {
       "Left": [
-        "Uuid"
+        "Text",
+        "Text",
+        "Uuid",
+        "Int8"
       ]
     },
     "nullable": [
@@ -354,8 +368,9 @@
       true,
       true,
       false,
+      false,
       false
     ]
   },
-  "hash": "d8b9f4f8b7fb07fc22b8b653ed70139a66b7638f5f561e42440440841cfcebe9"
+  "hash": "cd99ff029b6cc66768258896a6790c11c4af3dd6a9c14b21f736b26fb24971d1"
 }

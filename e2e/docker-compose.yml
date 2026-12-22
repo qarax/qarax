@@ -134,6 +134,8 @@ services:
       DATABASE_URL: postgres://qarax:qarax@postgres:5432/qarax
       DATABASE_HOST: postgres
       E2E_UPGRADE_SSH_PASSWORD: ${E2E_UPGRADE_SSH_PASSWORD:-testpassword}
+      # The secret of a VM in test_guest_networking.py.
+      E2E_SITE_PASSWORD: e2e-site-password
       APP_ENVIRONMENT: local
       OTEL_ENABLED: ${OTEL_ENABLED:-false}
       OTEL_EXPORTER_OTLP_ENDPOINT: ${OTEL_EXPORTER_OTLP_ENDPOINT:-http://host.docker.internal:14318}
@@ -180,7 +182,8 @@ services:
 
   # Certificates, each node's valid for its service name (the address it
   # registers under): live migration TLS between the nodes, and the nodes'
-  # gRPC TLS, which only serves the control plane's client certificate.
+  # gRPC TLS, which only serves the control plane's client certificate. Another
+  # is for the site that a VM's secret is for (test_guest_networking.py).
   certs:
     build:
       context: ..
@@ -194,7 +197,7 @@ services:
       - |
         set -e
         gen-migration-tls /var/lib/qarax/migration-tls qarax-node qarax-node-2
-        gen-node-tls /var/lib/qarax/node-tls qarax-node qarax-node-2 bootc-vm
+        gen-node-tls /var/lib/qarax/node-tls qarax-node qarax-node-2 bootc-vm secrets.e2e.test
     volumes:
       - migration_tls:/var/lib/qarax/migration-tls
       - node_tls:/var/lib/qarax/node-tls

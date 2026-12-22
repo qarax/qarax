@@ -32,6 +32,7 @@
 use std::collections::{BTreeSet, HashMap};
 use std::fmt::Write as _;
 use std::net::Ipv4Addr;
+use std::sync::Arc;
 
 use anyhow::{Context, Result, bail};
 use common::hostname::HostnamePattern;
@@ -40,10 +41,11 @@ use tokio::sync::Mutex;
 use tracing::debug;
 
 use super::Ipv4Cidr;
-use super::egress::{self, HostnameRule, HostnameRules, NicAddr};
+use super::egress::{self, HostnameRule, NicAddr, Policies, Policy};
+use super::secrets::Secrets;
 use super::vxlan::QARAX_VXLAN_PREFIX;
 use crate::rpc::node::{
-    FirewallDirection, FirewallProtocol, NetConfig, VmFirewallInterface, VmFirewallRule,
+    FirewallDirection, FirewallProtocol, NetConfig, VmFirewallRule, VmNetworkPolicy,
     vm_firewall_rule,
 };
 
@@ -125,26 +127,28 @@ fn chain_suffix(tap: &str) -> String {
 pub async fn sync_nics(
     nics: &[Nic],
     host_addrs: &HashMap<String, Vec<Ipv4Addr>>,
-    hostname_rules: &HostnameRules,
+    policies: &Policies,
 ) -> Result<()> {
     let _guard = NFT.lock().await;
     let existing = existing_nic_suffixes().await?;
     let script = render_redirects() + &render_nics(nics, host_addrs, &existing);
     run_nft(&script).await?;
     let addrs: Vec<NicAddr> = nics.iter().filter_map(Nic::addr).collect();
-    hostname_rules.retain(&addrs).await
+    policies.retain(&addrs).await
 }
 
-/// Apply a VM's security groups. `interfaces` are the NICs the control plane
-/// filters (none when the VM has no security groups), by bridge and address,
-/// each with its rules; the VM's other NICs are left unfiltered.
-pub async fn sync_security_groups(
+/// Apply a VM's security groups and secrets. `policy` has the NICs the control
+/// plane filters (none when the VM has no security groups), by bridge and
+/// address, each with its rules; the VM's other NICs are left unfiltered.
+pub async fn sync_vm_policy(
     vm_nics: &[Nic],
-    interfaces: &[VmFirewallInterface],
-    hostname_rules: &HostnameRules,
+    policy: &VmNetworkPolicy,
+    policies: &Policies,
 ) -> Result<()> {
+    let secrets = policy.secrets.as_ref().map(Secrets::try_from).transpose()?;
+    let secrets = secrets.map(Arc::new);
     let mut filtered: HashMap<&str, Vec<Rule>> = HashMap::new();
-    for iface in interfaces {
+    for iface in &policy.interfaces {
         let ip: Ipv4Addr = iface
             .ip
             .parse()
@@ -170,18 +174,24 @@ pub async fn sync_security_groups(
     if vm_nics.is_empty() {
         return Ok(());
     }
-    let script = render_security_groups(vm_nics, &filtered);
-    let by_hostname = vm_nics
+    let script = render_security_groups(vm_nics, &filtered, secrets.is_some());
+    let by_name = vm_nics
         .iter()
         .filter_map(|nic| {
-            let rules = filtered.get(nic.tap.as_str()).into_iter().flatten();
-            Some((nic.addr()?, rules.filter_map(Rule::by_hostname).collect()))
+            let rules = filtered.get(nic.tap.as_str()).map(Vec::as_slice);
+            let rules = rules.unwrap_or_default();
+            let policy = Policy {
+                rules: rules.iter().filter_map(Rule::by_hostname).collect(),
+                any_lookup: allow_any_lookup(rules),
+                secrets: secrets.clone(),
+            };
+            Some((nic.addr()?, policy))
         })
         .collect();
     let _guard = NFT.lock().await;
     // The names first: the gateway must know a NIC is held to them before the
     // kernel sends it any.
-    hostname_rules.set(by_hostname).await?;
+    policies.set(by_name).await?;
     run_nft(&script).await
 }
 
@@ -344,7 +354,11 @@ fn render_nics(
     s
 }
 
-fn render_security_groups(vm_nics: &[Nic], filtered: &HashMap<&str, Vec<Rule>>) -> String {
+fn render_security_groups(
+    vm_nics: &[Nic],
+    filtered: &HashMap<&str, Vec<Rule>>,
+    has_secrets: bool,
+) -> String {
     let mut s = String::new();
     for nic in vm_nics {
         let x = nic.suffix();
@@ -352,15 +366,25 @@ fn render_security_groups(vm_nics: &[Nic], filtered: &HashMap<&str, Vec<Rule>>) 
             let _ = writeln!(s, "add chain {TABLE} {chain}{x}");
             let _ = writeln!(s, "flush chain {TABLE} {chain}{x}");
         }
-        let Some(rules) = filtered.get(nic.tap.as_str()) else {
-            continue;
-        };
-        for chain in ["sgi_", "sgo_"] {
+        let filter = filtered.get(nic.tap.as_str());
+        if filter.is_some() {
+            for chain in ["sgi_", "sgo_"] {
+                let _ = writeln!(
+                    s,
+                    "add rule {TABLE} {chain}{x} ct state established,related accept"
+                );
+            }
+        }
+        if has_secrets {
+            // Before the rules on addresses, which could let it out.
             let _ = writeln!(
                 s,
-                "add rule {TABLE} {chain}{x} ct state established,related accept"
+                "add rule {TABLE} sgo_{x} ether type ip ip daddr {} ip protocol tcp {}",
+                egress::SECRETS_ADDR,
+                to_gateway()
             );
         }
+        let rules = filter.map(Vec::as_slice).unwrap_or_default();
         // What a rule on addresses allows doesn't go through the proxy.
         let (by_hostname, by_address): (Vec<_>, Vec<_>) = rules
             .iter()
@@ -372,7 +396,7 @@ fn render_security_groups(vm_nics: &[Nic], filtered: &HashMap<&str, Vec<Rule>>) 
             };
             let _ = writeln!(s, "add rule {TABLE} {chain}{x} {}", rule.render());
         }
-        if !by_hostname.is_empty() {
+        if has_secrets || !by_hostname.is_empty() {
             // Whatever DNS server the guest uses, the gateway answers.
             for proto in ["udp", "tcp"] {
                 let _ = writeln!(
@@ -383,7 +407,9 @@ fn render_security_groups(vm_nics: &[Nic], filtered: &HashMap<&str, Vec<Rule>>) 
             }
         }
         // Ingress is denied unless allowed; egress only once it has rules.
-        let _ = writeln!(s, "add rule {TABLE} sgi_{x} drop");
+        if filter.is_some() {
+            let _ = writeln!(s, "add rule {TABLE} sgi_{x} drop");
+        }
         if rules.iter().any(|r| r.direction == Direction::Egress) {
             let _ = writeln!(s, "add rule {TABLE} sgo_{x} drop");
         }
@@ -469,6 +495,25 @@ impl TryFrom<&VmFirewallRule> for Rule {
             ports,
         })
     }
+}
+
+/// Whether a NIC with these rules may look up any name. The gateway answers the
+/// lookups of one with secrets, which must not give it a way out that its rules
+/// don't: a lookup can carry data.
+fn allow_any_lookup(rules: &[Rule]) -> bool {
+    let egress = || {
+        rules
+            .iter()
+            .filter(|rule| rule.direction == Direction::Egress)
+    };
+    let is_dns = |rule: &Rule| {
+        [Protocol::Any, Protocol::Udp].contains(&rule.protocol)
+            && rule
+                .ports
+                .is_none_or(|(start, end)| (start..=end).contains(&53))
+    };
+    egress().all(|rule| rule.by_hostname().is_none())
+        && (egress().next().is_none() || egress().any(is_dns))
 }
 
 /// The verdict for a packet the gateway is to get: accepted if it goes to the
@@ -643,7 +688,7 @@ mod tests {
         );
         let rules = [&by_hostname(FirewallProtocol::Tcp), &by_address]
             .map(|rule| Rule::try_from(rule).unwrap());
-        let script = render_security_groups(&[a], &HashMap::from([("qta", rules.to_vec())]));
+        let script = render_security_groups(&[a], &HashMap::from([("qta", rules.to_vec())]), false);
         let egress: Vec<&str> = script
             .lines()
             .filter_map(|line| line.strip_prefix("add rule bridge qarax sgo_qta "))
@@ -662,6 +707,54 @@ mod tests {
                 "drop",
             ]
         );
+    }
+
+    #[test]
+    fn a_vm_with_secrets_reaches_their_hosts_through_the_gateway_and_stays_open() {
+        let a = nic("qta", [10, 0, 0, 2]);
+        let script = render_security_groups(&[a], &HashMap::new(), true);
+        let added: Vec<&str> = script
+            .lines()
+            .filter_map(|line| line.strip_prefix("add rule bridge qarax "))
+            .collect();
+        assert_eq!(
+            added,
+            [
+                "sgo_qta ether type ip ip daddr 192.0.2.1 ip protocol tcp \
+                 meta pkttype host meta mark set 0x7178 accept",
+                "sgo_qta ether type ip ip protocol udp udp dport 53 \
+                 meta pkttype host meta mark set 0x7178 accept",
+                "sgo_qta ether type ip ip protocol tcp tcp dport 53 \
+                 meta pkttype host meta mark set 0x7178 accept",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_nic_looks_up_any_name_only_if_its_rules_let_it() {
+        let egress = |protocol, ports| Rule {
+            direction: Direction::Egress,
+            protocol,
+            peer: Peer::Cidr("10.0.0.0/8".parse().unwrap()),
+            ports,
+        };
+        let ingress = Rule {
+            direction: Direction::Ingress,
+            ..egress(Protocol::Tcp, None)
+        };
+        let named = Rule::try_from(&by_hostname(FirewallProtocol::Tcp)).unwrap();
+        let https = egress(Protocol::Tcp, Some((443, 443)));
+        let dns = egress(Protocol::Udp, Some((53, 53)));
+        for (rules, any) in [
+            (vec![], true),
+            (vec![ingress], true),
+            (vec![https.clone()], false),
+            (vec![https, dns.clone()], true),
+            (vec![egress(Protocol::Any, None)], true),
+            (vec![dns, named], false),
+        ] {
+            assert_eq!(allow_any_lookup(&rules), any, "{rules:?}");
+        }
     }
 
     fn nic(tap: &str, ip: [u8; 4]) -> Nic {
@@ -701,12 +794,12 @@ mod tests {
                 .unwrap(),
             ],
         )]);
-        let script = render_security_groups(std::slice::from_ref(&a), &ingress_only);
+        let script = render_security_groups(std::slice::from_ref(&a), &ingress_only, false);
         assert!(script.contains("add rule bridge qarax sgi_qta drop"));
         assert!(!script.contains("sgo_qta drop"));
 
         // No security groups: both chains are flushed and left empty.
-        let script = render_security_groups(&[a], &HashMap::new());
+        let script = render_security_groups(&[a], &HashMap::new(), false);
         assert!(!script.contains("add rule"));
     }
 
