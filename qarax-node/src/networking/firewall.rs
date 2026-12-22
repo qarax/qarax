@@ -178,9 +178,11 @@ pub async fn sync_vm_policy(
     let by_name = vm_nics
         .iter()
         .filter_map(|nic| {
-            let rules = filtered.get(nic.tap.as_str()).into_iter().flatten();
+            let rules = filtered.get(nic.tap.as_str()).map(Vec::as_slice);
+            let rules = rules.unwrap_or_default();
             let policy = Policy {
-                rules: rules.filter_map(Rule::by_hostname).collect(),
+                rules: rules.iter().filter_map(Rule::by_hostname).collect(),
+                any_lookup: allow_any_lookup(rules),
                 secrets: secrets.clone(),
             };
             Some((nic.addr()?, policy))
@@ -495,6 +497,25 @@ impl TryFrom<&VmFirewallRule> for Rule {
     }
 }
 
+/// Whether a NIC with these rules may look up any name. The gateway answers the
+/// lookups of one with secrets, which must not give it a way out that its rules
+/// don't: a lookup can carry data.
+fn allow_any_lookup(rules: &[Rule]) -> bool {
+    let egress = || {
+        rules
+            .iter()
+            .filter(|rule| rule.direction == Direction::Egress)
+    };
+    let is_dns = |rule: &Rule| {
+        [Protocol::Any, Protocol::Udp].contains(&rule.protocol)
+            && rule
+                .ports
+                .is_none_or(|(start, end)| (start..=end).contains(&53))
+    };
+    egress().all(|rule| rule.by_hostname().is_none())
+        && (egress().next().is_none() || egress().any(is_dns))
+}
+
 /// The verdict for a packet the gateway is to get: accepted if it goes to the
 /// host, which redirects it, and not if the bridge would take it elsewhere.
 fn to_gateway() -> String {
@@ -707,6 +728,33 @@ mod tests {
                  meta pkttype host meta mark set 0x7178 accept",
             ]
         );
+    }
+
+    #[test]
+    fn a_nic_looks_up_any_name_only_if_its_rules_let_it() {
+        let egress = |protocol, ports| Rule {
+            direction: Direction::Egress,
+            protocol,
+            peer: Peer::Cidr("10.0.0.0/8".parse().unwrap()),
+            ports,
+        };
+        let ingress = Rule {
+            direction: Direction::Ingress,
+            ..egress(Protocol::Tcp, None)
+        };
+        let named = Rule::try_from(&by_hostname(FirewallProtocol::Tcp)).unwrap();
+        let https = egress(Protocol::Tcp, Some((443, 443)));
+        let dns = egress(Protocol::Udp, Some((53, 53)));
+        for (rules, any) in [
+            (vec![], true),
+            (vec![ingress], true),
+            (vec![https.clone()], false),
+            (vec![https, dns.clone()], true),
+            (vec![egress(Protocol::Any, None)], true),
+            (vec![dns, named], false),
+        ] {
+            assert_eq!(allow_any_lookup(&rules), any, "{rules:?}");
+        }
     }
 
     fn nic(tap: &str, ip: [u8; 4]) -> Nic {

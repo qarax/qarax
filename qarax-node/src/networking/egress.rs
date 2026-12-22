@@ -90,9 +90,10 @@ pub struct HostnameRule {
 /// with this proxy.
 #[derive(Clone, Default)]
 pub struct Policy {
-    /// With any, those are the names it may look up and connect to, whatever
-    /// address they have.
+    /// The names it may look up and connect to, whatever address they have.
     pub rules: Vec<HostnameRule>,
+    /// Whether it may look up any other name too.
+    pub any_lookup: bool,
     /// What the proxy adds to its requests to some hosts.
     pub secrets: Option<Arc<Secrets>>,
 }
@@ -139,10 +140,10 @@ impl NicEgress {
             .is_some_and(|h| policy.secrets_for(h).is_some())
         {
             Lookup::Secret
-        } else if policy.rules.is_empty() {
-            Lookup::Open
         } else if host.is_some_and(|h| policy.rules.iter().any(|rule| rule.hosts.matches(&h))) {
             Lookup::ByName
+        } else if policy.any_lookup {
+            Lookup::Open
         } else {
             Lookup::Refused
         }
@@ -218,8 +219,12 @@ impl Policies {
         }
         let mut state = State::default();
         for (nic, rules) in by_nic {
-            let secrets = None;
-            state.put(nic, Policy { rules, secrets });
+            let policy = Policy {
+                rules,
+                any_lookup: false,
+                secrets: None,
+            };
+            state.put(nic, policy);
         }
         state.unsaved = false;
         Ok(Self {
@@ -535,8 +540,11 @@ mod tests {
     }
 
     fn policy(rules: Vec<HostnameRule>) -> Policy {
-        let secrets = None;
-        Policy { rules, secrets }
+        Policy {
+            rules,
+            any_lookup: false,
+            secrets: None,
+        }
     }
 
     fn nic(last: u8) -> NicAddr {

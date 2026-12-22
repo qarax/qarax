@@ -80,10 +80,10 @@ memory. That goes for a pool's VMs as well.
   Run the control plane with only the variables and files it needs.
 - Only headers are searched. A secret that goes in a body or a URL isn't
   replaced.
-- Secrets don't restrict what else the VM connects to. A guest that goes around
-  the proxy has only the placeholder to send. To limit where it connects, use
-  [rules on hostnames](NETWORK_ISOLATION.md#egress-by-hostname). A secret's
-  hosts need no rule of their own.
+- Secrets don't restrict what else the VM connects to, or allow it more than
+  their hosts, which need no rule of their own. A guest that goes around the
+  proxy has only the placeholder to send. To limit where it connects, use
+  [rules on hostnames](NETWORK_ISOLATION.md#egress-by-hostname).
 - The VM has to boot an OCI image (`--image-ref`), since qarax's init sets up the
   variables and the CA, and all its NICs have to be on networks whose gateway is
   the host, as for rules on hostnames.

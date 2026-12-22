@@ -502,6 +502,7 @@ mod tests {
 
             let policy = watch::Sender::new(Policy {
                 rules: Vec::new(),
+                any_lookup: true,
                 secrets: Some(Arc::new(secrets(&guest_ca, &guest_ca_key))),
             });
             let (guest, near_guest) = connected().await;
@@ -662,12 +663,16 @@ mod tests {
             bridge: "br0".into(),
             ip: std::net::Ipv4Addr::new(10, 0, 0, last),
         };
-        let open = Policy {
-            rules: Vec::new(),
+        let policy = |rules, any_lookup| Policy {
+            rules,
+            any_lookup,
             secrets: secrets.clone(),
         };
         policies
-            .set(vec![(nic(2), open), (nic(3), Policy { rules, secrets })])
+            .set(vec![
+                (nic(2), policy(Vec::new(), true)),
+                (nic(3), policy(rules, false)),
+            ])
             .await
             .unwrap();
         let lookup = |last, name| policies.of("br0", nic(last).ip).unwrap().lookup(name);
