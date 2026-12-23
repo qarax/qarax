@@ -32,12 +32,11 @@ use crate::rpc::node::{
     PreflightImageRequest, PreflightImageResponse, ProbeImageFormatRequest,
     ProbeImageFormatResponse, ReceiveMigrationRequest, ReceiveMigrationResponse,
     RemoveDeviceRequest, ResizeDiskRequest, ResizeVmRequest, RestoreVmRequest,
-    SendMigrationRequest, SnapshotVmRequest, StoragePoolKind, SyncNetworkIsolationRequest,
-    SyncVmPolicyRequest, SyncVpcOverlaysRequest, TakeSuspendedVmRequest, VmConfig, VmCounters,
-    VmId, VmMemory, VmNetworkPolicy, VmState, WaitForGuestAgentRequest, WakeVmRequest,
-    guest_call_input, vm_service_server::VmService,
+    ReturnSuspendedVmRequest, ReturnSuspendedVmResponse, SendMigrationRequest, SnapshotVmRequest,
+    StoragePoolKind, SyncNetworkIsolationRequest, SyncVmPolicyRequest, SyncVpcOverlaysRequest,
+    TakeSuspendedVmRequest, VmConfig, VmCounters, VmId, VmMemory, VmNetworkPolicy, VmState,
+    WaitForGuestAgentRequest, WakeVmRequest, guest_call_input, vm_service_server::VmService,
 };
-use crate::rpc::node::{ReturnSuspendedVmRequest, ReturnSuspendedVmResponse};
 use crate::vmm::{VmmError, VmmManager, guest_agent, suspended_copy};
 use common::cpu_list::expand_cpu_list;
 
@@ -1572,7 +1571,7 @@ impl VmService for VmServiceImpl {
             };
 
             if !exists {
-                crate::networking::bridge::create_bridge(&req.bridge_name)
+                crate::networking::bridge::create_bridge(&req.bridge_name, gateway)
                     .await
                     .map_err(|e| Status::internal(format!("Failed to create bridge: {}", e)))?;
             }

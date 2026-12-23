@@ -120,6 +120,8 @@ async def test_a_suspended_vm_wakes_on_another_host_when_its_own_is_down(
             assert home in two_hosts
             await sh(client, vm_id, f"echo kept > /root/state && {COUNTER}")
             await sh(client, vm_id, write_disk_marker("marker"))
+            # The guest knows its gateway from here on, by its MAC.
+            await sh(client, vm_id, "ping -c 1 -W 3 10.47.0.1")
             await client.post(f"{path}/suspend", expect=204)
 
             async def is_being_copied():
