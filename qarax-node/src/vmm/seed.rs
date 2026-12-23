@@ -13,10 +13,10 @@
 //! a Firecracker fork maps the memory image, which outlives its name; a Cloud
 //! Hypervisor fork and a data disk copy have files of their own.
 //!
-//! The forks of a snapshot taken through the API load a [`KeptSnapshot`] too:
-//! a copy of it, for as long as they take to load. They could load the
-//! snapshot's own files, but would map its memory for as long as they run, on
-//! its storage pool: deleting it, or losing the pool, would then take them
+//! The forks of a snapshot taken through the API load a [`KeptSnapshot`] too,
+//! for as long as they take to load: links to the snapshot's files, so that
+//! all its forks map one memory image, or a copy of them where its storage
+//! pool is on another mount, so that losing the pool doesn't take the forks
 //! with it.
 
 use std::path::{Path, PathBuf};
@@ -120,14 +120,14 @@ pub(crate) struct KeptSnapshot {
     pub(crate) config: ProtoVmConfig,
     dir: KeptDir,
     /// The source's data disks, each a copy: in `dir`, or in the snapshot this
-    /// is a copy of.
+    /// was made of.
     data: Vec<DataDisk>,
 }
 
 impl KeptSnapshot {
-    /// A copy of the snapshot of `source_id` in `snapshot`, a directory
-    /// `SnapshotVM` wrote.
-    pub(crate) async fn copy_of(
+    /// The snapshot of `source_id` in `snapshot`, a directory `SnapshotVM` or
+    /// `CheckpointVM` wrote, which can go once this is made.
+    pub(crate) async fn from_snapshot(
         runtime_dir: &Path,
         source_id: &str,
         snapshot: &Path,
@@ -142,8 +142,8 @@ impl KeptSnapshot {
             .collect();
         let dir = KeptDir::new(runtime_dir, source_id).await?;
         let (from, to) = (snapshot.to_path_buf(), dir.vm());
-        blocking("copying the snapshot", move || {
-            crate::snapshot::copy_vm_files(&from, &to)
+        blocking("linking the snapshot", move || {
+            crate::snapshot::link_vm_files(&from, &to)
         })
         .await?;
         Ok(dir.keep(config, data))
@@ -297,18 +297,18 @@ mod tests {
             .unwrap();
         std::fs::write(&disk, b"since").unwrap();
 
-        let copy = KeptSnapshot::copy_of(dir.path(), "source", &snapshot)
+        let kept = KeptSnapshot::from_snapshot(dir.path(), "source", &snapshot)
             .await
             .unwrap();
-        assert_eq!(copy.config, config);
+        assert_eq!(kept.config, config);
         let own_disk = dir.path().join("fork-disk");
         let forks = [fork("fork", &[("data", &own_disk)])];
-        let configs = [fork_config(&copy.config, &forks[0]).unwrap()];
-        copy.give_disks(&forks, &configs).await.unwrap();
+        let configs = [fork_config(&kept.config, &forks[0]).unwrap()];
+        kept.give_disks(&forks, &configs).await.unwrap();
         std::fs::remove_dir_all(&snapshot).unwrap();
 
         assert_eq!(std::fs::read(&own_disk).unwrap(), b"at the snapshot");
-        let mut files: Vec<_> = std::fs::read_dir(copy.vm())
+        let mut files: Vec<_> = std::fs::read_dir(kept.vm())
             .unwrap()
             .map(|entry| entry.unwrap().file_name())
             .collect();
@@ -316,7 +316,7 @@ mod tests {
         // The hypervisor's files alone: a Cloud Hypervisor fork links them all.
         assert_eq!(files, ["mem.snap", "vm.snap"]);
         assert_eq!(
-            std::fs::read(copy.vm().join("mem.snap")).unwrap(),
+            std::fs::read(kept.vm().join("mem.snap")).unwrap(),
             b"memory"
         );
     }

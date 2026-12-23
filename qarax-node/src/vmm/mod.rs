@@ -187,6 +187,14 @@ pub trait VmmManager: Send + Sync + 'static {
     /// woke from.
     async fn suspend_vm(&self, vm_id: &str) -> Result<(), VmmError>;
 
+    /// Suspend a running VM as [`Self::suspend_vm`] does, and keep the
+    /// snapshot it wakes from in `dir` too, a new directory, as
+    /// [`Self::snapshot_vm`] writes one: with its config and copies of its
+    /// writable disks. One that fails to runs on, and leaves no `dir`.
+    async fn checkpoint_vm(&self, _vm_id: &str, _dir: &Path) -> Result<(), VmmError> {
+        Err(VmmError::Unsupported("checkpoint_vm"))
+    }
+
     /// Restore a suspended VM, paused, for its firewall to come first, from
     /// its snapshot, which stays until [`Self::resume_woken`]. It stays
     /// suspended when this fails.
@@ -397,6 +405,7 @@ pub(crate) mod testing {
         Pause,
         Resume,
         Snapshot,
+        Shutdown,
         Status,
     }
 
@@ -437,6 +446,7 @@ pub(crate) mod testing {
                                 vm.finish_snapshot.notified().await;
                                 Ok(String::new())
                             }
+                            Asked::Shutdown => Ok(String::new()),
                             Asked::Status => Ok(status(vm.paused.load(Ordering::SeqCst))),
                         };
                         let (code, body) = match answer {

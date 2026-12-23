@@ -14,7 +14,7 @@
 //! A seed (see [`crate::vmm::seed`]) keeps the snapshot its first fork as a
 //! seed takes, and its forks from then on restore that one: their directories
 //! link its memory file, which they all map. The forks of a snapshot taken
-//! through the API restore a copy of it the same way.
+//! through the API restore that one the same way.
 //!
 //! Cloud Hypervisor restores a VM paused: the forks are resumed in a second
 //! step, so that their firewall is in place before they run.
@@ -205,8 +205,8 @@ impl VmManager {
         forks: &[Fork],
     ) -> Result<ProtoVmConfig, VmmError> {
         let adding = self.begin_fork(source_id, forks)?;
-        let copy = KeptSnapshot::copy_of(&self.runtime_dir, source_id, snapshot).await?;
-        self.fork_kept(source_id, adding, &copy, forks).await
+        let kept = KeptSnapshot::from_snapshot(&self.runtime_dir, source_id, snapshot).await?;
+        self.fork_kept(source_id, adding, &kept, forks).await
     }
 
     /// Restore `forks` of `source_id`, paused, from `kept`.

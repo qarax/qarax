@@ -324,8 +324,8 @@ impl From<VmRow> for Vm {
 /// The operations that move a VM out of its current status: the statuses
 /// each one may start from, and the status it moves the VM to.
 ///
-/// `Pending`, `Migrating` and `Committing` belong to the job (or the suspend
-/// or wake) that set them, and only that moves the VM out again (with
+/// `Pending`, `Migrating` and `Committing` belong to the job (or the suspend,
+/// checkpoint or wake) that set them, and only that moves the VM out again (with
 /// [`transition`] from that status). The one exception is a force-stop, the
 /// way out for a VM whose job died with the control plane. A `Suspended` VM is
 /// woken by a resume, which isn't a [`VmOp::Resume`] of it, or deleted.
@@ -337,6 +337,7 @@ pub enum VmOp {
     Pause,
     Resume,
     Suspend,
+    Checkpoint,
     Restore,
     Migrate,
     Commit,
@@ -354,7 +355,7 @@ impl VmOp {
             VmOp::ForceStop => &[
                 Unknown, Pending, Created, Running, Paused, Shutdown, Migrating, Committing,
             ],
-            VmOp::Suspend => &[Running],
+            VmOp::Suspend | VmOp::Checkpoint => &[Running],
             VmOp::Migrate => &[Running, Paused],
             VmOp::Commit => &[Created, Shutdown],
             VmOp::Failover => &[Running, Paused, Unknown],
@@ -362,10 +363,11 @@ impl VmOp {
     }
 
     /// The status the VM takes: for a job (start, restore, migrate, commit)
-    /// or a suspend the one it holds while that runs, otherwise the final one.
+    /// or a suspend or checkpoint the one it holds while that runs, otherwise
+    /// the final one.
     pub fn target(self) -> VmStatus {
         match self {
-            VmOp::Start | VmOp::Restore | VmOp::Suspend => VmStatus::Pending,
+            VmOp::Start | VmOp::Restore | VmOp::Suspend | VmOp::Checkpoint => VmStatus::Pending,
             VmOp::Stop | VmOp::ForceStop => VmStatus::Shutdown,
             VmOp::Pause => VmStatus::Paused,
             VmOp::Resume => VmStatus::Running,
@@ -399,6 +401,9 @@ impl VmOp {
             }
             (VmOp::Suspend, _) => {
                 format!("VM must be running to suspend (current status: {status})")
+            }
+            (VmOp::Checkpoint, _) => {
+                format!("VM must be running to checkpoint (current status: {status})")
             }
             (VmOp::Start, _) => "VM is already running".into(),
             (VmOp::Restore, _) => "VM must be stopped before restoring".into(),

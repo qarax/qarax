@@ -2303,6 +2303,55 @@ paths:
           description: VM not found
         '500':
           description: Internal server error
+  /v1/vms/{vm_id}/checkpoint:
+    post:
+      tags:
+      - vms
+      summary: Checkpoint a VM
+      description: |-
+        Takes a snapshot of the running VM, its memory, devices and writable disks,
+        that the VM then goes on from: listed, restored, forked from and deleted as
+        its other snapshots are, but not recorded as a backup. Where its host's
+        filesystem has reflinks and the storage pool is on it, a checkpoint after
+        the VM's first takes the disk of what its guest changed since the one
+        before, not of all its memory, and each can be deleted without the others.
+        So a long-running VM can keep many, and be forked from any. The VM's
+        hypervisor process is replaced by one that continues from the checkpoint:
+        its guest is paused meanwhile, its clock set and its random generator
+        reseeded after, and a call to its guest that is still running loses its
+        connection, so take one between calls. Only Cloud Hypervisor VMs with the
+        guest agent have checkpoints, and no writable disk a snapshot can't
+        capture.
+      operationId: checkpoint
+      parameters:
+      - name: vm_id
+        in: path
+        description: VM unique identifier
+        required: true
+        schema:
+          type: string
+          format: uuid
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CreateSnapshotRequest'
+        required: true
+      responses:
+        '201':
+          description: The checkpoint; the VM runs on from it
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Snapshot'
+        '404':
+          description: VM not found
+        '422':
+          description: The VM isn't running, or can't be checkpointed
+        '500':
+          description: Internal server error
+        '502':
+          description: Its node failed to checkpoint it, and it runs on; or failed to wake it from the checkpoint, which it has, and it is suspended
   /v1/vms/{vm_id}/commit:
     post:
       tags:

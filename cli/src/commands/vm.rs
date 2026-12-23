@@ -125,6 +125,19 @@ enum VmCommand {
     /// memory or vCPUs until a call to its guest, a keepalive or a resume
     /// wakes it where it left off
     Suspend(Power),
+    /// Checkpoint a running VM: take a snapshot of it that it goes on from, so
+    /// that its next one stores only what changed since, where the host's
+    /// filesystem has reflinks. Cuts off calls to its guest that still run
+    Checkpoint {
+        /// VM name or ID
+        vm: String,
+        /// Name for the checkpoint (auto-generated if omitted)
+        #[arg(long)]
+        name: Option<String>,
+        /// Storage pool name or ID to store it in (auto-selected if omitted)
+        #[arg(long)]
+        pool: Option<String>,
+    },
     /// Fork a VM: new VMs on its host that continue from its current state
     /// (memory, processes, files), or from a snapshot of it
     Fork {
@@ -632,6 +645,19 @@ pub async fn run(args: VmArgs, client: &Client, output: OutputFormat) -> anyhow:
             power
                 .run(client, "suspend", VmStatus::Suspended, "Suspended")
                 .await
+        }
+        VmCommand::Checkpoint { vm, name, pool } => {
+            let id = resolve::<Vm>(client, &vm).await?;
+            let request = CreateSnapshotRequest {
+                name,
+                storage_pool_id: resolve_opt::<StoragePool>(client, pool.as_deref()).await?,
+            };
+            let checkpoint: Snapshot = client
+                .post(&format!("/vms/{id}/checkpoint"))
+                .json(&request)
+                .fetch()
+                .await?;
+            emit(&checkpoint, output)
         }
         VmCommand::Fork {
             vm,

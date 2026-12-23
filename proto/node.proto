@@ -503,12 +503,12 @@ message ForkVmRequest {
 }
 
 // ForkSnapshotRequest starts new VMs that continue from a snapshot SnapshotVM
-// took of source_vm_id, on its hypervisor, at snapshot_url. The source needn't
+// or CheckpointVM took of source_vm_id, on its hypervisor, at snapshot_url. The source needn't
 // run, nor be one of the node's VMs: each fork has the config the source had
 // then, under its own ID, with its own NICs and copies of the data disks as
-// the snapshot has them. The node copies the snapshot's memory first (a
-// reflink where the filesystem has them), so the forks need nothing of it once
-// they run.
+// the snapshot has them. The node links the snapshot's memory first, for all
+// its forks to share, or copies it from another mount, so the forks need
+// nothing of it once they run.
 message ForkSnapshotRequest {
   string source_vm_id       = 1;
   HypervisorType hypervisor = 2;
@@ -632,6 +632,15 @@ service VmService {
   // deletes a suspended VM's snapshot and files. VMs with the guest agent only.
   rpc SuspendVM(VmID) returns (google.protobuf.Empty) {}
   rpc WakeVM(WakeVmRequest) returns (google.protobuf.Empty) {}
+  // CheckpointVM suspends a running Cloud Hypervisor VM as SuspendVM does, and
+  // keeps the snapshot it wakes from at snapshot_url too, as SnapshotVM writes
+  // one, for WakeVM to follow at once. The VM then runs from that snapshot's
+  // memory, so where the filesystem has reflinks its next checkpoint takes the
+  // disk of the pages changed since, though each holds all of the VM: any can
+  // be deleted. The snapshot isn't synced to the disk. A VM that fails to
+  // checkpoint runs on, with nothing left at snapshot_url. It refuses the VMs
+  // SnapshotVM and SuspendVM refuse.
+  rpc CheckpointVM(SnapshotVmRequest) returns (google.protobuf.Empty) {}
   // Remove a snapshot directory written by SnapshotVM. Missing is not an error.
   rpc DeleteSnapshot(DeleteSnapshotRequest) returns (google.protobuf.Empty) {}
   rpc DeleteVM(VmID) returns (google.protobuf.Empty) {}

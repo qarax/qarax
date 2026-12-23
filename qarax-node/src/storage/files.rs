@@ -38,6 +38,16 @@ pub fn copy_sparse(src: &Path, dst: &Path) -> io::Result<()> {
     copy_extents(&src, &dst, len)
 }
 
+/// Give the regular file at `src`, which nothing writes to any more, a second
+/// name, `dst`: a hard link, whose readers share its page cache. Two mounts
+/// can't have one, so there `dst` is a copy ([`copy_sparse`]).
+pub fn link_or_copy(src: &Path, dst: &Path) -> io::Result<()> {
+    match std::fs::hard_link(src, dst) {
+        Err(e) if e.raw_os_error() == Some(libc::EXDEV) => copy_sparse(src, dst),
+        linked => linked,
+    }
+}
+
 /// Write the data extents of the regular file `src` over `dst`, a file of
 /// the same size, at the same offsets: `dst` keeps what is in `src`'s holes.
 /// Lays the pages of a Firecracker diff snapshot over a copy of the memory
@@ -243,9 +253,12 @@ mod tests {
         file.seek(SeekFrom::Start(MIB)).unwrap();
         file.write_all(b"data").unwrap();
 
-        let dst = to.path().join("copy");
-        copy_sparse(&src, &dst).unwrap();
-        assert_eq!(std::fs::read(&dst).unwrap(), std::fs::read(&src).unwrap());
+        type Copy = fn(&Path, &Path) -> io::Result<()>;
+        for (name, copy) in [("copy", copy_sparse as Copy), ("link", link_or_copy)] {
+            let dst = to.path().join(name);
+            copy(&src, &dst).unwrap();
+            assert_eq!(std::fs::read(&dst).unwrap(), std::fs::read(&src).unwrap());
+        }
     }
 
     #[test]

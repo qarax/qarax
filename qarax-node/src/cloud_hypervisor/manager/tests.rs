@@ -1054,6 +1054,7 @@ fn serve_pausable_cloud_hypervisor(manager: &VmManager, vm_id: &str) -> Arc<Paus
             ("PUT", "vm.pause") => Asked::Pause,
             ("PUT", "vm.resume") => Asked::Resume,
             ("PUT", "vm.snapshot") => Asked::Snapshot,
+            ("PUT", "vm.shutdown") => Asked::Shutdown,
             ("GET", "vm.info") => Asked::Status,
             _ => panic!("unexpected request: {method} {path}"),
         },
@@ -1118,6 +1119,126 @@ async fn a_snapshot_leaves_a_paused_vm_paused() {
 
     let info = manager.get_vm_info(&vm_id).await.unwrap();
     assert_eq!(info.status(), VmStatus::Paused);
+}
+
+/// Make `vm_id` one of `manager`'s VMs, running, with the guest agent and
+/// `disk`, a writable disk, on a Cloud Hypervisor that pauses it when asked.
+async fn add_vm_with_disk(manager: &VmManager, vm_id: &str, disk: &Path) -> Arc<PausableVm> {
+    let vmm = serve_pausable_cloud_hypervisor(manager, vm_id);
+    add_running_vm(manager, vm_id).await;
+    let mut vm = manager.lock_vm(vm_id).await.unwrap();
+    vm.summary.send_modify(|summary| {
+        summary.config.vsock = Some(ProtoVsockConfig::default());
+        summary.config.disks = vec![crate::rpc::node::DiskConfig {
+            id: "data".into(),
+            path: Some(disk.display().to_string()),
+            ..Default::default()
+        }];
+    });
+    // The process that is stopped with the VM: the test serves its socket.
+    vm.vmm = Vmm::Started(
+        tokio::process::Command::new("sleep")
+            .arg("60")
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap(),
+    );
+    vmm
+}
+
+/// The names of the snapshots of `vm_id` suspended, or being taken for it.
+fn suspended_snapshots(manager: &VmManager, vm_id: &str) -> Vec<PathBuf> {
+    std::fs::read_dir(&manager.runtime_dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| {
+            let name = path.file_name().unwrap().to_string_lossy();
+            name.starts_with(&format!("{vm_id}.suspended"))
+        })
+        .collect()
+}
+
+/// A checkpoint is the snapshot its VM is suspended with, to wake from: the
+/// same memory file, not a copy, which outlives the checkpoint. It has the
+/// VM's disk as it was in the pause.
+#[tokio::test]
+async fn a_vm_wakes_from_the_files_of_its_checkpoint() {
+    use std::os::unix::fs::MetadataExt;
+
+    let directory = TempDir::new().unwrap();
+    let manager = Arc::new(test_manager(&directory));
+    let vm_id = Uuid::new_v4().to_string();
+    let disk = directory.path().join("disk.raw");
+    std::fs::write(&disk, b"before").unwrap();
+    let vmm = add_vm_with_disk(&manager, &vm_id, &disk).await;
+    let checkpoint = directory.path().join("pool").join("checkpoint");
+
+    let taken = tokio::spawn({
+        let (manager, vm_id, dir) = (manager.clone(), vm_id.clone(), checkpoint.clone());
+        async move { manager.checkpoint(&vm_id, &dir).await }
+    });
+    vmm.snapshot_asked.notified().await;
+    std::fs::write(&disk, b"in the pause").unwrap();
+    let [taking] = &suspended_snapshots(&manager, &vm_id)[..] else {
+        panic!("one snapshot being taken");
+    };
+    for name in ["config.json", "state.json", "memory-ranges"] {
+        std::fs::write(taking.join(name), name).unwrap();
+    }
+    vmm.finish_snapshot.notify_one();
+    taken.await.unwrap().unwrap();
+
+    let suspended = manager.suspended_dir(&vm_id);
+    assert_eq!(
+        suspended_snapshots(&manager, &vm_id),
+        std::slice::from_ref(&suspended)
+    );
+    assert!(manager.list_vms().await.is_empty());
+    let inode = |dir: &Path| std::fs::metadata(dir.join("memory-ranges")).unwrap().ino();
+    assert_eq!(inode(&checkpoint), inode(&suspended));
+    let (config, disks) = crate::snapshot::captured(&checkpoint).unwrap();
+    assert_eq!(config.vm_id, vm_id);
+    assert_eq!(std::fs::read(&disks[0].copy).unwrap(), b"in the pause");
+
+    let url = checkpoint.display().to_string();
+    assert!(crate::snapshot::delete_snapshot_dir(&url).await.unwrap());
+    assert_eq!(
+        std::fs::read(suspended.join("memory-ranges")).unwrap(),
+        b"memory-ranges"
+    );
+}
+
+/// A VM whose checkpoint fails once it is paused runs on, and nothing of the
+/// checkpoint is left.
+#[tokio::test]
+async fn a_vm_that_fails_to_checkpoint_runs_on() {
+    let directory = TempDir::new().unwrap();
+    let manager = Arc::new(test_manager(&directory));
+    let vm_id = Uuid::new_v4().to_string();
+    let disk = directory.path().join("disk.raw");
+    std::fs::write(&disk, b"data").unwrap();
+    let vmm = add_vm_with_disk(&manager, &vm_id, &disk).await;
+    let checkpoint = directory.path().join("checkpoint");
+
+    let taken = tokio::spawn({
+        let (manager, vm_id, dir) = (manager.clone(), vm_id.clone(), checkpoint.clone());
+        async move { manager.checkpoint(&vm_id, &dir).await }
+    });
+    vmm.snapshot_asked.notified().await;
+    assert!(vmm.paused.load(Ordering::SeqCst));
+    // So that copying it fails.
+    std::fs::remove_file(&disk).unwrap();
+    vmm.finish_snapshot.notify_one();
+    assert_matches!(
+        taken.await.unwrap(),
+        Err(crate::vmm::VmmError::StorageError(_))
+    );
+
+    assert!(!vmm.paused.load(Ordering::SeqCst));
+    let info = manager.get_vm_info(&vm_id).await.unwrap();
+    assert_eq!(info.status(), VmStatus::Running);
+    assert!(!checkpoint.exists());
+    assert!(suspended_snapshots(&manager, &vm_id).is_empty());
 }
 
 /// Cloud Hypervisor gives up a pause that a booting guest's vCPU can't follow

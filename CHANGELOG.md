@@ -124,7 +124,10 @@ The first release.
   continue from its state, with its idle timeout, and name it in
   `forked_from` (a pool's forks name their seed), also once it is deleted;
   a VM, running or not, also forks from a snapshot of it (`snapshot_id`,
-  `--snapshot`); forking a Firecracker VM
+  `--snapshot`), and a Cloud Hypervisor VM's checkpoints (`POST
+  /v1/vms/{id}/checkpoint`, `qarax vm checkpoint`) are snapshots it goes on
+  from, so that on a filesystem with reflinks each stores only what changed
+  since the one before; forking a Firecracker VM
   again writes only the memory it changed since, and a fork counts against
   its host's memory for what it holds of its own, not its memory size
   ([docs/VM_FORKING.md](docs/VM_FORKING.md)). A run places a VM it boots

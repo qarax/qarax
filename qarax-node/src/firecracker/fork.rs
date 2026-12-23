@@ -30,7 +30,7 @@
 //! A seed (see [`crate::vmm::seed`]) forks from a snapshot the node keeps
 //! instead: its first fork as a seed takes a full snapshot of it, and its forks
 //! from then on load that one, whose memory image they all map. The forks of a
-//! snapshot taken through the API load a copy of it the same way.
+//! snapshot taken through the API load that one the same way.
 //!
 //! The forks load paused and are resumed in a second step, so that their
 //! firewall is in place before they run.
@@ -213,8 +213,8 @@ impl FirecrackerManager {
         forks: &[Fork],
     ) -> Result<ProtoVmConfig, VmmError> {
         let adding = self.begin_fork(source_id, forks)?;
-        let copy = KeptSnapshot::copy_of(&self.runtime_dir, source_id, snapshot).await?;
-        self.fork_kept(source_id, adding, &copy, forks).await
+        let kept = KeptSnapshot::from_snapshot(&self.runtime_dir, source_id, snapshot).await?;
+        self.fork_kept(source_id, adding, &kept, forks).await
     }
 
     /// Load `forks` of `source_id`, paused, from `kept`.
@@ -585,7 +585,7 @@ impl FirecrackerManager {
                     );
                 }
                 if let Ok(image) = &merged {
-                    read_ahead(image, startup).await;
+                    crate::vmm::memory::read_ahead(image, startup).await;
                 }
                 merged
             }
@@ -792,28 +792,6 @@ fn write_back_in_background(base: &Path) {
     tokio::task::spawn_blocking(move || {
         if let Err(e) = crate::storage::files::write_back(&base) {
             warn!("FC: Failed to write back fork base {}: {e}", base.display());
-        }
-    });
-}
-
-/// Start reading `startup`'s parts of the memory image `image`, just made,
-/// into its page cache, for the forks about to load it, without waiting: the
-/// reads go on while they load.
-async fn read_ahead(image: &Path, startup: Vec<Range<u64>>) {
-    let file = match tokio::fs::File::open(image).await {
-        Ok(file) => file.into_std().await,
-        Err(e) => {
-            warn!(
-                "FC: Failed to open {} to read it ahead: {e}",
-                image.display()
-            );
-            return;
-        }
-    };
-    let image = image.to_path_buf();
-    tokio::task::spawn_blocking(move || {
-        if let Err(e) = crate::storage::files::read_ahead(&file, &startup) {
-            warn!("FC: Failed to read ahead {}: {e}", image.display());
         }
     });
 }

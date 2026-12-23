@@ -166,11 +166,11 @@ qarax vm fork my-vm --snapshot before-migration --count 3
 
 - The VM is left alone, and needn't be running: only its host must be up. The
   forks run there.
-- The node first copies the snapshot's memory to its runtime directory (a
-  reflink when the snapshot is on the same filesystem and it has them, a copy
-  of the data otherwise), and the forks map the copy. So they share its pages
-  with each other, but not with the VM or the forks of another request, and
-  the snapshot can be deleted while they run.
+- The node first gives the snapshot's memory file a name in its runtime
+  directory too, and the forks map that. So all the snapshot's forks share its
+  pages, whichever request made them, and the snapshot can be deleted while
+  they run. A file on another mount can't have a second name there: the node
+  copies it, and the forks of one request share the copy.
 - Their data disks are copies of the snapshot's, and their journals have the
   source's steps up to the snapshot's `journal_step`.
 - A VM that was resized since the snapshot, or had a disk or network interface
@@ -179,6 +179,51 @@ qarax vm fork my-vm --snapshot before-migration --count 3
 
 What else goes for forks (what forks, addresses, identities, what they count
 against the host) goes for these too.
+
+## Checkpoints
+
+A sandbox that works in steps can keep each one: a checkpoint
+(`POST /v1/vms/{id}/checkpoint`, `qarax vm checkpoint`) is a snapshot of a
+running VM that the VM goes on from. It is one of the VM's snapshots, to list,
+fork from, restore and delete as any other, but isn't recorded as a backup. A
+fork is a VM like its source, with checkpoints of its own, so they make a tree:
+
+```bash
+qarax vm checkpoint agent --name tests-pass
+qarax vm fork agent --snapshot tests-pass --count 4   # four attempts from there
+qarax vm checkpoint agent-3f2a --name fix-works       # the fork that got it right
+```
+
+What sets it apart from `qarax vm snapshot create` is what it costs to keep. A
+snapshot of a VM that booted holds all of its memory. A checkpoint also swaps
+the VM's hypervisor process for one restored from it, whose memory maps the
+checkpoint's file copy-on-write, and Cloud Hypervisor writes the snapshot of
+such a VM as a reflink of that file and the pages changed since. So the first
+checkpoint takes the VM's memory size, and each after it the disk of what the
+guest changed since the one before. Each is a complete file: there is no chain
+to read back through, and any can be deleted without the others.
+
+- That needs a filesystem with reflinks (XFS, btrfs) that has both the node's
+  runtime directory and the storage pool. On ext4 each checkpoint takes the
+  VM's memory size, and one kept in a pool on another mount is copied there
+  whole while the guest is paused.
+- The guest is paused while its changes are written and its new hypervisor
+  process starts. The node writes back the last checkpoint's file and the VM's
+  disks before the pause, which would otherwise wait for the disk, and reads
+  the memory the VM has used ahead for the new process.
+- The swap closes the connections to the guest agent: an `exec` that waits for
+  its command then fails, though the command runs on in the guest. Take
+  checkpoints between calls. The guest's clock is set and its random generator
+  reseeded, as a fork's are.
+- The VM keeps its host and its room there. If the node can't take the
+  checkpoint, the VM runs on. If it can't start the VM again from it, the
+  checkpoint is kept and the VM is suspended, for the next call to wake (see
+  "Suspended VMs").
+- Only Cloud Hypervisor VMs with the guest agent have checkpoints, and none
+  with a disk a snapshot can't capture. Firecracker writes a whole snapshot
+  each time.
+- A VM restored in place (`qarax vm snapshot restore`) reads its memory in
+  full, so its next checkpoint takes its memory size again. A fork doesn't.
 
 ## What it costs
 

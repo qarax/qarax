@@ -66,6 +66,14 @@ impl crate::vmm::VmmManager for VmManager {
         self.suspend(vm_id).await
     }
 
+    async fn checkpoint_vm(
+        &self,
+        vm_id: &str,
+        dir: &std::path::Path,
+    ) -> Result<(), crate::vmm::VmmError> {
+        self.checkpoint(vm_id, dir).await
+    }
+
     async fn wake_vm(&self, vm_id: &str) -> Result<(), crate::vmm::VmmError> {
         self.wake(vm_id).await
     }

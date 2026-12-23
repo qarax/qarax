@@ -147,6 +147,18 @@ fn captured_disks(dir: &Path, config: &VmConfig) -> Result<Vec<CapturedDisk>, Sn
         .collect()
 }
 
+/// Write back what the VM `config` describes wrote to the disks a snapshot
+/// captures, while it still runs: a reflink copy writes back the rest first,
+/// in the pause.
+pub(crate) fn write_back_disks(config: &VmConfig) -> io::Result<()> {
+    config
+        .disks
+        .iter()
+        .filter(|disk| !disk.readonly.unwrap_or(false))
+        .filter_map(|disk| disk.path.as_deref())
+        .try_for_each(|path| files::write_back(Path::new(path)))
+}
+
 /// Refuse to snapshot a VM, `config`, with a writable disk that can't be
 /// copied whole while the VM is paused: a disk that isn't a file, such as an
 /// iSCSI LUN, and a qcow2 disk, whose metadata Cloud Hypervisor keeps in
@@ -213,14 +225,15 @@ pub(crate) fn captured(dir: &Path) -> Result<(VmConfig, Vec<CapturedDisk>), Snap
     Ok((config, disks))
 }
 
-/// Copy the hypervisor's own files of the snapshot in `dir`, the VM's memory
-/// and device state, to the directory `to`: reflinks where the filesystem
-/// has them.
-pub(crate) fn copy_vm_files(dir: &Path, to: &Path) -> io::Result<()> {
+/// Give the hypervisor's own files of the snapshot in `dir`, the VM's memory
+/// and device state, names in the directory `to` too ([`files::link_or_copy`]):
+/// they outlive `dir`, and nothing writes to a snapshot's files once it is
+/// taken.
+pub(crate) fn link_vm_files(dir: &Path, to: &Path) -> io::Result<()> {
     for entry in std::fs::read_dir(dir)? {
         let entry = entry?;
         if entry.file_type()?.is_file() && entry.file_name() != CONFIG_FILE {
-            files::copy_sparse(&entry.path(), &to.join(entry.file_name()))?;
+            files::link_or_copy(&entry.path(), &to.join(entry.file_name()))?;
         }
     }
     Ok(())

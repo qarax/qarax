@@ -130,6 +130,7 @@ pub struct BackupListQuery {
         vm::handler::stop,
         vm::handler::force_stop,
         vm::handler::pause,
+        vm::checkpoint::checkpoint,
         vm::fork::fork,
         vm::handler::resume,
         vm::suspend::suspend,
@@ -543,6 +544,7 @@ fn vms() -> Router {
         .route("/vms/{vm_id}/stop", post(vm::handler::stop))
         .route("/vms/{vm_id}/force-stop", post(vm::handler::force_stop))
         .route("/vms/{vm_id}/pause", post(vm::handler::pause))
+        .route("/vms/{vm_id}/checkpoint", post(vm::checkpoint::checkpoint))
         .route("/vms/{vm_id}/fork", post(vm::fork::fork))
         .route("/vms/{vm_id}/resume", post(vm::handler::resume))
         .route("/vms/{vm_id}/suspend", post(vm::suspend::suspend))

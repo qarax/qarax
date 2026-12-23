@@ -1395,6 +1395,66 @@ async def test_a_forking_pool_keeps_a_seed_on_each_of_its_seed_hosts(client):
             assert seed["status"] == "running", seed["status"]
 
 
+async def test_a_running_vm_goes_on_from_each_of_its_checkpoints(client):
+    """A VM checkpointed twice runs on each time, its processes and files as
+    they were and its next changes its own. Each checkpoint forks as the VM was
+    when it was taken: the later one after the earlier one is deleted, which
+    the VM's memory was restored from in between, and a fork of a checkpoint is
+    checkpointed in turn."""
+    counter = (
+        "/bin/busybox setsid /bin/sh -c "
+        "'i=0; while :; do i=$((i+1)); echo $i > /root/counter; sleep 0.1; done' "
+        "</dev/null >/dev/null 2>&1 &"
+    )
+
+    async def checkpoint(vm_id, name):
+        """Write name to the VM's state and checkpoint it as that."""
+        await sh(client, vm_id, f"echo {name} > /root/state")
+        taken = await client.post(
+            f"/vms/{vm_id}/checkpoint",
+            json={"name": name, "storage_pool_id": pool_id},
+            expect=201,
+        )
+        assert (taken["name"], taken["status"]) == (name, "ready")
+        assert (await client.get(f"/vms/{vm_id}"))["status"] == "running"
+        return taken["id"]
+
+    async with (
+        snapshot_pool(client) as pool_id,
+        bootable_template(client, "cloud_hv") as template_id,
+        vm_cleanup(client) as made,
+    ):
+        source = await ready_vm(
+            client, made, f"e2e-checkpoint-{uuid.uuid4().hex[:8]}", template_id
+        )
+        vm_id = source["vm_id"]
+        await sh(client, vm_id, counter)
+
+        first = await checkpoint(vm_id, "first")
+        assert await sh(client, vm_id, "cat /root/state") == "first"
+        before = int(await sh(client, vm_id, "cat /root/counter"))
+        await asyncio.sleep(1)
+        assert int(await sh(client, vm_id, "cat /root/counter")) > before, (
+            "the VM's counting process didn't continue from its checkpoint"
+        )
+
+        second = await checkpoint(vm_id, "second")
+        await sh(client, vm_id, "echo since > /root/state")
+
+        [early] = await fork_vm(client, made, source, 1, snapshot_id=first)
+        assert await sh(client, early["id"], "cat /root/state") == "first"
+        await client.delete(f"/vms/{vm_id}/snapshots/{first}")
+        [late] = await fork_vm(client, made, source, 1, snapshot_id=second)
+        assert await sh(client, late["id"], "cat /root/state") == "second"
+
+        branch = await checkpoint(early["id"], "branch")
+        [leaf] = await fork_vm(
+            client, made, {"vm_id": early["id"]}, 1, snapshot_id=branch
+        )
+        assert await sh(client, leaf["id"], "cat /root/state") == "branch"
+        assert await sh(client, vm_id, "cat /root/state") == "since"
+
+
 async def test_an_idle_vm_is_suspended(client, run_template):
     """A VM run with an idle timeout of 1 second is suspended once it has been
     ready, and unused, for that long; a keepalive wakes it."""

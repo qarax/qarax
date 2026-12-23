@@ -850,6 +850,22 @@ impl NodeClient {
         Ok(())
     }
 
+    /// Suspend a running Cloud Hypervisor VM on the node, its snapshot kept at
+    /// `snapshot_url` too, for [`Self::wake_vm`] to follow. A refusal is a 422
+    /// ([`refusal_error`]).
+    #[instrument(skip(self))]
+    pub async fn checkpoint_vm(&self, vm_id: Uuid, snapshot_url: &str) -> Result<()> {
+        let mut client = self.connect_vm_service().await?;
+        client
+            .checkpoint_vm(SnapshotVmRequest {
+                vm_id: vm_id.to_string(),
+                snapshot_url: snapshot_url.to_string(),
+            })
+            .await
+            .map_err(|status| refusal_error(status, "Failed to checkpoint VM on qarax-node"))?;
+        Ok(())
+    }
+
     /// Wake a VM the node suspended: restored from its snapshot, its NICs
     /// under `policy` before it runs, and running. A refusal is a
     /// 422 ([`refusal_error`]).
