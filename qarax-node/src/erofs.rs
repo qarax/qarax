@@ -50,7 +50,7 @@ use tokio::sync::Mutex;
 use tracing::{error, info, warn};
 use uuid::Uuid;
 
-use lazy::{Fill, LazyImage, Source};
+use lazy::{ChunkTable, Fill, LazyImage, Source};
 
 use crate::image_preflight::{
     PreflightCheckResult, architecture_check, boot_mode_check, configured_or_default_path,
@@ -202,7 +202,7 @@ struct SourceRecord {
     cache: String,
     reference: String,
     layer: OciDescriptor,
-    chunk_digests: OciDescriptor,
+    chunks: ChunkTable,
 }
 
 /// The files of an image.
@@ -217,9 +217,6 @@ struct Files {
     partial: PathBuf,
     /// Where a lazy image still filling comes from ([`SourceRecord`]).
     source: PathBuf,
-    /// Persisted per-chunk SHA-256 digests (`ChunkDigests::encode`) for a lazy
-    /// image so recovered devices after a node restart still verify every chunk.
-    digests: PathBuf,
 }
 
 /// How often unused devices are looked for, and removed.
@@ -496,7 +493,6 @@ impl ErofsImages {
             remove_if_there(&files.image).await;
             remove_if_there(&files.config).await;
             remove_if_there(&files.sha256).await;
-            remove_if_there(&files.digests).await;
             total_bytes = total_bytes.saturating_sub(size);
             reclaimed = reclaimed.saturating_add(size);
             info!("Evicted cached EROFS image {digest} ({size} bytes) to stay under cache budget");
@@ -646,24 +642,32 @@ impl ErofsImages {
         let Some(artifact) = cache::lookup(&client, &reference).await? else {
             return Ok(None);
         };
+        let config = cache::config(&client, &reference, &artifact).await?;
+        let chunks = cache::chunk_table(&client, &reference, &artifact).await?;
+        let record = SourceRecord {
+            cache: cache.to_string(),
+            reference: reference.to_string(),
+            layer: artifact.image,
+            chunks,
+        };
         if let Some(lazy) = &self.lazy {
-            match self
-                .serve_lazily(lazy, cache, &client, &reference, &artifact, digest)
-                .await
-            {
+            match self.serve_lazily(lazy, digest, &config, &record).await {
                 Ok(image) => return Ok(Some(image)),
                 Err(e) => warn!("Failed to serve {reference} lazily, downloading it instead: {e}"),
             }
         }
         let work = self.work_dir("download", digest).await?;
+        let layer = work.0.join("image.zst");
         let image = work.0.join("image.erofs");
-        let config = cache::download(&client, &reference, &artifact, &image).await?;
+        cache::download(&client, &reference, &record.layer, &layer).await?;
+        decompress_zstd(layer, image.clone()).await?;
+        File::open(&image).await?.sync_all().await?;
         self.install(
             digest.to_string(),
             config,
             &work,
             &image,
-            Some(artifact.image.digest.clone()),
+            Some(record.chunks.sha256),
         )
         .await
         .map(Some)
@@ -679,7 +683,15 @@ impl ErofsImages {
     ) -> Result<(), ErofsError> {
         let reference = cache.reference(source, &image.digest)?;
         let client = self.clients.get(&reference, cache.plain_http()).await;
-        cache::publish(&client, &reference, image).await
+        let work = self.work_dir("publish", &image.digest).await?;
+        let layer = work.0.join("image.zst");
+        let chunks = ChunkTable::compress(
+            image.path.clone(),
+            image.image_sha256.clone(),
+            layer.clone(),
+        )
+        .await?;
+        cache::publish(&client, &reference, &layer, &chunks, &image.config).await
     }
 
     /// The files of the image built from the manifest with `digest`.
@@ -691,7 +703,6 @@ impl ErofsImages {
             sha256: self.dir.join(format!("{name}.erofs.sha256")),
             partial: self.dir.join(format!("{name}.partial")),
             source: self.dir.join(format!("{name}.source.json")),
-            digests: self.dir.join(format!("{name}.digests")),
         })
     }
 
@@ -718,7 +729,7 @@ impl ErofsImages {
                     None => self
                         .source(&files)
                         .await
-                        .map(|s| s.layer.digest)
+                        .map(|(_, chunks)| chunks.sha256)
                         .unwrap_or_default(),
                 };
                 (size, sha)
@@ -793,96 +804,59 @@ impl ErofsImages {
         }
     }
 
-    /// Serve the cached image `artifact` of the manifest `digest` lazily:
-    /// with its config in place, from a device its image file links to,
-    /// while it downloads.
+    /// Serve the cached image `record` names, of the manifest `digest`,
+    /// lazily: with its `config` in place, from a device its image file links
+    /// to, while it downloads.
     async fn serve_lazily(
         &self,
         lazy: &LazyImages,
-        cache: &CacheRegistry,
-        client: &Client,
-        reference: &Reference,
-        artifact: &cache::Artifact,
         digest: &str,
+        config: &OciImageConfigDetails,
+        record: &SourceRecord,
     ) -> Result<ErofsImage, ErofsError> {
         let files = self.files(digest)?;
-        let config = cache::config(client, reference, artifact).await?;
-        write_synced(&files.config, &serde_json::to_vec(&config)?).await?;
-        let image_sha256 = artifact.image.digest.clone();
-        write_synced(&files.sha256, image_sha256.as_bytes()).await?;
-        let record = SourceRecord {
-            cache: cache.to_string(),
-            reference: reference.to_string(),
-            layer: artifact.image.clone(),
-            chunk_digests: artifact.chunk_digests.clone(),
-        };
-        write_synced(&files.source, &serde_json::to_vec(&record)?).await?;
-        let source = Source {
-            client: client.clone(),
-            reference: reference.clone(),
-            layer: artifact.image.clone(),
-            chunk_digests: artifact.chunk_digests.clone(),
-        };
-        match self.start_lazy(lazy, digest, &files, source).await {
+        write_synced(&files.config, &serde_json::to_vec(config)?).await?;
+        write_synced(&files.sha256, record.chunks.sha256.as_bytes()).await?;
+        write_synced(&files.source, &serde_json::to_vec(record)?).await?;
+        // A new file: a device whose image failed may still serve the old one.
+        remove_if_there(&files.partial).await;
+        match self.start_lazy(lazy, digest, &files).await {
             Ok(size_bytes) => Ok(ErofsImage {
                 path: files.image,
                 digest: digest.to_string(),
                 size_bytes,
-                image_sha256,
-                config,
+                image_sha256: record.chunks.sha256.clone(),
+                config: config.clone(),
             }),
             Err(e) => {
                 remove_if_there(&files.source).await;
                 remove_if_there(&files.partial).await;
-                remove_if_there(&files.digests).await;
                 remove_if_there(&files.sha256).await;
                 Err(e)
             }
         }
     }
 
-    /// Serve the image of the manifest `digest` from `source`, from the
-    /// start: a device for an empty `.partial`, linked to as its `.erofs`,
-    /// and a fill. Returns the image's size.
+    /// Serve the image of the manifest `digest` from where its record says it
+    /// is: a new device for its `.partial`, linked to as its `.erofs`, and a
+    /// fill of the chunks that file lacks. Returns the image's size.
     async fn start_lazy(
         &self,
         lazy: &LazyImages,
         digest: &str,
         files: &Files,
-        source: Source,
     ) -> Result<u64, ErofsError> {
-        let size = u64::try_from(source.layer.size).unwrap_or(0);
-        if size == 0 || !size.is_multiple_of(PMEM_ALIGN) {
-            return Err(ErofsError::Lazy(format!(
-                "the image of {} is {size} bytes, not a whole number of 2 MiB sections",
-                source.reference
-            )));
-        }
-        // A new file: a device whose image failed may still serve the old one.
-        remove_if_there(&files.partial).await;
+        let (source, chunks) = self.source(files).await?;
+        let size = chunks.size;
         let file = std::fs::OpenOptions::new()
             .read(true)
             .write(true)
-            .create_new(true)
+            .create(true)
+            .truncate(false)
             .open(&files.partial)?;
         file.set_len(size)?;
         let trace = boot_trace(&source, digest).await;
-        let digests = match load_chunk_digests(&files.digests).await {
-            Some(digests) => Some(digests),
-            None => {
-                let fetched = chunk_digests(&source).await;
-                if let Some(ref table) = fetched
-                    && let Err(e) = write_synced(&files.digests, &table.encode()).await
-                {
-                    warn!(
-                        "Failed to persist chunk digests at {}: {e}",
-                        files.digests.display()
-                    );
-                }
-                fetched
-            }
-        };
-        let image = Arc::new(LazyImage::empty(file, size, trace.as_ref(), digests));
+        let image = Arc::new(LazyImage::partial(file, chunks, trace.as_ref()));
         image.fetch_first(&source).await.map_err(ErofsError::Lazy)?;
         let device = ublk::add(
             ublk::Record {
@@ -922,8 +896,8 @@ impl ErofsImages {
 
     /// Take over the lazy images the qarax-node before this one served: each
     /// device of ours is recovered now, so the VMs that map it go on, and
-    /// each image still filling is fetched again from the start, on a new
-    /// device, in the background, if its device went with a host restart.
+    /// each image still filling goes on filling, on a new device, in the
+    /// background, if its device went with a host restart.
     pub async fn resume_lazy(self: &Arc<Self>) {
         let Some(lazy) = &self.lazy else {
             return;
@@ -952,8 +926,8 @@ impl ErofsImages {
         tokio::spawn(async move { images.restart_lazy_images(resumed).await });
     }
 
-    /// Serve again, from the start, the lazy images still filling whose
-    /// devices are gone, all but those `resumed`.
+    /// Serve again the lazy images still filling whose devices are gone, all
+    /// but those `resumed`.
     async fn restart_lazy_images(&self, resumed: HashSet<String>) {
         let Some(lazy) = &self.lazy else {
             return;
@@ -983,7 +957,6 @@ impl ErofsImages {
                 if let Ok(files) = self.files(&digest) {
                     remove_if_there(&files.source).await;
                     remove_if_there(&files.partial).await;
-                    remove_if_there(&files.digests).await;
                     remove_link(&files.image).await;
                 }
             }
@@ -992,7 +965,7 @@ impl ErofsImages {
 
     /// Serve the device `id`, which a qarax-node before this one served, from
     /// its image's file: the whole image, or the `.partial` of one still
-    /// filling, which is fetched again.
+    /// filling, which goes on filling.
     async fn recover_device(
         &self,
         lazy: &LazyImages,
@@ -1012,18 +985,15 @@ impl ErofsImages {
             let size = file.metadata()?.len();
             (Arc::new(LazyImage::complete(file, size)), None)
         } else {
-            let source = self.source(&files).await?;
+            let (source, chunks) = self.source(&files).await?;
             let file = std::fs::OpenOptions::new()
                 .read(true)
                 .write(true)
                 .open(&files.partial)?;
-            let size = file.metadata()?.len();
             // No boot trace: the VMs that map the device wait for its
-            // recovery, which mustn't wait on the cache. Load persisted
-            // chunk digests from local disk so recovered chunks remain verified.
-            let digests = load_chunk_digests(&files.digests).await;
+            // recovery, which mustn't wait on the cache.
             (
-                Arc::new(LazyImage::empty(file, size, None, digests)),
+                Arc::new(LazyImage::partial(file, chunks, None)),
                 Some(source),
             )
         };
@@ -1041,34 +1011,31 @@ impl ErofsImages {
         Ok(())
     }
 
-    /// Serve the lazy image of the manifest `digest` again, from the start:
-    /// its device went with a host restart. An import may have got the image
-    /// meanwhile.
+    /// Serve the lazy image of the manifest `digest` again: its device went
+    /// with a host restart. An import may have got the image meanwhile.
     async fn restart_lazy(&self, lazy: &LazyImages, digest: &str) -> Result<(), ErofsError> {
         let _lock = self.lock(digest).await?;
         if self.built(digest).await?.is_some() {
             return Ok(());
         }
         let files = self.files(digest)?;
-        let source = self.source(&files).await?;
-        self.start_lazy(lazy, digest, &files, source)
-            .await
-            .map(drop)
+        self.start_lazy(lazy, digest, &files).await.map(drop)
     }
 
-    /// Where the lazy image whose files are `files` comes from.
-    async fn source(&self, files: &Files) -> Result<Source, ErofsError> {
+    /// Where the lazy image whose files are `files` comes from, and the
+    /// chunks it is made of.
+    async fn source(&self, files: &Files) -> Result<(Source, ChunkTable), ErofsError> {
         let record: SourceRecord = serde_json::from_slice(&tokio::fs::read(&files.source).await?)?;
         let cache = CacheRegistry::parse(&record.cache).map_err(ErofsError::Lazy)?;
         let reference = Reference::try_from(record.reference.as_str())
             .map_err(|e| ErofsError::InvalidReference(record.reference.clone(), e.to_string()))?;
         let client = self.clients.get(&reference, cache.plain_http()).await;
-        Ok(Source {
+        let source = Source {
             client,
             reference,
             layer: record.layer,
-            chunk_digests: record.chunk_digests,
-        })
+        };
+        Ok((source, record.chunks))
     }
 
     /// Remove, every [`DEVICE_COLLECTION_INTERVAL`], the devices of lazy
@@ -1253,46 +1220,6 @@ async fn boot_trace(source: &Source, digest: &str) -> Option<lazy::BootTrace> {
         })
 }
 
-/// Per-chunk SHA-256 digests of `source`: none if they can't be got, and the
-/// image is only verified once it is all here then.
-async fn chunk_digests(source: &Source) -> Option<lazy::ChunkDigests> {
-    match cache::chunk_digests(&source.client, &source.reference, &source.chunk_digests).await {
-        Ok(digests) => Some(digests),
-        Err(e) => {
-            warn!(
-                "Failed to fetch chunk digests of {}, falling back to end-of-fill verification: {e}",
-                source.reference
-            );
-            None
-        }
-    }
-}
-
-/// Load persisted per-chunk SHA-256 digests from local disk (no network I/O).
-async fn load_chunk_digests(path: &Path) -> Option<lazy::ChunkDigests> {
-    let bytes = match tokio::fs::read(path).await {
-        Ok(bytes) => bytes,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
-        Err(e) => {
-            warn!(
-                "Failed to read persisted chunk digests {}: {e}",
-                path.display()
-            );
-            return None;
-        }
-    };
-    match lazy::ChunkDigests::decode(&bytes) {
-        Ok(digests) => Some(digests),
-        Err(e) => {
-            warn!(
-                "Ignoring malformed persisted chunk digests {}: {e}",
-                path.display()
-            );
-            None
-        }
-    }
-}
-
 async fn read_cached_sha256(path: &Path) -> Option<String> {
     let raw = tokio::fs::read_to_string(path).await.ok()?;
     let trimmed = raw.trim();
@@ -1335,7 +1262,7 @@ fn touch_mtime(path: &Path) {
 }
 
 /// Fetch the rest of the lazy image `image`, of the manifest `digest`, from
-/// `source`, check it and give it its image's name, then push the boot
+/// `source` and give it its image's name, then push the boot
 /// trace it noted; or, if that fails, remove its files so that the next
 /// import gets the image again, from scratch. The device goes on serving the
 /// VMs that map it, from the file it has open.
@@ -1343,12 +1270,14 @@ async fn fill(digest: String, image: Arc<LazyImage>, source: Source, files: File
     let started = Instant::now();
     let filled = async {
         image.fetch_all(&source).await?;
-        lazy::verify(files.partial.clone(), source.layer.digest.clone()).await?;
+        image
+            .sync()
+            .await
+            .map_err(|e| format!("sync {}: {e}", files.partial.display()))?;
         tokio::fs::rename(&files.partial, &files.image)
             .await
             .map_err(|e| format!("rename {}: {e}", files.partial.display()))?;
         remove_if_there(&files.source).await;
-        remove_if_there(&files.digests).await;
         Ok::<_, String>(())
     }
     .await;
@@ -1379,7 +1308,6 @@ async fn fill(digest: String, image: Arc<LazyImage>, source: Source, files: File
             remove_link(&files.image).await;
             remove_if_there(&files.source).await;
             remove_if_there(&files.partial).await;
-            remove_if_there(&files.digests).await;
             remove_if_there(&files.sha256).await;
             image.finish(Fill::Failed(e));
         }
@@ -1481,66 +1409,19 @@ impl Compression {
     }
 }
 
-/// Decompress a zstd-compressed tarball at `src` into an uncompressed tarball
-/// at `dst` (erofs-utils 1.9.4 has `--ungzip` and `--unxz` but not `--unzstd`).
-///
-/// Decodes all frames in a multi-frame stream and skips zstd skippable frames
-/// (`0x184D2A50..=0x184D2A5F`), as produced by `pzstd` and `zstd:chunked` OCI
-/// layers.
+/// Decompress the zstd stream at `src` to `dst`: a layer's tarball
+/// (erofs-utils 1.9.4 has `--ungzip` and `--unxz` but not `--unzstd`) or a
+/// cached image. The stream may be many frames, and have skippable ones, as
+/// those `pzstd` and `zstd:chunked` make do.
 async fn decompress_zstd(src: PathBuf, dst: PathBuf) -> Result<(), ErofsError> {
     tokio::task::spawn_blocking(move || {
-        use std::io::{BufRead, Read, Write};
-
-        use ruzstd::decoding::errors::{FrameDecoderError, ReadFrameHeaderError};
-        use ruzstd::decoding::{FrameDecoder, StreamingDecoder};
-
-        let input = std::fs::File::open(&src)?;
-        let mut reader = std::io::BufReader::new(input);
         let output = std::fs::File::create(&dst)?;
         let mut writer = std::io::BufWriter::with_capacity(LAYER_WRITE_BUFFER, output);
-        let mut frame_decoder = FrameDecoder::new();
-        let mut saw_frame = false;
-
-        while !reader.fill_buf()?.is_empty() {
-            match StreamingDecoder::new_with_decoder(&mut reader, &mut frame_decoder) {
-                Ok(mut decoder) => {
-                    saw_frame = true;
-                    std::io::copy(&mut decoder, &mut writer)?;
-                }
-                Err(FrameDecoderError::ReadFrameHeaderError(
-                    ReadFrameHeaderError::SkipFrame { length, .. },
-                )) => {
-                    saw_frame = true;
-                    let expected = u64::from(length);
-                    let skipped =
-                        std::io::copy(&mut (&mut reader).take(expected), &mut std::io::sink())?;
-                    if skipped != expected {
-                        return Err(std::io::Error::new(
-                            std::io::ErrorKind::UnexpectedEof,
-                            format!(
-                                "truncated zstd skippable frame: expected {expected} bytes, got {skipped}"
-                            ),
-                        ));
-                    }
-                }
-                Err(e) => {
-                    return Err(std::io::Error::other(format!("zstd frame decode: {e}")));
-                }
-            }
-        }
-
-        if !saw_frame {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::UnexpectedEof,
-                "empty zstd stream",
-            ));
-        }
-
-        writer.flush()?;
-        Ok::<_, std::io::Error>(())
+        zstd::stream::copy_decode(std::fs::File::open(&src)?, &mut writer)?;
+        std::io::Write::flush(&mut writer)
     })
     .await
-    .map_err(|e| ErofsError::Io(std::io::Error::other(e.to_string())))?
+    .map_err(std::io::Error::other)?
     .map_err(ErofsError::Io)
 }
 
@@ -2351,21 +2232,6 @@ mod tests {
                 .join(format!("sha256-{pinned_evict_candidate}.erofs"))
                 .exists()
         );
-    }
-
-    #[tokio::test]
-    async fn persisted_chunk_digests_round_trip_from_disk() {
-        let dir = tempfile::tempdir().unwrap();
-        let src = dir.path().join("img.erofs");
-        std::fs::write(&src, vec![0x5au8; 512 * 1024]).unwrap();
-        let digests = super::lazy::ChunkDigests::compute(src, super::lazy::CHUNK)
-            .await
-            .unwrap();
-        let path = dir.path().join("sha256-test.digests");
-        super::write_synced(&path, &digests.encode()).await.unwrap();
-
-        let loaded = super::load_chunk_digests(&path).await.unwrap();
-        assert_eq!(loaded, digests);
     }
 
     #[test]
