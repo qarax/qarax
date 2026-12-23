@@ -823,6 +823,8 @@ impl ErofsImages {
             layer: artifact.image.clone(),
             chunk_digests: artifact.chunk_digests.clone(),
         };
+        // A new file: a device whose image failed may still serve the old one.
+        remove_if_there(&files.partial).await;
         match self.start_lazy(lazy, digest, &files, source).await {
             Ok(size_bytes) => Ok(ErofsImage {
                 path: files.image,
@@ -841,9 +843,9 @@ impl ErofsImages {
         }
     }
 
-    /// Serve the image of the manifest `digest` from `source`, from the
-    /// start: a device for an empty `.partial`, linked to as its `.erofs`,
-    /// and a fill. Returns the image's size.
+    /// Serve the image of the manifest `digest` from `source`: a new device
+    /// for its `.partial`, linked to as its `.erofs`, and a fill of the
+    /// chunks that file lacks. Returns the image's size.
     async fn start_lazy(
         &self,
         lazy: &LazyImages,
@@ -858,12 +860,11 @@ impl ErofsImages {
                 source.reference
             )));
         }
-        // A new file: a device whose image failed may still serve the old one.
-        remove_if_there(&files.partial).await;
         let file = std::fs::OpenOptions::new()
             .read(true)
             .write(true)
-            .create_new(true)
+            .create(true)
+            .truncate(false)
             .open(&files.partial)?;
         file.set_len(size)?;
         let trace = boot_trace(&source, digest).await;
@@ -882,7 +883,7 @@ impl ErofsImages {
                 fetched
             }
         };
-        let image = Arc::new(LazyImage::empty(file, size, trace.as_ref(), digests));
+        let image = Arc::new(LazyImage::partial(file, size, trace.as_ref(), digests));
         image.fetch_first(&source).await.map_err(ErofsError::Lazy)?;
         let device = ublk::add(
             ublk::Record {
@@ -922,8 +923,8 @@ impl ErofsImages {
 
     /// Take over the lazy images the qarax-node before this one served: each
     /// device of ours is recovered now, so the VMs that map it go on, and
-    /// each image still filling is fetched again from the start, on a new
-    /// device, in the background, if its device went with a host restart.
+    /// each image still filling goes on filling, on a new device, in the
+    /// background, if its device went with a host restart.
     pub async fn resume_lazy(self: &Arc<Self>) {
         let Some(lazy) = &self.lazy else {
             return;
@@ -952,8 +953,8 @@ impl ErofsImages {
         tokio::spawn(async move { images.restart_lazy_images(resumed).await });
     }
 
-    /// Serve again, from the start, the lazy images still filling whose
-    /// devices are gone, all but those `resumed`.
+    /// Serve again the lazy images still filling whose devices are gone, all
+    /// but those `resumed`.
     async fn restart_lazy_images(&self, resumed: HashSet<String>) {
         let Some(lazy) = &self.lazy else {
             return;
@@ -992,7 +993,7 @@ impl ErofsImages {
 
     /// Serve the device `id`, which a qarax-node before this one served, from
     /// its image's file: the whole image, or the `.partial` of one still
-    /// filling, which is fetched again.
+    /// filling, which goes on filling.
     async fn recover_device(
         &self,
         lazy: &LazyImages,
@@ -1020,10 +1021,10 @@ impl ErofsImages {
             let size = file.metadata()?.len();
             // No boot trace: the VMs that map the device wait for its
             // recovery, which mustn't wait on the cache. Load persisted
-            // chunk digests from local disk so recovered chunks remain verified.
+            // chunk digests from local disk: they tell the chunks the file has.
             let digests = load_chunk_digests(&files.digests).await;
             (
-                Arc::new(LazyImage::empty(file, size, None, digests)),
+                Arc::new(LazyImage::partial(file, size, None, digests)),
                 Some(source),
             )
         };
@@ -1041,9 +1042,8 @@ impl ErofsImages {
         Ok(())
     }
 
-    /// Serve the lazy image of the manifest `digest` again, from the start:
-    /// its device went with a host restart. An import may have got the image
-    /// meanwhile.
+    /// Serve the lazy image of the manifest `digest` again: its device went
+    /// with a host restart. An import may have got the image meanwhile.
     async fn restart_lazy(&self, lazy: &LazyImages, digest: &str) -> Result<(), ErofsError> {
         let _lock = self.lock(digest).await?;
         if self.built(digest).await?.is_some() {
