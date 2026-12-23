@@ -115,6 +115,9 @@ pub struct BackupListQuery {
         host::handler::list_gpus,
         host::handler::list_numa_nodes,
         host::handler::resources,
+        host::power::set,
+        host::power::get,
+        host::power::remove,
         instance_type::handler::list,
         instance_type::handler::get,
         instance_type::handler::create,
@@ -226,6 +229,9 @@ pub struct BackupListQuery {
             crate::model::hosts::DeployHostRequest,
             crate::handlers::host::handler::HostEvacuateResponse,
             crate::model::hosts::HostStatus,
+            crate::model::host_power::NewHostPower,
+            crate::model::host_power::HostPower,
+            crate::model::host_power::HostSystem,
             crate::model::host_gpus::HostGpu,
             crate::model::host_gpus::AcceleratorConfig,
             crate::model::host_numa::HostNumaNode,
@@ -497,6 +503,12 @@ fn hosts() -> Router {
         .route(
             "/hosts/{host_id}/placement",
             put(host::handler::update_placement),
+        )
+        .route(
+            "/hosts/{host_id}/power",
+            get(host::power::get)
+                .put(host::power::set)
+                .delete(host::power::remove),
         )
         .route("/hosts/{host_id}/deploy", post(host::handler::deploy))
         .route("/hosts/{host_id}/init", post(host::handler::init))

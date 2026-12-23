@@ -153,6 +153,10 @@ qarax host placement set node-01 --reservation-class reserved --label zone=west
 # Live-evacuate running/paused VMs and leave the host in maintenance
 qarax host evacuate node-01
 
+# Power the host off when it stops answering, for its HA VMs to start elsewhere (docs/HA.md)
+qarax host power set node-01 --redfish-url https://10.0.0.5/redfish/v1/Systems/1 \
+  --user qarax --credential-ref file:///etc/qarax/bmc/node-01
+
 # Inspect
 qarax host list
 qarax host get node-01

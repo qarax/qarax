@@ -4,8 +4,8 @@ use clap::{Args, Subcommand};
 use qarax_api::{
     host_gpus::HostGpu,
     hosts::{
-        DeployHostRequest, Host, HostEvacuateResponse, HostResourceCapacity, HostStatus, NewHost,
-        UpdateHostPlacementRequest, UpdateHostRequest,
+        DeployHostRequest, Host, HostEvacuateResponse, HostPower, HostResourceCapacity, HostStatus,
+        HostSystem, NewHost, NewHostPower, UpdateHostPlacementRequest, UpdateHostRequest,
     },
 };
 
@@ -115,6 +115,14 @@ enum HostCommand {
         /// Host name or ID
         host: String,
     },
+    /// Manage how a host that stops answering is powered off
+    ///
+    /// A host that is down may still run its VMs. Powered off, it doesn't, so
+    /// its HA VMs start on other hosts without anyone confirming it.
+    Power {
+        #[command(subcommand)]
+        command: PowerCommand,
+    },
     /// Manage host placement metadata used by the scheduler
     Placement {
         #[command(subcommand)]
@@ -146,6 +154,44 @@ enum MaintenanceCommand {
     },
     /// Return a host to the UP state
     Exit {
+        /// Host name or ID
+        host: String,
+    },
+}
+
+#[derive(Subcommand)]
+enum PowerCommand {
+    /// Power a host off through the Redfish API of its management controller
+    ///
+    /// Shows the system the controller answers for: check that it is the host.
+    /// With another machine's, that machine goes off, and the host's VMs may
+    /// run twice.
+    Set {
+        /// Host name or ID
+        host: String,
+        /// The host's system, e.g. https://10.0.0.5/redfish/v1/Systems/1 (the
+        /// controller lists its systems at /redfish/v1/Systems)
+        #[arg(long)]
+        redfish_url: String,
+        /// Controller user that may read the system and reset it
+        #[arg(long)]
+        user: String,
+        /// The user's password, by reference (env://NAME or
+        /// file:///absolute/path, on the control plane)
+        #[arg(long)]
+        credential_ref: String,
+        /// Take any TLS certificate, such as the controller's self-signed one:
+        /// whoever can pose as the controller then gets the password
+        #[arg(long)]
+        skip_tls_verify: bool,
+    },
+    /// Show how a host is powered off
+    Show {
+        /// Host name or ID
+        host: String,
+    },
+    /// Stop powering a host off
+    Remove {
         /// Host name or ID
         host: String,
     },
@@ -298,6 +344,40 @@ pub async fn run(args: HostArgs, client: &Client, output: OutputFormat) -> anyho
             MaintenanceCommand::Exit { host } => set_status(client, &host, HostStatus::Up).await,
         },
         HostCommand::ConfirmFenced { host } => set_status(client, &host, HostStatus::Fenced).await,
+        HostCommand::Power { command } => match command {
+            PowerCommand::Set {
+                host,
+                redfish_url,
+                user,
+                credential_ref,
+                skip_tls_verify,
+            } => {
+                let id = resolve::<Host>(client, &host).await?;
+                let power = NewHostPower {
+                    redfish_url,
+                    username: user,
+                    credential_ref,
+                    skip_tls_verify,
+                };
+                let system: HostSystem = client
+                    .put(&format!("/hosts/{id}/power"))
+                    .json(&power)
+                    .fetch()
+                    .await?;
+                emit(&system, output)
+            }
+            PowerCommand::Show { host } => {
+                let id = resolve::<Host>(client, &host).await?;
+                let power: HostPower = client.get(&format!("/hosts/{id}/power")).fetch().await?;
+                emit(&power, output)
+            }
+            PowerCommand::Remove { host } => {
+                let id = resolve::<Host>(client, &host).await?;
+                client.delete(&format!("/hosts/{id}/power")).call().await?;
+                println!("Host {host} is no longer powered off");
+                Ok(())
+            }
+        },
         HostCommand::Placement {
             command:
                 PlacementCommand::Set {

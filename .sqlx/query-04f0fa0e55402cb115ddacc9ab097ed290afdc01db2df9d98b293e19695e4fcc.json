@@ -1,0 +1,64 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT redfish_url, username, credential_ref, skip_tls_verify FROM host_power WHERE host_id = $1",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "redfish_url",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "host_power",
+            "name": "redfish_url"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "username",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "host_power",
+            "name": "username"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "credential_ref",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "host_power",
+            "name": "credential_ref"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "skip_tls_verify",
+        "type_info": "Bool",
+        "origin": {
+          "Table": {
+            "table": "host_power",
+            "name": "skip_tls_verify"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false
+    ]
+  },
+  "hash": "04f0fa0e55402cb115ddacc9ab097ed290afdc01db2df9d98b293e19695e4fcc"
+}

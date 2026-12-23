@@ -5,9 +5,11 @@
 /// monitor re-probes those hosts on every tick and cold-restarts the resident
 /// VMs that have `ha_enabled` of a fenced one on another eligible host via
 /// the regular scheduling path. A host that is only down may still run its
-/// VMs (it may be cut off from the control plane alone): those its storage
-/// lease fences go once it has stayed unreachable for
-/// `ha.failover_grace_seconds`, and the others wait for the operator.
+/// VMs (it may be cut off from the control plane alone). Once it has stayed
+/// unreachable for `ha.failover_grace_seconds`, this monitor powers it off
+/// and marks it `Fenced` itself, if it was told how (`host_power`) and one of
+/// those VMs has a host to go to. Otherwise the VMs its storage lease fences
+/// go then, and the others wait for the operator.
 ///
 /// The storage lease: a VM on Cloud Hypervisor locks its disk images, and on
 /// an NFS pool the NFS server holds the lock of a writable one for the VM's
@@ -17,9 +19,10 @@
 /// (`qarax_node::storage::lease`), and the start gets the lock.
 ///
 /// Split-brain guards (a VM must never run twice against shared storage):
-/// - failover waits for the host to be confirmed fenced, or for the grace
-///   period for a VM its storage lease fences, *and* a fresh probe failure
-///   immediately before acting,
+/// - failover waits for the host to be fenced, which it is once its
+///   management controller reads it as off or an operator confirms it, or for
+///   the grace period for a VM its storage lease fences, *and* a fresh probe
+///   failure immediately before acting,
 /// - only VMs whose disks all live on shared pools are eligible,
 /// - failed-over VMs are tagged with `failed_over_from` in their config; if
 ///   the source host ever becomes reachable again while still marked Down,
@@ -42,7 +45,7 @@ use crate::grpc_client::NodeClient;
 use crate::handlers::host::handler::evacuation_scheduling_request;
 use crate::handlers::vm::handler::begin_vm_start;
 use crate::model::{
-    host_gpus,
+    host_gpus, host_power,
     hosts::{self, Host, HostStatus},
     jobs::{self, JobType, NewJob},
     storage_objects,
@@ -50,14 +53,16 @@ use crate::model::{
     vm_disks,
     vms::{self, Hypervisor, Vm, VmOp, VmStatus},
 };
+use crate::redfish::Controller;
 
 /// What the monitor remembers between ticks, and the decisions it makes from
 /// that alone: when a down host has been unreachable long enough to fail over
 /// from, and when to try a VM again. It does no I/O; the caller probes the
 /// hosts and reads the clock.
 struct MonitorState {
-    /// How long a host that is down but not confirmed fenced must stay
-    /// unreachable before the VMs its storage lease fences fail over.
+    /// How long a host that is down but not fenced must stay unreachable
+    /// before it is powered off, or the VMs its storage lease fences fail
+    /// over.
     grace: Duration,
     cooldown: Duration,
     /// When the monitor itself first confirmed each down host unreachable.
@@ -73,8 +78,8 @@ enum HostAction {
     /// before an operator re-enabled it); remove the stale copies of VMs
     /// already failed over from it instead.
     CleanUp,
-    /// It didn't answer, but may still run its VMs: nobody confirmed it
-    /// fenced, and it hasn't been unreachable for the grace period.
+    /// It didn't answer, but may still run its VMs: it isn't fenced, and
+    /// hasn't been unreachable for the grace period.
     Wait,
     /// It didn't answer, and the fence shows that some of its HA VMs no
     /// longer run there: fail those over.
@@ -84,7 +89,8 @@ enum HostAction {
 /// What shows that a VM of a host that doesn't answer no longer runs there.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Fence {
-    /// An operator confirmed the host fenced: none of its VMs runs.
+    /// The host is fenced: it was powered off, or an operator confirmed that
+    /// none of its VMs runs.
     Confirmed,
     /// The host hasn't answered for the grace period: a VM its storage lease
     /// fences can't start elsewhere while it still runs there.
@@ -194,9 +200,57 @@ async fn run_cycle(env: &App, state: &mut MonitorState) {
         match state.observe(host.id, &host.status, is_reachable, Instant::now()) {
             HostAction::CleanUp => cleanup_stale_copies(env, &host).await,
             HostAction::Wait => {}
+            HostAction::FailOver(Fence::StorageLease) if power_off(env, &host).await => {
+                failover_host(env, state, &host, Fence::Confirmed).await
+            }
             HostAction::FailOver(fence) => failover_host(env, state, &host, fence).await,
         }
     }
+}
+
+/// Power `host` off and mark it fenced, if qarax was told how, for its HA VMs
+/// to start elsewhere. Returns whether it did. One that isn't read as off may
+/// still run its VMs: it stays down, and is tried again on the next tick.
+async fn power_off(env: &App, host: &Host) -> bool {
+    match try_power_off(env, host).await {
+        Ok(fenced) => fenced,
+        Err(e) => {
+            warn!(
+                "HA monitor: failed to power off down host {}: {e:#}",
+                host.name
+            );
+            false
+        }
+    }
+}
+
+async fn try_power_off(env: &App, host: &Host) -> anyhow::Result<bool> {
+    let Some(power) = host_power::get(env.pool(), host.id).await? else {
+        return Ok(false);
+    };
+    // Its other VMs may run on: they stop only for one that then starts.
+    let mut wanted = false;
+    for vm in collect_failover_candidates(env, host.id).await? {
+        wanted = failover_target(env, &vm, host).await.is_ok();
+        if wanted {
+            break;
+        }
+    }
+    if !wanted {
+        return Ok(false);
+    }
+
+    warn!(
+        "HA monitor: powering off down host {} ({}) to fail its HA VMs over",
+        host.name, host.id
+    );
+    let password = env.secret_provider().resolve(&power.credential_ref)?;
+    Controller::new(&power, password)?.power_off().await?;
+    // Not if an operator took the host over meanwhile.
+    let fenced =
+        hosts::transition(env.pool(), host.id, &[HostStatus::Down], HostStatus::Fenced).await?;
+    info!("HA monitor: host {} ({}) is off", host.name, host.id);
+    Ok(fenced)
 }
 
 /// Remove leftover VM processes on a recovered host for VMs that were failed
@@ -429,14 +483,11 @@ async fn move_off_dead_host(
     dead_host: &Host,
     fence: Fence,
 ) -> Result<FailoverMove, Error> {
-    let required_pool_ids = shared_disk_pool_ids(env, vm).await?;
-    let gpu_request = gpu_request_for_vm(env, vm).await?;
-    let target =
-        pick_failover_host(env, vm, dead_host.id, &required_pool_ids, &gpu_request).await?;
+    let (target, gpu_request) = failover_target(env, vm, dead_host).await?;
 
     match fence {
         // The host may have come back since the probe: a copy still running
-        // there is one the operator says isn't, so remove it before starting
+        // there is one that shouldn't be, so remove it before starting
         // elsewhere. Best-effort, with a short timeout, as the host most
         // likely still doesn't answer.
         Fence::Confirmed => {
@@ -459,6 +510,19 @@ async fn move_off_dead_host(
         previous_status,
         gpu_request,
     })
+}
+
+/// The host the VM would fail over to, and the GPUs it needs there.
+async fn failover_target(
+    env: &App,
+    vm: &Vm,
+    dead_host: &Host,
+) -> Result<(Host, Option<hosts::GpuRequest>), Error> {
+    let required_pool_ids = shared_disk_pool_ids(env, vm).await?;
+    let gpu_request = gpu_request_for_vm(env, vm).await?;
+    let target =
+        pick_failover_host(env, vm, dead_host.id, &required_pool_ids, &gpu_request).await?;
+    Ok((target, gpu_request))
 }
 
 /// Point the VM at `target_host_id` in one transaction: status `Created`

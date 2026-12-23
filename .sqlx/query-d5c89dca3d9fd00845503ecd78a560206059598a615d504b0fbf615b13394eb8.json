@@ -1,0 +1,18 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\nINSERT INTO host_power (host_id, redfish_url, username, credential_ref, skip_tls_verify)\nVALUES ($1, $2, $3, $4, $5)\nON CONFLICT (host_id) DO UPDATE SET\n    redfish_url = EXCLUDED.redfish_url,\n    username = EXCLUDED.username,\n    credential_ref = EXCLUDED.credential_ref,\n    skip_tls_verify = EXCLUDED.skip_tls_verify\n        ",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Text",
+        "Text",
+        "Text",
+        "Bool"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "d5c89dca3d9fd00845503ecd78a560206059598a615d504b0fbf615b13394eb8"
+}

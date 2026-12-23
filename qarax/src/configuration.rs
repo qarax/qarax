@@ -79,10 +79,12 @@ pub struct HaSettings {
     #[serde(default = "default_ha_enabled")]
     pub enabled: bool,
     /// How long a host that is down, and not confirmed fenced, must stay
-    /// unreachable before the HA VMs its storage lease fences (on Cloud
-    /// Hypervisor, with a writable disk on an NFS pool) fail over. Keep it
-    /// comfortably above a transient network blip: while the host still runs
-    /// them, each attempt fails on their disk locks.
+    /// unreachable before it is powered off, if qarax was told how, or before
+    /// the HA VMs its storage lease fences (on Cloud Hypervisor, with a
+    /// writable disk on an NFS pool) fail over. Keep it comfortably above a
+    /// transient network blip and a reboot: powering the host off stops all
+    /// that it runs, and while it still runs its leased VMs, each attempt to
+    /// fail them over fails on their disk locks.
     #[serde(default = "default_ha_failover_grace_seconds")]
     pub failover_grace_seconds: u64,
     /// How often the HA monitor re-probes down hosts.
