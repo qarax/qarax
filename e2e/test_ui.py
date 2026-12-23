@@ -17,9 +17,9 @@ def test_the_image_serves_the_ui():
     assert script, page.text
 
     js = httpx2.get(f"{QARAX_URL}{script[1]}").raise_for_status()
-    wasm = re.search(r"[\w-]+\.wasm", js.text)
-    assert wasm, js.text[:500]
+    wasm = re.search(r"new URL\('([^']+\.wasm)', import\.meta\.url\)", js.text)
+    assert wasm, "the script names no WebAssembly"
 
-    module = httpx2.get(f"{QARAX_URL}/ui/{wasm[0]}").raise_for_status()
+    module = httpx2.get(f"{QARAX_URL}/ui/{wasm[1]}").raise_for_status()
     assert module.headers["content-type"] == "application/wasm"
     assert module.content.startswith(b"\0asm")
