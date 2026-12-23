@@ -16,6 +16,7 @@ pub mod idle_reaper;
 pub mod model;
 pub mod network_policy;
 pub mod pagination;
+pub mod redfish;
 pub mod resource_monitor;
 pub mod secret_provider;
 pub mod startup;

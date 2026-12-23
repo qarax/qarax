@@ -72,10 +72,10 @@ impl std::fmt::Debug for Host {
 pub enum HostStatus {
     /// Registered but not probed yet, or a probe of an `Up` host failed.
     Down,
-    /// An operator confirmed that the host is off, or cut off from its shared
-    /// storage, so none of its VMs runs: its HA VMs fail over without
-    /// waiting, and stopping one of its VMs asks no node. Set from `Down`
-    /// only.
+    /// qarax powered the host off (see `NewHostPower`), or an operator
+    /// confirmed that it is off or cut off from its shared storage, so none of
+    /// its VMs runs: its HA VMs fail over without waiting, and stopping one of
+    /// its VMs asks no node. Set from `Down` only.
     Fenced,
     /// A deploy or upgrade is running. Only that deploy moves the host on,
     /// to `Up` or `InstallationFailed`.
@@ -124,6 +124,57 @@ pub struct UpdateHostPlacementRequest {
     /// Arbitrary placement labels for scheduler filters and preferences.
     #[serde(default)]
     pub placement_labels: BTreeMap<String, String>,
+}
+
+/// How qarax powers a host off without its help: through the Redfish API of
+/// its management controller (BMC).
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct NewHostPower {
+    /// The host's system in the controller's Redfish API, such as
+    /// `https://10.0.0.5/redfish/v1/Systems/1`. The controller lists its
+    /// systems at `/redfish/v1/Systems`.
+    pub redfish_url: String,
+    /// A user of the controller that may read the system and reset it.
+    pub username: String,
+    /// Where the control plane reads the user's password: `env://VARIABLE` or
+    /// `file:///path`, of its own environment and files. It is read at each
+    /// use and never stored. Never returned by the API.
+    pub credential_ref: String,
+    /// Take any TLS certificate from the controller, such as the self-signed
+    /// one it came with. Whoever can pose as the controller then gets the
+    /// password.
+    #[serde(default)]
+    pub skip_tls_verify: bool,
+}
+
+/// How qarax powers a host off, without where the password comes from.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq, ToSchema)]
+pub struct HostPower {
+    pub redfish_url: String,
+    pub username: String,
+    pub skip_tls_verify: bool,
+}
+
+impl From<NewHostPower> for HostPower {
+    fn from(power: NewHostPower) -> Self {
+        Self {
+            redfish_url: power.redfish_url,
+            username: power.username,
+            skip_tls_verify: power.skip_tls_verify,
+        }
+    }
+}
+
+/// The system a host's management controller answered for, to tell whether it
+/// is the host.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq, ToSchema)]
+pub struct HostSystem {
+    pub off: bool,
+    /// The name its operating system gave the controller, if it did.
+    pub host_name: Option<String>,
+    pub model: Option<String>,
+    pub serial_number: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, Clone, ToSchema)]

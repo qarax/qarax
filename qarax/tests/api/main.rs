@@ -10,6 +10,7 @@ mod support;
 mod audit_logs;
 mod auth;
 mod files;
+mod host_power;
 mod hosts;
 mod journal;
 mod lifecycle_hooks;

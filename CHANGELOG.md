@@ -84,17 +84,20 @@ The first release.
   and NUMA placement.
 - Live migration (TLS, postcopy). HA failover of VMs from dead hosts. A down
   host may be cut off from the control plane alone, still running its VMs, so
-  an HA VM starts on another host only once it can't run twice: once an
-  operator confirms its host fenced, that is off or cut off from its shared
-  storage (`qarax host confirm-fenced`, `PATCH /v1/hosts/{id}` with status
-  `fenced`), when its host's other VMs can be stopped without the host too;
+  an HA VM starts on another host only once it can't run twice: once its host
+  is fenced, when its host's other VMs can be stopped without the host too;
   or, for a VM on Cloud Hypervisor with a writable disk on an NFS pool, once
   its host has been down for `ha.failover_grace_seconds`. The NFS server
   holds such a VM's disk lock for its host only while the host renews its NFS
   lease, so the VM's start elsewhere fails while it still runs there, and a
   node kills the VMs with a disk on a pool whose lease ran out. An HA VM that
   doesn't start where it was failed over to goes back to its host as it was,
-  and is tried again after `ha.retry_cooldown_seconds`.
+  and is tried again after `ha.retry_cooldown_seconds`. A host is fenced once
+  an operator confirms that it is off or cut off from its shared storage
+  (`qarax host confirm-fenced`), or by qarax itself: told how
+  (`qarax host power set`, `PUT /v1/hosts/{id}/power`), it powers a host that
+  has been down for the grace period off through the Redfish API of its
+  management controller ([docs/HA.md](docs/HA.md)).
 - Snapshots and backups of VMs, which capture the VM's writable disks with
   its memory and put them back on restore, and backups of the control-plane
   database. A VM backup can be copied to another storage pool, such as one on

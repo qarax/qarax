@@ -5,6 +5,7 @@ pub mod events;
 pub mod files;
 pub mod host_gpus;
 pub mod host_numa;
+pub mod host_power;
 pub mod hosts;
 pub mod instance_types;
 pub mod jobs;

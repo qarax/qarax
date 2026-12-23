@@ -830,6 +830,88 @@ paths:
           description: Invalid placement metadata
         '500':
           description: Internal server error
+  /v1/hosts/{host_id}/power:
+    get:
+      tags:
+      - hosts
+      summary: How a host is powered off
+      operationId: get
+      parameters:
+      - name: host_id
+        in: path
+        description: Host unique identifier
+        required: true
+        schema:
+          type: string
+          format: uuid
+      responses:
+        '200':
+          description: How the host is powered off
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HostPower'
+        '404':
+          description: Host not found, or qarax can't power it off
+    put:
+      tags:
+      - hosts
+      summary: Set how a host is powered off
+      description: |-
+        Through the Redfish API of its management controller (BMC), which the
+        control plane must reach. Once the host has been down for
+        `ha.failover_grace_seconds` and an HA VM on it has a host to go to, qarax
+        powers it off, whatever else runs on it, and marks it `fenced`: its HA VMs
+        then start on other hosts. The controller is asked for the system first,
+        and nothing is stored if it doesn't answer. Check that the system returned
+        is the host: with another machine's, that machine goes off, and the host's
+        VMs may run twice.
+      operationId: set
+      parameters:
+      - name: host_id
+        in: path
+        description: Host unique identifier
+        required: true
+        schema:
+          type: string
+          format: uuid
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/NewHostPower'
+        required: true
+      responses:
+        '200':
+          description: Stored; the system the controller answered for
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HostSystem'
+        '404':
+          description: Host not found
+        '422':
+          description: Invalid settings, a password that can't be read, or a system that is off while the host is up
+        '502':
+          description: The controller didn't answer for a system that can be powered off
+    delete:
+      tags:
+      - hosts
+      summary: Forget how a host is powered off
+      operationId: remove
+      parameters:
+      - name: host_id
+        in: path
+        description: Host unique identifier
+        required: true
+        schema:
+          type: string
+          format: uuid
+      responses:
+        '204':
+          description: qarax no longer powers the host off
+        '404':
+          description: Host not found, or qarax can't power it off
   /v1/hosts/{host_id}/resources:
     get:
       tags:
@@ -4735,6 +4817,20 @@ components:
           type:
           - string
           - 'null'
+    HostPower:
+      type: object
+      description: How qarax powers a host off, without where the password comes from.
+      required:
+      - redfish_url
+      - username
+      - skip_tls_verify
+      properties:
+        redfish_url:
+          type: string
+        skip_tls_verify:
+          type: boolean
+        username:
+          type: string
     HostResourceCapacity:
       type: object
       required:
@@ -4798,6 +4894,29 @@ components:
       - installation_failed
       - maintenance
       - up
+    HostSystem:
+      type: object
+      description: |-
+        The system a host's management controller answered for, to tell whether it
+        is the host.
+      required:
+      - off
+      properties:
+        host_name:
+          type:
+          - string
+          - 'null'
+          description: The name its operating system gave the controller, if it did.
+        model:
+          type:
+          - string
+          - 'null'
+        off:
+          type: boolean
+        serial_number:
+          type:
+          - string
+          - 'null'
     Hypervisor:
       type: string
       enum:
@@ -5544,6 +5663,38 @@ components:
           - string
           - 'null'
           description: Optional reservation class this host belongs to.
+      additionalProperties: false
+    NewHostPower:
+      type: object
+      description: |-
+        How qarax powers a host off without its help: through the Redfish API of
+        its management controller (BMC).
+      required:
+      - redfish_url
+      - username
+      - credential_ref
+      properties:
+        credential_ref:
+          type: string
+          description: |-
+            Where the control plane reads the user's password: `env://VARIABLE` or
+            `file:///path`, of its own environment and files. It is read at each
+            use and never stored. Never returned by the API.
+        redfish_url:
+          type: string
+          description: |-
+            The host's system in the controller's Redfish API, such as
+            `https://10.0.0.5/redfish/v1/Systems/1`. The controller lists its
+            systems at `/redfish/v1/Systems`.
+        skip_tls_verify:
+          type: boolean
+          description: |-
+            Take any TLS certificate from the controller, such as the self-signed
+            one it came with. Whoever can pose as the controller then gets the
+            password.
+        username:
+          type: string
+          description: A user of the controller that may read the system and reset it.
       additionalProperties: false
     NewInstanceType:
       type: object
