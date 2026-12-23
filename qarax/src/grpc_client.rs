@@ -888,6 +888,72 @@ impl NodeClient {
         Ok(())
     }
 
+    /// Have the node copy a VM suspended on it to `dir`, a new directory in a
+    /// storage pool.
+    #[instrument(skip(self))]
+    pub async fn copy_suspended_vm(
+        &self,
+        vm_id: Uuid,
+        hypervisor: &crate::model::vms::Hypervisor,
+        dir: &str,
+    ) -> Result<()> {
+        let mut client = self.connect_vm_service().await?;
+        client
+            .copy_suspended_vm(node::CopySuspendedVmRequest {
+                vm_id: vm_id.to_string(),
+                hypervisor: hypervisor_type(hypervisor) as i32,
+                dir: dir.to_string(),
+            })
+            .await
+            .map_err(NodeError)
+            .context("Failed to copy the suspended VM on qarax-node")?;
+        Ok(())
+    }
+
+    /// Make the VM whose copy is in `dir` one the node has suspended, with
+    /// `networks` as its NICs, for [`Self::wake_vm`] to follow. A refusal is
+    /// a 422 ([`refusal_error`]).
+    #[instrument(skip(self, networks))]
+    pub async fn take_suspended_vm(
+        &self,
+        vm_id: Uuid,
+        hypervisor: &crate::model::vms::Hypervisor,
+        dir: &str,
+        networks: Vec<NetConfig>,
+    ) -> Result<()> {
+        let mut client = self.connect_vm_service().await?;
+        client
+            .take_suspended_vm(node::TakeSuspendedVmRequest {
+                vm_id: vm_id.to_string(),
+                hypervisor: hypervisor_type(hypervisor) as i32,
+                dir: dir.to_string(),
+                networks,
+            })
+            .await
+            .map_err(|status| refusal_error(status, "Failed to take the VM on qarax-node"))?;
+        Ok(())
+    }
+
+    /// Have the node give up a VM it took ([`Self::take_suspended_vm`]),
+    /// unless it has run there since. Returns which it was.
+    #[instrument(skip(self))]
+    pub async fn return_suspended_vm(
+        &self,
+        vm_id: Uuid,
+        hypervisor: &crate::model::vms::Hypervisor,
+    ) -> Result<node::return_suspended_vm_response::Outcome> {
+        let mut client = self.connect_vm_service().await?;
+        let response = client
+            .return_suspended_vm(node::ReturnSuspendedVmRequest {
+                vm_id: vm_id.to_string(),
+                hypervisor: hypervisor_type(hypervisor) as i32,
+            })
+            .await
+            .map_err(NodeError)
+            .context("Failed to return the VM on qarax-node")?;
+        Ok(response.into_inner().outcome())
+    }
+
     /// Snapshot a VM on the qarax-node: its memory, devices and writable
     /// disks, which it must have paused.
     #[instrument(skip(self))]

@@ -115,7 +115,9 @@ The first release.
   none of the host's memory or vCPUs, and the next
   call wakes it where it left off (`POST /v1/vms/{id}/suspend` and `.../resume`,
   `qarax vm suspend|resume`, do it by hand; see "Suspended VMs" in
-  [docs/VM_FORKING.md](docs/VM_FORKING.md)). A
+  [docs/VM_FORKING.md](docs/VM_FORKING.md)). With an NFS pool for copies of
+  suspended VMs (`suspend.copy_pool`), one whose host is down or full wakes on
+  another. A
   template's pool (`qarax vm-template pool set`) keeps VMs of it booted for
   a run to hand out at once, of templates booting a kernel or an OCI image,
   and can make them by forking booted VMs of the template, on one host or

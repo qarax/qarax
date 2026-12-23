@@ -1,0 +1,88 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\nSELECT vms.id AS vm_id, vms.hypervisor AS \"hypervisor: _\", h.id AS host_id, h.address, h.port\nFROM vms\nJOIN hosts h ON h.id = vms.host_id AND h.status = 'UP'\nJOIN host_storage_pools hp ON hp.host_id = h.id AND hp.storage_pool_id = $1\nWHERE vms.status = 'SUSPENDED'\n  AND NOT EXISTS (SELECT 1 FROM suspended_copies c WHERE c.vm_id = vms.id)\n  AND NOT EXISTS (SELECT 1 FROM host_gpus g WHERE g.vm_id = vms.id)\n  AND NOT EXISTS (\n      SELECT 1 FROM vm_disks d\n      LEFT JOIN storage_objects o ON o.id = d.storage_object_id\n      LEFT JOIN storage_pools p ON p.id = o.storage_pool_id\n      WHERE d.vm_id = vms.id AND (p.id IS NULL OR p.pool_type = 'LOCAL')\n  )\n  AND (vms.config->>'image_upper_size_bytes' IS NULL OR EXISTS (\n      SELECT 1 FROM vm_disks d WHERE d.vm_id = vms.id AND d.logical_name = $2\n  ))\n        ",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "vm_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "vms",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "hypervisor: _",
+        "type_info": {
+          "Custom": {
+            "name": "hypervisor",
+            "kind": {
+              "Enum": [
+                "CLOUD_HV",
+                "FIRECRACKER",
+                "QEMU"
+              ]
+            }
+          }
+        },
+        "origin": {
+          "Table": {
+            "table": "vms",
+            "name": "hypervisor"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "host_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "hosts",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "address",
+        "type_info": "Varchar",
+        "origin": {
+          "Table": {
+            "table": "hosts",
+            "name": "address"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "port",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "hosts",
+            "name": "port"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Text"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false,
+      false
+    ]
+  },
+  "hash": "f429d2268b9ddf232ce18d9b8adb97072d68ed8269f31f88b91ce2618274ef73"
+}

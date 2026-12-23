@@ -8,6 +8,10 @@ use firecracker_rust_sdk::models::snapshot_create_params::SnapshotType;
 use super::*;
 use crate::vmm::fork::{check_forkable, send_fork_notice};
 use crate::vmm::suspend::{self, Taking};
+use crate::vmm::suspended_copy::SuspendedVm;
+
+/// The file of a Firecracker snapshot that holds the VM's memory.
+const MEMORY_FILE: &str = "mem.snap";
 
 impl FirecrackerManager {
     /// Where a suspended VM's snapshot is.
@@ -17,6 +21,16 @@ impl FirecrackerManager {
 
     pub(super) fn is_suspended(&self, vm_id: &str) -> bool {
         self.suspended_dir(vm_id).is_dir()
+    }
+
+    /// See [`VmmManager::suspended_vm`].
+    pub(super) fn suspended_vm(&self, vm_id: &str) -> SuspendedVm {
+        SuspendedVm {
+            snapshot: self.suspended_dir(vm_id),
+            memory: MEMORY_FILE,
+            config: self.config_path(vm_id),
+            optional: [self.cloud_init_seed_path(vm_id), self.initramfs_path(vm_id)],
+        }
     }
 
     /// Suspend `vm_id` (see [`VmmManager::suspend_vm`]).
@@ -84,7 +98,7 @@ impl FirecrackerManager {
         let taking = Taking::new(&self.suspended_dir(vm_id)).await?;
         micro_vm
             .create_snapshot(&SnapshotCreateParams {
-                mem_file_path: taking.path().join("mem.snap").display().to_string(),
+                mem_file_path: taking.path().join(MEMORY_FILE).display().to_string(),
                 snapshot_path: taking.path().join("vm.snap").display().to_string(),
                 snapshot_type: Some(SnapshotType::Full),
                 // Taking::keep writes them to the disk.
@@ -115,7 +129,7 @@ impl FirecrackerManager {
         }
         let dir = self.suspended_dir(vm_id);
         let mut instance = self
-            .load_snapshot(config, &[], &dir, &dir.join("mem.snap"))
+            .load_snapshot(config, &[], &dir, &dir.join(MEMORY_FILE))
             .await?;
         instance.woken = true;
         if let Err(e) = tokio::fs::write(

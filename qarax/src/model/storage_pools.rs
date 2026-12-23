@@ -76,6 +76,22 @@ WHERE id = $1
     Ok(row.into())
 }
 
+pub async fn get_by_name(pool: &PgPool, name: &str) -> Result<Option<StoragePool>, sqlx::Error> {
+    let row = sqlx::query_as!(
+        StoragePoolRow,
+        r#"
+SELECT id, name, pool_type AS "pool_type: _", status AS "status: _", config, capacity_bytes, allocated_bytes
+FROM storage_pools
+WHERE name = $1
+        "#,
+        name,
+    )
+    .fetch_optional(pool)
+    .await?;
+
+    Ok(row.map(Into::into))
+}
+
 pub async fn get_batch(pool: &PgPool, ids: &[Uuid]) -> Result<Vec<StoragePool>, sqlx::Error> {
     let rows: Vec<StoragePoolRow> = sqlx::query_as!(
         StoragePoolRow,

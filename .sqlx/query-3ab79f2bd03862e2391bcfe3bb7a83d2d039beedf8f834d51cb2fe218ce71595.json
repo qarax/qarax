@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE suspended_copies SET state = 'IN_USE'\n         WHERE storage_object_id = $1 AND state = 'READY'",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "3ab79f2bd03862e2391bcfe3bb7a83d2d039beedf8f834d51cb2fe218ce71595"
+}

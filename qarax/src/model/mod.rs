@@ -18,6 +18,7 @@ pub mod security_groups;
 pub mod snapshots;
 pub mod storage_objects;
 pub mod storage_pools;
+pub mod suspended_copies;
 pub mod template_pool_members;
 pub mod template_pools;
 pub mod transfers;

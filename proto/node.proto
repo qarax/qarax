@@ -537,6 +537,41 @@ message WakeVmRequest {
   VmNetworkPolicy policy    = 3;
 }
 
+// CopySuspendedVmRequest names a suspended VM, its hypervisor, and dir, the
+// directory in a storage pool for a copy of it.
+message CopySuspendedVmRequest {
+  string vm_id              = 1;
+  HypervisorType hypervisor = 2;
+  string dir                = 3;
+}
+
+// TakeSuspendedVmRequest names the VM of the copy in dir, its hypervisor, and
+// its NICs as they are on this node: a network's bridge is each host's own.
+message TakeSuspendedVmRequest {
+  string vm_id                = 1;
+  HypervisorType hypervisor   = 2;
+  string dir                  = 3;
+  repeated NetConfig networks = 4;
+}
+
+message ReturnSuspendedVmRequest {
+  string vm_id              = 1;
+  HypervisorType hypervisor = 2;
+}
+
+// ReturnSuspendedVmResponse says what a node has of a VM it was to give back.
+message ReturnSuspendedVmResponse {
+  enum Outcome {
+    // The VM ran there, and may still. Its copy is older than its disks.
+    RAN       = 0;
+    // The same, but it is suspended there again, as it is now.
+    SUSPENDED = 1;
+    // Nothing any more: the VM never ran there, and is as its copy has it.
+    RETURNED  = 2;
+  }
+  Outcome outcome = 1;
+}
+
 // A fork's copy of the source's data disk drive_id: a new file at path, which
 // the node copies from the source's as it was at the fork.
 message DiskCopy {
@@ -632,6 +667,20 @@ service VmService {
   // deletes a suspended VM's snapshot and files. VMs with the guest agent only.
   rpc SuspendVM(VmID) returns (google.protobuf.Empty) {}
   rpc WakeVM(WakeVmRequest) returns (google.protobuf.Empty) {}
+  // CopySuspendedVM copies a VM suspended on the node, but for its disks, to
+  // dir, a new directory in a storage pool. The VM stays suspended here, and may
+  // be woken meanwhile: a copy is worth something only while the VM has been
+  // suspended since before it. DeleteStorageFiles deletes the copy, and what one
+  // that failed left. TakeSuspendedVM makes the VM of such a copy one this node
+  // has suspended, for WakeVM to follow, in place of what the node still had of
+  // it. The VM's memory stays in the pool, and it runs from there once woken:
+  // the copy has to stay until it is suspended again, stopped or deleted. A
+  // node whose copy of the VM's image has other bytes than the one the VM was
+  // suspended with refuses it. ReturnSuspendedVM gives up a VM this node took,
+  // unless it has run here since: its disks have moved on from its copy then.
+  rpc CopySuspendedVM(CopySuspendedVmRequest) returns (google.protobuf.Empty) {}
+  rpc TakeSuspendedVM(TakeSuspendedVmRequest) returns (google.protobuf.Empty) {}
+  rpc ReturnSuspendedVM(ReturnSuspendedVmRequest) returns (ReturnSuspendedVmResponse) {}
   // CheckpointVM suspends a running Cloud Hypervisor VM as SuspendVM does, and
   // keeps the snapshot it wakes from at snapshot_url too, as SnapshotVM writes
   // one, for WakeVM to follow at once. The VM then runs from that snapshot's

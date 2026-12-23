@@ -4,9 +4,11 @@ use tonic::Status;
 use uuid::Uuid;
 
 use crate::rpc::node::{DeleteStorageFilesRequest, StoragePoolKind};
+use crate::vmm::suspended_copy;
 
 /// Derive filenames instead of accepting an arbitrary deletion path. Never
-/// recurse or follow a final symlink; remove_file only unlinks the file itself.
+/// follow a final symlink, and recurse only into the copy of a suspended VM;
+/// remove_file only unlinks the file itself.
 #[allow(clippy::result_large_err)]
 pub(super) async fn paths(req: DeleteStorageFilesRequest) -> Result<Vec<PathBuf>, Status> {
     let pool_id =
@@ -57,7 +59,12 @@ pub(super) async fn paths(req: DeleteStorageFilesRequest) -> Result<Vec<PathBuf>
 
 #[allow(clippy::result_large_err)]
 pub(super) async fn unlink(path: &Path) -> Result<(), Status> {
-    match tokio::fs::remove_file(path).await {
+    let removed = if suspended_copy::is_copy(path) {
+        tokio::fs::remove_dir_all(path).await
+    } else {
+        tokio::fs::remove_file(path).await
+    };
+    match removed {
         Ok(()) => Ok(()),
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(err) => Err(Status::internal(format!(
@@ -118,6 +125,22 @@ mod tests {
             );
         }
         assert_eq!(tokio::fs::read(external).await.unwrap(), b"keep");
+    }
+
+    /// The copy of a suspended VM is a directory, and one cut short, by a node
+    /// that stopped, has its unfinished name.
+    #[tokio::test]
+    async fn deletes_the_copy_of_a_suspended_vm() {
+        let dir = tempfile::tempdir().unwrap();
+        let req = request(dir.path());
+        for suffix in ["", ".tmp"] {
+            let copy = dir.path().join(format!("{}{suffix}", req.object_id));
+            std::fs::create_dir_all(copy.join("vm")).unwrap();
+            std::fs::write(copy.join("memory-ranges"), b"memory").unwrap();
+        }
+
+        delete(req).await.unwrap();
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
     }
 
     #[tokio::test]

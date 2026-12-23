@@ -23,6 +23,11 @@ scheduling:
 #   # A registry where hosts share the EROFS images they build, so each image
 #   # is built once (docs/OCI_IMAGES.md). Overridden by IMAGES_REGISTRY_URL.
 #   registry_url: "http://registry.example.com:5000"
+# suspend:
+#   # The name of an NFS storage pool to copy suspended VMs to, for another host
+#   # to wake one when its own is down or full (docs/VM_FORKING.md). Overridden
+#   # by SUSPEND_COPY_POOL.
+#   copy_pool: "shared"
 ha:
   enabled: true
   failover_grace_seconds: 60

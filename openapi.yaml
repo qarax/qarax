@@ -3491,7 +3491,9 @@ paths:
       tags:
       - vms
       summary: Resume a paused or suspended VM
-      description: A suspended VM is woken on its host, where it left off.
+      description: |-
+        A suspended VM is woken where it left off: on its host, or on another if
+        that is down or full and there is a copy of the VM (`suspend.copy_pool`).
       operationId: resume
       parameters:
       - name: vm_id
@@ -3511,7 +3513,7 @@ paths:
         '500':
           description: Internal server error
         '503':
-          description: The suspended VM's host is down or has no room to wake it
+          description: The suspended VM's host is down or has no room to wake it, and no other host can
   /v1/vms/{vm_id}/secrets:
     get:
       tags:
@@ -3786,7 +3788,9 @@ paths:
         there: it holds none of the host's memory or vCPUs until it is woken. A
         call to its guest (its processes and files), a keepalive or a resume wakes
         it on that host where it left off, with its clock set and its random
-        generator reseeded. A VM with an idle timeout is suspended once it has been
+        generator reseeded. If that host is down or full then, another wakes it,
+        provided the control plane has a pool for copies of suspended VMs
+        (`suspend.copy_pool`) and the VM's disks are on shared storage. A VM with an idle timeout is suspended once it has been
         idle that long. Only VMs with the guest agent are suspended, and their
         node refuses those it can't fork.
       operationId: suspend

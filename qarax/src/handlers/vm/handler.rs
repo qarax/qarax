@@ -1742,7 +1742,8 @@ pub async fn pause(
 
 /// Resume a paused or suspended VM
 ///
-/// A suspended VM is woken on its host, where it left off.
+/// A suspended VM is woken where it left off: on its host, or on another if
+/// that is down or full and there is a copy of the VM (`suspend.copy_pool`).
 #[utoipa::path(
     post,
     path = "/v1/vms/{vm_id}/resume",
@@ -1754,7 +1755,7 @@ pub async fn pause(
         (status = 404, description = "VM not found"),
         (status = 422, description = "VM is held by a running start, migrate or commit job"),
         (status = 500, description = "Internal server error"),
-        (status = 503, description = "The suspended VM's host is down or has no room to wake it")
+        (status = 503, description = "The suspended VM's host is down or has no room to wake it, and no other host can")
     ),
     tag = "vms"
 )]

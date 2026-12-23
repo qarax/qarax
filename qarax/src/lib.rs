@@ -21,6 +21,7 @@ pub mod resource_monitor;
 pub mod secret_provider;
 pub mod startup;
 pub mod storage_cleanup;
+pub mod suspended_copies;
 pub mod template_pool_manager;
 pub mod template_vms;
 #[cfg(test)]

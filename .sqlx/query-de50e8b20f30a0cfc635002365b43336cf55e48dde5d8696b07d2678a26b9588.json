@@ -1,0 +1,122 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\nSELECT id, name, pool_type AS \"pool_type: _\", status AS \"status: _\", config, capacity_bytes, allocated_bytes\nFROM storage_pools\nWHERE name = $1\n        ",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "storage_pools",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "name",
+        "type_info": "Varchar",
+        "origin": {
+          "Table": {
+            "table": "storage_pools",
+            "name": "name"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "pool_type: _",
+        "type_info": {
+          "Custom": {
+            "name": "storage_pool_type",
+            "kind": {
+              "Enum": [
+                "LOCAL",
+                "NFS",
+                "BLOCK"
+              ]
+            }
+          }
+        },
+        "origin": {
+          "Table": {
+            "table": "storage_pools",
+            "name": "pool_type"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "status: _",
+        "type_info": {
+          "Custom": {
+            "name": "storage_pool_status",
+            "kind": {
+              "Enum": [
+                "ACTIVE",
+                "INACTIVE",
+                "ERROR"
+              ]
+            }
+          }
+        },
+        "origin": {
+          "Table": {
+            "table": "storage_pools",
+            "name": "status"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "config",
+        "type_info": "Jsonb",
+        "origin": {
+          "Table": {
+            "table": "storage_pools",
+            "name": "config"
+          }
+        }
+      },
+      {
+        "ordinal": 5,
+        "name": "capacity_bytes",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "storage_pools",
+            "name": "capacity_bytes"
+          }
+        }
+      },
+      {
+        "ordinal": 6,
+        "name": "allocated_bytes",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "storage_pools",
+            "name": "allocated_bytes"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false,
+      false,
+      true,
+      false
+    ]
+  },
+  "hash": "de50e8b20f30a0cfc635002365b43336cf55e48dde5d8696b07d2678a26b9588"
+}

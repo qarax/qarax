@@ -1112,6 +1112,10 @@ impl VmmManager for FirecrackerManager {
         FirecrackerManager::is_suspended(self, vm_id)
     }
 
+    fn suspended_vm(&self, vm_id: &str) -> crate::vmm::suspended_copy::SuspendedVm {
+        FirecrackerManager::suspended_vm(self, vm_id)
+    }
+
     async fn recover_vms(&self) {
         info!(
             "FC: Scanning for surviving Firecracker processes in {:?}",
