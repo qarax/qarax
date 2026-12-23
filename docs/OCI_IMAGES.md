@@ -32,9 +32,11 @@ With `images.registry_url` in the control plane's configuration
 (`IMAGES_REGISTRY_URL`), `http://host[:port]` or `https://host[:port]`, hosts share
 the EROFS images they make through that registry. The first host to import an image
 builds it and pushes it there, as an OCI artifact (`application/vnd.qarax.erofs.v1`)
-tagged `sha256-<manifest digest>.erofs` in the image's repository alongside per-chunk
-SHA-256 digests (`application/vnd.qarax.erofs.chunk-digests.v1`), before its job
-completes; every other host downloads it instead of building it. The registry has to
+tagged `sha256-<manifest digest>.erofs` in the image's repository, before its job
+completes; every other host downloads it instead of building it. The image is compressed
+in 256 KiB chunks, each a zstd frame of its own, and a table beside it
+(`application/vnd.qarax.erofs.chunk-table.v1+json`) says where each chunk is and what
+its SHA-256 digest is. The Python image takes 40 MiB there instead of 122. The registry has to
 take pulls and pushes without credentials. A host that can't download the image builds
 it, and one that can't push it keeps it to itself: both are logged, neither fails the
 import. Unset, every host builds its own.
@@ -43,12 +45,11 @@ import. Unset, every host builds its own.
 
 A host with `ublk_drv` loaded (Linux 6.5 or later, or CentOS Stream 10) doesn't wait for an image from the registry to download. It serves the image
 at once from a read-only ublk device, which `sha256-<digest>.erofs` links to, and
-fetches it into a sparse file in 256 KiB chunks with HTTP range requests, 16 at a time:
+fetches it into a sparse file a chunk at a time with HTTP range requests, 32 at once:
 the chunks a VM reads first (waking ublk queues via `eventfd`, without busy polling),
-the rest in order. Each chunk is verified against the cached artifact's per-chunk
-SHA-256 digest before it is served to any guest. Once the file has it all and it hashes
-to the pushed layer's digest, the file takes the link's name, so VMs started after that
-map the file. The device serves the VMs that map or open it until none does, then goes.
+the rest in order. Each chunk is decompressed and verified against its digest before it
+is served to any guest. Once the file has it all, it takes the link's name, so VMs
+started after that map the file. The device serves the VMs that map or open it until none does, then goes.
 Cloud Hypervisor maps the device as the VM's `virtio-pmem`; Firecracker can't map a
 block device over `virtio-pmem`, so under `image_transport: auto` Firecracker attaches
 lazy `ublk` devices over read-only `virtio-blk` instead (or waits for completion when

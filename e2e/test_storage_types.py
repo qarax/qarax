@@ -338,15 +338,16 @@ async def _wait_until(predicate, what, timeout=120):
 
 def _pushed_erofs_image(image_ref, digest):
     """The digest of the EROFS image the test registry has for the manifest
-    sha256:digest of image_ref's repository."""
+    sha256:digest of image_ref's repository. Its layer is compressed: the
+    image's own digest is in the table of its chunks."""
     manifest = _registry_manifest(image_ref, f"sha256-{digest}.erofs")
     assert manifest["artifactType"] == "application/vnd.qarax.erofs.v1", manifest
-    (pushed,) = [
+    (table,) = [
         layer["digest"]
         for layer in manifest["layers"]
-        if layer["mediaType"] == "application/vnd.qarax.erofs.image.v1"
+        if layer["mediaType"] == "application/vnd.qarax.erofs.chunk-table.v1+json"
     ]
-    return pushed
+    return json.loads(_registry_blob(image_ref, table))["sha256"]
 
 
 async def _boot(client, vm_id):

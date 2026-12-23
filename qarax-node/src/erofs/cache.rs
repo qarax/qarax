@@ -4,8 +4,9 @@
 //!
 //! The image built from the manifest `sha256:<hex>` of `<registry>/<repository>`
 //! is kept as `<cache>/<repository>:sha256-<hex>.erofs`, an OCI artifact
-//! ([`ARTIFACT_TYPE`]) with three layers: the image, padded for virtio-pmem,
-//! its config and the digests of its chunks. The tag names the source manifest,
+//! ([`ARTIFACT_TYPE`]) with three layers: the image, padded for virtio-pmem and
+//! compressed a chunk at a time, its config and the table of its chunks
+//! ([`ChunkTable`]). The tag names the source manifest,
 //! so an image of one manifest pulled from two registries is cached once, as it
 //! is the same image.
 //!
@@ -26,24 +27,22 @@ use oci_client::secrets::RegistryAuth;
 use tokio::fs::File;
 use tokio::io::{AsyncReadExt, BufWriter};
 
-use super::lazy::{BootTrace, CHUNK, ChunkDigests};
-use super::{ErofsError, ErofsImage, LAYER_WRITE_BUFFER, PMEM_ALIGN, file_name};
+use super::lazy::{BootTrace, ChunkTable};
+use super::{ErofsError, LAYER_WRITE_BUFFER, file_name};
 use crate::oci_config::OciImageConfigDetails;
 use crate::registry::is_not_found;
 
 /// The artifact type of a cached image's manifest.
 pub(super) const ARTIFACT_TYPE: &str = "application/vnd.qarax.erofs.v1";
-/// The layer that is the image.
-const IMAGE_MEDIA_TYPE: &str = "application/vnd.qarax.erofs.image.v1";
+/// The layer that is the image, in zstd frames.
+const IMAGE_MEDIA_TYPE: &str = "application/vnd.qarax.erofs.image.v1+zstd";
 /// The layer that is the image's config: its Env, Entrypoint, Cmd and
 /// WorkingDir, as the node keeps them beside the image.
 const CONFIG_MEDIA_TYPE: &str = "application/vnd.qarax.erofs.config.v1+json";
-/// Per-chunk SHA-256 digests of the image layer, so lazy range reads are
-/// verified before being served to a guest.
-const CHUNK_DIGESTS_MEDIA_TYPE: &str = "application/vnd.qarax.erofs.chunk-digests.v1";
-/// Maximum size of a chunk-digests layer a node accepts: 16 MiB covers up to
-/// 128 GiB of 256 KiB chunks.
-const CHUNK_DIGESTS_MAX_BYTES: i64 = 16 * 1024 * 1024;
+/// The layer that is the table of the image's chunks, as JSON.
+const CHUNK_TABLE_MEDIA_TYPE: &str = "application/vnd.qarax.erofs.chunk-table.v1+json";
+/// The largest chunk table a node takes: that of a 16 GiB image is about 7 MiB.
+const CHUNK_TABLE_MAX_BYTES: i64 = 16 * 1024 * 1024;
 /// The artifact type of a cached image's boot trace.
 const BOOT_TRACE_ARTIFACT_TYPE: &str = "application/vnd.qarax.erofs.boot-trace.v1";
 /// The layer that is the boot trace, as JSON.
@@ -54,7 +53,7 @@ const BOOT_TRACE_MAX_BYTES: i64 = 1024 * 1024;
 /// The config of an artifact that needs none, `{}` (OCI image spec 1.1).
 const EMPTY_MEDIA_TYPE: &str = "application/vnd.oci.empty.v1+json";
 
-/// How much of the image each request of its upload reads from disk.
+/// How much of the layer each request of its upload reads from disk.
 const UPLOAD_READ: usize = 4 * 1024 * 1024;
 
 /// A cache registry, from its URL: `http://host[:port]` is spoken to in
@@ -119,8 +118,7 @@ impl fmt::Display for CacheRegistry {
 pub(super) struct Artifact {
     pub(super) image: OciDescriptor,
     config: OciDescriptor,
-    /// The SHA-256 digests of the image's chunks ([`ChunkDigests`]).
-    pub(super) chunk_digests: OciDescriptor,
+    chunk_table: OciDescriptor,
 }
 
 /// The cached image `reference` names, if the cache has it.
@@ -134,7 +132,7 @@ pub(super) async fn lookup(
     Ok(Some(Artifact {
         image: layer(reference, &manifest, IMAGE_MEDIA_TYPE)?,
         config: layer(reference, &manifest, CONFIG_MEDIA_TYPE)?,
-        chunk_digests: layer(reference, &manifest, CHUNK_DIGESTS_MEDIA_TYPE)?,
+        chunk_table: layer(reference, &manifest, CHUNK_TABLE_MEDIA_TYPE)?,
     }))
 }
 
@@ -245,35 +243,24 @@ pub(super) async fn publish_boot_trace(
     .await
 }
 
-/// Download `artifact` from `reference`: its image to `image`, synced, and
-/// its config, which it returns.
+/// Download the image layer `layer` of the cached image `reference` to
+/// `path`, as it is: compressed.
 pub(super) async fn download(
     client: &Client,
     reference: &Reference,
-    artifact: &Artifact,
-    image: &Path,
-) -> Result<OciImageConfigDetails, ErofsError> {
-    let config = config(client, reference, artifact).await?;
-
-    // pull_blob checks the image against its digest as it writes it.
-    let file = File::create(image).await?;
+    layer: &OciDescriptor,
+    path: &Path,
+) -> Result<(), ErofsError> {
+    // pull_blob checks the layer against its digest as it writes it.
+    let file = File::create(path).await?;
     client
         .pull_blob(
             reference,
-            &artifact.image,
+            layer,
             BufWriter::with_capacity(LAYER_WRITE_BUFFER, file),
         )
         .await
-        .map_err(|e| registry_error(&format!("pull the image of {reference}"), e))?;
-    let file = File::open(image).await?;
-    let size = file.metadata().await?.len();
-    if size == 0 || !size.is_multiple_of(PMEM_ALIGN) {
-        return Err(ErofsError::Registry(format!(
-            "the image of {reference} is {size} bytes, not a whole number of 2 MiB sections"
-        )));
-    }
-    file.sync_all().await?;
-    Ok(config)
+        .map_err(|e| registry_error(&format!("pull the image of {reference}"), e))
 }
 
 /// The config of the cached image `artifact`, from `reference`.
@@ -290,31 +277,40 @@ pub(super) async fn config(
     Ok(serde_json::from_slice(&config)?)
 }
 
-/// The per-chunk SHA-256 digests of the cached image.
-pub(super) async fn chunk_digests(
+/// The table of the chunks of the cached image `artifact`, from
+/// `reference`.
+pub(super) async fn chunk_table(
     client: &Client,
     reference: &Reference,
-    descriptor: &OciDescriptor,
-) -> Result<ChunkDigests, ErofsError> {
-    if descriptor.size > CHUNK_DIGESTS_MAX_BYTES {
+    artifact: &Artifact,
+) -> Result<ChunkTable, ErofsError> {
+    let layer = &artifact.chunk_table;
+    if layer.size > CHUNK_TABLE_MAX_BYTES {
         return Err(ErofsError::Registry(format!(
-            "the chunk digests of {reference} are {} bytes, more than the {CHUNK_DIGESTS_MAX_BYTES} a node takes",
-            descriptor.size
+            "the chunk table of {reference} is {} bytes, more than the {CHUNK_TABLE_MAX_BYTES} a node takes",
+            layer.size
         )));
     }
-    let mut raw = Vec::new();
+    let mut table = Vec::new();
     client
-        .pull_blob(reference, descriptor, &mut raw)
+        .pull_blob(reference, layer, &mut table)
         .await
-        .map_err(|e| registry_error(&format!("pull chunk digests of {reference}"), e))?;
-    ChunkDigests::decode(&raw).map_err(ErofsError::Lazy)
+        .map_err(|e| registry_error(&format!("pull the chunk table of {reference}"), e))?;
+    let table: ChunkTable = serde_json::from_slice(&table)?;
+    table
+        .check()
+        .map_err(|e| ErofsError::Registry(format!("the image of {reference}: {e}")))?;
+    Ok(table)
 }
 
-/// Push `image` to the cache as `reference`.
+/// Push an image to the cache as `reference`: its layer, the file at
+/// `layer`, with the table of the chunks in it and the image's config.
 pub(super) async fn publish(
     client: &Client,
     reference: &Reference,
-    image: &ErofsImage,
+    layer: &Path,
+    table: &ChunkTable,
+    config: &OciImageConfigDetails,
 ) -> Result<(), ErofsError> {
     let empty = push(
         client,
@@ -327,27 +323,24 @@ pub(super) async fn publish(
         client,
         reference,
         CONFIG_MEDIA_TYPE,
-        one_chunk(serde_json::to_vec(&image.config)?),
+        one_chunk(serde_json::to_vec(config)?),
     )
     .await?;
-    let digests = ChunkDigests::compute(image.path.clone(), CHUNK)
-        .await
-        .map_err(ErofsError::Lazy)?;
-    let chunk_digests_layer = push(
+    let table = push(
         client,
         reference,
-        CHUNK_DIGESTS_MEDIA_TYPE,
-        one_chunk(digests.encode()),
+        CHUNK_TABLE_MEDIA_TYPE,
+        one_chunk(serde_json::to_vec(table)?),
     )
     .await?;
-    let file = File::open(&image.path).await?;
-    let image_layer = push(client, reference, IMAGE_MEDIA_TYPE, file_chunks(file)).await?;
+    let layer = File::open(layer).await?;
+    let image = push(client, reference, IMAGE_MEDIA_TYPE, file_chunks(layer)).await?;
     push_manifest(
         client,
         reference,
         ARTIFACT_TYPE,
         empty,
-        vec![image_layer, config, chunk_digests_layer],
+        vec![image, config, table],
     )
     .await
 }
