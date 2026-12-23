@@ -11,6 +11,7 @@ use crate::{
     pagination::{PageQuery, PageRequest},
 };
 use axum::{Extension, Json, extract::Path};
+use common::block_pool::BlockPoolConfig;
 use http::StatusCode;
 pub use qarax_api::storage_pools::{
     AttachPoolHostRequest, CreateDiskRequest, CreateDiskResponse, RegisterLunRequest,
@@ -87,9 +88,7 @@ pub async fn create(
     Json(mut new_pool): Json<NewStoragePool>,
 ) -> Result<(StatusCode, String)> {
     if new_pool.pool_type == storage_pools::StoragePoolType::Block {
-        let block = storage_pools::BlockPoolConfig::parse_new(&new_pool.config)
-            .map_err(crate::errors::Error::UnprocessableEntity)?;
-        new_pool.config["portal"] = block.portal.to_string().into();
+        new_pool.config = serde_json::json!(block_target(new_pool.config)?);
     }
     let id = storage_pools::create(env.pool(), new_pool.clone()).await?;
 
@@ -489,11 +488,19 @@ pub async fn create_disk(
     }
 }
 
-/// Register a pre-existing LUN on an iSCSI (BLOCK) storage pool as a disk object.
+/// The target of a BLOCK pool with this config.
+pub(crate) fn block_target(config: serde_json::Value) -> Result<BlockPoolConfig> {
+    serde_json::from_value(config).map_err(|e| {
+        crate::errors::Error::UnprocessableEntity(format!("invalid BLOCK pool config: {e}"))
+    })
+}
+
+/// Register a pre-existing disk of a BLOCK storage pool's target as a disk object.
 ///
-/// BLOCK pools do not support disk creation because LUNs are pre-provisioned
-/// on the target. Callers create the LUN out of band (e.g. via `targetcli`)
-/// and then register it with qarax so VMs can consume it.
+/// BLOCK pools do not support disk creation because their disks, an iSCSI
+/// target's LUNs or an NVMe subsystem's namespaces, are pre-provisioned on the
+/// target. Callers create one out of band (e.g. via `targetcli`) and then
+/// register it with qarax so VMs can consume it.
 #[utoipa::path(
     post,
     path = "/v1/storage-pools/{pool_id}/luns",
@@ -520,6 +527,11 @@ pub async fn register_lun(
     if pool.pool_type != storage_pools::StoragePoolType::Block {
         return Err(crate::errors::Error::UnprocessableEntity(
             "LUN registration is only valid for BLOCK pools".into(),
+        ));
+    }
+    if !block_target(pool.config)?.can_have_lun(req.lun) {
+        return Err(crate::errors::Error::UnprocessableEntity(
+            "an NVMe namespace's ID is a number from 1 to 4294967294".into(),
         ));
     }
 

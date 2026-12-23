@@ -1,0 +1,10 @@
+# NVMe/TCP target for BLOCK storage pools (compose service nvme-target): the e2e
+# BLOCK tests use it. nvme-target-entrypoint.sh sets up the host kernel's nvmet
+# via the bind-mounted /sys/kernel/config.
+FROM alpine:3.25
+# kmod: busybox's modprobe can't read the compressed modules of the host.
+RUN apk add --no-cache kmod
+COPY e2e/nvme-target-entrypoint.sh /entrypoint.sh
+RUN chmod +x /entrypoint.sh
+EXPOSE 4420
+ENTRYPOINT ["/entrypoint.sh"]

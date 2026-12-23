@@ -228,8 +228,8 @@ if needs_bootc_vm "$@"; then
 	BOOTC_VM_ENABLED=1
 	# The tests that need bootc-vm skip without it.
 	export ENABLE_BOOTC_UPGRADE_E2E=1
-	# iscsi-target: BLOCK pools, which only bootc-vm can log in to.
-	SERVICES+=(bootc-vm iscsi-target)
+	# iscsi-target, nvme-target: BLOCK pools, which only bootc-vm can use.
+	SERVICES+=(bootc-vm iscsi-target nvme-target)
 fi
 
 # The stack's images build in the background while the bootc node VM builds:

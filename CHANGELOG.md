@@ -63,8 +63,8 @@ The first release.
   `/etc/resolv.conf` and `/etc/hosts` hold, its guest resolves names through
   its network's DNS server, and localhost
   ([docs/OCI_IMAGES.md](docs/OCI_IMAGES.md#name-resolution-in-the-guest)).
-- Storage pools: local, NFS (NFSv4) and iSCSI block, with capacity accounting and
-  durable cleanup of the files qarax provisions. A storage object a VM makes
+- Storage pools: local, NFS (NFSv4) and block (an iSCSI target or an NVMe/TCP
+  subsystem), with capacity accounting and durable cleanup of the files qarax provisions. A storage object a VM makes
   for itself, such as the persistent upper disk of a VM booted from an OCI
   image, is deleted with the VM unless something still uses it.
 - Networking: bridged and isolated networks with IPAM, DHCP and DNS,
@@ -194,6 +194,9 @@ These need action if you ran a build from before them:
   gives it, which holds the address and port the node logged in to. A LUN of
   a pool created with a hostname portal can't be used: create the pool again
   with the target's address and register its LUNs again.
+- A BLOCK pool's config has a `transport`, `iscsi` or `nvme_tcp`. Create a pool
+  made without one again, and register its LUNs again. In the CLI,
+  `qarax storage-pool create block` is `create iscsi`.
 - A sandbox pool that forks keeps its seed with `min_ready` 0, and forks a
   sandbox from it on each request, where it used to keep nothing.
 - A sandbox pool that forks lists its seeds in `seeds` (each one's VM, host

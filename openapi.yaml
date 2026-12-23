@@ -1780,11 +1780,12 @@ paths:
     post:
       tags:
       - storage-pools
-      summary: Register a pre-existing LUN on an iSCSI (BLOCK) storage pool as a disk object.
+      summary: Register a pre-existing disk of a BLOCK storage pool's target as a disk object.
       description: |-
-        BLOCK pools do not support disk creation because LUNs are pre-provisioned
-        on the target. Callers create the LUN out of band (e.g. via `targetcli`)
-        and then register it with qarax so VMs can consume it.
+        BLOCK pools do not support disk creation because their disks, an iSCSI
+        target's LUNs or an NVMe subsystem's namespaces, are pre-provisioned on the
+        target. Callers create one out of band (e.g. via `targetcli`) and then
+        register it with qarax so VMs can consume it.
       operationId: register_lun
       parameters:
       - name: pool_id
@@ -6407,7 +6408,9 @@ components:
         lun:
           type: integer
           format: int32
-          description: LUN number exported by the iSCSI target for this disk.
+          description: |-
+            The disk's number on the pool's target: its LUN on an iSCSI target, its
+            namespace ID in an NVMe subsystem.
           minimum: 0
         name:
           type: string
@@ -6415,7 +6418,7 @@ components:
         size_bytes:
           type: integer
           format: int64
-          description: Logical size of the LUN in bytes. Informational (reported back to clients).
+          description: Logical size of the disk in bytes. Informational (reported back to clients).
     RestoreBackupResponse:
       type: object
       required:

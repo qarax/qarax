@@ -36,6 +36,7 @@ use crate::{
     handlers::{
         audit::{AuditEvent, AuditEventExt},
         journal::step,
+        storage_pool::handler::block_target,
     },
     model::{
         audit_log::{AuditAction, AuditResourceType},
@@ -2741,12 +2742,7 @@ async fn build_create_vm_request(env: &App, vm: &Vm) -> Result<CreateVmRequest> 
                     resolved_disks.push(disk_to_disk_config(disk, path, image_format));
                 }
                 storage_pools::StoragePoolType::Block => {
-                    let path = iscsi_by_path(&obj.config).ok_or_else(|| {
-                        crate::errors::Error::UnprocessableEntity(format!(
-                            "Storage object {} has invalid iSCSI config (needs an IP:port portal, an iqn and a lun)",
-                            obj.id
-                        ))
-                    })?;
+                    let path = block_device(pool, obj)?;
                     resolved_disks.push(disk_to_disk_config(disk, path, ProtoImageFormat::Raw));
                 }
             }
@@ -3153,36 +3149,24 @@ async fn disk_config_for_hotplug(
             Ok(disk_to_disk_config(disk, path, image_format))
         }
         storage_pools::StoragePoolType::Block => {
-            let path = iscsi_by_path(&obj.config).ok_or_else(|| {
-                crate::errors::Error::UnprocessableEntity(format!(
-                    "Storage object {} has invalid iSCSI config (needs an IP:port portal, an iqn and a lun)",
-                    obj.id
-                ))
-            })?;
+            let path = block_device(pool, obj)?;
             Ok(disk_to_disk_config(disk, path, ProtoImageFormat::Raw))
         }
     }
 }
 
-/// The link udev makes for a BLOCK storage object's LUN on a node logged in
-/// to its target, named as udev's path_id names it:
-/// `/dev/disk/by-path/ip-<IP>:<port>-iscsi-<iqn>-lun-<N>`, with an IPv6
-/// address unbracketed and a LUN from 256 up in its 64-bit hex form. Returns
-/// `None` unless the config has an `IP:port` portal, an IQN and a LUN.
-fn iscsi_by_path(config: &serde_json::Value) -> Option<String> {
-    let portal: std::net::SocketAddr = config.get("portal")?.as_str()?.parse().ok()?;
-    let iqn = config.get("iqn")?.as_str()?;
-    let lun = u32::try_from(config.get("lun")?.as_u64()?).ok()?;
-    let lun = if lun < 256 {
-        lun.to_string()
-    } else {
-        format!("0x{:04x}{:04x}00000000", lun & 0xffff, lun >> 16)
-    };
-    Some(format!(
-        "/dev/disk/by-path/ip-{}:{}-iscsi-{iqn}-lun-{lun}",
-        portal.ip(),
-        portal.port()
-    ))
+/// The device of `obj`, a disk of the BLOCK pool `pool`, on a node the pool is
+/// attached to.
+fn block_device(
+    pool: &storage_pools::StoragePool,
+    obj: &storage_objects::StorageObject,
+) -> Result<String> {
+    let target = block_target(pool.config.clone())?;
+    let lun = obj.config.get("lun").and_then(serde_json::Value::as_u64);
+    let lun = lun.and_then(|lun| u32::try_from(lun).ok()).ok_or_else(|| {
+        crate::errors::Error::UnprocessableEntity(format!("storage object {} has no lun", obj.id))
+    })?;
+    Ok(target.device(lun))
 }
 
 #[derive(Debug)]
@@ -4766,50 +4750,6 @@ mod tests {
         vm_disks::VmDisk,
     };
     use uuid::Uuid;
-
-    #[test]
-    fn iscsi_by_path_names_luns_as_udev_does() {
-        let iqn = "iqn.2024-01.io.qarax:t";
-        let by_path = |rest: &str| format!("/dev/disk/by-path/ip-{rest}");
-        for (portal, lun, path) in [
-            (
-                "10.0.0.5:3260",
-                0,
-                Some(by_path("10.0.0.5:3260-iscsi-iqn.2024-01.io.qarax:t-lun-0")),
-            ),
-            (
-                "[fd00::5]:3260",
-                7,
-                Some(by_path("fd00::5:3260-iscsi-iqn.2024-01.io.qarax:t-lun-7")),
-            ),
-            (
-                "10.0.0.5:3260",
-                255,
-                Some(by_path(
-                    "10.0.0.5:3260-iscsi-iqn.2024-01.io.qarax:t-lun-255",
-                )),
-            ),
-            (
-                "10.0.0.5:3260",
-                256,
-                Some(by_path(
-                    "10.0.0.5:3260-iscsi-iqn.2024-01.io.qarax:t-lun-0x0100000000000000",
-                )),
-            ),
-            (
-                "10.0.0.5:3260",
-                65537,
-                Some(by_path(
-                    "10.0.0.5:3260-iscsi-iqn.2024-01.io.qarax:t-lun-0x0001000100000000",
-                )),
-            ),
-            // A LUN registered on a pool created before portals had to be IPs.
-            ("iscsi-target:3260", 0, None),
-        ] {
-            let config = serde_json::json!({"portal": portal, "iqn": iqn, "lun": lun});
-            assert_eq!(iscsi_by_path(&config), path, "{portal} lun {lun}");
-        }
-    }
 
     fn make_disk(logical_name: &str) -> VmDisk {
         VmDisk {

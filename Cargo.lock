@@ -866,6 +866,8 @@ dependencies = [
  "opentelemetry-otlp",
  "opentelemetry-semantic-conventions",
  "opentelemetry_sdk",
+ "serde",
+ "serde_json",
  "tracing",
  "tracing-bunyan-formatter",
  "tracing-log 0.2.0",
