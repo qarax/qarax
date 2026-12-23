@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "WITH abandoned AS (\n             DELETE FROM suspended_copies WHERE storage_object_id = $1 AND state = 'COPYING'\n             RETURNING storage_object_id\n         )\n         DELETE FROM storage_objects WHERE id IN (SELECT storage_object_id FROM abandoned)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "090e8814705626245777532197bec667fab572684037979b19dfa1d0276a4427"
+}

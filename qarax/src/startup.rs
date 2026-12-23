@@ -7,7 +7,7 @@ use crate::{
     App,
     configuration::{
         AuthSettings, DatabaseSettings, HaSettings, ImageSettings, SchedulingSettings,
-        VmDefaultsSettings, VmRunSettings,
+        SuspendSettings, VmDefaultsSettings, VmRunSettings,
     },
     handlers::app,
 };
@@ -21,6 +21,7 @@ pub async fn run(
     scheduling: SchedulingSettings,
     vm_run: VmRunSettings,
     images: ImageSettings,
+    suspend: SuspendSettings,
     auth: AuthSettings,
     ha: HaSettings,
     control_plane_architecture: String,
@@ -59,6 +60,11 @@ pub async fn run(
 
     // Spawn background task to delete idle VMs
     tokio::spawn(crate::idle_reaper::start_idle_reaper(a.clone()));
+
+    // Spawn background task to copy suspended VMs where other hosts can wake them
+    if let Some(pool) = suspend.copy_pool {
+        tokio::spawn(crate::suspended_copies::start(a.clone(), pool));
+    }
 
     // Spawn background task to keep the templates' pools filled
     tokio::spawn(crate::template_pool_manager::start_template_pool_manager(

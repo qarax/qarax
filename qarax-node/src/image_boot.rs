@@ -139,13 +139,7 @@ impl ImageBoot {
             .image
             .clone()
             .ok_or_else(|| ImageBootError::InvalidConfig("missing image boot config".into()))?;
-        let cache = image_cfg
-            .cache_registry
-            .as_deref()
-            .filter(|s| !s.is_empty())
-            .map(CacheRegistry::parse)
-            .transpose()
-            .map_err(|e| ImageBootError::InvalidConfig(format!("invalid cache_registry: {e}")))?;
+        let cache = cache_registry(&image_cfg)?;
 
         let (image, pin) = self
             .images
@@ -312,6 +306,37 @@ pub async fn prepare_migration_destination(
         None,
     )
     .await
+}
+
+/// Have the image `config`'s VM runs from, if it runs from one, in this node's
+/// cache, for the VM to be restored from a snapshot, and return the SHA-256 of
+/// the image's bytes: a restored guest goes on reading the image it had.
+pub async fn image_to_restore(
+    image_boot: Option<&ImageBoot>,
+    caps: HypervisorCaps,
+    config: &VmConfig,
+) -> Result<Option<String>, ImageBootError> {
+    let Some(image_cfg) = &config.image else {
+        return Ok(None);
+    };
+    let images = image_boot.ok_or(ImageBootError::Unavailable)?.images();
+    let cache = cache_registry(image_cfg)?;
+    let image = images.import(&image_cfg.image_ref, cache.as_ref()).await?;
+    let mapped = config.pmem.iter().any(|pmem| pmem.id == IMAGE_PMEM_ID);
+    if mapped && !caps.supports_block_device_pmem {
+        images.complete(&image.digest).await?;
+    }
+    Ok(Some(image.image_sha256))
+}
+
+fn cache_registry(image: &node::ImageBoot) -> Result<Option<CacheRegistry>, ImageBootError> {
+    image
+        .cache_registry
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .map(CacheRegistry::parse)
+        .transpose()
+        .map_err(|e| ImageBootError::InvalidConfig(format!("invalid cache_registry: {e}")))
 }
 
 /// Select concrete EROFS transport given user preference, hypervisor caps,

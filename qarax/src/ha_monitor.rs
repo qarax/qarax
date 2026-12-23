@@ -39,7 +39,7 @@ use tracing::{info, warn};
 use uuid::Uuid;
 
 use crate::App;
-use crate::configuration::HaSettings;
+use crate::configuration::{HaSettings, SchedulingSettings};
 use crate::errors::Error;
 use crate::grpc_client::NodeClient;
 use crate::handlers::host::handler::evacuation_scheduling_request;
@@ -520,8 +520,16 @@ async fn failover_target(
 ) -> Result<(Host, Option<hosts::GpuRequest>), Error> {
     let required_pool_ids = shared_disk_pool_ids(env, vm).await?;
     let gpu_request = gpu_request_for_vm(env, vm).await?;
-    let target =
-        pick_failover_host(env, vm, dead_host.id, &required_pool_ids, &gpu_request).await?;
+    let request = evacuation_scheduling_request(env, vm, dead_host.id, gpu_request.clone()).await?;
+    let mut tx = env.pool().begin().await?;
+    let target = pick_host_with_pools_tx(&mut tx, env.scheduling(), request, &required_pool_ids)
+        .await?
+        .ok_or_else(|| {
+            Error::UnprocessableEntity(format!(
+                "no eligible destination host found for VM '{}'",
+                vm.name
+            ))
+        })?;
     Ok((target, gpu_request))
 }
 
@@ -641,7 +649,7 @@ async fn reallocate_vm_gpus(
 
 /// Pool IDs backing the VM's disks. Errors if any of them is not on shared
 /// storage — such disks cannot be reattached on another host.
-async fn shared_disk_pool_ids(env: &App, vm: &Vm) -> Result<Vec<Uuid>, Error> {
+pub(crate) async fn shared_disk_pool_ids(env: &App, vm: &Vm) -> Result<Vec<Uuid>, Error> {
     let db_disks = vm_disks::list_by_vm(env.pool(), vm.id).await?;
     let so_ids: Vec<Uuid> = db_disks
         .iter()
@@ -673,51 +681,24 @@ async fn shared_disk_pool_ids(env: &App, vm: &Vm) -> Result<Vec<Uuid>, Error> {
     Ok(pool_ids)
 }
 
-/// Pick a destination host for the VM, excluding the dead host and any
-/// candidate that does not have all required storage pools attached.
-async fn pick_failover_host(
-    env: &App,
-    vm: &Vm,
-    dead_host_id: Uuid,
+/// Pick a host for `request` that has all of the storage pools
+/// `required_pool_ids` attached. It stays locked until `tx` ends.
+pub(crate) async fn pick_host_with_pools_tx(
+    tx: &mut Transaction<'_, Postgres>,
+    scheduling: &SchedulingSettings,
+    mut request: hosts::SchedulingRequest,
     required_pool_ids: &[Uuid],
-    gpu_request: &Option<hosts::GpuRequest>,
-) -> Result<Host, Error> {
-    let base_request =
-        evacuation_scheduling_request(env, vm, dead_host_id, gpu_request.clone()).await?;
-    let mut excluded_host_ids = base_request.excluded_host_ids.clone();
-
-    loop {
-        let mut tx = env.pool().begin().await?;
-        let candidate = hosts::pick_host_tx(
-            &mut tx,
-            &hosts::SchedulingRequest {
-                excluded_host_ids: excluded_host_ids.clone(),
-                ..base_request.clone()
-            },
-            env.scheduling(),
-        )
-        .await?;
-        drop(tx);
-
-        let Some(candidate) = candidate else {
-            return Err(Error::UnprocessableEntity(format!(
-                "no eligible destination host found for VM '{}'",
-                vm.name
-            )));
-        };
-
-        let mut has_all_pools = true;
+) -> Result<Option<Host>, sqlx::Error> {
+    'candidates: while let Some(candidate) = hosts::pick_host_tx(tx, &request, scheduling).await? {
         for pool_id in required_pool_ids {
-            if !storage_pools::host_has_pool(env.pool(), candidate.id, *pool_id).await? {
-                has_all_pools = false;
-                break;
+            if !storage_pools::host_has_pool(tx.as_mut(), candidate.id, *pool_id).await? {
+                request.excluded_host_ids.push(candidate.id);
+                continue 'candidates;
             }
         }
-        if has_all_pools {
-            return Ok(candidate);
-        }
-        excluded_host_ids.push(candidate.id);
+        return Ok(Some(candidate));
     }
+    Ok(None)
 }
 
 #[cfg(test)]

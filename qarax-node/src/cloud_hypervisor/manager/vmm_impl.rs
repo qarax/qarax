@@ -86,6 +86,10 @@ impl crate::vmm::VmmManager for VmManager {
         VmManager::is_suspended(self, vm_id)
     }
 
+    fn suspended_vm(&self, vm_id: &str) -> crate::vmm::suspended_copy::SuspendedVm {
+        VmManager::suspended_vm(self, vm_id)
+    }
+
     async fn recover_vms(&self) {
         VmManager::recover_vms(self).await
     }

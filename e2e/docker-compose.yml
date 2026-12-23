@@ -171,6 +171,8 @@ services:
       SCHEDULING_DISK_HEADROOM_BYTES: ${SCHEDULING_DISK_HEADROOM_BYTES:-1073741824}
       # Hosts share the EROFS images they build through the test registry.
       IMAGES_REGISTRY_URL: ${IMAGES_REGISTRY_URL:-http://registry:5000}
+      # A pool that test_suspended_copies.py makes.
+      SUSPEND_COPY_POOL: ${SUSPEND_COPY_POOL:-e2e-suspended-copies}
       # Short HA windows so the failover e2e tests complete quickly; a
       # failover tried before the NFS server's lease ran out (15 s,
       # nfs-entrypoint.sh) is tried again soon.

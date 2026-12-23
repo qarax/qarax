@@ -1,6 +1,7 @@
 use futures::{Stream, StreamExt};
+use prost::Message;
 use std::net::Ipv4Addr;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
@@ -11,6 +12,7 @@ use tracing::{debug, error, info, instrument, warn};
 use crate::cloud_hypervisor::VmManager;
 use crate::erofs::CacheRegistry;
 use crate::firecracker::FirecrackerManager;
+use crate::image_boot::{self, HypervisorCaps};
 use crate::networking::{
     Ipv4Cidr,
     dhcp::{DhcpNetwork, Reservations},
@@ -19,21 +21,23 @@ use crate::networking::{
     nic_mac, parse_mac,
 };
 use crate::rpc::node::NetConfig;
+use crate::rpc::node::return_suspended_vm_response::Outcome;
 use crate::rpc::node::{
     AddDiskDeviceRequest, AddNetworkDeviceRequest, AttachNetworkRequest, AttachNetworkResponse,
     AttachStoragePoolRequest, AttachStoragePoolResponse, ConsoleInput, ConsoleLogResponse,
-    ConsoleOutput, DeleteSnapshotRequest, DetachNetworkRequest, DetachNetworkResponse,
-    DetachStoragePoolRequest, DeviceCounters, Fork, ForkSnapshotRequest, ForkVmRequest, GpuInfo,
-    GuestCallInput, GuestCallOutput, HypervisorType, ImportErofsImageRequest,
-    ImportErofsImageResponse, NodeInfo, NumaNode, PreflightCheck, PreflightImageRequest,
-    PreflightImageResponse, ProbeImageFormatRequest, ProbeImageFormatResponse,
-    ReceiveMigrationRequest, ReceiveMigrationResponse, RemoveDeviceRequest, ResizeDiskRequest,
-    ResizeVmRequest, RestoreVmRequest, SendMigrationRequest, SnapshotVmRequest, StoragePoolKind,
-    SyncNetworkIsolationRequest, SyncVmPolicyRequest, SyncVpcOverlaysRequest, VmConfig, VmCounters,
-    VmId, VmMemory, VmNetworkPolicy, VmState, WaitForGuestAgentRequest, WakeVmRequest,
-    guest_call_input, vm_service_server::VmService,
+    ConsoleOutput, CopySuspendedVmRequest, DeleteSnapshotRequest, DetachNetworkRequest,
+    DetachNetworkResponse, DetachStoragePoolRequest, DeviceCounters, Fork, ForkSnapshotRequest,
+    ForkVmRequest, GpuInfo, GuestCallInput, GuestCallOutput, HypervisorType,
+    ImportErofsImageRequest, ImportErofsImageResponse, NodeInfo, NumaNode, PreflightCheck,
+    PreflightImageRequest, PreflightImageResponse, ProbeImageFormatRequest,
+    ProbeImageFormatResponse, ReceiveMigrationRequest, ReceiveMigrationResponse,
+    RemoveDeviceRequest, ResizeDiskRequest, ResizeVmRequest, RestoreVmRequest,
+    ReturnSuspendedVmRequest, ReturnSuspendedVmResponse, SendMigrationRequest, SnapshotVmRequest,
+    StoragePoolKind, SyncNetworkIsolationRequest, SyncVmPolicyRequest, SyncVpcOverlaysRequest,
+    TakeSuspendedVmRequest, VmConfig, VmCounters, VmId, VmMemory, VmNetworkPolicy, VmState,
+    WaitForGuestAgentRequest, WakeVmRequest, guest_call_input, vm_service_server::VmService,
 };
-use crate::vmm::{VmmError, VmmManager, guest_agent};
+use crate::vmm::{VmmError, VmmManager, guest_agent, suspended_copy};
 use common::cpu_list::expand_cpu_list;
 
 /// Give each fork's NICs MACs of their own.
@@ -323,6 +327,22 @@ impl VmServiceImpl {
             firewall_status(node_vms.sync_nic_firewall().await, false)?;
         }
         Ok(())
+    }
+
+    /// See [`image_boot::image_to_restore`].
+    async fn image_to_restore(
+        &self,
+        hypervisor: i32,
+        config: &VmConfig,
+    ) -> Result<Option<String>, Status> {
+        let caps = match HypervisorType::try_from(hypervisor) {
+            Ok(HypervisorType::Firecracker) => HypervisorCaps::FIRECRACKER,
+            _ => HypervisorCaps::CLOUD_HYPERVISOR,
+        };
+        let image_boot = self.ch_manager.image_boot().map(Arc::as_ref);
+        image_boot::image_to_restore(image_boot, caps, config)
+            .await
+            .map_err(|e| Status::internal(e.to_string()))
     }
 
     /// Run a unit-returning VM operation, logging start/success/failure uniformly.
@@ -623,10 +643,109 @@ impl VmService for VmServiceImpl {
         Ok(Response::new(()))
     }
 
+    async fn copy_suspended_vm(
+        &self,
+        request: Request<CopySuspendedVmRequest>,
+    ) -> Result<Response<()>, Status> {
+        let req = request.into_inner();
+        info!("Copying suspended VM {} to {}", req.vm_id, req.dir);
+        let dir = copy_dir(&req.dir)?;
+        let manager = self.manager_for_create(req.hypervisor)?;
+        if !manager.is_suspended(&req.vm_id) {
+            return Err(Status::not_found(format!(
+                "VM {} is not suspended here",
+                req.vm_id
+            )));
+        }
+        let vm = manager.suspended_vm(&req.vm_id);
+        let config = tokio::fs::read(&vm.config)
+            .await
+            .map_err(|e| Status::internal(format!("read {}: {e}", vm.config.display())))?;
+        let image = self
+            .image_to_restore(req.hypervisor, &decode_config(&config)?)
+            .await?;
+        suspended_copy::copy(vm, image, dir).await.map_err(|e| {
+            error!("Failed to copy suspended VM {}: {e}", req.vm_id);
+            map_vmm_error(e)
+        })?;
+        info!("Suspended VM {} copied to {}", req.vm_id, req.dir);
+        Ok(Response::new(()))
+    }
+
+    async fn take_suspended_vm(
+        &self,
+        request: Request<TakeSuspendedVmRequest>,
+    ) -> Result<Response<()>, Status> {
+        let mut req = request.into_inner();
+        info!("Taking suspended VM {} from {}", req.vm_id, req.dir);
+        let dir = copy_dir(&req.dir)?;
+        let manager = self.manager_for_create(req.hypervisor)?;
+        if is_live(manager.as_ref(), &req.vm_id).await {
+            return Err(Status::already_exists(format!(
+                "VM {} already exists",
+                req.vm_id
+            )));
+        }
+        let vm = manager.suspended_vm(&req.vm_id);
+        let unreadable = |e| Status::internal(format!("read the copy in {}: {e}", req.dir));
+        let config = suspended_copy::config(&vm, &dir)
+            .await
+            .map_err(unreadable)?;
+        let mut config = decode_config(&config)?;
+        let suspended_with = suspended_copy::image_sha256(&dir)
+            .await
+            .map_err(unreadable)?;
+        if self.image_to_restore(req.hypervisor, &config).await? != suspended_with {
+            return Err(Status::failed_precondition(format!(
+                "this node's EROFS image of VM {} differs from the one it was suspended with",
+                req.vm_id
+            )));
+        }
+        assign_nic_macs(&req.vm_id, &mut req.networks);
+        config.networks = req.networks;
+        // It was one on the node that suspended the VM.
+        config.numa_placement = None;
+        suspended_copy::take(vm, config.encode_to_vec(), dir)
+            .await
+            .map_err(|e| {
+                error!("Failed to take suspended VM {}: {e}", req.vm_id);
+                map_vmm_error(e)
+            })?;
+        info!("VM {} is suspended here now", req.vm_id);
+        Ok(Response::new(()))
+    }
+
+    async fn return_suspended_vm(
+        &self,
+        request: Request<ReturnSuspendedVmRequest>,
+    ) -> Result<Response<ReturnSuspendedVmResponse>, Status> {
+        let req = request.into_inner();
+        let manager = self.manager_for_create(req.hypervisor)?;
+        let vm = manager.suspended_vm(&req.vm_id);
+        // The snapshot it was taken with goes just before its guest runs, so
+        // only one that is still there tells that the guest hasn't.
+        let outcome = if is_live(manager.as_ref(), &req.vm_id).await {
+            Outcome::Ran
+        } else if suspended_copy::memory_in_pool(&vm).await.is_some() {
+            manager.delete_vm(&req.vm_id).await.map_err(map_vmm_error)?;
+            Outcome::Returned
+        } else if manager.is_suspended(&req.vm_id) {
+            Outcome::Suspended
+        } else {
+            Outcome::Ran
+        };
+        info!("Asked to return VM {}: {outcome:?}", req.vm_id);
+        Ok(Response::new(ReturnSuspendedVmResponse {
+            outcome: outcome.into(),
+        }))
+    }
+
     async fn wake_vm(&self, request: Request<WakeVmRequest>) -> Result<Response<()>, Status> {
         let req = request.into_inner();
         info!("Waking VM {}", req.vm_id);
         let manager = self.manager_for_create(req.hypervisor)?;
+        // Read now: what names it is gone once the VM runs.
+        let pool_memory = suspended_copy::memory_in_pool(&manager.suspended_vm(&req.vm_id)).await;
         manager.wake_vm(&req.vm_id).await.map_err(|e| {
             error!("Failed to wake VM {}: {}", req.vm_id, e);
             map_vmm_error(e)
@@ -665,6 +784,9 @@ impl VmService for VmServiceImpl {
                 firewall_status(node_vms.sync_nic_firewall().await, false)?;
             }
             return Err(status);
+        }
+        if let Some(memory) = pool_memory {
+            tokio::spawn(suspended_copy::read_memory(memory));
         }
         info!("VM {} woken", req.vm_id);
         Ok(Response::new(()))
@@ -1449,7 +1571,7 @@ impl VmService for VmServiceImpl {
             };
 
             if !exists {
-                crate::networking::bridge::create_bridge(&req.bridge_name)
+                crate::networking::bridge::create_bridge(&req.bridge_name, gateway)
                     .await
                     .map_err(|e| Status::internal(format!("Failed to create bridge: {}", e)))?;
             }
@@ -1934,6 +2056,29 @@ fn disk_usage(path: &std::path::Path) -> (i64, i64) {
         }
         Err(_) => (0, 0),
     }
+}
+
+/// Whether a hypervisor process of `manager` has `vm_id`, as far as it can tell.
+async fn is_live(manager: &dyn VmmManager, vm_id: &str) -> bool {
+    !matches!(
+        manager.get_vm_info(vm_id).await,
+        Err(VmmError::VmNotFound(_))
+    )
+}
+
+/// The directory `dir`, a request's, of a suspended VM's copy.
+#[allow(clippy::result_large_err)]
+fn copy_dir(dir: &str) -> Result<PathBuf, Status> {
+    crate::snapshot::snapshot_dir(dir)
+        .map(Path::to_path_buf)
+        .map_err(|why| Status::invalid_argument(format!("{dir}: {why}")))
+}
+
+/// A VM's persisted config.
+#[allow(clippy::result_large_err)]
+fn decode_config(config: &[u8]) -> Result<VmConfig, Status> {
+    VmConfig::decode(config)
+        .map_err(|e| Status::internal(format!("invalid persisted VM config: {e}")))
 }
 
 fn map_vmm_error(e: VmmError) -> Status {

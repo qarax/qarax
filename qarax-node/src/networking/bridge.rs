@@ -151,14 +151,23 @@ async fn find_bridge_member(handle: &Handle, bridge_name: &str) -> Result<String
 
 use super::validate_iface_name;
 
-/// Create a Linux bridge device and bring it up.
-pub async fn create_bridge(name: &str) -> Result<()> {
+/// Create the Linux bridge of the network whose gateway is `gateway`, and
+/// bring it up.
+///
+/// Its MAC is the gateway's to the guests on it, who go on using the one they
+/// know for a while: when they wake from being suspended, and when they move to
+/// another host. A bridge without one of its own takes a port's, another each
+/// time a VM's TAP comes or goes, so it gets one that is the same on each host.
+pub async fn create_bridge(name: &str, gateway: Ipv4Addr) -> Result<()> {
     info!("Creating bridge: {name}");
     let handle = netlink_handle().await?;
+    let [a, b, c, d] = gateway.octets();
+    // Locally administered, and not what `nic_mac` gives a NIC.
+    let mac = vec![0x06, 0x00, a, b, c, d];
 
     handle
         .link()
-        .add(LinkBridge::new(name).build())
+        .add(LinkBridge::new(name).address(mac).build())
         .execute()
         .await
         .with_context(|| format!("Failed to create bridge {name}"))?;

@@ -134,6 +134,18 @@ pub struct ImageSettings {
     pub registry_url: Option<String>,
 }
 
+/// Where suspended VMs are kept besides their hosts' disks.
+#[derive(Debug, Clone, Default, serde::Deserialize)]
+pub struct SuspendSettings {
+    /// The name of an NFS storage pool that hosts copy the VMs they suspended
+    /// to, for another host that has the pool to wake one whose own is down or
+    /// full. Only VMs whose disks are all on shared storage are copied, each
+    /// about the size of the memory its guest uses. Unset, a suspended VM
+    /// wakes only where it was suspended. Overridden by SUSPEND_COPY_POOL.
+    #[serde(default)]
+    pub copy_pool: Option<String>,
+}
+
 #[derive(Debug, Clone, serde::Deserialize, serde::Serialize, utoipa::ToSchema)]
 pub struct VmRunSettings {
     #[serde(default = "default_reaper_interval_secs")]
@@ -237,6 +249,8 @@ pub struct Settings {
     pub vm_run: VmRunSettings,
     #[serde(default)]
     pub images: ImageSettings,
+    #[serde(default)]
+    pub suspend: SuspendSettings,
     #[serde(default)]
     pub ha: HaSettings,
     #[serde(default)]
@@ -363,6 +377,12 @@ pub fn get_configuration() -> Result<Settings, config::ConfigError> {
         .set_override_option(
             "images.registry_url",
             std::env::var("IMAGES_REGISTRY_URL")
+                .ok()
+                .filter(|s| !s.is_empty()),
+        )?
+        .set_override_option(
+            "suspend.copy_pool",
+            std::env::var("SUSPEND_COPY_POOL")
                 .ok()
                 .filter(|s| !s.is_empty()),
         )?

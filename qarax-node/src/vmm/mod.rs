@@ -20,6 +20,7 @@ pub mod guest_agent;
 pub mod memory;
 pub mod seed;
 pub mod suspend;
+pub mod suspended_copy;
 pub(crate) mod vms;
 
 /// How long a VMM gets to answer a request it serves at once (its VM's
@@ -206,6 +207,9 @@ pub trait VmmManager: Send + Sync + 'static {
 
     /// Whether `vm_id` is suspended on this node, or woken and not resumed.
     fn is_suspended(&self, vm_id: &str) -> bool;
+
+    /// Where this node has `vm_id` while it is suspended.
+    fn suspended_vm(&self, vm_id: &str) -> suspended_copy::SuspendedVm;
 
     // ── Recovery ────────────────────────────────────────────────────────────
 

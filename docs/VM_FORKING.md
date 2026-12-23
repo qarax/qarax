@@ -302,7 +302,8 @@ them those the guest freed and gave back to the host.
 
 A call to its guest (`exec`, the process and file routes), a keepalive or a
 resume (`qarax vm resume`) wakes it on its host, if the host is up and has
-room for it (a 503 otherwise): its node restores the snapshot as it restores a
+room for it (a 503 otherwise, unless another host can: see "Waking on another
+host"): its node restores the snapshot as it restores a
 fork's, paused, filters its NICs and resumes it, and the guest agent sets its
 clock and reseeds its random generator. It maps the snapshot's memory
 copy-on-write, so it wakes as fast as a fork starts, and reads the pages back
@@ -315,6 +316,36 @@ suspended.
 A suspended VM stays so until it is woken or deleted. It can't be started,
 stopped or migrated, and a host with one can't be evacuated. The NICs, disks
 and VMs that can't be forked can't be suspended either, for the same reasons.
+
+### Waking on another host
+
+A suspended VM is on its host's disk, so it is out of reach while that host is
+down. With `suspend.copy_pool` in the control plane's configuration
+(`SUSPEND_COPY_POOL`), the name of an NFS storage pool, hosts copy the VMs they
+suspend to it, and a VM whose host is down, doesn't answer or has no room when
+it is woken wakes on another host that has the pool, the VM's storage pools and
+its networks.
+
+- The copy is made in the background, some seconds after the VM is suspended:
+  neither the suspend nor a wake waits for it. It is a storage object named
+  `suspended-<VM ID>`, about the size of the snapshot on the host. It goes when
+  the VM wakes on its own host, or, on another, once the VM is suspended again
+  or stops: until then its memory is read from there.
+- The other host maps the copy's memory over NFS, so the VM runs before its
+  memory has come over the network, and reads the rest in the background.
+  Expect about a second until the guest answers on a 1 Gbit/s network, against
+  a few tenths of a second on its own host.
+- Only VMs that are all in reach of another host are copied: those with a GPU,
+  a disk in a `local` pool, or an OCI image's writes on an ephemeral upper disk
+  aren't, and wake only where they were suspended.
+- The hosts need CPUs with the same features, as for a live migration, and for
+  a VM of an OCI image the same EROFS image of it, which they have when they
+  share images (`images.registry_url`, see [OCI_IMAGES.md](OCI_IMAGES.md)). If
+  the other host can't restore the VM, the VM stays suspended on its own host.
+- The VM keeps its addresses, and its gateway on an isolated network is the same
+  to it, down to its MAC.
+- The host the VM left removes its files of it at once, or, if it is down, when
+  the HA monitor first sees it back.
 
 ## Pools that fork
 

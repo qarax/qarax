@@ -289,6 +289,24 @@ async fn insert_object(
     .await
 }
 
+/// [`create_managed_owned_by_vm_returning`] inside the caller's transaction.
+pub async fn create_managed_owned_by_vm_tx(
+    tx: &mut PgTransaction<'_>,
+    new_object: NewStorageObject,
+    host_id: Uuid,
+    vm_id: Uuid,
+) -> Result<StorageObject, sqlx::Error> {
+    let resolved = resolve_new_object(tx.as_mut(), &new_object).await?;
+    insert_resolved(
+        tx.as_mut(),
+        resolved,
+        new_object,
+        Some(vec![host_id]),
+        Some(vm_id),
+    )
+    .await
+}
+
 /// Make `fork_vm_id`'s copy of disk object `object`: a new disk named `name`
 /// in the same pool, of the same size and format, owned by the fork. Its file
 /// is qarax's to remove: qarax-node makes it on `host_id`, copying the
@@ -313,15 +331,7 @@ pub async fn create_disk_copy_for_fork_tx(
         config,
         parent_id: None,
     };
-    let resolved = resolve_new_object(tx.as_mut(), &new_object).await?;
-    insert_resolved(
-        tx.as_mut(),
-        resolved,
-        new_object,
-        Some(vec![host_id]),
-        Some(fork_vm_id),
-    )
-    .await
+    create_managed_owned_by_vm_tx(tx, new_object, host_id, fork_vm_id).await
 }
 
 async fn insert_resolved<'e>(

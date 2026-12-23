@@ -20,6 +20,7 @@ use crate::vmm::VmmError;
 use crate::vmm::fork::{blocking, check_forkable, send_fork_notice};
 use crate::vmm::memory::{listening_pid, mapped_pages, read_ahead};
 use crate::vmm::suspend::{self, Taking};
+use crate::vmm::suspended_copy::SuspendedVm;
 
 /// The file of a Cloud Hypervisor snapshot that holds the VM's memory.
 const MEMORY_FILE: &str = "memory-ranges";
@@ -32,6 +33,16 @@ impl VmManager {
 
     pub(super) fn is_suspended(&self, vm_id: &str) -> bool {
         self.suspended_dir(vm_id).is_dir()
+    }
+
+    /// See [`crate::vmm::VmmManager::suspended_vm`].
+    pub(super) fn suspended_vm(&self, vm_id: &str) -> SuspendedVm {
+        SuspendedVm {
+            snapshot: self.suspended_dir(vm_id),
+            memory: MEMORY_FILE,
+            config: self.config_path(vm_id),
+            optional: [self.cloud_init_seed_path(vm_id), self.initramfs_path(vm_id)],
+        }
     }
 
     /// Suspend `vm_id` (see [`crate::vmm::VmmManager::suspend_vm`]).

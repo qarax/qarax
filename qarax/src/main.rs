@@ -80,6 +80,7 @@ async fn main() -> std::io::Result<()> {
         scheduling,
         vm_run,
         configuration.images.clone(),
+        configuration.suspend.clone(),
         configuration.auth.clone(),
         configuration.ha.clone(),
         default_control_plane_architecture(),

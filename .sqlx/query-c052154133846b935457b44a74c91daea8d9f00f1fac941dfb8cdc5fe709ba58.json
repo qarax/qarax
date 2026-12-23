@@ -1,0 +1,28 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT storage_object_id FROM suspended_copies WHERE vm_id = $1 AND state = 'READY'",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "storage_object_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "suspended_copies",
+            "name": "storage_object_id"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "c052154133846b935457b44a74c91daea8d9f00f1fac941dfb8cdc5fe709ba58"
+}

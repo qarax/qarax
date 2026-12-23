@@ -1,7 +1,8 @@
 //! A qarax-node that forks VMs and does little else, for what the control
 //! plane does around a fork: it answers ForkVM and ForkSeed, keeping each
-//! request, pauses and resumes VMs, suspends and wakes them, keeping each
-//! request, unless told to fail to wake them, refuses to snapshot or
+//! request, pauses and resumes VMs, suspends and wakes them, and copies and
+//! takes suspended ones, keeping each request, unless told to fail to wake
+//! them, refuses to snapshot or
 //! checkpoint them for [`SNAPSHOT_REFUSAL`] unless told to take snapshots,
 //! restores them, and refuses every other call. It also answers
 //! ImportErofsImage with [`EROFS_PINNED_REF`], and keeps each CreateVM
@@ -26,6 +27,7 @@ use qarax::grpc_client::node::{
     self,
     file_transfer_service_server::{FileTransferService, FileTransferServiceServer},
     guest_call_input,
+    return_suspended_vm_response::Outcome,
     vm_service_server::{VmService, VmServiceServer},
 };
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
@@ -64,6 +66,9 @@ pub struct ForkingNode {
     sent_migrations: Arc<Mutex<Vec<node::SendMigrationRequest>>>,
     suspended: Arc<Mutex<Vec<String>>>,
     woken: Arc<Mutex<Vec<node::WakeVmRequest>>>,
+    copied: Arc<Mutex<Vec<node::CopySuspendedVmRequest>>>,
+    taken: Arc<Mutex<Vec<node::TakeSuspendedVmRequest>>>,
+    return_outcome: Arc<Mutex<Option<Outcome>>>,
     checkpoints: Arc<Mutex<Vec<node::SnapshotVmRequest>>>,
     policies: Arc<Mutex<Vec<node::SyncVmPolicyRequest>>>,
     connections: Arc<AtomicUsize>,
@@ -184,6 +189,16 @@ impl ForkingNode {
         self.woken.lock().unwrap().clone()
     }
 
+    /// The CopySuspendedVM requests it has answered, oldest first.
+    pub fn copied(&self) -> Vec<node::CopySuspendedVmRequest> {
+        self.copied.lock().unwrap().clone()
+    }
+
+    /// The TakeSuspendedVM requests it has answered, oldest first.
+    pub fn taken(&self) -> Vec<node::TakeSuspendedVmRequest> {
+        self.taken.lock().unwrap().clone()
+    }
+
     /// The SyncVmPolicy requests it has taken, oldest first.
     pub fn policies(&self) -> Vec<node::SyncVmPolicyRequest> {
         self.policies.lock().unwrap().clone()
@@ -258,6 +273,13 @@ impl ForkingNode {
     /// Fail to wake the VMs it is told to.
     pub fn fail_wakes(&self) {
         self.fails_wakes.store(true, Ordering::SeqCst);
+    }
+
+    /// Fail to wake the VMs it is told to, and then say with `outcome` what
+    /// became of them, or not answer that either.
+    pub fn fail_wakes_with(&self, outcome: Option<Outcome>) {
+        self.fail_wakes();
+        *self.return_outcome.lock().unwrap() = outcome;
     }
 
     /// Take the snapshots and checkpoints it is asked for.
@@ -383,6 +405,9 @@ pub async fn add_forking_node_at(app: &TestApp, name: &str, address: &str) -> (U
         sent_migrations: Default::default(),
         suspended: Default::default(),
         woken: Default::default(),
+        copied: Default::default(),
+        taken: Default::default(),
+        return_outcome: Default::default(),
         checkpoints: Default::default(),
         policies: Default::default(),
         connections: Default::default(),
@@ -561,6 +586,33 @@ vm_service! {
             }
             self.woken.lock().unwrap().push(request.into_inner());
             Ok(Response::new(()))
+        }
+
+        async fn copy_suspended_vm(
+            &self,
+            request: Request<node::CopySuspendedVmRequest>,
+        ) -> Result<Response<()>, Status> {
+            self.copied.lock().unwrap().push(request.into_inner());
+            Ok(Response::new(()))
+        }
+
+        async fn take_suspended_vm(
+            &self,
+            request: Request<node::TakeSuspendedVmRequest>,
+        ) -> Result<Response<()>, Status> {
+            self.taken.lock().unwrap().push(request.into_inner());
+            Ok(Response::new(()))
+        }
+
+        async fn return_suspended_vm(
+            &self,
+            _: Request<node::ReturnSuspendedVmRequest>,
+        ) -> Result<Response<node::ReturnSuspendedVmResponse>, Status> {
+            let outcome = *self.return_outcome.lock().unwrap();
+            let outcome = outcome.ok_or_else(|| Status::unavailable("the node went away"))?;
+            Ok(Response::new(node::ReturnSuspendedVmResponse {
+                outcome: outcome.into(),
+            }))
         }
 
         async fn checkpoint_vm(

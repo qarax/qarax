@@ -14,7 +14,7 @@ use std::{
 use ::common::telemtry::{get_subscriber, init_subscriber};
 use qarax::{
     configuration::{
-        AuthSettings, DatabaseSettings, HaSettings, default_control_plane_architecture,
+        AuthSettings, DatabaseSettings, Settings, default_control_plane_architecture,
         get_configuration,
     },
     grpc_client::NodeTls,
@@ -119,6 +119,20 @@ pub async fn spawn_app_with_auth(auth: AuthSettings) -> TestApp {
     spawn(auth, PgPoolOptions::new(), |_| {}).await
 }
 
+/// Spawns the control plane, with authentication disabled, whose hosts copy
+/// their suspended VMs to the storage pool named "copies".
+pub async fn spawn_app_copying_suspended_vms() -> TestApp {
+    spawn(
+        AuthSettings {
+            enabled: false,
+            tokens: vec![],
+        },
+        PgPoolOptions::new(),
+        |configuration| configuration.suspend.copy_pool = Some("copies".to_string()),
+    )
+    .await
+}
+
 /// Spawns the control plane, with authentication disabled, whose HA monitor
 /// looks at the down hosts every second, fails over the VMs a storage lease
 /// fences from one that has been down for a second, and tries a VM again only
@@ -130,7 +144,7 @@ pub async fn spawn_app_with_ha_every_second() -> TestApp {
             tokens: vec![],
         },
         PgPoolOptions::new(),
-        |ha| {
+        |Settings { ha, .. }| {
             ha.check_interval_seconds = 1;
             ha.failover_grace_seconds = 1;
             ha.retry_cooldown_seconds = 3600;
@@ -156,14 +170,10 @@ pub async fn spawn_app_on_one_connection() -> TestApp {
     .await
 }
 
-async fn spawn(
-    auth: AuthSettings,
-    app_pool: PgPoolOptions,
-    tune_ha: fn(&mut HaSettings),
-) -> TestApp {
+async fn spawn(auth: AuthSettings, app_pool: PgPoolOptions, tune: fn(&mut Settings)) -> TestApp {
     LazyLock::force(&TRACING);
     let mut configuration = get_configuration().expect("Failed to read configuration");
-    tune_ha(&mut configuration.ha);
+    tune(&mut configuration);
     configuration.database.name = Uuid::new_v4().to_string();
     let pool = configure_database(&configuration.database).await;
 
@@ -197,6 +207,7 @@ async fn spawn(
                 configuration.scheduling,
                 configuration.vm_run,
                 configuration.images,
+                configuration.suspend,
                 auth,
                 configuration.ha,
                 default_control_plane_architecture(),
@@ -268,8 +279,9 @@ impl Drop for TestApp {
     }
 }
 
-/// 127.0.0.1 is a fake node's: the address its certificate names.
-static NEXT_HOST: AtomicU8 = AtomicU8::new(2);
+/// 127.0.0.1 and 127.0.0.2 are fake nodes': the addresses their certificates
+/// name.
+static NEXT_HOST: AtomicU8 = AtomicU8::new(3);
 
 /// Registers a host through the API. Each host gets its own loopback address
 /// (`hosts.address` is unique) and port 1, where no qarax-node listens, so node

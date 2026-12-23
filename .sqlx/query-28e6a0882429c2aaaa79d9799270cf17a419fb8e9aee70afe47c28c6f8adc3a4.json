@@ -1,0 +1,26 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT storage_object_id FROM suspended_copies WHERE state = 'COPYING'",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "storage_object_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "suspended_copies",
+            "name": "storage_object_id"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "28e6a0882429c2aaaa79d9799270cf17a419fb8e9aee70afe47c28c6f8adc3a4"
+}

@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE suspended_copies SET state = 'READY' WHERE storage_object_id = $1",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "700eadd9f0939d032fb541bb80c7a359f4b589a69ba4c4cf5a707b8a736c5ea4"
+}
