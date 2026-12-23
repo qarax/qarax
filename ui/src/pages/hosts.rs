@@ -9,12 +9,23 @@ use crate::{
     widgets,
 };
 use gpui::{
-    AnyElement, BoxShadow, Context, Div, FontWeight, IntoElement, ParentElement, Styled, div,
-    prelude::*, px, relative,
+    AnyElement, Context, Div, FontWeight, IntoElement, ParentElement, Styled, div, prelude::*, px,
+    relative,
 };
 use qarax_api::{hosts::HostStatus, vms::Vm};
+use uuid::Uuid;
 
-pub fn render(store: &Store, fleet: &Fleet, colors: &Colors, cx: &Context<Shell>) -> AnyElement {
+/// Where the first host is among the page's sections, for scrolling to one.
+pub const FIRST: usize = 1;
+
+pub fn render(
+    shell: &Shell,
+    store: &Store,
+    fleet: &Fleet,
+    selected: Option<Uuid>,
+    colors: &Colors,
+    cx: &Context<Shell>,
+) -> AnyElement {
     let up = fleet
         .hosts
         .iter()
@@ -24,39 +35,46 @@ pub fn render(store: &Store, fleet: &Fleet, colors: &Colors, cx: &Context<Shell>
         .id("hosts")
         .size_full()
         .overflow_y_scroll()
+        .track_scroll(&shell.hosts_scroll)
+        .flex()
+        .flex_col()
+        .px(px(36.))
+        .pt(px(28.))
+        .pb(px(32.))
         .child(
-            div()
-                .flex()
-                .flex_col()
-                .gap(px(16.))
-                .px(px(36.))
-                .pt(px(28.))
-                .pb(px(40.))
-                .child(header(
-                    "Hosts",
-                    format!("{}, {up} up.", plural(fleet.hosts.len(), "host", "hosts")),
-                    colors,
-                ))
-                .when(fleet.hosts.is_empty(), |page| {
-                    page.child(super::empty(
-                        "No hosts yet",
-                        "Add one with qarax host add, then deploy it with qarax host deploy."
-                            .into(),
-                        colors,
-                    ))
-                })
-                .children(
-                    fleet
-                        .hosts
-                        .iter()
-                        .map(|unit| card(unit, fleet, store, colors, cx)),
-                ),
+            header(
+                "Hosts",
+                format!("{}, {up} up.", plural(fleet.hosts.len(), "host", "hosts")),
+                colors,
+            )
+            .flex_none()
+            .mb(px(8.)),
         )
+        .when(fleet.hosts.is_empty(), |page| {
+            page.child(super::empty(
+                "No hosts yet",
+                "Add one with qarax host add, then deploy it with qarax host deploy.".into(),
+                colors,
+            ))
+        })
+        .children(fleet.hosts.iter().map(|unit| {
+            // The space between cards belongs to them, so that one scrolled
+            // to clears the page's edge.
+            div().flex_none().py(px(8.)).child(card(
+                unit,
+                selected == Some(unit.host.id),
+                fleet,
+                store,
+                colors,
+                cx,
+            ))
+        }))
         .into_any_element()
 }
 
 fn card(
     unit: &HostUnit,
+    selected: bool,
     fleet: &Fleet,
     store: &Store,
     colors: &Colors,
@@ -150,11 +168,8 @@ fn card(
         .p(px(20.))
         .rounded(px(12.))
         .border_1()
-        .border_color(colors.line)
         .bg(colors.raised)
-        .shadow(vec![
-            BoxShadow::new(px(0.), px(1.), colors.shadow.opacity(0.6)).blur_radius(px(2.)),
-        ])
+        .map(|card| widgets::marked(card, selected, colors))
         .child(
             div()
                 .flex()

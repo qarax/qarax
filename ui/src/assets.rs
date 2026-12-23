@@ -17,6 +17,7 @@ const FILES: &[(&str, &[u8])] = &[
         "icons/close.svg",
         include_bytes!("../assets/icons/close.svg"),
     ),
+    ("icons/host.svg", include_bytes!("../assets/icons/host.svg")),
     (
         "icons/maximize.svg",
         include_bytes!("../assets/icons/maximize.svg"),
@@ -25,6 +26,12 @@ const FILES: &[(&str, &[u8])] = &[
         "icons/minimize.svg",
         include_bytes!("../assets/icons/minimize.svg"),
     ),
+    ("icons/pool.svg", include_bytes!("../assets/icons/pool.svg")),
+    (
+        "icons/search.svg",
+        include_bytes!("../assets/icons/search.svg"),
+    ),
+    ("icons/vm.svg", include_bytes!("../assets/icons/vm.svg")),
 ];
 
 pub fn load_fonts(cx: &App) -> anyhow::Result<()> {

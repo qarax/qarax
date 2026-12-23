@@ -7,7 +7,7 @@
 use chrono::{Duration as Ago, Utc};
 use futures::{StreamExt as _, TryStreamExt as _};
 use gpui::{
-    AppContext as _, HeadlessAppContext, WindowAppearance,
+    AppContext as _, HeadlessAppContext, Keystroke, WindowAppearance,
     http_client::{AsyncBody, FakeHttpClient, Response, StatusCode},
     px, size,
 };
@@ -17,9 +17,7 @@ use qarax_api::{
     template_pools::{TemplatePool, TemplatePoolMemberStatus, TemplatePoolSeed},
     vms::{BootMode, Hypervisor, Vm, VmStatus},
 };
-use qarax_ui::{
-    Api, Appearance, Assets, Connection, Route, Shell, Store, Theme, bind_keys, load_fonts,
-};
+use qarax_ui::{Api, Appearance, Assets, Connection, Route, Shell, Store, Theme, init, load_fonts};
 use std::{
     collections::BTreeMap,
     sync::{Arc, Mutex},
@@ -34,13 +32,15 @@ fn main() -> anyhow::Result<()> {
     std::fs::create_dir_all(&out)?;
     let lab = Arc::new(Lab::new());
     let named = |name: &str| lab.vms.iter().find(|vm| vm.name == name).map(|vm| vm.id);
-    for (page, route) in [
-        ("overview", Route::Overview),
+    // Each page, and the keys pressed on it.
+    for (page, route, keys) in [
+        ("overview", Route::Overview, ""),
         (
             "vms",
             Route::Vms {
                 selected: named("home-assistant"),
             },
+            "",
         ),
         // A fork with forks of its own, and one whose source is gone.
         (
@@ -48,26 +48,53 @@ fn main() -> anyhow::Result<()> {
             Route::Vms {
                 selected: named("sandbox-a24e"),
             },
+            "",
         ),
         (
             "vm-fork-of-deleted",
             Route::Vms {
                 selected: named("agent-e04f"),
             },
+            "",
         ),
-        ("sandboxes", Route::Sandboxes),
-        ("hosts", Route::Hosts),
+        ("sandboxes", Route::Sandboxes { selected: None }, ""),
+        ("hosts", Route::Hosts { selected: None }, ""),
+        ("palette", Route::Overview, "secondary-k"),
+        ("palette-find", Route::Overview, "secondary-k a t down"),
+        (
+            "palette-actions",
+            Route::Sandboxes { selected: None },
+            "secondary-k 7 f tab",
+        ),
+        (
+            "palette-fork",
+            Route::Sandboxes { selected: None },
+            "secondary-k s e e d tab f o r k 4",
+        ),
+        ("palette-nothing", Route::Overview, "secondary-k z o o"),
+        ("host-opened", Route::Overview, "secondary-k c y g enter"),
+        (
+            "pool-opened",
+            Route::Overview,
+            "secondary-k b r o w s e r enter",
+        ),
     ] {
         for (appearance, name) in [(Appearance::Light, "light"), (Appearance::Dark, "dark")] {
             let path = format!("{out}/{page}-{name}.png");
-            render(&lab, route.clone(), appearance, &path)?;
+            render(&lab, route.clone(), keys, appearance, &path)?;
             println!("{path}");
         }
     }
     Ok(())
 }
 
-fn render(lab: &Arc<Lab>, route: Route, appearance: Appearance, path: &str) -> anyhow::Result<()> {
+fn render(
+    lab: &Arc<Lab>,
+    route: Route,
+    keys: &str,
+    appearance: Appearance,
+    path: &str,
+) -> anyhow::Result<()> {
     let watching = matches!(route, Route::Vms { selected: Some(_) });
     let mut cx = HeadlessAppContext::with_platform(
         Arc::new(CosmicTextSystem::new_without_system_fonts("Inter Variable")),
@@ -79,7 +106,7 @@ fn render(lab: &Arc<Lab>, route: Route, appearance: Appearance, path: &str) -> a
         cx.set_http_client(client);
         load_fonts(cx)?;
         cx.set_global(Theme::new(appearance, WindowAppearance::Light));
-        bind_keys(cx);
+        init(cx);
         Ok(())
     })?;
     let connection = Connection {
@@ -90,8 +117,20 @@ fn render(lab: &Arc<Lab>, route: Route, appearance: Appearance, path: &str) -> a
     let window = cx.open_window(size(px(1360.), px(860.)), |window, cx| {
         cx.new(|cx| Shell::new(store, route, window, cx))
     })?;
+    // A caret only shows in the active window.
+    cx.update_window(window.into(), |_, window, _| window.activate_window())?;
     cx.simulate_window_scale_factor_change(window.into(), 2.);
     cx.run_until_parked();
+    for key in keys.split_whitespace() {
+        cx.update_window(window.into(), |_, window, cx| -> anyhow::Result<()> {
+            // A key goes to what the last frame drew.
+            window.draw(cx).clear(cx);
+            let key = Keystroke::parse_with_os(key, cx.platform_info().os)?;
+            window.dispatch_keystroke(key, cx);
+            Ok(())
+        })??;
+        cx.run_until_parked();
+    }
     if watching {
         // A minute and a half of readings for the open VM's sparklines.
         for _ in 0..45 {
@@ -99,8 +138,9 @@ fn render(lab: &Arc<Lab>, route: Route, appearance: Appearance, path: &str) -> a
             cx.run_until_parked();
         }
     } else {
-        // Into the flash of the bays that just changed.
-        cx.advance_clock(Duration::from_millis(450));
+        // Into the flash of the bays that just changed, before a caret
+        // blinks off.
+        cx.advance_clock(Duration::from_millis(250));
         cx.run_until_parked();
     }
     cx.update_window(window.into(), |_, window, cx| window.draw(cx).clear(cx))?;

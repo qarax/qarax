@@ -2,7 +2,8 @@
 
 A desktop app for qarax, built on [GPUI](https://www.gpui.rs): the fleet as a
 rack, VMs with their actions and live I/O, and the sandboxes agents use, with
-their template pools and idle timeouts.
+their template pools and idle timeouts. Ctrl-K (⌘K on macOS) finds any VM,
+host or template pool by name, and Tab there shows what can be done with a VM.
 
 It is its own Cargo workspace, built for the host rather than the musl
 target of the rest of the repository, so build it from this directory:

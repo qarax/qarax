@@ -13,6 +13,7 @@ description = "The qarax UI: one GPUI app, native on the desktop and WebAssembly
 [dependencies]
 qarax-api = { path = "../qarax-api" }
 gpui = { version = "0.3", default-features = false }
+gpui-base = "1.0"
 anyhow = "1"
 chrono = { version = "0.4", features = ["serde"] }
 futures = "0.3"

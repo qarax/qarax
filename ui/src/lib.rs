@@ -4,10 +4,12 @@
 mod api;
 mod assets;
 mod connection;
+mod find;
 mod format;
 mod http;
 mod live;
 mod pages;
+mod palette;
 mod shell;
 mod store;
 mod theme;
@@ -16,7 +18,7 @@ mod widgets;
 pub use api::Api;
 pub use assets::{Assets, load_fonts};
 pub use connection::Connection;
-pub use shell::{Route, Shell, bind_keys};
+pub use shell::{Route, Shell, init};
 pub use store::Store;
 pub use theme::{Appearance, Theme};
 
@@ -38,7 +40,7 @@ pub fn run(app: Application, connection: Connection) {
                 return;
             }
             cx.set_global(Theme::new(Appearance::System, WindowAppearance::Light));
-            bind_keys(cx);
+            init(cx);
             let store = cx.new(|cx| Store::new(Api::new(connection, cx.http_client()), cx));
             let bounds = Bounds::centered(None, size(px(1280.), px(820.)), cx);
             cx.open_window(
