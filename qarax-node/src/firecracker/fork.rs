@@ -30,7 +30,7 @@
 //! A seed (see [`crate::vmm::seed`]) forks from a snapshot the node keeps
 //! instead: its first fork as a seed takes a full snapshot of it, and its forks
 //! from then on load that one, whose memory image they all map. The forks of a
-//! snapshot taken through the API load a copy of it the same way.
+//! snapshot taken through the API load that one the same way.
 //!
 //! The forks load paused and are resumed in a second step, so that their
 //! firewall is in place before they run.
@@ -213,8 +213,8 @@ impl FirecrackerManager {
         forks: &[Fork],
     ) -> Result<ProtoVmConfig, VmmError> {
         let adding = self.begin_fork(source_id, forks)?;
-        let copy = KeptSnapshot::copy_of(&self.runtime_dir, source_id, snapshot).await?;
-        self.fork_kept(source_id, adding, &copy, forks).await
+        let kept = KeptSnapshot::from_snapshot(&self.runtime_dir, source_id, snapshot).await?;
+        self.fork_kept(source_id, adding, &kept, forks).await
     }
 
     /// Load `forks` of `source_id`, paused, from `kept`.

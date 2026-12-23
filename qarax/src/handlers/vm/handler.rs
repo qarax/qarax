@@ -591,7 +591,7 @@ async fn delete_nic_and_release_ip(pool: &sqlx::PgPool, nic: &NetworkInterface) 
 }
 
 /// Resolve the host that a VM is assigned to, for routing subsequent operations.
-async fn host_for_vm(env: &App, vm_id: Uuid) -> Result<Host> {
+pub(super) async fn host_for_vm(env: &App, vm_id: Uuid) -> Result<Host> {
     let vm = vms::get(env.pool(), vm_id).await?;
     let host_id = vm.host_id.ok_or_else(|| {
         crate::errors::Error::UnprocessableEntity("VM has no assigned host".into())
@@ -1849,7 +1849,28 @@ pub(crate) async fn create_vm_snapshot(
         ));
     }
     let host = host_for_vm(env, vm_id).await?;
+    let (snapshot_id, snapshot_url) = begin_snapshot(env, vm_id, body).await?;
+    // The node pauses a running VM for as long as the snapshot takes.
+    let taken = NodeClient::new(&host.address, host.port as u16)
+        .snapshot_vm(vm_id, &snapshot_url)
+        .await
+        .map_err(|e| {
+            error!("Failed to snapshot VM: {:#}", e);
+            // A VM the node refuses to snapshot, such as one with a disk it
+            // can't capture, is the request's to fix.
+            e.downcast::<crate::errors::Error>()
+                .unwrap_or(crate::errors::Error::InternalServerError)
+        });
+    finish_snapshot(env, snapshot_id, taken).await
+}
 
+/// Record a new snapshot of `vm_id`, still to be taken: its ID, and its URL
+/// on the VM's node.
+pub(super) async fn begin_snapshot(
+    env: &App,
+    vm_id: Uuid,
+    body: &CreateSnapshotRequest,
+) -> Result<(Uuid, String)> {
     // Resolve the storage pool: explicit → VM's primary disk's pool → any active pool.
     let preferred_pool_id = if body.storage_pool_id.is_some() {
         body.storage_pool_id
@@ -1910,27 +1931,23 @@ pub(crate) async fn create_vm_snapshot(
         },
     )
     .await?;
+    Ok((id, snapshot_url))
+}
 
-    let node_client = NodeClient::new(&host.address, host.port as u16);
-
-    // The node pauses a running VM for as long as the snapshot takes.
-    match node_client.snapshot_vm(vm_id, &snapshot_url).await {
-        Ok(()) => {
-            snapshots::update_status(env.pool(), id, SnapshotStatus::Ready).await?;
-        }
-        Err(e) => {
-            error!("Failed to snapshot VM: {:#}", e);
-            let _ = snapshots::update_status(env.pool(), id, SnapshotStatus::Failed).await;
-            // A VM the node refuses to snapshot, such as one with a disk it
-            // can't capture, is the request's to fix.
-            return Err(match e.downcast::<crate::errors::Error>() {
-                Ok(e) => e,
-                Err(_) => crate::errors::Error::InternalServerError,
-            });
-        }
+/// Record whether the snapshot [`begin_snapshot`] recorded was `taken`.
+pub(super) async fn finish_snapshot(
+    env: &App,
+    snapshot_id: Uuid,
+    taken: Result<()>,
+) -> Result<Snapshot> {
+    if let Err(e) = taken {
+        let _ = snapshots::update_status(env.pool(), snapshot_id, SnapshotStatus::Failed).await;
+        return Err(e);
     }
-
-    snapshots::get(env.pool(), id).await.map_err(Into::into)
+    snapshots::update_status(env.pool(), snapshot_id, SnapshotStatus::Ready).await?;
+    snapshots::get(env.pool(), snapshot_id)
+        .await
+        .map_err(Into::into)
 }
 
 /// Snapshot a running or paused VM: its memory, its devices and its writable

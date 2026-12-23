@@ -363,9 +363,10 @@ qarax vm snapshot list my-vm
 qarax vm snapshot restore my-vm --snapshot snap-1
 qarax vm fork my-vm --snapshot snap-1    # new VMs from it; my-vm stays as it is
 qarax vm snapshot delete my-vm --snapshot snap-1
+qarax vm checkpoint my-vm --name step-1  # a snapshot my-vm goes on from: the next stores only what changed
 ```
 
-Every snapshot is also recorded as a VM backup (`qarax backup list --type vm`):
+Every snapshot but a checkpoint is also recorded as a VM backup (`qarax backup list --type vm`):
 deleting either removes both, with the snapshot's data on the node. Deleting a
 VM deletes its snapshots and VM backups too, since they can't be restored
 without it.

@@ -26,7 +26,7 @@ use crate::{
     },
     model::{
         audit_log::{AuditAction, AuditResourceType},
-        hosts::{self, Charge, SchedulingRequest},
+        hosts::{self, Charge, Host, SchedulingRequest},
         vms::{self, Vm, VmOp, VmStatus},
     },
     network_policy,
@@ -118,15 +118,20 @@ async fn suspend_claimed(env: &App, vm: &Vm) -> Result<()> {
             .map_err(|e| node_error(vm.id, "suspend", e))
     }
     .await;
-    let to = match &suspended {
-        Ok(()) => VmStatus::Suspended,
-        Err(_) => {
-            vms::touch_activity(env.pool(), vm.id).await?;
-            VmStatus::Running
-        }
-    };
-    vms::transition(env.pool(), vm.id, &[VmStatus::Pending], to).await?;
-    suspended
+    if suspended.is_err() {
+        runs_on(env, vm.id).await?;
+        return suspended;
+    }
+    vms::transition(env.pool(), vm.id, &[VmStatus::Pending], VmStatus::Suspended).await?;
+    Ok(())
+}
+
+/// Move `vm_id`, `PENDING` for its node to suspend or wake it, on to
+/// `RUNNING`, its idle timeout counting from now.
+pub(super) async fn runs_on(env: &App, vm_id: Uuid) -> Result<()> {
+    vms::touch_activity(env.pool(), vm_id).await?;
+    vms::transition(env.pool(), vm_id, &[VmStatus::Pending], VmStatus::Running).await?;
+    Ok(())
 }
 
 /// `vm`, running, its activity touched: woken first if it is suspended, and
@@ -208,6 +213,13 @@ async fn wake(env: &App, vm: &Vm) -> Result<()> {
     };
     tx.commit().await?;
     vms::announce_transition(env.pool(), vm.id, previous, VmStatus::Pending).await;
+    wake_claimed(env, vm, &host).await
+}
+
+/// Have `host`, the host of `vm`, which is `PENDING` and suspended there,
+/// wake it, and move it on to `RUNNING`. If its node fails to, it is
+/// `SUSPENDED`.
+pub(super) async fn wake_claimed(env: &App, vm: &Vm, host: &Host) -> Result<()> {
     info!(vm_id = %vm.id, host_id = %host.id, "Waking VM");
 
     let woken = async {
@@ -218,21 +230,15 @@ async fn wake(env: &App, vm: &Vm) -> Result<()> {
             .map_err(|e| node_error(vm.id, "wake", e))
     }
     .await;
-    let to = match &woken {
-        Ok(()) => {
-            // Its idle timeout counts from now, not from before it was
-            // suspended.
-            vms::touch_activity(env.pool(), vm.id).await?;
-            VmStatus::Running
-        }
-        Err(_) => VmStatus::Suspended,
-    };
-    vms::transition(env.pool(), vm.id, &[VmStatus::Pending], to).await?;
-    woken
+    if woken.is_err() {
+        vms::transition(env.pool(), vm.id, &[VmStatus::Pending], VmStatus::Suspended).await?;
+        return woken;
+    }
+    runs_on(env, vm.id).await
 }
 
 /// A node's refusal (a 422, [`crate::grpc_client`]'s), or its failure.
-fn node_error(vm_id: Uuid, what: &str, e: anyhow::Error) -> Error {
+pub(super) fn node_error(vm_id: Uuid, what: &str, e: anyhow::Error) -> Error {
     match e.downcast::<Error>() {
         Ok(err) => err,
         Err(err) => {

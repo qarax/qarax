@@ -15,6 +15,10 @@
 //! pages it frees back to the node (free page reporting), which read as zeros
 //! from then on, so they are most of an idle guest's memory: a 256 MiB guest
 //! that uses 70 MiB of it takes about 70 MiB of disk instead of 256.
+//!
+//! A checkpoint is a suspend whose snapshot is kept in a storage pool too, and
+//! which the VM is woken from at once. It isn't synced to the disk first, nor
+//! are its zero pages left out: the guest is stopped meanwhile.
 
 use std::path::{Path, PathBuf};
 
@@ -55,43 +59,58 @@ impl Taking {
         &self.path
     }
 
-    /// Make the snapshot the suspended VM's, its files on the disk first,
-    /// without their zero pages: the VM's memory is about to be nowhere else.
-    /// One already there, which a node that stopped halfway through a suspend
-    /// left, goes.
-    pub(crate) async fn keep(mut self) -> Result<(), VmmError> {
+    /// [`Self::place`] the snapshot, its files on the disk first, without
+    /// their zero pages: the VM's memory is about to be nowhere else.
+    pub(crate) async fn keep(self) -> Result<(), VmmError> {
         let (path, dir) = (self.path.clone(), self.dir.clone());
-        blocking("keeping the suspended VM's snapshot", move || {
-            for entry in std::fs::read_dir(&path)? {
-                let path = entry?.path();
-                let file = std::fs::OpenOptions::new()
-                    .read(true)
-                    .write(true)
-                    .open(&path)?;
-                match punch_zero_pages(&file) {
-                    // A filesystem that can't punch holes (NFS before 4.2,
-                    // say) keeps the snapshot whole.
-                    Err(e) if e.raw_os_error() == Some(nix::libc::EOPNOTSUPP) => {
-                        warn!("Kept {} with its zero pages: {e}", path.display())
+        blocking(
+            "writing the suspended VM's snapshot to the disk",
+            move || {
+                for entry in std::fs::read_dir(&path)? {
+                    let path = entry?.path();
+                    let file = std::fs::OpenOptions::new()
+                        .read(true)
+                        .write(true)
+                        .open(&path)?;
+                    match punch_zero_pages(&file) {
+                        // A filesystem that can't punch holes (NFS before 4.2,
+                        // say) keeps the snapshot whole.
+                        Err(e) if e.raw_os_error() == Some(nix::libc::EOPNOTSUPP) => {
+                            warn!("Kept {} with its zero pages: {e}", path.display())
+                        }
+                        result => result?,
                     }
-                    result => result?,
+                    file.sync_all()?;
                 }
-                file.sync_all()?;
-            }
-            if let Err(e) = std::fs::remove_dir_all(&dir)
-                && e.kind() != std::io::ErrorKind::NotFound
-            {
-                return Err(e);
-            }
-            std::fs::rename(&path, &dir)?;
-            // The rename too, which a failure here only leaves to the next
-            // write-back.
+                Ok(())
+            },
+        )
+        .await?;
+        self.place().await?;
+        blocking("syncing the rename", move || {
+            // A failure here only leaves it to the next write-back.
             if let Some(parent) = dir.parent()
                 && let Err(e) = std::fs::File::open(parent).and_then(|parent| parent.sync_all())
             {
                 warn!("Failed to sync {}: {e}", parent.display());
             }
             Ok(())
+        })
+        .await
+    }
+
+    /// Make the snapshot the suspended VM's, its files as the hypervisor wrote
+    /// them: a VM woken from it at once doesn't wait for the disk. One already
+    /// there, which a node that stopped halfway through a suspend left, goes.
+    pub(crate) async fn place(mut self) -> Result<(), VmmError> {
+        let (path, dir) = (self.path.clone(), self.dir.clone());
+        blocking("keeping the suspended VM's snapshot", move || {
+            if let Err(e) = std::fs::remove_dir_all(&dir)
+                && e.kind() != std::io::ErrorKind::NotFound
+            {
+                return Err(e);
+            }
+            std::fs::rename(&path, &dir)
         })
         .await?;
         self.kept = true;

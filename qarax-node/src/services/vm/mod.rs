@@ -303,6 +303,28 @@ impl VmServiceImpl {
         None
     }
 
+    /// Run `suspend`, which suspends `vm_id`, and take the VM's NICs, gone
+    /// with it, out of the firewall.
+    async fn stop_suspended(
+        &self,
+        vm_id: &str,
+        suspend: impl Future<Output = Result<(), VmmError>>,
+    ) -> Result<(), Status> {
+        let node_vms = self.node_vms();
+        let nics_removed = node_vms
+            .config(vm_id)
+            .await
+            .is_some_and(|config| !config.networks.is_empty());
+        suspend.await.map_err(|e| {
+            error!("Failed to suspend VM {vm_id}: {e}");
+            map_vmm_error(e)
+        })?;
+        if nics_removed {
+            firewall_status(node_vms.sync_nic_firewall().await, false)?;
+        }
+        Ok(())
+    }
+
     /// Run a unit-returning VM operation, logging start/success/failure uniformly.
     #[allow(clippy::result_large_err)]
     async fn run_vm_op(
@@ -579,18 +601,25 @@ impl VmService for VmServiceImpl {
             .find_manager(&vm_id)
             .await
             .ok_or_else(|| Status::not_found(format!("VM {} not found", vm_id)))?;
-        let node_vms = self.node_vms();
-        let nics_removed = node_vms
-            .config(&vm_id)
+        self.stop_suspended(&vm_id, manager.suspend_vm(&vm_id))
+            .await?;
+        Ok(Response::new(()))
+    }
+
+    async fn checkpoint_vm(
+        &self,
+        request: Request<SnapshotVmRequest>,
+    ) -> Result<Response<()>, Status> {
+        let req = request.into_inner();
+        info!("Checkpointing VM {}", req.vm_id);
+        let dir = crate::snapshot::snapshot_dir(&req.snapshot_url)
+            .map_err(|why| Status::invalid_argument(format!("{}: {why}", req.snapshot_url)))?;
+        let manager = self
+            .find_manager(&req.vm_id)
             .await
-            .is_some_and(|config| !config.networks.is_empty());
-        manager.suspend_vm(&vm_id).await.map_err(|e| {
-            error!("Failed to suspend VM {}: {}", vm_id, e);
-            map_vmm_error(e)
-        })?;
-        if nics_removed {
-            firewall_status(node_vms.sync_nic_firewall().await, false)?;
-        }
+            .ok_or_else(|| Status::not_found(format!("VM {} not found", req.vm_id)))?;
+        self.stop_suspended(&req.vm_id, manager.checkpoint_vm(&req.vm_id, dir))
+            .await?;
         Ok(Response::new(()))
     }
 

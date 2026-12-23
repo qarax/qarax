@@ -1,8 +1,9 @@
 //! A qarax-node that forks VMs and does little else, for what the control
 //! plane does around a fork: it answers ForkVM and ForkSeed, keeping each
 //! request, pauses and resumes VMs, suspends and wakes them, keeping each
-//! request, refuses to snapshot them for [`SNAPSHOT_REFUSAL`] unless told to
-//! take snapshots, restores them, and refuses every other call. It also answers
+//! request, unless told to fail to wake them, refuses to snapshot or
+//! checkpoint them for [`SNAPSHOT_REFUSAL`] unless told to take snapshots,
+//! restores them, and refuses every other call. It also answers
 //! ImportErofsImage with [`EROFS_PINNED_REF`], and keeps each CreateVM
 //! request, for what the control plane asks a node to boot, refusing it
 //! unless told to define VMs (it never boots one), each VM it is told to
@@ -63,6 +64,7 @@ pub struct ForkingNode {
     sent_migrations: Arc<Mutex<Vec<node::SendMigrationRequest>>>,
     suspended: Arc<Mutex<Vec<String>>>,
     woken: Arc<Mutex<Vec<node::WakeVmRequest>>>,
+    checkpoints: Arc<Mutex<Vec<node::SnapshotVmRequest>>>,
     policies: Arc<Mutex<Vec<node::SyncVmPolicyRequest>>>,
     connections: Arc<AtomicUsize>,
     frozen: Arc<AtomicBool>,
@@ -70,6 +72,7 @@ pub struct ForkingNode {
     forgot_vms: Arc<AtomicBool>,
     fails_probes: Arc<AtomicBool>,
     takes_snapshots: Arc<AtomicBool>,
+    fails_wakes: Arc<AtomicBool>,
     server: Arc<Mutex<Option<Running>>>,
     guest: Arc<Mutex<GuestAgent>>,
 }
@@ -171,6 +174,11 @@ impl ForkingNode {
         self.suspended.lock().unwrap().clone()
     }
 
+    /// The CheckpointVM requests it has answered, oldest first.
+    pub fn checkpoints(&self) -> Vec<node::SnapshotVmRequest> {
+        self.checkpoints.lock().unwrap().clone()
+    }
+
     /// The WakeVM requests it has answered, oldest first.
     pub fn woken(&self) -> Vec<node::WakeVmRequest> {
         self.woken.lock().unwrap().clone()
@@ -247,7 +255,12 @@ impl ForkingNode {
         self.fails_probes.store(true, Ordering::SeqCst);
     }
 
-    /// Take the snapshots it is asked for.
+    /// Fail to wake the VMs it is told to.
+    pub fn fail_wakes(&self) {
+        self.fails_wakes.store(true, Ordering::SeqCst);
+    }
+
+    /// Take the snapshots and checkpoints it is asked for.
     pub fn take_snapshots(&self) {
         self.takes_snapshots.store(true, Ordering::SeqCst);
     }
@@ -370,6 +383,7 @@ pub async fn add_forking_node_at(app: &TestApp, name: &str, address: &str) -> (U
         sent_migrations: Default::default(),
         suspended: Default::default(),
         woken: Default::default(),
+        checkpoints: Default::default(),
         policies: Default::default(),
         connections: Default::default(),
         frozen: Default::default(),
@@ -377,6 +391,7 @@ pub async fn add_forking_node_at(app: &TestApp, name: &str, address: &str) -> (U
         forgot_vms: Default::default(),
         fails_probes: Default::default(),
         takes_snapshots: Default::default(),
+        fails_wakes: Default::default(),
         server: Default::default(),
         guest: Default::default(),
     };
@@ -541,7 +556,21 @@ vm_service! {
             &self,
             request: Request<node::WakeVmRequest>,
         ) -> Result<Response<()>, Status> {
+            if self.fails_wakes.load(Ordering::SeqCst) {
+                return Err(Status::internal("no TAP for the VM"));
+            }
             self.woken.lock().unwrap().push(request.into_inner());
+            Ok(Response::new(()))
+        }
+
+        async fn checkpoint_vm(
+            &self,
+            request: Request<node::SnapshotVmRequest>,
+        ) -> Result<Response<()>, Status> {
+            if !self.takes_snapshots.load(Ordering::SeqCst) {
+                return Err(Status::invalid_argument(SNAPSHOT_REFUSAL));
+            }
+            self.checkpoints.lock().unwrap().push(request.into_inner());
             Ok(Response::new(()))
         }
 
