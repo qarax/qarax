@@ -2,9 +2,6 @@
 //! you can do to it.
 
 use super::{header, hypervisor, plural};
-
-/// The most forks one Fork makes: the API's limit.
-const MAX_FORKS: u32 = 16;
 use crate::{
     format,
     shell::{Route, Shell},
@@ -14,7 +11,7 @@ use crate::{
 };
 use gpui::{
     Animation, AnimationExt as _, AnyElement, ClipboardItem, Context, Div, ElementId, FontWeight,
-    IntoElement, ParentElement, Role, Styled, div, ease_out_quint, prelude::*, px, relative,
+    IntoElement, ParentElement, Styled, div, ease_out_quint, prelude::*, px, relative,
     uniform_list,
 };
 use qarax_api::vms::{BootMode, Hypervisor, Vm, VmStatus};
@@ -353,9 +350,8 @@ fn detail(
     };
 
     let busy = matches!(store.actions.get(&id), Some(ActionState::Running(_)));
-    let forkable = vm.status == VmStatus::Running && vm.guest_agent;
-    let wakeable = vm.idle_timeout_secs.is_some()
-        && matches!(vm.status, VmStatus::Running | VmStatus::Suspended);
+    let forkable = VmAction::can_fork(vm);
+    let wakeable = VmAction::can_keep_alive(vm);
     let more = div()
         .flex()
         .flex_wrap()
@@ -368,11 +364,7 @@ fn detail(
             row.child(
                 widgets::button(
                     "keepalive",
-                    if vm.status == VmStatus::Suspended {
-                        "Wake"
-                    } else {
-                        "Keep alive"
-                    },
+                    VmAction::KeepAlive.label_on(vm),
                     ButtonKind::Secondary,
                     &colors,
                 )
@@ -792,63 +784,18 @@ fn lineage_vm(
 /// How many forks to make, and the button that makes them.
 fn fork_control(count: u32, id: Uuid, colors: &Colors, cx: &Context<Shell>) -> Div {
     let colors = *colors;
-    let step =
-        |name: &'static str, label: &'static str, help: &'static str, delta: i32, enabled: bool| {
-            div()
-                .id(name)
-                .w(px(28.))
-                .h_full()
-                .flex()
-                .items_center()
-                .justify_center()
-                .role(Role::Button)
-                .aria_label(help)
-                .text_color(if enabled { colors.ink } else { colors.faint })
-                .when(enabled, |step| {
-                    step.cursor_pointer()
-                        .hover(move |style| style.bg(colors.hover))
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.fork_count = this
-                                .fork_count
-                                .saturating_add_signed(delta)
-                                .clamp(1, MAX_FORKS);
-                            cx.notify();
-                        }))
-                })
-                .child(label)
-        };
     div()
         .flex()
         .items_center()
         .gap(px(8.))
-        .child(
-            div()
-                .flex()
-                .items_center()
-                .h(px(30.))
-                .rounded(px(8.))
-                .border_1()
-                .border_color(colors.line_strong)
-                .overflow_hidden()
-                .text_size(px(15.))
-                .child(step("fork-fewer", "−", "One fork fewer", -1, count > 1))
-                .child(
-                    div()
-                        .w(px(26.))
-                        .flex()
-                        .justify_center()
-                        .text_size(px(13.))
-                        .font_weight(FontWeight::MEDIUM)
-                        .child(count.to_string()),
-                )
-                .child(step(
-                    "fork-more",
-                    "+",
-                    "One fork more",
-                    1,
-                    count < MAX_FORKS,
-                )),
-        )
+        .child(widgets::fork_stepper(
+            count,
+            &colors,
+            cx.listener(|this, count: &u32, _, cx| {
+                this.fork_count = *count;
+                cx.notify();
+            }),
+        ))
         .child(
             widgets::button(
                 "fork",

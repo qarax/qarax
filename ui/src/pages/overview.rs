@@ -139,7 +139,7 @@ fn attention_list(items: &[Attention], colors: &Colors, cx: &Context<Shell>) -> 
                 .cursor_pointer()
                 .hover(move |style| style.border_color(colors.line_strong))
                 .on_click(cx.listener(move |this, _, _, cx| match target {
-                    Target::Hosts => this.navigate(Route::Hosts, cx),
+                    Target::Hosts => this.navigate(Route::Hosts { selected: None }, cx),
                     Target::Vm(id) => this.open_vm(id, cx),
                 }))
         }))

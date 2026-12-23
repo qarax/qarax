@@ -140,8 +140,9 @@ The first release.
   their VMs; VMs with their actions (start, stop, pause, suspend, resume,
   force stop, fork, keep alive, delete), which VM each was forked from, and
   live charts of their disk and network throughput; sandboxes with their idle
-  timeouts, and the template pools that hand them out. It connects like the
-  CLI and is kept current from the event stream.
+  timeouts, and the template pools that hand them out. Its command palette
+  (Ctrl-K, or ⌘K on macOS) finds any VM, host or pool by name and runs a VM's
+  actions. It connects like the CLI and is kept current from the event stream.
 - For clients that can't set the Authorization header on a WebSocket, as
   browsers can't, a VM's console takes the API token as the subprotocol
   `qarax.bearer.<the token, hex-encoded>`.

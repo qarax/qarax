@@ -32,6 +32,8 @@ const RECENT: usize = 50;
 const SAMPLE_EVERY: Duration = Duration::from_secs(2);
 /// How many readings of a VM's I/O the UI keeps: two minutes' worth.
 pub const SAMPLES: usize = 60;
+/// The most forks one Fork makes: the API's limit.
+pub const MAX_FORKS: u32 = 16;
 
 /// Data from the API, through its life on screen.
 pub enum Remote<T> {
@@ -164,6 +166,27 @@ impl VmAction {
             VmStatus::Suspended => &[Resume],
             VmStatus::Unknown => &[Start, Stop, ForceStop],
             VmStatus::Pending | VmStatus::Migrating | VmStatus::Committing => &[ForceStop],
+        }
+    }
+
+    /// Whether forking a VM is offered, apart from `offered`: it takes a
+    /// guest agent, not only a status.
+    pub fn can_fork(vm: &Vm) -> bool {
+        vm.status == VmStatus::Running && vm.guest_agent
+    }
+
+    /// Whether keeping a VM alive is offered: only a VM deleted when idle
+    /// has a timeout to restart.
+    pub fn can_keep_alive(vm: &Vm) -> bool {
+        vm.idle_timeout_secs.is_some()
+            && matches!(vm.status, VmStatus::Running | VmStatus::Suspended)
+    }
+
+    /// Its name as offered for `vm`: keeping a suspended VM alive wakes it.
+    pub fn label_on(self, vm: &Vm) -> &'static str {
+        match (self, &vm.status) {
+            (VmAction::KeepAlive, VmStatus::Suspended) => "Wake",
+            _ => self.label(),
         }
     }
 

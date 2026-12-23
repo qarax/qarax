@@ -3,6 +3,7 @@
 use crate::{
     api::ApiError,
     pages::{self, vms::VmFilter},
+    palette::{self, Palette, PaletteEvent, Thing},
     store::{Live, Remote, Store},
     theme::{self, Colors, SANS, Theme, Tone},
     widgets::{self, ButtonKind},
@@ -10,9 +11,9 @@ use crate::{
 use gpui::{
     AnyElement, App, Bounds, Context, CursorStyle, Decorations, Div, Entity, FocusHandle,
     FontWeight, HitboxBehavior, InteractiveElement, IntoElement, KeyBinding, MouseButton,
-    ParentElement, Pixels, Point, Render, ResizeEdge, Role, ScrollStrategy, Size, Styled,
-    Subscription, Task, UniformListScrollHandle, Window, actions, canvas, div, point, prelude::*,
-    px, svg, transparent_black,
+    ParentElement, Pixels, Point, Render, ResizeEdge, Role, ScrollHandle, ScrollStrategy, Size,
+    Styled, Subscription, Task, UniformListScrollHandle, Window, actions, canvas, div, point,
+    prelude::*, px, svg, transparent_black,
 };
 use std::time::Duration;
 use uuid::Uuid;
@@ -26,7 +27,8 @@ actions!(
         GoHosts,
         SelectNext,
         SelectPrevious,
-        CloseDetail
+        CloseDetail,
+        OpenPalette
     ]
 );
 
@@ -40,8 +42,12 @@ const PAGE_KEYS: [&str; 4] = ["ctrl-1", "ctrl-2", "ctrl-3", "ctrl-4"];
 /// How often the sandboxes' idle rings move on.
 const TICK: Duration = Duration::from_secs(1);
 
-pub fn bind_keys(cx: &mut App) {
+/// Sets up what the window needs of `cx`: its keys, and its text inputs.
+pub fn init(cx: &mut App) {
+    gpui_base::init(cx);
+    palette::bind_keys(cx);
     cx.bind_keys([
+        KeyBinding::new(palette::KEY, OpenPalette, Some("Shell")),
         KeyBinding::new(PAGE_KEYS[0], GoOverview, Some("Shell")),
         KeyBinding::new(PAGE_KEYS[1], GoVms, Some("Shell")),
         KeyBinding::new(PAGE_KEYS[2], GoSandboxes, Some("Shell")),
@@ -57,9 +63,17 @@ pub fn bind_keys(cx: &mut App) {
 #[derive(Clone, Debug, PartialEq)]
 pub enum Route {
     Overview,
-    Vms { selected: Option<Uuid> },
-    Sandboxes,
-    Hosts,
+    Vms {
+        selected: Option<Uuid>,
+    },
+    /// With the pool the palette opened, marked.
+    Sandboxes {
+        selected: Option<Uuid>,
+    },
+    /// With the host the palette opened, marked.
+    Hosts {
+        selected: Option<Uuid>,
+    },
 }
 
 impl Route {
@@ -67,7 +81,17 @@ impl Route {
     fn watched(&self) -> Option<Uuid> {
         match self {
             Route::Vms { selected } => *selected,
-            Route::Overview | Route::Sandboxes | Route::Hosts => None,
+            Route::Overview | Route::Sandboxes { .. } | Route::Hosts { .. } => None,
+        }
+    }
+
+    /// The same page with nothing selected.
+    fn deselected(&self) -> Route {
+        match self {
+            Route::Overview => Route::Overview,
+            Route::Vms { .. } => Route::Vms { selected: None },
+            Route::Sandboxes { .. } => Route::Sandboxes { selected: None },
+            Route::Hosts { .. } => Route::Hosts { selected: None },
         }
     }
 }
@@ -77,10 +101,14 @@ pub struct Shell {
     pub(crate) route: Route,
     pub(crate) vm_filter: VmFilter,
     pub(crate) vm_scroll: UniformListScrollHandle,
+    pub(crate) hosts_scroll: ScrollHandle,
+    pub(crate) sandboxes_scroll: ScrollHandle,
     /// The VM whose delete waits for a second click.
     pub(crate) confirming_delete: Option<Uuid>,
     /// How many forks the VM detail's Fork makes.
     pub(crate) fork_count: u32,
+    /// The command palette while it's open, and what waits for its end.
+    palette: Option<(Entity<Palette>, Subscription)>,
     focus: FocusHandle,
     _subscriptions: Vec<Subscription>,
     _tick: Task<()>,
@@ -89,6 +117,8 @@ pub struct Shell {
 /// Room around a window that draws its own frame, for its shadow and for
 /// grabbing its edges.
 const INSET: Pixels = px(10.);
+/// The rounding of such a window's corners.
+const ROUNDING: Pixels = px(12.);
 
 impl Shell {
     pub fn new(
@@ -115,14 +145,17 @@ impl Shell {
             route,
             vm_filter: VmFilter::All,
             vm_scroll: UniformListScrollHandle::new(),
+            hosts_scroll: ScrollHandle::new(),
+            sandboxes_scroll: ScrollHandle::new(),
             confirming_delete: None,
             fork_count: 1,
+            palette: None,
             focus,
             _tick: cx.spawn(async move |this, cx| {
                 loop {
                     cx.background_executor().timer(TICK).await;
                     let ticked = this.update(cx, |shell, cx| {
-                        if shell.route == Route::Sandboxes {
+                        if let Route::Sandboxes { .. } = shell.route {
                             cx.notify();
                         }
                     });
@@ -158,6 +191,48 @@ impl Shell {
             }
         }
         self.navigate(Route::Vms { selected: Some(id) }, cx);
+    }
+
+    fn open_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let palette = cx.new(|cx| Palette::new(self.store.clone(), window, cx));
+        let ended = cx.subscribe_in(&palette, window, |this, _, event, window, cx| {
+            this.palette = None;
+            window.focus(&this.focus, cx);
+            match *event {
+                PaletteEvent::Closed => {}
+                PaletteEvent::Open(thing) => this.open(thing, cx),
+                // The VM's page shows how the action goes.
+                PaletteEvent::Act(vm, action) => {
+                    this.open_vm(vm, cx);
+                    this.store.update(cx, |store, cx| store.act(vm, action, cx));
+                }
+            }
+            cx.notify();
+        });
+        self.palette = Some((palette, ended));
+        cx.notify();
+    }
+
+    /// Shows what the palette found, scrolled into view.
+    fn open(&mut self, thing: Thing, cx: &mut Context<Self>) {
+        match thing {
+            Thing::Vm(id) => self.open_vm(id, cx),
+            Thing::Host(id) => {
+                let hosts = self.store.read(cx).fleet.data().map(|fleet| &fleet.hosts);
+                if let Some(index) =
+                    hosts.and_then(|hosts| hosts.iter().position(|unit| unit.host.id == id))
+                {
+                    self.hosts_scroll
+                        .scroll_to_item(pages::hosts::FIRST + index);
+                }
+                self.navigate(Route::Hosts { selected: Some(id) }, cx);
+            }
+            Thing::Pool(id) => {
+                self.sandboxes_scroll
+                    .scroll_to_item(pages::sandboxes::POOLS);
+                self.navigate(Route::Sandboxes { selected: Some(id) }, cx);
+            }
+        }
     }
 
     fn step(&mut self, step: isize, cx: &mut Context<Self>) {
@@ -219,9 +294,14 @@ impl Shell {
                 "nav-sandboxes",
                 "Sandboxes",
                 counts.map(|c| c.1),
-                Route::Sandboxes,
+                Route::Sandboxes { selected: None },
             ),
-            ("nav-hosts", "Hosts", counts.map(|c| c.2), Route::Hosts),
+            (
+                "nav-hosts",
+                "Hosts",
+                counts.map(|c| c.2),
+                Route::Hosts { selected: None },
+            ),
         ];
 
         div()
@@ -269,6 +349,44 @@ impl Shell {
                             .font_weight(FontWeight::SEMIBOLD)
                             .child("qarax"),
                     ),
+            )
+            .child(
+                div()
+                    .id("find")
+                    .h(px(32.))
+                    .mb(px(12.))
+                    .pl(px(10.))
+                    .pr(px(7.))
+                    .rounded(px(8.))
+                    .border_1()
+                    .border_color(colors.line)
+                    .bg(colors.raised.opacity(0.6))
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .text_size(px(13.))
+                    .text_color(colors.faint)
+                    .cursor_pointer()
+                    .role(Role::Button)
+                    .aria_label("Find")
+                    .hover({
+                        let colors = *colors;
+                        move |style| {
+                            style
+                                .border_color(colors.line_strong)
+                                .text_color(colors.muted)
+                        }
+                    })
+                    .on_click(cx.listener(|this, _, window, cx| this.open_palette(window, cx)))
+                    .child(
+                        svg()
+                            .path("icons/search.svg")
+                            .size(px(14.))
+                            .flex_none()
+                            .text_color(colors.faint),
+                    )
+                    .child(div().flex_1().child("Find"))
+                    .child(widgets::key(palette::KEY_LABEL, colors)),
             )
             .child(
                 div()
@@ -432,8 +550,12 @@ impl Shell {
                     Route::Vms { selected } => {
                         pages::vms::render(self, store, fleet, *selected, colors, cx)
                     }
-                    Route::Sandboxes => pages::sandboxes::render(store, fleet, colors, cx),
-                    Route::Hosts => pages::hosts::render(store, fleet, colors, cx),
+                    Route::Sandboxes { selected } => {
+                        pages::sandboxes::render(self, store, fleet, *selected, colors, cx)
+                    }
+                    Route::Hosts { selected } => {
+                        pages::hosts::render(self, store, fleet, *selected, colors, cx)
+                    }
                 };
                 div()
                     .size_full()
@@ -451,7 +573,7 @@ impl Render for Shell {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let colors = theme::colors(cx);
         let decorations = window.window_decorations();
-        let body = div()
+        let shell = div()
             .key_context("Shell")
             .track_focus(&self.focus)
             .on_action(
@@ -460,23 +582,22 @@ impl Render for Shell {
             .on_action(cx.listener(|this, _: &GoVms, _, cx| {
                 this.navigate(Route::Vms { selected: None }, cx)
             }))
-            .on_action(
-                cx.listener(|this, _: &GoSandboxes, _, cx| this.navigate(Route::Sandboxes, cx)),
-            )
-            .on_action(cx.listener(|this, _: &GoHosts, _, cx| this.navigate(Route::Hosts, cx)))
+            .on_action(cx.listener(|this, _: &GoSandboxes, _, cx| {
+                this.navigate(Route::Sandboxes { selected: None }, cx)
+            }))
+            .on_action(cx.listener(|this, _: &GoHosts, _, cx| {
+                this.navigate(Route::Hosts { selected: None }, cx)
+            }))
             .on_action(cx.listener(|this, _: &SelectNext, _, cx| this.step(1, cx)))
             .on_action(cx.listener(|this, _: &SelectPrevious, _, cx| this.step(-1, cx)))
             .on_action(cx.listener(|this, _: &CloseDetail, _, cx| {
-                if let Route::Vms { selected: Some(_) } = this.route {
-                    this.navigate(Route::Vms { selected: None }, cx);
-                }
+                this.navigate(this.route.deselected(), cx)
             }))
+            .on_action(
+                cx.listener(|this, _: &OpenPalette, window, cx| this.open_palette(window, cx)),
+            )
             .size_full()
             .flex()
-            .bg(colors.base)
-            .font_family(SANS)
-            .text_color(colors.ink)
-            .text_size(px(14.))
             .child(self.sidebar(&colors, decorations, cx))
             .child(
                 div().flex_1().min_w_0().h_full().p(px(8.)).pl_0().child(
@@ -494,6 +615,17 @@ impl Render for Shell {
                         .child(div().flex_1().min_h_0().child(self.page(&colors, cx))),
                 ),
             );
+        // The palette goes beside the shell, not in it, so that what's typed
+        // in it doesn't reach the shell's keys.
+        let body = div()
+            .relative()
+            .size_full()
+            .bg(colors.base)
+            .font_family(SANS)
+            .text_color(colors.ink)
+            .text_size(px(14.))
+            .child(shell)
+            .children(self.palette.as_ref().map(|(palette, _)| palette.clone()));
         frame(body, decorations, &colors, window)
     }
 }
@@ -505,7 +637,6 @@ fn frame(body: Div, decorations: Decorations, colors: &Colors, window: &mut Wind
         return body.into_any_element();
     };
     window.set_client_inset(INSET);
-    let rounding = px(12.);
     div()
         .id("frame")
         .size_full()
@@ -554,20 +685,9 @@ fn frame(body: Div, decorations: Decorations, colors: &Colors, window: &mut Wind
             }
         })
         .child(
-            body.cursor(CursorStyle::Arrow)
+            window_corners(body, decorations)
+                .cursor(CursorStyle::Arrow)
                 .border_color(colors.line_strong)
-                .when(!(tiling.top || tiling.left), |body| {
-                    body.rounded_tl(rounding)
-                })
-                .when(!(tiling.top || tiling.right), |body| {
-                    body.rounded_tr(rounding)
-                })
-                .when(!(tiling.bottom || tiling.left), |body| {
-                    body.rounded_bl(rounding)
-                })
-                .when(!(tiling.bottom || tiling.right), |body| {
-                    body.rounded_br(rounding)
-                })
                 .when(!tiling.top, |body| body.border_t_1())
                 .when(!tiling.bottom, |body| body.border_b_1())
                 .when(!tiling.left, |body| body.border_l_1())
@@ -581,6 +701,27 @@ fn frame(body: Div, decorations: Decorations, colors: &Colors, window: &mut Wind
                 .on_mouse_move(|_, _, cx| cx.stop_propagation()),
         )
         .into_any_element()
+}
+
+/// Rounds what fills a window that draws its own frame as the window is: at
+/// the corners that aren't tiled.
+pub fn window_corners(element: Div, decorations: Decorations) -> Div {
+    let Decorations::Client { tiling } = decorations else {
+        return element;
+    };
+    element
+        .when(!(tiling.top || tiling.left), |element| {
+            element.rounded_tl(ROUNDING)
+        })
+        .when(!(tiling.top || tiling.right), |element| {
+            element.rounded_tr(ROUNDING)
+        })
+        .when(!(tiling.bottom || tiling.left), |element| {
+            element.rounded_bl(ROUNDING)
+        })
+        .when(!(tiling.bottom || tiling.right), |element| {
+            element.rounded_br(ROUNDING)
+        })
 }
 
 fn resize_edge(position: Point<Pixels>, size: Size<Pixels>) -> Option<ResizeEdge> {

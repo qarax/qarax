@@ -21,12 +21,23 @@ use qarax_api::{
     vms::{Vm, VmStatus},
 };
 use std::time::Duration;
+use uuid::Uuid;
 
 /// The most pods a pool's orbit holds; the rest show as a count.
 const MAX_PODS: usize = 24;
 const RING: f32 = 48.;
 
-pub fn render(store: &Store, fleet: &Fleet, colors: &Colors, cx: &Context<Shell>) -> AnyElement {
+/// Where the pools are among the page's sections, for scrolling to them.
+pub const POOLS: usize = 1;
+
+pub fn render(
+    shell: &Shell,
+    store: &Store,
+    fleet: &Fleet,
+    selected: Option<Uuid>,
+    colors: &Colors,
+    cx: &Context<Shell>,
+) -> AnyElement {
     let now = Utc::now();
     let sandboxes: Vec<(&Vm, i64)> = fleet.sandboxes().collect();
     let ready: i64 = fleet.pools.iter().map(|pool| pool.current_ready).sum();
@@ -50,51 +61,53 @@ pub fn render(store: &Store, fleet: &Fleet, colors: &Colors, cx: &Context<Shell>
         .id("sandboxes")
         .size_full()
         .overflow_y_scroll()
-        .child(
-            div()
-                .flex()
-                .flex_col()
-                .gap(px(32.))
-                .px(px(36.))
-                .pt(px(28.))
-                .pb(px(40.))
-                .child(header("Sandboxes", summary, colors))
-                .when(!fleet.pools.is_empty(), |page| {
-                    page.child(
+        .track_scroll(&shell.sandboxes_scroll)
+        .flex()
+        .flex_col()
+        .gap(px(32.))
+        .px(px(36.))
+        .pt(px(28.))
+        .pb(px(40.))
+        .child(header("Sandboxes", summary, colors).flex_none())
+        .when(!fleet.pools.is_empty(), |page| {
+            page.child(
+                div()
+                    .flex_none()
+                    .flex()
+                    .flex_col()
+                    .gap(px(14.))
+                    .child(widgets::section("Pools", colors))
+                    .child(
                         div()
                             .flex()
-                            .flex_col()
-                            .gap(px(14.))
-                            .child(widgets::section("Pools", colors))
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_wrap()
-                                    .gap(px(16.))
-                                    .children(fleet.pools.iter().map(|pool| pool_card(pool, fleet, colors, cx))),
-                            ),
+                            .flex_wrap()
+                            .gap(px(16.))
+                            .children(fleet.pools.iter().map(|pool| {
+                                pool_card(pool, selected == Some(pool.id), fleet, colors, cx)
+                            })),
+                    ),
+            )
+        })
+        .child(
+            div()
+                .flex_none()
+                .flex()
+                .flex_col()
+                .gap(px(14.))
+                .child(widgets::section("In use", colors))
+                .child(if sandboxes.is_empty() {
+                    super::empty(
+                        "No sandboxes",
+                        "Run one with qarax vm run --template <name> --idle-timeout 600: it's deleted once nothing calls it for 10 minutes.".into(),
+                        colors,
                     )
-                })
-                .child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap(px(14.))
-                        .child(widgets::section("In use", colors))
-                        .child(if sandboxes.is_empty() {
-                            super::empty(
-                                "No sandboxes",
-                                "Run one with qarax vm run --template <name> --idle-timeout 600: it's deleted once nothing calls it for 10 minutes.".into(),
-                                colors,
-                            )
-                        } else {
-                            div().flex().flex_wrap().gap(px(16.)).children(
-                                sandboxes
-                                    .iter()
-                                    .map(|&(vm, timeout)| card(vm, timeout, fleet, store, now, colors, cx)),
-                            )
-                        }),
-                ),
+                } else {
+                    div().flex().flex_wrap().gap(px(16.)).children(
+                        sandboxes
+                            .iter()
+                            .map(|&(vm, timeout)| card(vm, timeout, fleet, store, now, colors, cx)),
+                    )
+                }),
         )
         .into_any_element()
 }
@@ -106,6 +119,7 @@ pub fn render(store: &Store, fleet: &Fleet, colors: &Colors, cx: &Context<Shell>
 /// boots its members has neither.
 fn pool_card(
     pool: &TemplatePool,
+    selected: bool,
     fleet: &Fleet,
     colors: &Colors,
     cx: &Context<Shell>,
@@ -242,11 +256,8 @@ fn pool_card(
         .p(px(16.))
         .rounded(px(12.))
         .border_1()
-        .border_color(colors.line)
         .bg(colors.raised)
-        .shadow(vec![
-            BoxShadow::new(px(0.), px(1.), colors.shadow.opacity(0.6)).blur_radius(px(2.)),
-        ])
+        .map(|card| widgets::marked(card, selected, colors))
         .child(
             div()
                 .text_size(px(16.))
@@ -505,45 +516,38 @@ fn card(
             .flex()
             .flex_col()
             .gap(px(10.))
-            .when(
-                matches!(vm.status, VmStatus::Running | VmStatus::Suspended),
-                |controls| {
-                    controls.child(
-                        div()
-                            .flex()
-                            .gap(px(8.))
-                            .child(
-                                widgets::button(
-                                    "keepalive",
-                                    if vm.status == VmStatus::Suspended {
-                                        "Wake"
-                                    } else {
-                                        "Keep alive"
-                                    },
-                                    ButtonKind::Secondary,
-                                    &colors,
-                                )
-                                .on_click(cx.listener(
-                                    move |this, _, _, cx| {
-                                        this.store.update(cx, |store, cx| {
-                                            store.act(id, VmAction::KeepAlive, cx)
-                                        })
-                                    },
-                                )),
+            .when(VmAction::can_keep_alive(vm), |controls| {
+                controls.child(
+                    div()
+                        .flex()
+                        .gap(px(8.))
+                        .child(
+                            widgets::button(
+                                "keepalive",
+                                VmAction::KeepAlive.label_on(vm),
+                                ButtonKind::Secondary,
+                                &colors,
                             )
-                            .when(vm.status == VmStatus::Running && vm.guest_agent, |row| {
-                                row.child(
-                                    widgets::button("fork", "Fork", ButtonKind::Secondary, &colors)
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.store.update(cx, |store, cx| {
-                                                store.act(id, VmAction::Fork(1), cx)
-                                            })
-                                        })),
-                                )
-                            }),
-                    )
-                },
-            )
+                            .on_click(cx.listener(
+                                move |this, _, _, cx| {
+                                    this.store.update(cx, |store, cx| {
+                                        store.act(id, VmAction::KeepAlive, cx)
+                                    })
+                                },
+                            )),
+                        )
+                        .when(VmAction::can_fork(vm), |row| {
+                            row.child(
+                                widgets::button("fork", "Fork", ButtonKind::Secondary, &colors)
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.store.update(cx, |store, cx| {
+                                            store.act(id, VmAction::Fork(1), cx)
+                                        })
+                                    })),
+                            )
+                        }),
+                )
+            })
             .children(match state {
                 Some(ActionState::Failed { action, message }) => Some(
                     div()

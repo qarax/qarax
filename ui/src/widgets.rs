@@ -1,13 +1,16 @@
 //! The UI's building blocks.
 
-use crate::theme::{self, Colors, MONO, Tone};
+use crate::{
+    store::MAX_FORKS,
+    theme::{self, Colors, MONO, Tone},
+};
 use gpui::{
     Animation, AnimationExt as _, AnyElement, AnyView, App, AppContext as _, BoxShadow, Context,
     Div, ElementId, FontWeight, Hsla, IntoElement, LineCap, ParentElement, PathBuilder, PathStyle,
     Pixels, Point, Render, Role, SharedString, Stateful, StrokeOptions, Styled, Window, canvas,
     div, point, prelude::*, pulsating_between, px, relative,
 };
-use std::time::Duration;
+use std::{rc::Rc, time::Duration};
 
 /// A status light. Its shape tells the tone as much as its colour does:
 /// lit, pause bars, blinking, a square, unlit, dashed.
@@ -214,6 +217,77 @@ pub fn button(
     }
 }
 
+/// A key to press, as a small cap.
+pub fn key(label: &'static str, colors: &Colors) -> Div {
+    div()
+        .h(px(18.))
+        .min_w(px(18.))
+        .flex_none()
+        .flex()
+        .items_center()
+        .justify_center()
+        .px(px(5.))
+        .rounded(px(5.))
+        .border_1()
+        .border_color(colors.line_strong)
+        .bg(colors.base)
+        .text_size(px(11.))
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(colors.muted)
+        .child(label)
+}
+
+/// How many forks to make, one more or fewer at a click. `on_step` gets the
+/// new count.
+pub fn fork_stepper(
+    count: u32,
+    colors: &Colors,
+    on_step: impl Fn(&u32, &mut Window, &mut App) + 'static,
+) -> Div {
+    let colors = *colors;
+    let on_step = Rc::new(on_step);
+    let step = |id: &'static str, label: &'static str, help: &'static str, to: u32| {
+        let enabled = (1..=MAX_FORKS).contains(&to);
+        let on_step = on_step.clone();
+        div()
+            .id(id)
+            .w(px(28.))
+            .h_full()
+            .flex()
+            .items_center()
+            .justify_center()
+            .role(Role::Button)
+            .aria_label(help)
+            .text_color(if enabled { colors.ink } else { colors.faint })
+            .when(enabled, |step| {
+                step.cursor_pointer()
+                    .hover(move |style| style.bg(colors.hover))
+                    .on_click(move |_, window, cx| on_step(&to, window, cx))
+            })
+            .child(label)
+    };
+    div()
+        .flex()
+        .items_center()
+        .h(px(30.))
+        .rounded(px(8.))
+        .border_1()
+        .border_color(colors.line_strong)
+        .overflow_hidden()
+        .text_size(px(15.))
+        .child(step("fork-fewer", "−", "One fork fewer", count - 1))
+        .child(
+            div()
+                .w(px(26.))
+                .flex()
+                .justify_center()
+                .text_size(px(13.))
+                .font_weight(FontWeight::MEDIUM)
+                .child(count.to_string()),
+        )
+        .child(step("fork-more", "+", "One fork more", count + 1))
+}
+
 /// Something to read before going on: a failure, or what's stale.
 pub fn notice(
     tone: Tone,
@@ -307,6 +381,20 @@ pub fn soft_shadow(colors: &Colors) -> Vec<BoxShadow> {
         BoxShadow::new(px(0.), px(1.), colors.shadow).blur_radius(px(2.)),
         BoxShadow::new(px(0.), px(8.), colors.shadow.opacity(0.5)).blur_radius(px(24.)),
     ]
+}
+
+/// A card's border and shadow: lit when the palette opened it.
+pub fn marked<E: Styled>(card: E, selected: bool, colors: &Colors) -> E {
+    if selected {
+        card.border_color(colors.accent).shadow(vec![
+            BoxShadow::new(px(0.), px(0.), colors.accent_soft).spread_radius(px(3.)),
+            BoxShadow::new(px(0.), px(2.), colors.shadow).blur_radius(px(12.)),
+        ])
+    } else {
+        card.border_color(colors.line).shadow(vec![
+            BoxShadow::new(px(0.), px(1.), colors.shadow.opacity(0.6)).blur_radius(px(2.)),
+        ])
+    }
 }
 
 /// The colour a bay flashes from when its VM changes, fading into `rest`.
