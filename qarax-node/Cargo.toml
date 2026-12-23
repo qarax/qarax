@@ -63,9 +63,7 @@ zstd = { version = "0.14.3", default-features = false }
 sha2 = "0.11"
 # ublk devices that serve lazy EROFS images. libublk-rs-sys runs bindgen, so
 # building qarax-node needs libclang.
-libublk = "0.4.8"
-io-uring = "0.7"
-smol = "2"
+libublk = "0.5.1"
 libc = "0.2"
 nix = { version = "0.32", features = ["term", "fs", "resource"] }
 fatfs = "0.3"
