@@ -17,7 +17,9 @@ use qarax_api::{
     template_pools::{TemplatePool, TemplatePoolMemberStatus, TemplatePoolSeed},
     vms::{BootMode, Hypervisor, Vm, VmStatus},
 };
-use qarax_ui::{Api, Appearance, Assets, Connection, Route, Shell, Store, Theme, init, load_fonts};
+use qarax_ui::{
+    Api, Appearance, Assets, Connection, Route, Shell, SignIn, Store, Theme, init, load_fonts,
+};
 use std::{
     collections::BTreeMap,
     sync::{Arc, Mutex},
@@ -32,14 +34,20 @@ fn main() -> anyhow::Result<()> {
     std::fs::create_dir_all(&out)?;
     let lab = Arc::new(Lab::new());
     let named = |name: &str| lab.vms.iter().find(|vm| vm.name == name).map(|vm| vm.id);
-    // Each page, and the keys pressed on it.
-    for (page, route, keys) in [
-        ("overview", Route::Overview, ""),
+    let cli = SignIn::Cli;
+    // As the browser does, but for keeping the token.
+    let ask = SignIn::Ask { keep: |_| {} };
+    // Each page, how it signs in, and the keys pressed on it.
+    for (page, route, sign_in, keys) in [
+        ("sign-in", Route::Overview, ask, ""),
+        ("sign-in-refused", Route::Overview, ask, "o l d enter"),
+        ("overview", Route::Overview, cli, ""),
         (
             "vms",
             Route::Vms {
                 selected: named("home-assistant"),
             },
+            cli,
             "",
         ),
         // A fork with forks of its own, and one whose source is gone.
@@ -48,6 +56,7 @@ fn main() -> anyhow::Result<()> {
             Route::Vms {
                 selected: named("sandbox-a24e"),
             },
+            cli,
             "",
         ),
         (
@@ -55,33 +64,42 @@ fn main() -> anyhow::Result<()> {
             Route::Vms {
                 selected: named("agent-e04f"),
             },
+            cli,
             "",
         ),
-        ("sandboxes", Route::Sandboxes { selected: None }, ""),
-        ("hosts", Route::Hosts { selected: None }, ""),
-        ("palette", Route::Overview, "secondary-k"),
-        ("palette-find", Route::Overview, "secondary-k a t down"),
+        ("sandboxes", Route::Sandboxes { selected: None }, cli, ""),
+        ("hosts", Route::Hosts { selected: None }, cli, ""),
+        ("palette", Route::Overview, cli, "secondary-k"),
+        ("palette-find", Route::Overview, cli, "secondary-k a t down"),
         (
             "palette-actions",
             Route::Sandboxes { selected: None },
+            cli,
             "secondary-k 7 f tab",
         ),
         (
             "palette-fork",
             Route::Sandboxes { selected: None },
+            cli,
             "secondary-k s e e d tab f o r k 4",
         ),
-        ("palette-nothing", Route::Overview, "secondary-k z o o"),
-        ("host-opened", Route::Overview, "secondary-k c y g enter"),
+        ("palette-nothing", Route::Overview, cli, "secondary-k z o o"),
+        (
+            "host-opened",
+            Route::Overview,
+            cli,
+            "secondary-k c y g enter",
+        ),
         (
             "pool-opened",
             Route::Overview,
+            cli,
             "secondary-k b r o w s e r enter",
         ),
     ] {
         for (appearance, name) in [(Appearance::Light, "light"), (Appearance::Dark, "dark")] {
             let path = format!("{out}/{page}-{name}.png");
-            render(&lab, route.clone(), keys, appearance, &path)?;
+            render(&lab, route.clone(), sign_in, keys, appearance, &path)?;
             println!("{path}");
         }
     }
@@ -91,6 +109,7 @@ fn main() -> anyhow::Result<()> {
 fn render(
     lab: &Arc<Lab>,
     route: Route,
+    sign_in: SignIn,
     keys: &str,
     appearance: Appearance,
     path: &str,
@@ -101,7 +120,14 @@ fn render(
         Arc::new(Assets),
         gpui_platform::current_headless_renderer,
     );
-    let client = api(lab.clone());
+    let client = match sign_in {
+        SignIn::Cli => api(lab.clone()),
+        SignIn::Ask { .. } => FakeHttpClient::create(|_| async {
+            Ok(Response::builder()
+                .status(StatusCode::UNAUTHORIZED)
+                .body(AsyncBody::empty())?)
+        }),
+    };
     cx.update(|cx| -> anyhow::Result<()> {
         cx.set_http_client(client);
         load_fonts(cx)?;
@@ -112,6 +138,7 @@ fn render(
     let connection = Connection {
         server: "http://qarax.lab:8000".into(),
         token: None,
+        sign_in,
     };
     let store = cx.new(|cx| Store::new(Api::new(connection, cx.http_client()), cx));
     let window = cx.open_window(size(px(1360.), px(860.)), |window, cx| {

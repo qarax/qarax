@@ -11,13 +11,14 @@ mod live;
 mod pages;
 mod palette;
 mod shell;
+mod sign_in;
 mod store;
 mod theme;
 mod widgets;
 
 pub use api::Api;
 pub use assets::{Assets, load_fonts};
-pub use connection::Connection;
+pub use connection::{Connection, SignIn};
 pub use shell::{Route, Shell, init};
 pub use store::Store;
 pub use theme::{Appearance, Theme};

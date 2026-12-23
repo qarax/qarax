@@ -1,9 +1,10 @@
 //! The control plane's REST API, as the UI calls it.
 
-use crate::connection::Connection;
+use crate::connection::{Connection, SignIn};
 use futures::AsyncReadExt as _;
 use gpui::http_client::{
     AsyncBody, HttpClient, HttpRequestExt as _, Method, Request, Response, StatusCode, Url,
+    http::HeaderValue,
 };
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::{fmt, sync::Arc, time::Duration};
@@ -46,6 +47,7 @@ impl fmt::Display for ApiError {
 pub struct Api {
     server: Arc<str>,
     token: Option<Arc<str>>,
+    sign_in: SignIn,
     http: Arc<dyn HttpClient>,
 }
 
@@ -54,8 +56,25 @@ impl Api {
         Self {
             server: connection.server.into(),
             token: connection.token.map(Into::into),
+            sign_in: connection.sign_in,
             http,
         }
+    }
+
+    /// The same control plane, called with another token.
+    pub fn with_token(&self, token: &str) -> Self {
+        Self {
+            token: Some(token.into()),
+            ..self.clone()
+        }
+    }
+
+    pub fn has_token(&self) -> bool {
+        self.token.is_some()
+    }
+
+    pub fn token_from(&self) -> SignIn {
+        self.sign_in
     }
 
     /// The control plane's address.
@@ -152,7 +171,10 @@ impl Api {
             request = request.header("Content-Type", "application/json");
         }
         if let Some(token) = &self.token {
-            request = request.header("Authorization", format!("Bearer {token}"));
+            // What a header can't carry isn't a token any server accepts.
+            let bearer = HeaderValue::from_str(&format!("Bearer {token}"))
+                .map_err(|_| ApiError::Unauthorized)?;
+            request = request.header("Authorization", bearer);
         }
         if let Some(timeout) = timeout {
             request = request.timeout(timeout);
