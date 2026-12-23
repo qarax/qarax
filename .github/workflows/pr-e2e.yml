@@ -32,8 +32,13 @@ jobs:
             target/x86_64-unknown-linux-musl/release/xtask
           retention-days: 1
 
+  ui-web:
+    name: UI for the browser
+    if: github.event.label.name == 'run-e2e'
+    uses: ./.github/workflows/ui-web.yml
+
   e2e:
     name: E2E Tests
-    needs: build
+    needs: [build, ui-web]
     if: github.event.label.name == 'run-e2e'
     uses: ./.github/workflows/e2e.yml

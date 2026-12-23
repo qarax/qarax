@@ -94,10 +94,6 @@ pub fn connecting(server: &str, colors: &Colors) -> AnyElement {
 }
 
 pub fn signed_out(server: &str, colors: &Colors) -> AnyElement {
-    #[cfg(not(target_family = "wasm"))]
-    let how = "Set a token with qarax configure, or QARAX_TOKEN, and open the app again: it signs in the way the CLI does.";
-    #[cfg(target_family = "wasm")]
-    let how = "Sign in again from qarax's web UI; this page uses the same token.";
     centered(
         div()
             .flex()
@@ -112,7 +108,7 @@ pub fn signed_out(server: &str, colors: &Colors) -> AnyElement {
             .child(
                 div()
                     .text_color(colors.muted)
-                    .child(format!("{server} didn't accept the token. {how}")),
+                    .child(format!("{server} didn't accept the token. Set one with qarax configure, or QARAX_TOKEN, and open the app again: it signs in the way the CLI does.")),
             ),
     )
 }

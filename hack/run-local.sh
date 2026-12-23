@@ -139,7 +139,7 @@ preflight() {
 	fi
 }
 
-# Build the binaries the images package, plus the CLI this script and
+# Build the binaries and the UI the images package, plus the CLI this script and
 # setup_host.sh drive the stack with. Cargo is a fast no-op when nothing
 # changed.
 build_binaries() {
@@ -149,6 +149,7 @@ build_binaries() {
 		for bin in qarax-server qarax-node qarax-init qarax; do
 			[[ -f "${RELEASE_DIR}/${bin}" ]] || die "SKIP_BUILD=1 but ${RELEASE_DIR}/${bin} is missing."
 		done
+		[[ -f "${REPO_ROOT}/target/ui/index.html" ]] || die "SKIP_BUILD=1 but target/ui is missing: make ui-web"
 		echo -e "${YELLOW}Using existing binaries (SKIP_BUILD=1)${NC}"
 		return
 	fi
@@ -163,6 +164,13 @@ build_binaries() {
 		(cd "$REPO_ROOT" && sudo -u "$SUDO_USER" cargo build --release "${packages[@]}")
 	else
 		(cd "$REPO_ROOT" && cargo build --release "${packages[@]}")
+	fi
+
+	echo -e "${YELLOW}Building the UI for the browser...${NC}"
+	if [[ -n "${SUDO_USER:-}" ]]; then
+		sudo -u "$SUDO_USER" make -C "$REPO_ROOT" ui-web
+	else
+		make -C "$REPO_ROOT" ui-web
 	fi
 }
 
@@ -200,6 +208,7 @@ print_summary() {
 $(echo -e "${GREEN}Qarax is running.${NC}")
 
   API:          ${SERVER}/
+  UI:           ${SERVER}/ui
   Swagger UI:   ${SERVER}/swagger-ui
   Token:        export QARAX_TOKEN=${QARAX_TOKEN}
   CLI:          ${QARAX_BIN} (or cargo run -p cli --)

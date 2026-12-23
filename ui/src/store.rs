@@ -5,6 +5,7 @@
 
 use crate::{
     api::{Api, ApiError},
+    connection::SignIn,
     live::{EventStream, VmStatusEvent},
 };
 use chrono::{DateTime, Utc};
@@ -258,8 +259,8 @@ pub struct Store {
     pub actions: HashMap<Uuid, ActionState>,
     pub watched: Option<Watch>,
     seq: u64,
-    /// A reload is under way; another waits for it.
-    reloading: bool,
+    /// The reload under way, if any; another waits for it.
+    reload: Option<Task<()>>,
     _live: Task<()>,
     _reload_every: Task<()>,
 }
@@ -276,7 +277,7 @@ impl Store {
             actions: HashMap::new(),
             watched: None,
             seq: 0,
-            reloading: false,
+            reload: None,
             _live: cx.spawn(async move |this, cx| follow(this, live_api, cx).await),
             _reload_every: cx.spawn(async move |this, cx| {
                 loop {
@@ -295,16 +296,33 @@ impl Store {
         self.api.server()
     }
 
+    pub fn has_token(&self) -> bool {
+        self.api.has_token()
+    }
+
+    /// Where another token comes from.
+    pub fn token_from(&self) -> SignIn {
+        self.api.token_from()
+    }
+
+    /// Starts over with another token. What the last one's calls still
+    /// answer goes with them.
+    pub fn sign_in(&mut self, token: &str, cx: &mut Context<Self>) {
+        let watched = self.watched.as_ref().map(|watch| watch.vm);
+        *self = Self::new(self.api.with_token(token), cx);
+        self.watch(watched, cx);
+        cx.notify();
+    }
+
     pub fn reload(&mut self, cx: &mut Context<Self>) {
-        if self.reloading {
+        if self.reload.is_some() {
             return;
         }
-        self.reloading = true;
         let api = self.api.clone();
-        cx.spawn(async move |this, cx| {
+        self.reload = Some(cx.spawn(async move |this, cx| {
             let result = load(&api).await;
             this.update(cx, |store, cx| {
-                store.reloading = false;
+                store.reload = None;
                 store.fleet = match (std::mem::replace(&mut store.fleet, Remote::Loading), result) {
                     (_, Ok(fleet)) => Remote::Ready(fleet),
                     (_, Err(ApiError::Unauthorized)) => Remote::Failed(ApiError::Unauthorized),
@@ -316,8 +334,7 @@ impl Store {
                 cx.notify();
             })
             .ok();
-        })
-        .detach();
+        }));
     }
 
     pub fn act(&mut self, vm: Uuid, action: VmAction, cx: &mut Context<Self>) {

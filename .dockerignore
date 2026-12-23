@@ -1,9 +1,10 @@
 # Avoid sending 10GB+ target/ to Docker.
-# Keep only qarax, qarax-server, qarax-node, and qarax-init binaries for e2e Dockerfiles to COPY.
+# Keep only the qarax, qarax-server, qarax-node, and qarax-init binaries and the built UI for Dockerfiles to COPY.
 .git
 .gitignore
 *.md
 target/*
+!target/ui
 !target/x86_64-unknown-linux-musl
 target/x86_64-unknown-linux-musl/*
 !target/x86_64-unknown-linux-musl/release
@@ -12,5 +13,5 @@ target/x86_64-unknown-linux-musl/release/*
 !target/x86_64-unknown-linux-musl/release/qarax-server
 !target/x86_64-unknown-linux-musl/release/qarax-node
 !target/x86_64-unknown-linux-musl/release/qarax-init
-# The desktop app isn't in any image, and its own target/ can be large.
+# The UI goes in built (target/ui), and its own target/ can be large.
 ui/

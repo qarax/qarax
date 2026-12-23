@@ -10,7 +10,36 @@ use gpui::{
     Pixels, Point, Render, Role, SharedString, Stateful, StrokeOptions, Styled, Window, canvas,
     div, point, prelude::*, pulsating_between, px, relative,
 };
+use gpui_base::input::InputEditorStyle;
 use std::{rc::Rc, time::Duration};
+
+/// qarax's mark, `size` pixels wide.
+pub fn mark(size: f32, colors: &Colors) -> Div {
+    div()
+        .size(px(size))
+        .flex_none()
+        .rounded(px(size * 0.29))
+        .bg(colors.accent)
+        .flex()
+        .items_center()
+        .justify_center()
+        .text_color(colors.on_accent)
+        .text_size(px(size * 2. / 3.))
+        .font_weight(FontWeight::SEMIBOLD)
+        .pb(px(size / 12.))
+        .child("q")
+}
+
+/// The colours of a text input.
+pub fn input_style(colors: &Colors) -> InputEditorStyle {
+    InputEditorStyle {
+        foreground: colors.ink,
+        muted_foreground: colors.faint,
+        selection: colors.accent.opacity(0.3),
+        caret: colors.accent,
+        ..Default::default()
+    }
+}
 
 /// A status light. Its shape tells the tone as much as its colour does:
 /// lit, pause bars, blinking, a square, unlit, dashed.

@@ -1,4 +1,4 @@
-.PHONY: build build-release test test-deps clean openapi help lint fmt shfmt shellcheck ruff-fmt ci-checks verify-fast verify-integration verify-kvm verify-ui sqlx-prepare check-fmt check-clippy check-test check-sqlx check-openapi check-e2e-lint check-audit check-shell check-conventions appliance-build appliance-push run-local stop-local
+.PHONY: build build-release test test-deps clean openapi help lint fmt shfmt shellcheck ruff-fmt ci-checks verify-fast verify-integration verify-kvm verify-ui ui-web sqlx-prepare check-fmt check-clippy check-test check-sqlx check-openapi check-e2e-lint check-audit check-shell check-conventions appliance-build appliance-push run-local stop-local
 
 # On macOS, override default musl target (linker fails cross-compiling from Mac)
 UNAME_S := $(shell uname -s)
@@ -30,7 +30,8 @@ help:
 	@echo "  make verify-fast        - Fast verification tier (zero DB, zero /dev/kvm)"
 	@echo "  make verify-integration - Integration tier (ephemeral Postgres + migrations + DB/HTTP tests)"
 	@echo "  make verify-kvm         - KVM E2E tier (requires /dev/kvm)"
-	@echo "  make verify-ui          - Desktop app tier (requires display libraries and Vulkan)"
+	@echo "  make verify-ui          - UI tier (requires display libraries and Vulkan)"
+	@echo "  make ui-web     - Build the UI for the browser (target/ui, served at /ui with UI_DIR=target/ui)"
 	@echo "  make ci-checks  - Run every non-KVM CI check (verify-fast + verify-integration)"
 	@echo "  make ruff-fmt   - Run ruff format on the e2e tests"
 	@echo "  make appliance-build - Build bootc appliance image locally"
@@ -54,6 +55,10 @@ build:
 # The release binaries CI hands to the e2e job (musl, with OpenTelemetry).
 build-release:
 	SQLX_OFFLINE=true cargo build --workspace --release $(OTEL_FEATURES) $(CARGO_TARGET)
+
+# The UI for the browser, which the control-plane image carries.
+ui-web:
+	cd ui && cargo run --release --locked --package qarax-ui-web -- ../target/ui
 
 openapi:
 	$(GENERATE_OPENAPI)
@@ -83,7 +88,7 @@ lint:
 
 fmt: ruff-fmt shfmt
 	cargo +nightly fmt --all
-	cd ui && cargo +nightly fmt
+	cd ui && cargo +nightly fmt --all
 
 # Unified verification tiers and thin CI check aliases (single source of truth:
 # `xtask/`, invoked identically locally and in .github/workflows/*).

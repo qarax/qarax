@@ -599,16 +599,29 @@ fn run_ui(root: &Path, checks: &[Check], outcomes: &mut Vec<CheckOutcome>) -> Re
     let cargo = |args: &[&str]| run(command_in("cargo", &ui).args(args));
     for &check in checks {
         run_step(outcomes, check, || match check {
-            Check::UiFmt => cargo(&["+nightly", "fmt", "--", "--check"]),
+            Check::UiFmt => cargo(&["+nightly", "fmt", "--all", "--", "--check"]),
             // --locked: a new dependency of qarax-api changes ui/Cargo.lock too.
-            Check::UiClippy => cargo(&[
-                "clippy",
-                "--locked",
-                "--all-targets",
-                "--",
-                "-D",
-                "warnings",
-            ]),
+            Check::UiClippy => {
+                cargo(&[
+                    "clippy",
+                    "--locked",
+                    "--workspace",
+                    "--all-targets",
+                    "--",
+                    "-D",
+                    "warnings",
+                ])?;
+                // The build for the browser has code of its own.
+                cargo(&[
+                    "clippy",
+                    "--locked",
+                    "--target",
+                    "wasm32-unknown-unknown",
+                    "--",
+                    "-D",
+                    "warnings",
+                ])
+            }
             Check::UiTest => cargo(&["test", "--locked"]),
             // Every page, rendered offscreen: a page that panics fails it.
             Check::UiSnapshot => cargo(&[

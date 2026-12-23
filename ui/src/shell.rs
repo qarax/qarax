@@ -2,8 +2,10 @@
 
 use crate::{
     api::ApiError,
+    connection::SignIn,
     pages::{self, vms::VmFilter},
     palette::{self, Palette, PaletteEvent, Thing},
+    sign_in::SignInForm,
     store::{Live, Remote, Store},
     theme::{self, Colors, SANS, Theme, Tone},
     widgets::{self, ButtonKind},
@@ -58,6 +60,10 @@ pub fn init(cx: &mut App) {
         KeyBinding::new("k", SelectPrevious, Some("Shell")),
         KeyBinding::new("escape", CloseDetail, Some("Shell")),
     ]);
+    // The browser delivers a paste itself. The inputs' own key for it would
+    // ask for the clipboard, which browsers give only to pages over HTTPS.
+    #[cfg(target_family = "wasm")]
+    cx.bind_keys([KeyBinding::new("ctrl-v", gpui::NoAction {}, Some("Input"))]);
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -107,11 +113,24 @@ pub struct Shell {
     pub(crate) confirming_delete: Option<Uuid>,
     /// How many forks the VM detail's Fork makes.
     pub(crate) fork_count: u32,
-    /// The command palette while it's open, and what waits for its end.
-    palette: Option<(Entity<Palette>, Subscription)>,
+    front: Front,
     focus: FocusHandle,
     _subscriptions: Vec<Subscription>,
     _tick: Task<()>,
+}
+
+/// What's in front in the window, and so has the keyboard.
+enum Front {
+    /// The sidebar and the page.
+    Pages,
+    /// The command palette over them.
+    Palette {
+        palette: Entity<Palette>,
+        /// Waits for its end.
+        _ended: Subscription,
+    },
+    /// The sign-in form in their place.
+    SignIn(Entity<SignInForm>),
 }
 
 /// Room around a window that draws its own frame, for its shadow and for
@@ -134,7 +153,9 @@ impl Shell {
         store.update(cx, |store, cx| store.watch(route.watched(), cx));
         Self {
             _subscriptions: vec![
-                cx.observe(&store, |_, _, cx| cx.notify()),
+                cx.observe_in(&store, window, |this, _, window, cx| {
+                    this.store_changed(window, cx)
+                }),
                 cx.observe_window_appearance(window, |_, window, cx| {
                     let choice = cx.global::<Theme>().choice;
                     cx.set_global(Theme::new(choice, window.appearance()));
@@ -149,7 +170,7 @@ impl Shell {
             sandboxes_scroll: ScrollHandle::new(),
             confirming_delete: None,
             fork_count: 1,
-            palette: None,
+            front: Front::Pages,
             focus,
             _tick: cx.spawn(async move |this, cx| {
                 loop {
@@ -165,6 +186,33 @@ impl Shell {
                 }
             }),
         }
+    }
+
+    /// Asks for a token when the server wants one from the user, and shows
+    /// the pages again once it's settled. What's in front stays while the
+    /// server decides.
+    fn store_changed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let store = self.store.read(cx);
+        match (&store.fleet, &self.front) {
+            (Remote::Failed(ApiError::Unauthorized), Front::Pages | Front::Palette { .. }) => {
+                match store.token_from() {
+                    SignIn::Ask { keep } => {
+                        let form =
+                            cx.new(|cx| SignInForm::new(self.store.clone(), keep, window, cx));
+                        self.front = Front::SignIn(form);
+                    }
+                    // The page says how.
+                    SignIn::Cli => {}
+                }
+            }
+            (Remote::Failed(ApiError::Unauthorized) | Remote::Loading, _) => {}
+            (Remote::Ready(_) | Remote::Stale(..) | Remote::Failed(_), Front::SignIn(_)) => {
+                self.front = Front::Pages;
+                window.focus(&self.focus, cx);
+            }
+            (_, Front::Pages | Front::Palette { .. }) => {}
+        }
+        cx.notify();
     }
 
     pub(crate) fn navigate(&mut self, route: Route, cx: &mut Context<Self>) {
@@ -196,7 +244,7 @@ impl Shell {
     fn open_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let palette = cx.new(|cx| Palette::new(self.store.clone(), window, cx));
         let ended = cx.subscribe_in(&palette, window, |this, _, event, window, cx| {
-            this.palette = None;
+            this.front = Front::Pages;
             window.focus(&this.focus, cx);
             match *event {
                 PaletteEvent::Closed => {}
@@ -209,7 +257,10 @@ impl Shell {
             }
             cx.notify();
         });
-        self.palette = Some((palette, ended));
+        self.front = Front::Palette {
+            palette,
+            _ended: ended,
+        };
         cx.notify();
     }
 
@@ -329,20 +380,7 @@ impl Shell {
                             }
                         })
                     })
-                    .child(
-                        div()
-                            .size(px(24.))
-                            .rounded(px(7.))
-                            .bg(colors.accent)
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .text_color(colors.on_accent)
-                            .text_size(px(16.))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .pb(px(2.))
-                            .child("q"),
-                    )
+                    .child(widgets::mark(24., colors))
                     .child(
                         div()
                             .text_size(px(16.))
@@ -573,7 +611,30 @@ impl Render for Shell {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let colors = theme::colors(cx);
         let decorations = window.window_decorations();
-        let shell = div()
+        let body = div()
+            .relative()
+            .size_full()
+            .bg(colors.base)
+            .font_family(SANS)
+            .text_color(colors.ink)
+            .text_size(px(14.));
+        // What's in front goes beside the pages, not in them, so that what's
+        // typed in it doesn't reach their keys.
+        let body = match &self.front {
+            Front::Pages => body.child(self.pages(&colors, decorations, cx)),
+            Front::Palette { palette, .. } => body
+                .child(self.pages(&colors, decorations, cx))
+                .child(palette.clone()),
+            Front::SignIn(form) => body.child(form.clone()),
+        };
+        frame(body, decorations, &colors, window)
+    }
+}
+
+impl Shell {
+    /// The sidebar, and the page beside it.
+    fn pages(&self, colors: &Colors, decorations: Decorations, cx: &Context<Self>) -> Div {
+        div()
             .key_context("Shell")
             .track_focus(&self.focus)
             .on_action(
@@ -598,7 +659,7 @@ impl Render for Shell {
             )
             .size_full()
             .flex()
-            .child(self.sidebar(&colors, decorations, cx))
+            .child(self.sidebar(colors, decorations, cx))
             .child(
                 div().flex_1().min_w_0().h_full().p(px(8.)).pl_0().child(
                     div()
@@ -609,24 +670,12 @@ impl Render for Shell {
                         .rounded(px(12.))
                         .border_1()
                         .border_color(colors.line)
-                        .shadow(widgets::soft_shadow(&colors))
+                        .shadow(widgets::soft_shadow(colors))
                         .overflow_hidden()
-                        .children(self.titlebar(&colors, decorations))
-                        .child(div().flex_1().min_h_0().child(self.page(&colors, cx))),
+                        .children(self.titlebar(colors, decorations))
+                        .child(div().flex_1().min_h_0().child(self.page(colors, cx))),
                 ),
-            );
-        // The palette goes beside the shell, not in it, so that what's typed
-        // in it doesn't reach the shell's keys.
-        let body = div()
-            .relative()
-            .size_full()
-            .bg(colors.base)
-            .font_family(SANS)
-            .text_color(colors.ink)
-            .text_size(px(14.))
-            .child(shell)
-            .children(self.palette.as_ref().map(|(palette, _)| palette.clone()));
-        frame(body, decorations, &colors, window)
+            )
     }
 }
 

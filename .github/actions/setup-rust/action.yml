@@ -1,8 +1,8 @@
 name: Set up Rust
 description: >-
-  Stable Rust with the musl target the workspace builds for, protoc, and a
-  cache of target/ and the cargo registry. The cache is one archive per key,
-  saved after the job, so warm runs only rebuild what changed.
+  Stable Rust with the targets rust-toolchain.toml names, protoc, and a cache
+  of target/ and the cargo registry. The cache is one archive per key, saved
+  after the job, so warm runs only rebuild what changed.
 inputs:
   cache-key:
     description: Cache key, shared by the jobs that build the same way.
@@ -29,7 +29,7 @@ runs:
 
     - uses: dtolnay/rust-toolchain@stable
       with:
-        targets: x86_64-unknown-linux-musl
+        targets: x86_64-unknown-linux-musl,wasm32-unknown-unknown
         components: ${{ inputs.components }}
 
     - uses: Swatinem/rust-cache@v2

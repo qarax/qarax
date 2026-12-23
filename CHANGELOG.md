@@ -136,13 +136,15 @@ The first release.
 - Lifecycle hooks (webhooks), a Server-Sent Events stream of VM changes, an
   audit log of API mutations, OpenTelemetry traces and metrics.
 - A CLI (`qarax`), for Linux and for Macs with Apple silicon.
-- A desktop app (`ui/`, built on GPUI): the fleet as a rack of hosts with
-  their VMs; VMs with their actions (start, stop, pause, suspend, resume,
-  force stop, fork, keep alive, delete), which VM each was forked from, and
-  live charts of their disk and network throughput; sandboxes with their idle
-  timeouts, and the template pools that hand them out. Its command palette
-  (Ctrl-K, or ⌘K on macOS) finds any VM, host or pool by name and runs a VM's
-  actions. It connects like the CLI and is kept current from the event stream.
+- A UI (`ui/`, built on GPUI), in the browser at `/ui` and as a desktop
+  app: the fleet as a rack of hosts with their VMs; VMs with their actions
+  (start, stop, pause, suspend, resume, force stop, fork, keep alive, delete),
+  which VM each was forked from, and live charts of their disk and network
+  throughput; sandboxes with their idle timeouts, and the template pools that
+  hand them out. Its command palette (Ctrl-K, or ⌘K on macOS) finds any VM,
+  host or pool by name and runs a VM's actions. It is kept current from the
+  event stream. The desktop app connects like the CLI; in the browser it asks
+  for an API token.
 - For clients that can't set the Authorization header on a WebSocket, as
   browsers can't, a VM's console takes the API token as the subprotocol
   `qarax.bearer.<the token, hex-encoded>`.
@@ -151,8 +153,8 @@ The first release.
 
 These need action if you ran a build from before them:
 
-- The web UI at `/ui` is gone, and with it the `ui_dir` setting (`UI_DIR`):
-  the desktop app in `ui/` replaces it.
+- The web UI at `/ui` is the app in `ui/` now, with fewer pages than the one
+  before: networks, storage and VM templates are left to the CLI.
 - A VM idle past its timeout is suspended, no longer deleted, and its status
   is then `suspended` (a new `vm_status`, added by a migration). Nodes
   suspend and wake VMs with new calls (`SuspendVM`, `WakeVM`): upgrade the

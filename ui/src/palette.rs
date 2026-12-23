@@ -15,7 +15,7 @@ use gpui::{
     UniformListScrollHandle, Window, actions, div, ease_out_quint, prelude::*, px, relative, svg,
     uniform_list,
 };
-use gpui_base::input::{Input, InputAccessibility, InputEditorStyle, InputEvent, InputState};
+use gpui_base::input::{Input, InputAccessibility, InputEvent, InputState};
 use qarax_api::vms::Vm;
 use std::{ops::Range, time::Duration};
 use uuid::Uuid;
@@ -622,13 +622,7 @@ impl Render for Palette {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let colors = theme::colors(cx);
         self.input.update(cx, |input, _| {
-            input.set_editor_style(InputEditorStyle {
-                foreground: colors.ink,
-                muted_foreground: colors.faint,
-                selection: colors.accent.opacity(0.3),
-                caret: colors.accent,
-                ..Default::default()
-            })
+            input.set_editor_style(widgets::input_style(&colors))
         });
         let acting_on = match &self.step {
             Step::Find { .. } => None,
@@ -828,7 +822,7 @@ fn slot(index: usize, row: Stateful<Div>) -> Stateful<Div> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Api, Appearance, Connection, Route, Shell, Theme, shell};
+    use crate::{Api, Appearance, Connection, Route, Shell, SignIn, Theme, shell};
     use gpui::{
         TestAppContext, VisualTestContext, WindowAppearance,
         http_client::{AsyncBody, FakeHttpClient, Method, Response, StatusCode},
@@ -958,6 +952,7 @@ mod tests {
         let connection = Connection {
             server: "http://qarax.test".into(),
             token: None,
+            sign_in: SignIn::Cli,
         };
         let store =
             cx.update(|cx| cx.new(|cx| Store::new(Api::new(connection, cx.http_client()), cx)));
