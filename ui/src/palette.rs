@@ -741,14 +741,15 @@ fn busy(store: &Store, vm: Uuid) -> Option<VmAction> {
 
 /// The commands for a VM that match what's typed: to open it, and unless
 /// it's `busy`, what its page offers but deleting it, which asks first. A
-/// number at the end is how many forks to make, and leaves only Fork.
+/// number at the end is how many forks to make, and leaves only Fork. Force
+/// stop comes last, so that Enter after the "for" of "fork" isn't one.
 fn commands(vm: &Vm, busy: bool, typed: &str) -> Vec<Found<Command>> {
     let (words, count) = forks(typed);
     let fork = |count: u32| {
         (!busy && VmAction::can_fork(vm) && (1..=MAX_FORKS).contains(&count))
             .then_some(VmAction::Fork(count))
     };
-    let offered: Vec<Command> = match count {
+    let mut offered: Vec<Command> = match count {
         Some(count) => fork(count).map(Command::Act).into_iter().collect(),
         None if busy => vec![Command::Open],
         None => std::iter::once(Command::Open)
@@ -762,6 +763,7 @@ fn commands(vm: &Vm, busy: bool, typed: &str) -> Vec<Found<Command>> {
             )
             .collect(),
     };
+    offered.sort_by_key(|command| *command == Command::Act(VmAction::ForceStop));
     find(
         words,
         offered
@@ -879,6 +881,17 @@ mod tests {
                 "{out_of_range}"
             );
         }
+    }
+
+    #[test]
+    fn typing_the_start_of_fork_does_not_pick_force_stop() {
+        assert_eq!(
+            offered(json!({}), false, "for"),
+            [
+                Command::Act(VmAction::Fork(1)),
+                Command::Act(VmAction::ForceStop)
+            ]
+        );
     }
 
     #[test]
