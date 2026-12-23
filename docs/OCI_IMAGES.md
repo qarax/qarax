@@ -22,7 +22,8 @@ and answers the image's reference pinned to its manifest digest, which the VM re
 `image_resolved_ref` and boots from then on. The node keeps one EROFS image per image
 digest, shared read-only by every VM of it on that node. With `--erofs-cache-max-bytes`
 (`EROFS_CACHE_MAX_BYTES`), the node periodically evicts the oldest unreferenced cached
-`.erofs` images to stay within the configured disk budget. If the import fails, the job
+`.erofs` images to stay within the configured disk budget. The images its VMs run from,
+suspended ones too, stay whatever the budget. If the import fails, the job
 fails and the VM is left `unknown`; starting it is refused (422). Delete it and create
 it again.
 

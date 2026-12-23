@@ -185,6 +185,33 @@ fn punch_hole(file: &std::fs::File, start: u64, end: u64) -> std::io::Result<()>
     .map_err(std::io::Error::from)
 }
 
+/// The VMs with a snapshot in `runtime_dir`, the directory `<vm><suffix>`.
+pub(crate) async fn vms_in(
+    runtime_dir: &Path,
+    suffix: &'static str,
+) -> Result<Vec<String>, VmmError> {
+    let runtime_dir = runtime_dir.to_path_buf();
+    blocking("listing the suspended VMs", move || {
+        let entries = match std::fs::read_dir(&runtime_dir) {
+            // Made with the node's first VM.
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            entries => entries?,
+        };
+        let mut vms = Vec::new();
+        for entry in entries {
+            let name = entry?.file_name();
+            // Firecracker's `.fc.suspended` ends in Cloud Hypervisor's too.
+            if let Some(vm_id) = name.to_str().and_then(|name| name.strip_suffix(suffix))
+                && uuid::Uuid::parse_str(vm_id).is_ok()
+            {
+                vms.push(vm_id.to_string());
+            }
+        }
+        Ok(vms)
+    })
+    .await
+}
+
 /// Remove a suspended VM's snapshot, `dir`: the VM woke and runs, or is
 /// deleted.
 pub(crate) async fn remove(dir: &Path) -> Result<(), VmmError> {

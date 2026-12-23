@@ -285,10 +285,10 @@ pub(crate) fn readdress_request(
 }
 
 /// Run `op`, a blocking file operation (`what`), off the async runtime.
-pub(crate) async fn blocking(
+pub(crate) async fn blocking<T: Send + 'static>(
     what: &str,
-    op: impl FnOnce() -> std::io::Result<()> + Send + 'static,
-) -> Result<(), VmmError> {
+    op: impl FnOnce() -> std::io::Result<T> + Send + 'static,
+) -> Result<T, VmmError> {
     tokio::task::spawn_blocking(op)
         .await
         .map_err(|e| VmmError::StorageError(format!("{what}: {e}")))?

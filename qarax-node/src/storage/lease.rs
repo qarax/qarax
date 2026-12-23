@@ -280,6 +280,9 @@ mod tests {
         fn is_suspended(&self, _: &str) -> bool {
             unreachable!()
         }
+        async fn suspended_vms(&self) -> Result<Vec<String>, VmmError> {
+            unreachable!()
+        }
         fn suspended_vm(&self, _: &str) -> crate::vmm::suspended_copy::SuspendedVm {
             unreachable!()
         }
