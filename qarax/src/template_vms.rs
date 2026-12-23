@@ -107,10 +107,11 @@ impl ReadyWait {
 /// fork point too, or it fails.
 ///
 /// Listens on the broadcast event bus emitted by `vms::transition`, with a
-/// low-cadence job-status poll as a backstop for failures that don't transition
-/// the VM (e.g. `start_vm` failing reverts the VM to its previous state and only
-/// marks the job as failed). For a VM pulling its image, transitioning to `Created`
-/// triggers `start_vm_internal` exactly once.
+/// low-cadence look at the job and the VM as a backstop for what no event tells:
+/// a failure that doesn't transition the VM (e.g. `start_vm` failing reverts the
+/// VM to its previous state and only marks the job as failed), or that the VM was
+/// deleted. For a VM pulling its image, transitioning to `Created` triggers
+/// `start_vm_internal` exactly once.
 pub(crate) async fn watch_for_ready(
     env: &App,
     vm_id: Uuid,
@@ -125,25 +126,14 @@ pub(crate) async fn watch_for_ready(
         + Duration::from_secs(
             cfg.ready_watcher_interval_secs * cfg.ready_watcher_max_attempts as u64,
         );
-    // Backstop poll just for the current job, used to detect start-job failures
-    // that don't change VM state. Cadence is intentionally coarse.
-    let mut job_backstop = interval(Duration::from_secs(cfg.ready_watcher_interval_secs.max(5)));
-    job_backstop.tick().await; // consume the immediate first tick
+    // Cadence is intentionally coarse.
+    let mut backstop = interval(Duration::from_secs(cfg.ready_watcher_interval_secs.max(5)));
+    backstop.tick().await; // consume the immediate first tick
 
     // Initial state check (covers races where the VM is already Running/failed by
     // the time we subscribe, and gets VMs whose image is pulled off the launchpad).
-    match vms::get(env.pool(), vm_id).await {
-        Ok(vm) => {
-            if let Some(outcome) =
-                handle_vm_status(env, vm.status, &mut wait, vm_id, at_fork_point, deadline).await
-            {
-                return outcome;
-            }
-        }
-        Err(sqlx::Error::RowNotFound) => return ReadyOutcome::Gone,
-        Err(e) => {
-            tracing::warn!(vm_id = %vm_id, error = %e, "watch_for_ready: initial VM fetch failed");
-        }
+    if let Some(outcome) = look_at_vm(env, &mut wait, vm_id, at_fork_point, deadline).await {
+        return outcome;
     }
 
     loop {
@@ -165,18 +155,8 @@ pub(crate) async fn watch_for_ready(
                     Ok(_) => { /* event for a different VM */ }
                     Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
                         // We may have missed events; re-sync from the DB.
-                        match vms::get(env.pool(), vm_id).await {
-                            Ok(vm) => {
-                                if let Some(outcome) = handle_vm_status(env, vm.status, &mut wait, vm_id, at_fork_point, deadline)
-                                .await
-                                {
-                                    return outcome;
-                                }
-                            }
-                            Err(sqlx::Error::RowNotFound) => return ReadyOutcome::Gone,
-                            Err(e) => {
-                                tracing::warn!(vm_id = %vm_id, error = %e, "watch_for_ready: lagged re-sync failed");
-                            }
+                        if let Some(outcome) = look_at_vm(env, &mut wait, vm_id, at_fork_point, deadline).await {
+                            return outcome;
                         }
                     }
                     Err(tokio::sync::broadcast::error::RecvError::Closed) => {
@@ -186,14 +166,37 @@ pub(crate) async fn watch_for_ready(
                 }
             }
 
-            _ = job_backstop.tick() => {
+            _ = backstop.tick() => {
+                // The job first: a failed one says why.
                 if let Ok(job) = jobs::get(env.pool(), wait.job_id()).await
                     && job.status == jobs::JobStatus::Failed
                 {
                     let msg = job.error.unwrap_or_else(|| "VM failed to start".to_string());
                     return ReadyOutcome::Failed(msg);
                 }
+                if let Some(outcome) = look_at_vm(env, &mut wait, vm_id, at_fork_point, deadline).await {
+                    return outcome;
+                }
             }
+        }
+    }
+}
+
+/// React to the VM as it is now, or to its being deleted. Returns Some(outcome)
+/// when the wait should terminate.
+async fn look_at_vm(
+    env: &App,
+    wait: &mut ReadyWait,
+    vm_id: Uuid,
+    at_fork_point: bool,
+    deadline: Instant,
+) -> Option<ReadyOutcome> {
+    match vms::get(env.pool(), vm_id).await {
+        Ok(vm) => handle_vm_status(env, vm.status, wait, vm_id, at_fork_point, deadline).await,
+        Err(sqlx::Error::RowNotFound) => Some(ReadyOutcome::Gone),
+        Err(e) => {
+            tracing::warn!(vm_id = %vm_id, error = %e, "watch_for_ready: VM fetch failed");
+            None
         }
     }
 }
@@ -311,5 +314,60 @@ pub(crate) async fn destroy_vm(pool: &PgPool, vm_id: Uuid) {
         Err(e) => {
             tracing::error!(vm_id = %vm_id, error = %e, "Failed to delete VM from DB")
         }
+    }
+}
+
+#[cfg(test)]
+mod db_tests {
+    use super::*;
+    use crate::{
+        model::{hosts::HostStatus, jobs::JobType},
+        test_support::{TestDatabase, resolved_vm},
+    };
+
+    /// A VM deleted as its start ends isn't waited for: nothing announces that
+    /// it is gone, and its start job may have completed.
+    #[tokio::test]
+    async fn the_wait_for_a_vm_ends_when_the_vm_is_deleted() {
+        events::init_event_bus();
+        let db = TestDatabase::new().await;
+        let host_id = db.add_host("host", HostStatus::Up).await;
+        let mut tx = db.pool.begin().await.unwrap();
+        let vm_id = vms::create_tx_with_status(
+            &mut tx,
+            &resolved_vm("deleted"),
+            Some(host_id),
+            VmStatus::Pending,
+        )
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+        let start = jobs::create_completed(
+            &db.pool,
+            jobs::NewJob {
+                job_type: JobType::VmStart,
+                description: None,
+                resource_id: Some(vm_id),
+                resource_type: Some(jobs::resource_types::VM.to_string()),
+            },
+            None,
+        )
+        .await
+        .unwrap();
+
+        let app = db.app();
+        let wait = tokio::spawn(async move {
+            let wait = ReadyWait::Starting { job_id: start.id };
+            watch_for_ready(&app, vm_id, wait, false).await
+        });
+        // Past its first look at the VM, which finds it.
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        vms::delete(&db.pool, vm_id).await.unwrap();
+
+        let outcome = tokio::time::timeout(Duration::from_secs(20), wait)
+            .await
+            .expect("the wait went on without the VM")
+            .unwrap();
+        assert!(matches!(outcome, ReadyOutcome::Gone), "{outcome:?}");
     }
 }
