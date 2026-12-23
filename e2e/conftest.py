@@ -333,6 +333,7 @@ SHARD_SECONDS = {
     "test_numa.py": 1,
     "test_telemetry.py": 1,
     "test_transfers.py": 1,
+    "test_ui.py": 1,
 }
 
 

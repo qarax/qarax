@@ -1,5 +1,6 @@
 # The control plane (qarax-server) as a container image, built from the
-# release binary (`make build-release` first; the Release workflow does).
+# release binary and the UI for the browser (`make build-release ui-web`
+# first; the Release workflow has both).
 # The e2e stack runs this image too, with APP_ENVIRONMENT=local.
 #
 # Configure it with environment variables (see docs/INSTALL.md): DATABASE_*,
@@ -16,6 +17,7 @@ RUN apk add --no-cache postgresql19-client curl
 
 COPY --chmod=0755 target/x86_64-unknown-linux-musl/release/qarax-server /usr/local/bin/qarax-server
 COPY configuration /etc/qarax/configuration
+COPY target/ui /usr/share/qarax/ui
 
 ENV APP_ENVIRONMENT=production \
     QARAX_CONFIG_DIR=/etc/qarax/configuration

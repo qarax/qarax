@@ -1,0 +1,30 @@
+name: UI for the browser
+
+# Builds the UI for the browser and keeps it as the `ui` artifact, for the
+# control-plane image and the release tarball, which carry it built.
+on:
+  workflow_call:
+
+jobs:
+  build:
+    name: Build
+    runs-on: ubuntu-latest
+    env:
+      CARGO_TERM_COLOR: always
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: ./.github/actions/setup-rust
+        with:
+          cache-key: ui-web
+          install-sys-deps: "false"
+          workspaces: ui
+
+      - run: make ui-web
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ui
+          path: target/ui
+          if-no-files-found: error
+          retention-days: 1

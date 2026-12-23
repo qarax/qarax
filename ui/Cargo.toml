@@ -9,6 +9,7 @@ description = "The qarax UI: one GPUI app, native on the desktop and WebAssembly
 # target the rest of qarax builds for, and its dependencies stay out of the
 # root Cargo.lock.
 [workspace]
+members = ["web"]
 
 [dependencies]
 qarax-api = { path = "../qarax-api" }

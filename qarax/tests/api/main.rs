@@ -20,6 +20,7 @@ mod snapshots;
 mod storage_cleanup;
 mod storage_pools;
 mod template_pools;
+mod ui;
 mod vm_checkpoint;
 mod vm_fork;
 mod vm_secrets;

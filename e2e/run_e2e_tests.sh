@@ -16,7 +16,7 @@ cd "$(dirname "$0")"
 # Environment variables:
 #   REBUILD=1       - Rebuild the Docker images without cache
 #   KEEP=1          - Keep services running after tests (for debugging)
-#   SKIP_BUILD=1    - Use the existing release binaries (CI downloads them)
+#   SKIP_BUILD=1    - Use the existing release binaries and UI (CI downloads them)
 #   ENABLE_OTEL=1   - Build with `otel` features and point services at a host OTLP receiver
 #   E2E_SHARD=...   - Run one CI shard (conftest.py): `bootc` for the tests on the
 #                     bootc node VM (and build it), `k/n` for the k-th of n
@@ -186,6 +186,12 @@ if [ -z "$SKIP_BUILD" ]; then
 		sudo -u "$SUDO_USER" cargo build "${BUILD_ARGS[@]}"
 	else
 		cargo build "${BUILD_ARGS[@]}"
+	fi
+	echo -e "${YELLOW}Building the UI for the browser...${NC}"
+	if [ -n "${SUDO_USER:-}" ]; then
+		sudo -u "$SUDO_USER" make ui-web
+	else
+		make ui-web
 	fi
 	cd e2e
 elif is_truthy "${ENABLE_OTEL:-}"; then

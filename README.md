@@ -42,8 +42,9 @@ The API is served under `/v1` (e.g. `http://localhost:8000/v1/vms`), with Swagge
 `http://localhost:8000/swagger-ui`. Lists return one page, `{"items": [...], "next_cursor": ...}`:
 pass `limit` (1 to 1000, default 100) and the previous page's `next_cursor` as `cursor` for the next.
 
-The desktop app in [ui/](ui/README.md) connects like the CLI: run `cargo run` from `ui/` with
-`QARAX_SERVER` and `QARAX_TOKEN` set (`e2e-test-token` on the local stack).
+The UI is at `http://localhost:8000/ui`: sign in with an API token (`e2e-test-token` on the local
+stack). It is a desktop app too, which connects like the CLI: run `cargo run` from [ui/](ui/README.md)
+with `QARAX_SERVER` and `QARAX_TOKEN` set.
 
 ## Installing a release
 

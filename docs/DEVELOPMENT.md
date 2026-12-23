@@ -103,13 +103,18 @@ docker compose -f e2e/docker-compose.yml exec bootc-vm \
 - Workload VMs fail with `/dev/kvm` missing in the node: the host doesn't
   allow nested virtualization.
 
-## The desktop app
+## The UI
 
-`ui/` is a desktop app built on GPUI, a Cargo workspace of its own that builds
-for the host, so run its cargo commands from inside `ui/`
-([ui/README.md](../ui/README.md)). It uses `qarax-api`'s types, so building it
-shows what an API change breaks. `cargo run --example snapshot -- DIR` renders
-each page, light and dark, from a fixture lab, without a control plane.
+`ui/` is one app built on GPUI, for the desktop and for the browser. It is a
+Cargo workspace of its own that builds for the host, so run its cargo commands
+from inside `ui/` ([ui/README.md](../ui/README.md)). It uses `qarax-api`'s
+types, so building it shows what an API change breaks. `cargo run --example
+snapshot -- DIR` renders each page, light and dark, from a fixture lab, without
+a control plane.
+
+`make ui-web` builds it for the browser, to static files in `target/ui` that
+qarax-server serves at `/ui` from `ui_dir` (`UI_DIR`); the control-plane image
+carries them (`deployments/Containerfile.qarax`).
 
 A browser can't set the Authorization header on a WebSocket, so a console in a
 browser sends the token as the subprotocol `qarax.bearer.<the token,

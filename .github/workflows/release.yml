@@ -21,9 +21,13 @@ jobs:
     name: CLI for macOS
     uses: ./.github/workflows/cli-macos.yml
 
+  ui-web:
+    name: UI for the browser
+    uses: ./.github/workflows/ui-web.yml
+
   release:
     name: Publish release
-    needs: cli-macos
+    needs: [cli-macos, ui-web]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -57,6 +61,12 @@ jobs:
           name: cli-macos
           path: cli-macos
 
+      - name: Download the UI
+        uses: actions/download-artifact@v8
+        with:
+          name: ui
+          path: target/ui
+
       - name: Package
         run: |
           name="qarax-${GITHUB_REF_NAME}-x86_64-linux-musl"
@@ -64,7 +74,7 @@ jobs:
           for bin in qarax-server qarax-node qarax-init qarax; do
             cp "target/${TARGET_TRIPLE}/release/${bin}" "dist/${name}/bin/"
           done
-          cp -r configuration "dist/${name}/"
+          cp -r configuration target/ui "dist/${name}/"
           cp CHANGELOG.md scripts/gen-node-tls.sh deployments/qarax.service \
             deployments/qarax-node.service "dist/${name}/"
           tar -C dist -czf "dist/${name}.tar.gz" "${name}"

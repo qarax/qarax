@@ -17,10 +17,14 @@ use crate::{App, errors::Error};
 /// Hex because a subprotocol name allows only some ASCII characters.
 pub const TOKEN_PROTOCOL_PREFIX: &str = "qarax.bearer.";
 
-/// Paths that remain reachable without an API token: the health check and the
-/// API docs.
+/// Paths that remain reachable without an API token: the health check, the
+/// API docs and the UI's files (the UI asks for a token itself).
 fn is_public_path(path: &str) -> bool {
-    path == "/" || path == "/api-docs/openapi.json" || path.starts_with("/swagger-ui")
+    path == "/"
+        || path == "/api-docs/openapi.json"
+        || path.starts_with("/swagger-ui")
+        || path == "/ui"
+        || path.starts_with("/ui/")
 }
 
 /// The request's API token: from the Authorization header or, for a browser's

@@ -1,7 +1,7 @@
 name: E2E
 
-# The E2E suite, on the release binaries (artifact "binaries") the calling
-# workflow's build job uploaded: Rust CI calls it on pushes to master and on
+# The E2E suite, on the release binaries (artifact "binaries") and the UI
+# (artifact "ui") that the calling workflow's jobs uploaded: Rust CI calls it on pushes to master and on
 # updates to PRs labeled run-e2e, PR E2E when a PR gets the label.
 on:
   workflow_call:
@@ -31,6 +31,12 @@ jobs:
         with:
           name: binaries
           path: target/x86_64-unknown-linux-musl/release/
+
+      - name: Download the UI
+        uses: actions/download-artifact@v8
+        with:
+          name: ui
+          path: target/ui
 
       - name: Make binaries executable
         run: chmod +x target/x86_64-unknown-linux-musl/release/*
