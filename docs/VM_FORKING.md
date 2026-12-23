@@ -209,7 +209,8 @@ to read back through, and any can be deleted without the others.
   whole while the guest is paused.
 - The guest is paused while its changes are written and its new hypervisor
   process starts. The node writes back the last checkpoint's file and the VM's
-  disks before the pause, which would otherwise wait for the disk.
+  disks before the pause, which would otherwise wait for the disk, and reads
+  the memory the VM has used ahead for the new process.
 - The swap closes the connections to the guest agent: an `exec` that waits for
   its command then fails, though the command runs on in the guest. Take
   checkpoints between calls. The guest's clock is set and its random generator

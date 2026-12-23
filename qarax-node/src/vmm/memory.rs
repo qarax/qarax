@@ -1,7 +1,8 @@
 //! The memory each VM holds of its own, which the control plane charges a
 //! fork for: a fork maps its source's memory image copy-on-write, and holds
 //! only the pages it writes. And the pages of its memory image a fork has
-//! touched, which the next fork of its source reads ahead.
+//! touched, which the next fork of its source reads ahead, as a VM's checkpoint
+//! does with the pages the VM has touched.
 
 use std::io::{self, SeekFrom};
 use std::ops::Range;
@@ -10,6 +11,7 @@ use std::path::Path;
 use nix::libc;
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
 use tokio::net::UnixStream;
+use tracing::warn;
 
 /// A `/proc/<pid>/pagemap` entry's bit for a page in the process's page tables.
 const PAGEMAP_PRESENT: u64 = 1 << 63;
@@ -78,6 +80,25 @@ pub async fn mapped_pages(pid: u32, file: &Path) -> io::Result<Vec<Range<u64>>> 
         }
     }
     Ok(ranges)
+}
+
+/// Start reading `pages`, parts of the memory image `image`, just made, into
+/// its page cache, for the VMs about to map it, without waiting: the reads go
+/// on while they load.
+pub(crate) async fn read_ahead(image: &Path, pages: Vec<Range<u64>>) {
+    let file = match tokio::fs::File::open(image).await {
+        Ok(file) => file.into_std().await,
+        Err(e) => {
+            warn!("Failed to open {} to read it ahead: {e}", image.display());
+            return;
+        }
+    };
+    let image = image.to_path_buf();
+    tokio::task::spawn_blocking(move || {
+        if let Err(e) = crate::storage::files::read_ahead(&file, &pages) {
+            warn!("Failed to read ahead {}: {e}", image.display());
+        }
+    });
 }
 
 /// A mapping of a file in a process's address space: `start..end` maps the

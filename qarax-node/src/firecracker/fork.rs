@@ -585,7 +585,7 @@ impl FirecrackerManager {
                     );
                 }
                 if let Ok(image) = &merged {
-                    read_ahead(image, startup).await;
+                    crate::vmm::memory::read_ahead(image, startup).await;
                 }
                 merged
             }
@@ -792,28 +792,6 @@ fn write_back_in_background(base: &Path) {
     tokio::task::spawn_blocking(move || {
         if let Err(e) = crate::storage::files::write_back(&base) {
             warn!("FC: Failed to write back fork base {}: {e}", base.display());
-        }
-    });
-}
-
-/// Start reading `startup`'s parts of the memory image `image`, just made,
-/// into its page cache, for the forks about to load it, without waiting: the
-/// reads go on while they load.
-async fn read_ahead(image: &Path, startup: Vec<Range<u64>>) {
-    let file = match tokio::fs::File::open(image).await {
-        Ok(file) => file.into_std().await,
-        Err(e) => {
-            warn!(
-                "FC: Failed to open {} to read it ahead: {e}",
-                image.display()
-            );
-            return;
-        }
-    };
-    let image = image.to_path_buf();
-    tokio::task::spawn_blocking(move || {
-        if let Err(e) = crate::storage::files::read_ahead(&file, &startup) {
-            warn!("FC: Failed to read ahead {}: {e}", image.display());
         }
     });
 }
