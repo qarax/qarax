@@ -8,8 +8,9 @@
 //! [`BootTrace`] first, when it has one. Once the file has every chunk and
 //! hashes to the layer's digest, it becomes the image's file.
 //!
-//! Which chunks the file has is known only to the process fetching them: a
-//! node that restarts while an image fills fetches all of it again.
+//! Which chunks the file has is known only to the process fetching them. A
+//! node that restarts while an image fills goes on with the same file: a chunk
+//! the file has data for and whose digest it hashes to isn't fetched again.
 
 use std::collections::VecDeque;
 use std::fs::File;
@@ -24,6 +25,8 @@ use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
 use futures::TryStreamExt;
+use nix::errno::Errno;
+use nix::unistd::{Whence, lseek};
 use oci_client::Reference;
 use oci_client::client::{BlobResponse, Client};
 use oci_client::manifest::OciDescriptor;
@@ -231,10 +234,10 @@ pub(super) struct LazyImage {
 }
 
 impl LazyImage {
-    /// An image of `size` bytes none of whose chunks `file` has yet, to be
+    /// An image of `size` bytes that `file` doesn't have all of, to be
     /// fetched in the order of its boot trace `trace` if it has one. One
     /// without notes its own.
-    pub(super) fn empty(
+    pub(super) fn partial(
         file: File,
         size: u64,
         trace: Option<&BootTrace>,
@@ -466,8 +469,45 @@ impl LazyImage {
         Ok(())
     }
 
-    /// Fetch `chunk` into the file with one range request.
+    /// Whether the file has `chunk` from a qarax-node before this one, which
+    /// makes it present. Without a digest to check it against, a chunk that
+    /// node was still writing would look the same.
+    async fn keep(self: &Arc<Self>, chunk: usize) -> Result<bool, String> {
+        let Some(&expected) = self.chunk_digests.as_ref().and_then(|d| d.expected(chunk)) else {
+            return Ok(false);
+        };
+        let offset = chunk as u64 * CHUNK;
+        let len = CHUNK.min(self.size - offset);
+        let image = self.clone();
+        tokio::task::spawn_blocking(move || {
+            if !has_data(&image.file, offset, len)? {
+                return Ok(false);
+            }
+            let mut data = vec![0; len as usize];
+            image.file.read_exact_at(&mut data, offset)?;
+            let kept = <[u8; 32]>::from(Sha256::digest(&data)) == expected;
+            if kept {
+                image.arrived(chunk);
+            }
+            std::io::Result::Ok(kept)
+        })
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|e| format!("read chunk {chunk}: {e}"))
+    }
+
+    /// The file has `chunk` now: have the reads that wait for it go on.
+    fn arrived(&self, chunk: usize) {
+        self.chunks[chunk].store(PRESENT, Ordering::Release);
+        self.notify_waiters();
+    }
+
+    /// Fetch `chunk` into the file with one range request, unless the file
+    /// has it already.
     async fn fetch(self: &Arc<Self>, source: &Source, chunk: usize) -> Result<(), String> {
+        if self.keep(chunk).await? {
+            return Ok(());
+        }
         let offset = chunk as u64 * CHUNK;
         let len = CHUNK.min(self.size - offset);
         let response = source
@@ -507,13 +547,23 @@ impl LazyImage {
         let image = self.clone();
         tokio::task::spawn_blocking(move || {
             image.file.write_all_at(&data, offset)?;
-            image.chunks[chunk].store(PRESENT, Ordering::Release);
-            image.notify_waiters();
+            image.arrived(chunk);
             std::io::Result::Ok(())
         })
         .await
         .map_err(|e| e.to_string())?
         .map_err(|e| format!("write chunk {chunk}: {e}"))
+    }
+}
+
+/// Whether any of the `len` bytes at `offset` of `file`, a sparse one, was
+/// ever written.
+fn has_data(file: &File, offset: u64, len: u64) -> std::io::Result<bool> {
+    match lseek(file, offset as i64, Whence::SeekData) {
+        Ok(data) => Ok((data as u64) < offset + len),
+        // Nothing but a hole from `offset` to the end.
+        Err(Errno::ENXIO) => Ok(false),
+        Err(e) => Err(e.into()),
     }
 }
 
@@ -655,7 +705,7 @@ mod tests {
         file.set_len(size as u64).unwrap();
         (
             path,
-            Arc::new(LazyImage::empty(file, size as u64, None, None)),
+            Arc::new(LazyImage::partial(file, size as u64, None, None)),
         )
     }
 
@@ -689,6 +739,48 @@ mod tests {
 
         let error = image.fetch_first(&source).await.unwrap_err();
         assert!(error.contains("whole blob"), "{error}");
+    }
+
+    /// A qarax-node that takes over a half-filled image serves the chunks
+    /// the one before it fetched, even from a registry that no longer has
+    /// them right, and fetches the others: those missing and those cut short.
+    #[tokio::test]
+    async fn a_file_keeps_the_chunks_it_has_and_fetches_the_rest() {
+        let data = Arc::new(image_data());
+        let (first, second) = (CHUNK as usize, 2 * CHUNK as usize);
+        let dir = tempfile::tempdir().unwrap();
+        let whole = dir.path().join("whole.erofs");
+        std::fs::write(&whole, &*data).unwrap();
+        let digests = ChunkDigests::compute(whole, CHUNK).await.unwrap();
+
+        let path = dir.path().join("image.partial");
+        let file = File::options()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(&path)
+            .unwrap();
+        file.set_len(data.len() as u64).unwrap();
+        file.write_all_at(&data[..first], 0).unwrap();
+        file.write_all_at(&data[first..second - 4096], CHUNK)
+            .unwrap();
+
+        let mut served = data.to_vec();
+        served[..first].fill(0xff);
+        let registry = registry(Arc::new(served), true).await;
+        let source = source(&registry, data.len(), digest(&data));
+        let image = Arc::new(LazyImage::partial(
+            file,
+            data.len() as u64,
+            None,
+            Some(digests),
+        ));
+        for chunk in image.chunks(0, data.len() as u32) {
+            image.fetch(&source, chunk).await.unwrap();
+        }
+
+        assert!(image.has(image.chunks(0, data.len() as u32)));
+        assert_eq!(std::fs::read(&path).unwrap(), *data);
     }
 
     /// Range responses can't be checked against the layer's digest one by
@@ -732,7 +824,7 @@ mod tests {
             chunk_size: NonZeroU64::new(2 * CHUNK).unwrap(),
             chunks: vec![2, 0, 9, u64::MAX],
         };
-        let image = LazyImage::empty(file, 10 * CHUNK, Some(&trace), None);
+        let image = LazyImage::partial(file, 10 * CHUNK, Some(&trace), None);
         image.want(7..=7);
         image.want(4..=4);
 
@@ -774,7 +866,7 @@ mod tests {
             chunk_size: CHUNK_SIZE,
             chunks: vec![1],
         };
-        let image = LazyImage::empty(file, 2 * CHUNK, Some(&trace), None);
+        let image = LazyImage::partial(file, 2 * CHUNK, Some(&trace), None);
         image.note_boot();
         image.note_read(0..=1);
 
@@ -804,7 +896,7 @@ mod tests {
             .open(&path)
             .unwrap();
         file.set_len(data.len() as u64).unwrap();
-        let image = Arc::new(LazyImage::empty(
+        let image = Arc::new(LazyImage::partial(
             file,
             data.len() as u64,
             None,

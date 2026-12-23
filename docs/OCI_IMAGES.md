@@ -63,9 +63,9 @@ doesn't downloads the whole image first.
   after that fetches those chunks first, after the ones its VMs wait for, and notes
   no trace of its own; one that can't get the trace fetches the image in order.
 - A qarax-node restart doesn't stop the VMs that map or open a device: the device holds
-  their reads until the next qarax-node takes it over, which refetches an image that
-  was still downloading. After a host restart, an image that was still downloading
-  is fetched again on a new device.
+  their reads until the next qarax-node takes it over, which goes on downloading an
+  image that was still downloading. After a host restart it goes on on a new device.
+  Either way, the chunks already on disk are checked against their digests and kept.
 - The read of a chunk that doesn't come within 60 s (or fails SHA-256 verification)
   fails with `-EIO` from `ublk`. Over `virtio-blk`, the guest receives a standard block
   I/O error; over `virtio-pmem` DAX, an unrecoverable page fault raises host
