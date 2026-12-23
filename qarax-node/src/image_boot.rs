@@ -11,15 +11,18 @@
 //! - a node-local sparse ext4 disk (`ephemeral_upper_size_bytes`), or
 //! - a managed persistent ext4 disk (`upper_disk_id`).
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use prost::Message;
 use tokio::process::Command;
 use tracing::{info, warn};
 
 use crate::erofs::{CacheRegistry, ErofsError, ErofsImages, ImagePin};
 use crate::oci_config::OciImageConfigDetails;
 use crate::rpc::node::{self, DiskConfig, ErofsTransport, ImageFormat, PmemConfig, VmConfig};
+use crate::vmm::{VmmError, VmmManager};
 
 /// The id of the pmem device an image boot adds (`/dev/pmem0`).
 pub const IMAGE_PMEM_ID: &str = "image";
@@ -518,9 +521,39 @@ pub async fn create_ext4_disk_file(
     Ok(())
 }
 
+/// The manifest digests (`sha256:<hex>`) of the images the VMs of `managers`
+/// run from, which the cache has to keep. A suspended VM is one of them: its
+/// guest reads on from that very image once it wakes.
+pub async fn images_in_use(managers: &[Arc<dyn VmmManager>]) -> Result<HashSet<String>, VmmError> {
+    let mut configs = Vec::new();
+    for manager in managers {
+        let live = async || {
+            let vms = manager.list_vms().await;
+            vms.into_iter().filter_map(|vm| vm.config)
+        };
+        configs.extend(live().await);
+        for vm_id in manager.suspended_vms().await? {
+            let path = manager.suspended_vm(&vm_id).config;
+            let config = match tokio::fs::read(&path).await {
+                // Being deleted, and it can't wake without.
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                config => config.map_err(|e| {
+                    VmmError::ProcessError(format!("Failed to read {}: {e}", path.display()))
+                })?,
+            };
+            configs.push(VmConfig::decode(config.as_slice()).map_err(|e| {
+                VmmError::InvalidConfig(format!("Failed to decode {}: {e}", path.display()))
+            })?);
+        }
+        // Again, for one that woke before the suspended were listed.
+        configs.extend(live().await);
+    }
+    Ok(configs.iter().filter_map(active_erofs_digest).collect())
+}
+
 /// Extract the manifest digest (`sha256:<hex>`) from an EROFS `VmConfig` if
 /// present (either from `config.image.image_ref` or from the `.erofs` filename).
-pub fn active_erofs_digest(config: &VmConfig) -> Option<String> {
+fn active_erofs_digest(config: &VmConfig) -> Option<String> {
     if let Some(image) = &config.image
         && let Some((_, digest)) = image.image_ref.rsplit_once('@')
         && digest.starts_with("sha256:")
@@ -607,6 +640,65 @@ fn pad_to_4(archive: &mut Vec<u8>) {
 mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
+    use std::time::Duration;
+
+    use crate::cloud_hypervisor::VmManager;
+    use crate::firecracker::FirecrackerManager;
+    use crate::storage::StorageBackendRegistry;
+
+    /// A suspended VM's image is in use on either hypervisor, though the VM is
+    /// none of the manager's: the cache would evict it otherwise, and the VM
+    /// couldn't wake. The config a VM left when it moved to another host uses
+    /// nothing.
+    #[tokio::test]
+    async fn the_images_of_suspended_vms_are_in_use() {
+        let runtime = tempfile::tempdir().unwrap();
+        let second = Duration::from_secs(1);
+        let managers: [Arc<dyn VmmManager>; 2] = [
+            Arc::new(VmManager::with_storage(
+                runtime.path(),
+                "/bin/true",
+                StorageBackendRegistry::new(),
+                None,
+                second,
+                None,
+            )),
+            Arc::new(FirecrackerManager::new(
+                runtime.path(),
+                "/bin/true",
+                second,
+                None,
+            )),
+        ];
+        let digests = ["11", "22"].map(|byte| format!("sha256:{}", byte.repeat(32)));
+        let mut snapshots = Vec::new();
+        for (manager, digest) in managers.iter().zip(&digests) {
+            let vm_id = uuid::Uuid::new_v4().to_string();
+            let vm = manager.suspended_vm(&vm_id);
+            let config = VmConfig {
+                vm_id,
+                image: Some(node::ImageBoot {
+                    image_ref: format!("registry.invalid/app@{digest}"),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            std::fs::write(&vm.config, config.encode_to_vec()).unwrap();
+            std::fs::create_dir(&vm.snapshot).unwrap();
+            snapshots.push(vm.snapshot);
+        }
+
+        assert_eq!(
+            images_in_use(&managers).await.unwrap(),
+            HashSet::from(digests.clone())
+        );
+
+        std::fs::remove_dir(&snapshots[0]).unwrap();
+        assert_eq!(
+            images_in_use(&managers).await.unwrap(),
+            HashSet::from([digests[1].clone()])
+        );
+    }
 
     /// GNU cpio unpacks the archive the way the kernel does: qarax-init as an
     /// executable /init, the config qarax-init reads, and the mount points.

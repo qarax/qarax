@@ -811,17 +811,6 @@ impl VmManager {
         self.vms.list(|vm| vm.summary.borrow().to_vm_state())
     }
 
-    /// Manifest digests (`sha256:<hex>`) of EROFS images currently referenced by
-    /// VMs managed on this node (protected from cache GC eviction).
-    pub async fn active_erofs_digests(&self) -> std::collections::HashSet<String> {
-        self.list_vms()
-            .await
-            .into_iter()
-            .filter_map(|state| state.config)
-            .filter_map(|config| crate::image_boot::active_erofs_digest(&config))
-            .collect()
-    }
-
     /// Check whether the Cloud Hypervisor process for a VM is still alive.
     ///
     /// Returns `false` once it has exited or was killed. One found at startup

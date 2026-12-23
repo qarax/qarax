@@ -306,17 +306,6 @@ impl FirecrackerManager {
         &self.fc_binary
     }
 
-    /// Manifest digests (`sha256:<hex>`) of EROFS images currently referenced by
-    /// Firecracker VMs on this node (protected from cache GC eviction).
-    pub async fn active_erofs_digests(&self) -> std::collections::HashSet<String> {
-        self.list_vms()
-            .await
-            .into_iter()
-            .filter_map(|state| state.config)
-            .filter_map(|config| crate::image_boot::active_erofs_digest(&config))
-            .collect()
-    }
-
     /// Wait for `vm_id`'s lock (see [`ManagedVm`]).
     async fn lock_vm(&self, vm_id: &str) -> Result<VmGuard, VmmError> {
         let not_found = || VmmError::VmNotFound(vm_id.to_string());
@@ -1110,6 +1099,10 @@ impl VmmManager for FirecrackerManager {
 
     fn is_suspended(&self, vm_id: &str) -> bool {
         FirecrackerManager::is_suspended(self, vm_id)
+    }
+
+    async fn suspended_vms(&self) -> Result<Vec<String>, VmmError> {
+        FirecrackerManager::suspended_vms(self).await
     }
 
     fn suspended_vm(&self, vm_id: &str) -> crate::vmm::suspended_copy::SuspendedVm {

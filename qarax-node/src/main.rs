@@ -14,7 +14,7 @@ static ALLOC: dhat::Alloc = dhat::Alloc;
 use qarax_node::cloud_hypervisor::{MigrationTlsDir, VmManager};
 use qarax_node::erofs::{ErofsImages, LazyImages, check_mkfs_erofs};
 use qarax_node::firecracker::FirecrackerManager;
-use qarax_node::image_boot::ImageBoot;
+use qarax_node::image_boot::{ImageBoot, images_in_use};
 use qarax_node::networking::egress;
 use qarax_node::rpc::node::StoragePoolKind;
 use qarax_node::rpc::node::file_transfer_service_server::FileTransferServiceServer;
@@ -297,29 +297,33 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         None
     };
 
+    let mut managers: Vec<Arc<dyn VmmManager>> = vec![vm_manager.clone() as Arc<dyn VmmManager>];
+    managers.extend(fc_manager.clone().map(|fc| fc as Arc<dyn VmmManager>));
+
     if args.erofs_cache_max_bytes.is_some()
         && let Some(ib) = image_boot_for_gc
     {
-        let ch_gc = vm_manager.clone();
-        let fc_gc = fc_manager.clone();
+        let managers = managers.clone();
         tokio::spawn(async move {
             const GC_INTERVAL: std::time::Duration = std::time::Duration::from_secs(60);
             loop {
                 tokio::time::sleep(GC_INTERVAL).await;
-                let mut protected = ch_gc.active_erofs_digests().await;
-                if let Some(fc) = &fc_gc {
-                    protected.extend(fc.active_erofs_digests().await);
-                }
-                if let Err(e) = ib.images().gc(&protected).await {
+                let in_use = match images_in_use(&managers).await {
+                    Ok(in_use) => in_use,
+                    // Any image may be one: none goes this time.
+                    Err(e) => {
+                        tracing::warn!("Failed to list the EROFS images in use: {e}");
+                        continue;
+                    }
+                };
+                if let Err(e) = ib.images().gc(&in_use).await {
                     tracing::warn!("EROFS cache GC failed: {e}");
                 }
             }
         });
     }
 
-    let mut fenced: Vec<Arc<dyn VmmManager>> = vec![vm_manager.clone() as Arc<dyn VmmManager>];
-    fenced.extend(fc_manager.clone().map(|fc| fc as Arc<dyn VmmManager>));
-    tokio::spawn(qarax_node::storage::lease::fence_vms(fenced));
+    tokio::spawn(qarax_node::storage::lease::fence_vms(managers));
 
     // Create the VM service with all available backends
     let egress = egress::Policies::load(args.runtime_dir.join("hostname-rules"))?;

@@ -13,14 +13,22 @@ use crate::vmm::suspended_copy::SuspendedVm;
 /// The file of a Firecracker snapshot that holds the VM's memory.
 const MEMORY_FILE: &str = "mem.snap";
 
+/// What a suspended VM's snapshot is named, after the VM's ID.
+const SUSPENDED: &str = ".fc.suspended";
+
 impl FirecrackerManager {
     /// Where a suspended VM's snapshot is.
     pub(super) fn suspended_dir(&self, vm_id: &str) -> PathBuf {
-        self.runtime_dir.join(format!("{vm_id}.fc.suspended"))
+        self.runtime_dir.join(format!("{vm_id}{SUSPENDED}"))
     }
 
     pub(super) fn is_suspended(&self, vm_id: &str) -> bool {
         self.suspended_dir(vm_id).is_dir()
+    }
+
+    /// See [`VmmManager::suspended_vms`].
+    pub(super) async fn suspended_vms(&self) -> Result<Vec<String>, VmmError> {
+        suspend::vms_in(&self.runtime_dir, SUSPENDED).await
     }
 
     /// See [`VmmManager::suspended_vm`].

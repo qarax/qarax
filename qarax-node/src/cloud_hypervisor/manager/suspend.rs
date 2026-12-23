@@ -25,14 +25,22 @@ use crate::vmm::suspended_copy::SuspendedVm;
 /// The file of a Cloud Hypervisor snapshot that holds the VM's memory.
 const MEMORY_FILE: &str = "memory-ranges";
 
+/// What a suspended VM's snapshot is named, after the VM's ID.
+const SUSPENDED: &str = ".suspended";
+
 impl VmManager {
     /// Where a suspended VM's snapshot is.
     pub(super) fn suspended_dir(&self, vm_id: &str) -> PathBuf {
-        self.runtime_dir.join(format!("{vm_id}.suspended"))
+        self.runtime_dir.join(format!("{vm_id}{SUSPENDED}"))
     }
 
     pub(super) fn is_suspended(&self, vm_id: &str) -> bool {
         self.suspended_dir(vm_id).is_dir()
+    }
+
+    /// See [`crate::vmm::VmmManager::suspended_vms`].
+    pub(super) async fn suspended_vms(&self) -> Result<Vec<String>, VmmError> {
+        suspend::vms_in(&self.runtime_dir, SUSPENDED).await
     }
 
     /// See [`crate::vmm::VmmManager::suspended_vm`].

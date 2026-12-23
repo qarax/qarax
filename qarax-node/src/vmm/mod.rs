@@ -208,6 +208,11 @@ pub trait VmmManager: Send + Sync + 'static {
     /// Whether `vm_id` is suspended on this node, or woken and not resumed.
     fn is_suspended(&self, vm_id: &str) -> bool;
 
+    /// The VMs for which [`Self::is_suspended`]. One that is being suspended
+    /// is among them before it leaves [`Self::list_vms`], and one that wakes
+    /// is in that before it leaves these.
+    async fn suspended_vms(&self) -> Result<Vec<String>, VmmError>;
+
     /// Where this node has `vm_id` while it is suspended.
     fn suspended_vm(&self, vm_id: &str) -> suspended_copy::SuspendedVm;
 
