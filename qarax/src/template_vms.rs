@@ -12,6 +12,7 @@ use crate::{
         vm_templates::VmTemplate,
         vms::{self, Hypervisor, NewVm, ResolvedNewVm, VmStatus},
     },
+    stale_vm_copies,
 };
 
 /// The VM a run of the template makes, or its pool: with the guest agent,
@@ -294,26 +295,12 @@ pub(crate) async fn destroy_vm(pool: &PgPool, vm_id: Uuid) {
         }
     };
 
-    if let Some(host_id) = vm.host_id
-        && let Ok(Some(host)) = hosts::get_by_id(pool, host_id).await
-    {
-        let client = NodeClient::new(&host.address, host.port as u16);
-        if let Err(e) = client.delete_vm(vm_id).await {
-            let not_found = e
-                .downcast_ref::<crate::errors::Error>()
-                .map(|err| matches!(err, crate::errors::Error::NotFound))
-                .unwrap_or(false);
-            if !not_found {
-                tracing::warn!(vm_id = %vm_id, error = %e, "delete_vm on node failed (ignoring)");
-            }
-        }
-    }
-
-    match vms::delete(pool, vm_id).await {
-        Ok(deleted) => crate::storage_cleanup::process_now(pool, &deleted).await,
-        Err(e) => {
-            tracing::error!(vm_id = %vm_id, error = %e, "Failed to delete VM from DB")
-        }
+    let host = match vm.host_id {
+        Some(host_id) => hosts::get_by_id(pool, host_id).await.ok().flatten(),
+        None => None,
+    };
+    if let Err(e) = stale_vm_copies::delete_vm(pool, vm_id, host.as_ref()).await {
+        tracing::error!(vm_id = %vm_id, error = %e, "Failed to delete VM from DB");
     }
 }
 

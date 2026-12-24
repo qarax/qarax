@@ -8,7 +8,8 @@ use crate::support::{
 };
 use qarax::grpc_client::node::ConsoleMode;
 use qarax::model::{
-    networks as network_model, storage_objects, storage_pools, vm_disks,
+    jobs, networks as network_model, stale_vm_copies, storage_objects, storage_pools, vm_disks,
+    vm_failovers,
     vms::{self, VmStatus},
 };
 use reqwest::StatusCode;
@@ -1883,6 +1884,20 @@ async fn test_migrate_rejects_invalid_requests() {
         assert!(body["errors"][option].is_array(), "{option}: {body}");
     }
 
+    // What the VM left there on an earlier move is yet to be removed.
+    stale_vm_copies::add(&app.pool, vm_id, other_host)
+        .await
+        .unwrap();
+    assert_unprocessable(
+        migrate(vm_id, other_host).await.unwrap(),
+        "still has an old copy of the VM",
+    )
+    .await;
+    sqlx::query("DELETE FROM stale_vm_copies")
+        .execute(&app.pool)
+        .await
+        .unwrap();
+
     // Whether to migrate over TLS is the nodes' to say, and neither answers.
     assert_unprocessable(
         migrate(vm_id, other_host).await.unwrap(),
@@ -2147,24 +2162,28 @@ async fn a_failover_whose_vm_does_not_boot_puts_it_back_on_its_fenced_host() {
     let vm = get_json(&client, format!("{}/vms/{vm_id}", app.address)).await;
     assert_eq!(vm["host_id"], dead_host.to_string(), "{vm}");
     assert_eq!(vm["status"], "running", "{vm}");
-    assert!(vm["config"].get("failed_over_from").is_none(), "{vm}");
+    assert!(
+        stale_vm_copies::host_ids(&app.pool, vm_id)
+            .await
+            .unwrap()
+            .is_empty(),
+        "the host would lose the VM it has again"
+    );
 }
 
 /// A down host that nobody confirmed fenced may still run its VMs. Past the
 /// grace period, a VM on Cloud Hypervisor with a writable disk on an NFS pool
-/// fails over all the same: while it still runs there, the NFS server holds
-/// its disk's lock for that host, so its start elsewhere fails. Its other VMs
-/// wait for the confirmation: Firecracker locks no disk, a read lock keeps no
-/// second VM out, and a VM without a disk has nothing to lock. A failover the
-/// lease fences leaves the copy on the down host alone, even when its node
-/// answers again just after the probe that found it down: the lock decides
-/// where the VM runs.
+/// fails over all the same, once the NFS server no longer holds its disk's
+/// lock for that host: until then it is left alone. Its other VMs wait for the
+/// confirmation: Firecracker locks no disk, a read lock keeps no second VM
+/// out, and a VM without a disk has nothing to lock. What the VM left on the
+/// down host goes once that answers again.
 #[tokio::test]
 async fn a_down_hosts_vm_that_its_storage_lease_fences_fails_over_unconfirmed() {
     let app = spawn_app_with_ha_every_second().await;
     let client = reqwest::Client::new();
     let (dead_host, dead_node) = add_forking_node_at(&app, "dead", "127.0.0.2").await;
-    dead_node.fail_probes();
+    dead_node.cut_off();
     let nfs = storage_pools::create(
         &app.pool,
         storage_pools::NewStoragePool {
@@ -2190,7 +2209,10 @@ async fn a_down_hosts_vm_that_its_storage_lease_fences_fails_over_unconfirmed() 
                 storage_pool_id: Some(nfs),
                 object_type: storage_objects::StorageObjectType::Disk,
                 size_bytes: GIB,
-                config: json!({}),
+                config: json!({
+                    "path": format!("/var/lib/qarax/pools/nfs/{name}.raw"),
+                    "format": "raw",
+                }),
                 parent_id: None,
             },
         )
@@ -2229,6 +2251,8 @@ async fn a_down_hosts_vm_that_its_storage_lease_fences_fails_over_unconfirmed() 
     set_vm_status(&app.pool, diskless, "RUNNING").await;
     let (target, node) = add_forking_node(&app, "target").await;
     node.define_vms();
+    node.boot_vms();
+    node.set_disks_locked(true);
     for host_id in [dead_host, target] {
         storage_pools::attach_host(&app.pool, nfs, host_id)
             .await
@@ -2251,34 +2275,29 @@ async fn a_down_hosts_vm_that_its_storage_lease_fences_fails_over_unconfirmed() 
         .await
         .unwrap()
     };
+    // Nothing to wait for when nothing happens: give the monitor, which looks
+    // every second, two looks at the host past its grace period of a second.
+    tokio::time::sleep(Duration::from_secs(4)).await;
+    assert!(
+        failover_jobs(leased).await.is_empty(),
+        "it failed over while its disk was locked"
+    );
+
+    node.set_disks_locked(false);
     let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
-    let failover_job = loop {
-        let jobs = failover_jobs(leased).await;
-        if let [job] = jobs[..] {
-            break job;
+    loop {
+        let vm = vms::get(&app.pool, leased).await.unwrap();
+        if vm.host_id == Some(target) && vm.status == VmStatus::Running {
+            break;
         }
         assert!(
             tokio::time::Instant::now() < deadline,
-            "VM {leased} never failed over"
+            "VM {leased} never failed over: {} on {:?}",
+            vm.status,
+            vm.host_id
         );
         tokio::time::sleep(Duration::from_millis(50)).await;
-    };
-    // Its start on the target fails on this fake node, as one would on its
-    // lock while it still runs on the dead host.
-    let job = wait_for_job(&client, &app.address, &failover_job.to_string()).await;
-    assert_eq!(job["status"], "failed", "{job}");
-    assert!(
-        dead_node.force_stopped().is_empty(),
-        "the down host's copy was killed"
-    );
-    assert!(
-        dead_node.deleted().is_empty(),
-        "the down host's copy was deleted"
-    );
-
-    // Nothing to wait for when nothing happens: give the monitor, which looks
-    // every second, two more looks at the host.
-    tokio::time::sleep(Duration::from_secs(2)).await;
+    }
     for (name, vm_id) in [
         ("firecracker", firecracker),
         ("read-only", read_only),
@@ -2286,48 +2305,147 @@ async fn a_down_hosts_vm_that_its_storage_lease_fences_fails_over_unconfirmed() 
     ] {
         assert!(failover_jobs(vm_id).await.is_empty(), "{name} failed over");
     }
+
+    assert!(dead_node.deleted().is_empty());
+    dead_node.reconnect();
+    dead_node.wait_until_deleted(leased).await;
 }
 
-/// A down host that answers again has the stale copies of the VMs failed
-/// over from it removed. One its node no longer has, as after a restart that
-/// found the VM's hypervisor dead, is gone already: the VM stops waiting for
-/// it, instead of asking the node again on every check.
+/// The control plane may restart while a VM it fails over starts. The next one
+/// ends the failover as the host the VM went to says: the VM runs there, or it
+/// goes back to its old host as it was, to be tried again. Until then, neither
+/// would happen: a VM that is `Created` or `Pending` is no failover candidate.
 #[tokio::test]
-async fn a_stale_copy_its_recovered_node_no_longer_has_is_gone() {
+async fn a_failover_that_a_restart_interrupted_is_ended() {
     let app = spawn_app_with_ha_every_second().await;
     let client = reqwest::Client::new();
-    let (recovered, node) = add_forking_node(&app, "recovered").await;
+    let old_host = add_up_host(&client, &app.address, "old").await;
+    let (started_host, started) = add_forking_node_at(&app, "started", "127.0.0.1").await;
+    started.boot_vms();
+    let (failed_host, failed) = add_forking_node_at(&app, "failed", "127.0.0.2").await;
+    failed.forget_vms();
+
+    let interrupted = async |target: Uuid, status: &str| {
+        let vm_id = running_vm(&app, target, false).await;
+        set_vm_status(&app.pool, vm_id, status).await;
+        let job = jobs::create(
+            &app.pool,
+            jobs::NewJob {
+                job_type: jobs::JobType::VmFailover,
+                description: None,
+                resource_id: Some(vm_id),
+                resource_type: None,
+            },
+        )
+        .await
+        .unwrap();
+        let mut tx = app.pool.begin().await.unwrap();
+        vm_failovers::begin_tx(
+            &mut tx,
+            &vm_failovers::VmFailover {
+                vm_id,
+                source_host_id: old_host,
+                previous_status: VmStatus::Paused,
+                job_id: job.id,
+            },
+        )
+        .await
+        .unwrap();
+        stale_vm_copies::add(tx.as_mut(), vm_id, old_host)
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+        (vm_id, job.id.to_string())
+    };
+    let (runs, runs_job) = interrupted(started_host, "PENDING").await;
+    let (defined, defined_job) = interrupted(failed_host, "PENDING").await;
+    let (moved, moved_job) = interrupted(failed_host, "CREATED").await;
+
+    for (vm_id, job_id, job_status, host_id, status, stale_on) in [
+        (
+            runs,
+            runs_job,
+            "completed",
+            started_host,
+            VmStatus::Running,
+            vec![old_host],
+        ),
+        (
+            defined,
+            defined_job,
+            "failed",
+            old_host,
+            VmStatus::Paused,
+            vec![],
+        ),
+        (
+            moved,
+            moved_job,
+            "failed",
+            old_host,
+            VmStatus::Paused,
+            vec![],
+        ),
+    ] {
+        let job = wait_for_job(&client, &app.address, &job_id).await;
+        assert_eq!(job["status"], job_status, "{job}");
+        let vm = vms::get(&app.pool, vm_id).await.unwrap();
+        assert_eq!((vm.host_id, vm.status), (Some(host_id), status), "{job}");
+        assert_eq!(
+            stale_vm_copies::host_ids(&app.pool, vm_id).await.unwrap(),
+            stale_on,
+            "{job}"
+        );
+    }
+}
+
+/// What a VM left on a host goes whatever the host's status, also when an
+/// operator had it `up` again first. A node that no longer has it, as after a
+/// restart that found the VM's hypervisor dead, isn't asked again.
+#[tokio::test]
+async fn a_stale_copy_its_node_no_longer_has_is_gone() {
+    let app = spawn_app().await;
+    let client = reqwest::Client::new();
+    let (left, node) = add_forking_node(&app, "left").await;
     node.forget_vms();
     let target = add_up_host(&client, &app.address, "target").await;
     let vm_id = running_vm(&app, target, false).await;
-    // As its failover from the recovered host left it.
-    sqlx::query("UPDATE vms SET config = config || $1 WHERE id = $2")
-        .bind(json!({"ha_enabled": true, "failed_over_from": recovered}))
-        .bind(vm_id)
-        .execute(&app.pool)
-        .await
-        .unwrap();
-    let res = client
-        .patch(format!("{}/hosts/{recovered}", app.address))
-        .json(&json!({"status": "down"}))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(res.status(), StatusCode::OK);
+    stale_vm_copies::add(&app.pool, vm_id, left).await.unwrap();
 
+    node.wait_until_deleted(vm_id).await;
     let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
-    loop {
-        let vm = get_json(&client, format!("{}/vms/{vm_id}", app.address)).await;
-        if vm["config"].get("failed_over_from").is_none() {
-            break;
-        }
+    while !stale_vm_copies::host_ids(&app.pool, vm_id)
+        .await
+        .unwrap()
+        .is_empty()
+    {
         assert!(
             tokio::time::Instant::now() < deadline,
-            "VM {vm_id} still waits for its stale copy to go: {vm}"
+            "VM {vm_id} still waits for its stale copy to go"
         );
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
-    assert_eq!(node.deleted(), vec![vm_id.to_string()]);
+}
+
+/// A host that doesn't answer doesn't keep its VM from being deleted. It may
+/// still run it, until it is back.
+#[tokio::test]
+async fn a_vm_deleted_while_its_host_is_cut_off_goes_once_the_host_is_back() {
+    let app = spawn_app().await;
+    let (host_id, node) = add_forking_node(&app, "cut-off").await;
+    let vm_id = running_vm(&app, host_id, false).await;
+    node.cut_off();
+
+    let res = reqwest::Client::new()
+        .delete(format!("{}/vms/{vm_id}", app.address))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::NO_CONTENT);
+    assert!(node.deleted().is_empty());
+
+    node.reconnect();
+    node.wait_until_deleted(vm_id).await;
 }
 
 /// A running VM past its idle timeout is suspended on its node. One that

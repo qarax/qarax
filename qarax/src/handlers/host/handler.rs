@@ -16,7 +16,7 @@ use crate::{
             UpdateHostRequest,
         },
         jobs::{self, JobType, NewJob},
-        network_interfaces, storage_pools,
+        network_interfaces, stale_vm_copies, storage_pools,
         vms::{self, MigrationOptions, Vm, VmStatus},
     },
     pagination::{PageQuery, PageRequest},
@@ -93,8 +93,8 @@ fn persisted_vm_placement_policy(vm: &Vm) -> Option<crate::model::vms::Placement
 }
 
 /// Build a scheduling request to move an existing VM off `source_host_id`,
-/// preserving its resource needs, networks, and placement policy. Used by
-/// host evacuation and HA failover.
+/// preserving its resource needs, networks, and placement policy, to a host
+/// that has no stale copy of it. Used by host evacuation and HA failover.
 pub(crate) async fn evacuation_scheduling_request(
     env: &App,
     vm: &Vm,
@@ -108,6 +108,9 @@ pub(crate) async fn evacuation_scheduling_request(
         .collect::<std::collections::HashSet<_>>()
         .into_iter()
         .collect();
+
+    let mut excluded_host_ids = stale_vm_copies::host_ids(env.pool(), vm.id).await?;
+    excluded_host_ids.push(source_host_id);
 
     Ok(hosts::SchedulingRequest {
         memory_bytes: vm.memory_size,
@@ -126,7 +129,7 @@ pub(crate) async fn evacuation_scheduling_request(
         boots_image: vm.image_ref.is_some(),
         gpu,
         placement_policy: persisted_vm_placement_policy(vm),
-        excluded_host_ids: vec![source_host_id],
+        excluded_host_ids,
         required_host_id: None,
     })
 }

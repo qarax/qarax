@@ -22,7 +22,6 @@ use validator::Validate;
 
 pub const GUEST_AGENT_CONFIG_KEY: &str = "guest_agent";
 pub const HA_ENABLED_CONFIG_KEY: &str = "ha_enabled";
-pub const FAILED_OVER_FROM_CONFIG_KEY: &str = "failed_over_from";
 pub const DISK_RATE_LIMITER_CONFIG_KEY: &str = "disk_rate_limiter";
 pub const IMAGE_UPPER_SIZE_BYTES_CONFIG_KEY: &str = "image_upper_size_bytes";
 pub const IMAGE_TRANSPORT_CONFIG_KEY: &str = "image_transport";
@@ -130,29 +129,6 @@ pub fn set_ha_enabled_config(config: &mut serde_json::Value, enabled: bool) {
             HA_ENABLED_CONFIG_KEY.to_string(),
             serde_json::Value::Bool(enabled),
         );
-    }
-}
-
-/// Records the host the VM was failed over from while the HA failover is
-/// pending cleanup (the stale copy on the source host has not been confirmed
-/// gone yet). `list_failed_over_from` reads it back.
-pub fn set_failed_over_from(config: &mut serde_json::Value, source_host_id: Option<Uuid>) {
-    if !config.is_object() {
-        *config = default_vm_config();
-    }
-
-    if let Some(map) = config.as_object_mut() {
-        match source_host_id {
-            Some(host_id) => {
-                map.insert(
-                    FAILED_OVER_FROM_CONFIG_KEY.to_string(),
-                    serde_json::Value::String(host_id.to_string()),
-                );
-            }
-            None => {
-                map.remove(FAILED_OVER_FROM_CONFIG_KEY);
-            }
-        }
     }
 }
 
@@ -1439,57 +1415,6 @@ pub async fn update_config<'e>(
     Ok(())
 }
 
-/// VMs that were failed over from the given host and still await stale-copy
-/// cleanup on it (their config carries `failed_over_from = source_host_id`).
-pub async fn list_failed_over_from(
-    pool: &PgPool,
-    source_host_id: Uuid,
-) -> Result<Vec<Vm>, sqlx::Error> {
-    let vms: Vec<VmRow> = sqlx::query_as!(
-        VmRow,
-        r#"
-SELECT id,
-        name,
-        tags as "tags!",
-        status as "status: _",
-        host_id as "host_id?",
-        hypervisor as "hypervisor: _",
-        boot_source_id as "boot_source_id?",
-        boot_mode as "boot_mode: _",
-        description as "description?",
-        forked_from as "forked_from?",
-        forked_at_step as "forked_at_step?",
-        boot_vcpus,
-        max_vcpus,
-        cpu_topology as "cpu_topology: _",
-        kvm_hyperv as "kvm_hyperv!",
-        memory_size,
-        memory_hotplug_size as "memory_hotplug_size?",
-        memory_mergeable as "memory_mergeable!",
-        memory_shared as "memory_shared!",
-        memory_hugepages as "memory_hugepages!",
-        memory_hugepage_size as "memory_hugepage_size?",
-        memory_prefault as "memory_prefault!",
-        memory_thp as "memory_thp!",
-        idle_timeout_secs as "idle_timeout_secs?",
-        last_activity_at,
-        image_ref as "image_ref?",
-        image_resolved_ref as "image_resolved_ref?",
-        cloud_init_user_data as "cloud_init_user_data?",
-        cloud_init_meta_data as "cloud_init_meta_data?",
-        cloud_init_network_config as "cloud_init_network_config?",
-        config as "config: _"
-FROM vms
-WHERE config->>'failed_over_from' = $1
-        "#,
-        source_host_id.to_string()
-    )
-    .fetch_all(pool)
-    .await?;
-
-    Ok(vms.into_iter().map(Into::into).collect())
-}
-
 pub async fn update_host_id<'e>(
     executor: impl sqlx::PgExecutor<'e>,
     vm_id: Uuid,
@@ -1553,6 +1478,16 @@ pub async fn update_resize(
 /// still refers to outlives the VM, unowned.
 pub async fn delete(pool: &PgPool, vm_id: Uuid) -> Result<Vec<Uuid>, sqlx::Error> {
     let mut tx = pool.begin().await?;
+    let deleted = delete_tx(&mut tx, vm_id).await?;
+    tx.commit().await?;
+    Ok(deleted)
+}
+
+/// [`delete`], once `tx` commits.
+pub async fn delete_tx(
+    tx: &mut Transaction<'_, Postgres>,
+    vm_id: Uuid,
+) -> Result<Vec<Uuid>, sqlx::Error> {
     let owned = sqlx::query_scalar!(
         "SELECT id FROM storage_objects WHERE owner_vm_id = $1",
         vm_id
@@ -1562,16 +1497,13 @@ pub async fn delete(pool: &PgPool, vm_id: Uuid) -> Result<Vec<Uuid>, sqlx::Error
     sqlx::query!("DELETE FROM vms WHERE id = $1", vm_id)
         .execute(tx.as_mut())
         .await?;
-    let deleted = sqlx::query_scalar!(
+    sqlx::query_scalar!(
         "DELETE FROM storage_objects WHERE id = ANY($1) AND NOT storage_object_in_use(id) \
          RETURNING id",
         &owned
     )
     .fetch_all(tx.as_mut())
-    .await?;
-    tx.commit().await?;
-
-    Ok(deleted)
+    .await
 }
 
 #[cfg(test)]

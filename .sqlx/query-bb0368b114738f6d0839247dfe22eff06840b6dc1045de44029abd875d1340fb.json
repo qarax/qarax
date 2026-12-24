@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "DELETE FROM stale_vm_copies WHERE vm_id = $1 AND host_id = $2",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "bb0368b114738f6d0839247dfe22eff06840b6dc1045de44029abd875d1340fb"
+}

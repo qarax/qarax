@@ -1,0 +1,29 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT vm_id FROM stale_vm_copies WHERE vm_id = $1 AND host_id = $2 FOR UPDATE",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "vm_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "stale_vm_copies",
+            "name": "vm_id"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "7e16c66c41bb765e1e6449ac7a450928a7c453f1ca8269faa5a8eeb53ff1338a"
+}

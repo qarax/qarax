@@ -344,8 +344,8 @@ its networks.
   the other host can't restore the VM, the VM stays suspended on its own host.
 - The VM keeps its addresses, and its gateway on an isolated network is the same
   to it, down to its MAC.
-- The host the VM left removes its files of it at once, or, if it is down, when
-  the HA monitor first sees it back.
+- The host the VM left removes its files of it at once, or, if it doesn't
+  answer, as soon as it does.
 
 ## Pools that fork
 

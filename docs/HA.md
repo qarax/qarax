@@ -12,8 +12,16 @@ runs:
 | What shows it | Which VMs go | When |
 |---|---|---|
 | Its host's management controller reads it as off | every HA VM | `ha.failover_grace_seconds` after the host stopped answering |
-| Its storage lease: the NFS server gives its disk's lock to another host only once its own has lost it | those on Cloud Hypervisor with a writable disk on an NFS pool | `ha.failover_grace_seconds` after the host stopped answering |
+| Its storage lease: the NFS server holds its disk's lock for its host only while that renews its lease, and holds it no longer | those on Cloud Hypervisor with a writable disk on an NFS pool | `ha.failover_grace_seconds` after the host stopped answering |
 | An operator, with `qarax host confirm-fenced HOST` | every HA VM | at once |
+
+Until then the VM is left alone. An HA VM that doesn't start on the other host
+goes back to its own as it was, and is tried again after
+`ha.retry_cooldown_seconds`.
+
+A host that was only cut off may have kept a copy of a VM that moved on, or
+that was deleted meanwhile. qarax removes it as soon as the host answers again,
+whatever the host's status, and places the VM there again only after that.
 
 ## Power a host off
 

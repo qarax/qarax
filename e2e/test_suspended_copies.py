@@ -16,10 +16,12 @@ import pytest
 
 from helpers import (
     MIB,
+    compose_container,
     create_vm,
     exec_when_ready,
     get_host,
     isolated_network,
+    node_has_vm,
     read_disk_marker,
     start_vm,
     wait_for_host_status,
@@ -33,8 +35,8 @@ NFS_URL = (
 # The control plane looks for a pool that wasn't there 30 s later, and copies
 # suspended VMs every 5 s.
 COPY_TIMEOUT = 90
-# The HA monitor's tick (5 s in docker-compose.yml), and the storage cleanup's
-# (30 s).
+# Stale copies of VMs are looked for every 5 s, and storage to clean up every
+# 30 s.
 CLEANUP_TIMEOUT = 60
 # Counts in the guest's memory alone.
 COUNTER = (
@@ -129,6 +131,10 @@ async def test_a_suspended_vm_wakes_on_another_host_when_its_own_is_down(
                 return copies["items"]
 
             await until(is_being_copied, COPY_TIMEOUT, "the VM wasn't copied")
+            home_node = compose_container(
+                "qarax-node" if home == two_hosts[0] else "qarax-node-2"
+            )
+            assert node_has_vm(home_node, vm_id)
             await client.patch(f"/hosts/{home}", json={"status": "down"})
 
             async def wakes():
@@ -145,7 +151,7 @@ async def test_a_suspended_vm_wakes_on_another_host_when_its_own_is_down(
 
             # The node of the host marked down answers: it can clean up.
             async def left_its_own_host():
-                return "failed_over_from" not in (await client.get(path))["config"]
+                return not node_has_vm(home_node, vm_id)
 
             await until(left_its_own_host, CLEANUP_TIMEOUT, "it is still on its host")
 

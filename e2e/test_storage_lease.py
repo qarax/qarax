@@ -5,10 +5,10 @@ On an NFSv4 pool, the NFS server holds the lock Cloud Hypervisor takes on a
 VM's writable disk for the VM's host only while that host renews its NFS lease
 (15 s on the e2e server, nfs-entrypoint.sh). So the HA monitor fails such a VM
 over from a host it can't reach without anyone confirming the host fenced:
-- A host cut off from the control plane alone still runs the VM: the VM's
-  start on the other host fails on the lock, and the VM stays where it runs.
+- A host cut off from the control plane alone still runs the VM: its disk stays
+  locked, and the VM is left alone.
 - A host cut off from its storage too loses its lease: its node kills the VM,
-  and the start on the other host gets the lock.
+  whose disk is locked no more, and the VM starts on the other host.
 
 The tests cut host1 off with iptables rules in its node container's network
 namespace, so they must run against the standard e2e compose project.
@@ -26,6 +26,7 @@ from helpers import (
     create_vm,
     docker,
     init_host,
+    node_has_vm,
     start_vm,
     streamed_transitions,
     wait_for_host_status,
@@ -38,10 +39,12 @@ NFS_URL = (
 # The resource monitor marks an unreachable host DOWN on its next 30s tick, so
 # waiting exactly one period can miss it.
 HOST_DOWN_TIMEOUT = 60
-# The HA grace period and tick (5 s each in docker-compose.yml), a start, and
-# another after the retry cooldown (10 s) for one tried before the NFS server's
-# lease ran out.
+# The HA grace period and tick (5 s each in docker-compose.yml), the NFS
+# server's lease, and a start.
 FAILOVER_TIMEOUT = 60
+# The HA grace period and three HA ticks: long enough for a failover that
+# didn't look at the lock to have started.
+LOCKED_WAIT = 20
 # The VM monitor's tick (30 s), which brings a VM back from unknown.
 VM_MONITOR_TIMEOUT = 60
 # Drops what the control plane sends the node's gRPC port, but not the
@@ -151,9 +154,8 @@ async def test_a_vm_whose_host_is_cut_off_from_the_control_plane_alone_stays(
     client, two_hosts
 ):
     """
-    Host1 still runs the VM and renews its NFS lease: the VM's failover to
-    host2 is tried, fails on the disk's lock and puts the VM back, and the
-    copy on host1 runs on throughout.
+    Host1 still runs the VM and renews its NFS lease, so the VM's disk stays
+    locked: the VM isn't touched, and runs on throughout.
     """
     host1_id, _ = two_hosts
     node1 = compose_container("qarax-node")
@@ -164,27 +166,12 @@ async def test_a_vm_whose_host_is_cut_off_from_the_control_plane_alone_stays(
                 await wait_for_host_status(
                     client, host1_id, "down", timeout=HOST_DOWN_TIMEOUT
                 )
-
-                # Moved to host2 (created there), and back as it was once its
-                # start there failed.
-                async def tried_and_put_back():
-                    moved = False
-                    for transition in transitions:
-                        if transition.endswith("→created"):
-                            moved = True
-                        elif moved and transition in (
-                            "created→running",
-                            "created→unknown",
-                        ):
-                            return True
-                    return False
-
-                await until(
-                    tried_and_put_back,
-                    FAILOVER_TIMEOUT,
-                    lambda: f"no failover tried and undone: {transitions}",
+                # This checks that nothing happens, so it sleeps rather than
+                # polls for a state.
+                await asyncio.sleep(LOCKED_WAIT)
+                assert not [t for t in transitions if t.endswith("→created")], (
+                    f"a failover was tried: {transitions}"
                 )
-                assert "pending→running" not in transitions, transitions
                 vm = await client.get(f"/vms/{vm_id}")
                 assert vm["host_id"] == host1_id, vm
                 assert running_vcpus(node1, vm_id), "the VM stopped on host1"
@@ -197,13 +184,13 @@ async def test_a_vm_whose_host_is_cut_off_from_the_control_plane_alone_stays(
 
 async def test_a_vm_whose_host_is_cut_off_from_its_storage_too_moves(client, two_hosts):
     """
-    Host1's NFS lease runs out: its node kills the VM, the VM's start on host2
-    gets the disk's lock, and once host1 is back, the stale copy's leftovers
-    there are removed.
+    Host1's NFS lease runs out: its node kills the VM, the VM starts on host2,
+    and once host1 is back, what the VM left there is removed.
     """
     host1_id, host2_id = two_hosts
     node1 = compose_container("qarax-node")
     async with leased_vm(client, two_hosts) as (vm_id, _):
+        assert node_has_vm(node1, vm_id)
         with cut_off(node1, FROM_CONTROL_PLANE, TO_STORAGE):
             await wait_for_host_status(
                 client, host1_id, "down", timeout=HOST_DOWN_TIMEOUT
@@ -219,19 +206,17 @@ async def test_a_vm_whose_host_is_cut_off_from_its_storage_too_moves(client, two
                 lambda: f"VM {vm_id} did not fail over to host2",
             )
             # Killed by host1's node once its lease had run out, which was
-            # before host2's start could get the lock.
+            # before the lock was free.
             assert not running_vcpus(node1, vm_id), "the VM still runs on host1"
 
-        # Back, host1 is still down, and the HA monitor removes the stale copy
-        # there before anything else.
+        # Host1 answers again, though nobody has marked it up yet.
         async def stale_copy_removed():
-            vm = await client.get(f"/vms/{vm_id}")
-            return "failed_over_from" not in vm["config"]
+            return not node_has_vm(node1, vm_id)
 
         await until(
             stale_copy_removed,
             FAILOVER_TIMEOUT,
-            lambda: f"VM {vm_id} still waits for its stale copy on host1 to go",
+            lambda: f"host1 still has its stale copy of VM {vm_id}",
         )
         await init_host(client, host1_id)
         vm = await client.get(f"/vms/{vm_id}")

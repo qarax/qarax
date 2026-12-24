@@ -343,6 +343,13 @@ def docker(*args, check=True) -> subprocess.CompletedProcess:
     )
 
 
+def node_has_vm(container, vm_id):
+    """Whether the node in container has vm_id, running or not: it keeps the
+    config of each of its VMs until the VM is deleted there."""
+    files = docker("exec", container, "ls", NODE_RUNTIME_DIR).stdout.split()
+    return f"{vm_id}.json" in files or f"{vm_id}.fc.json" in files
+
+
 @contextlib.asynccontextmanager
 async def streamed_transitions(client, vm_name, query=""):
     """The status changes of the VM named vm_name, as "previous→new", that

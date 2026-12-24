@@ -218,6 +218,14 @@ message ProbeImageFormatResponse {
   ImageFormat image_format = 1;
 }
 
+message IsDiskLockedRequest {
+  string path = 1;
+}
+
+message IsDiskLockedResponse {
+  bool locked = 1;
+}
+
 // ============================================================================
 // Network Configuration (Priority)
 // ============================================================================
@@ -727,6 +735,9 @@ service VmService {
   // Read a disk image's format from its header, for a disk about to be used
   // for the first time, before any guest has written to it.
   rpc ProbeImageFormat(ProbeImageFormatRequest) returns (ProbeImageFormatResponse) {}
+  // Whether a disk image is locked, as Cloud Hypervisor locks those of a VM
+  // it runs. For one on an NFS pool, the server answers for every host.
+  rpc IsDiskLocked(IsDiskLockedRequest) returns (IsDiskLockedResponse) {}
 
   // OCI image management
   rpc PreflightImage(PreflightImageRequest) returns (PreflightImageResponse) {}

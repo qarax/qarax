@@ -493,6 +493,15 @@ fn stop_or_delete_error(status: tonic::Status, context: &'static str) -> anyhow:
     }
 }
 
+/// Whether `error`, a [`NodeClient`] call's, says that the node doesn't have
+/// the VM.
+pub fn is_not_found(error: &anyhow::Error) -> bool {
+    matches!(
+        error.downcast_ref::<crate::errors::Error>(),
+        Some(crate::errors::Error::NotFound)
+    )
+}
+
 impl From<&RateLimiterConfig> for node::RateLimiterConfig {
     fn from(limiter: &RateLimiterConfig) -> Self {
         node::RateLimiterConfig {
@@ -1445,6 +1454,14 @@ impl NodeClient {
         Ok(())
     }
 
+    /// Leave the node with nothing of a VM, whether or not it runs or has it.
+    pub async fn remove_vm(&self, vm_id: Uuid) -> Result<()> {
+        match self.delete_vm(vm_id).await {
+            Err(e) if is_not_found(&e) => Ok(()),
+            result => result,
+        }
+    }
+
     pub async fn delete_storage_files(
         &self,
         pool: &crate::model::storage_pools::StoragePool,
@@ -1774,6 +1791,13 @@ impl NodeClient {
         Ok(response.into_inner())
     }
 
+    /// Whether the node answers within `limit`.
+    pub async fn answers(&self, limit: Duration) -> bool {
+        tokio::time::timeout(limit, self.get_node_info())
+            .await
+            .is_ok_and(|info| info.is_ok())
+    }
+
     /// Attach to VM console for interactive bidirectional I/O
     /// Returns (input_sender, output_receiver) channels for WebSocket proxying
     #[instrument(skip(self))]
@@ -1978,6 +2002,20 @@ impl NodeClient {
             .map_err(NodeError)
             .context("Failed to read the disk image's format on qarax-node")?;
         Ok(response.into_inner().image_format())
+    }
+
+    /// Whether a disk image is locked, by a hypervisor on any host for one on
+    /// an NFS pool.
+    pub async fn is_disk_locked(&self, path: &str) -> Result<bool> {
+        let mut client = self.connect_vm_service().await?;
+        let response = client
+            .is_disk_locked(node::IsDiskLockedRequest {
+                path: path.to_string(),
+            })
+            .await
+            .map_err(NodeError)
+            .context("Failed to look for locks on a disk image on qarax-node")?;
+        Ok(response.into_inner().locked)
     }
 
     /// Prepare the destination node to receive a live migration.
