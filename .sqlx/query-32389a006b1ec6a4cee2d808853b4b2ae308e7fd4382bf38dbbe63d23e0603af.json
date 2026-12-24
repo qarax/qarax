@@ -1,0 +1,79 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\nSELECT vm_id, source_host_id, previous_status AS \"previous_status: _\", job_id\nFROM vm_failovers\n        ",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "vm_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "vm_failovers",
+            "name": "vm_id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "source_host_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "vm_failovers",
+            "name": "source_host_id"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "previous_status: _",
+        "type_info": {
+          "Custom": {
+            "name": "vm_status",
+            "kind": {
+              "Enum": [
+                "UNKNOWN",
+                "CREATED",
+                "RUNNING",
+                "PAUSED",
+                "SHUTDOWN",
+                "PENDING",
+                "MIGRATING",
+                "COMMITTING",
+                "SUSPENDED"
+              ]
+            }
+          }
+        },
+        "origin": {
+          "Table": {
+            "table": "vm_failovers",
+            "name": "previous_status"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "job_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "vm_failovers",
+            "name": "job_id"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false
+    ]
+  },
+  "hash": "32389a006b1ec6a4cee2d808853b4b2ae308e7fd4382bf38dbbe63d23e0603af"
+}

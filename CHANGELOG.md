@@ -89,8 +89,9 @@ The first release.
   or, for a VM on Cloud Hypervisor with a writable disk on an NFS pool, once
   its host has been down for `ha.failover_grace_seconds`. The NFS server
   holds such a VM's disk lock for its host only while the host renews its NFS
-  lease, so the VM's start elsewhere fails while it still runs there, and a
-  node kills the VMs with a disk on a pool whose lease ran out. An HA VM that
+  lease: until the lock is free the VM is left alone, and a node kills the VMs
+  with a disk on a pool whose lease ran out. What a VM that moved on, or was
+  deleted meanwhile, left on its host goes once the host answers. An HA VM that
   doesn't start where it was failed over to goes back to its host as it was,
   and is tried again after `ha.retry_cooldown_seconds`. A host is fenced once
   an operator confirms that it is off or cut off from its shared storage

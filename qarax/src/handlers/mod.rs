@@ -45,7 +45,7 @@ mod processes;
 mod scheduling;
 mod security_group;
 mod storage_object;
-mod storage_pool;
+pub(crate) mod storage_pool;
 pub(crate) mod template_pool;
 mod transfer;
 mod ui;

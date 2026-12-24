@@ -13,7 +13,7 @@ use std::time::Duration;
 
 use axum::{Extension, extract::Path};
 use http::StatusCode;
-use tokio::time::{Instant, sleep, timeout};
+use tokio::time::{Instant, sleep};
 use tracing::{Instrument, error, info, instrument, warn};
 use uuid::Uuid;
 
@@ -31,7 +31,7 @@ use crate::{
     model::{
         audit_log::{AuditAction, AuditResourceType},
         hosts::{self, Charge, Host, HostStatus, SchedulingRequest},
-        network_interfaces,
+        network_interfaces, stale_vm_copies,
         storage_objects::{self, PgTransaction, StorageObject},
         suspended_copies,
         vms::{self, Vm, VmOp, VmStatus},
@@ -221,11 +221,10 @@ async fn wake(env: &App, vm: &Vm) -> Result<()> {
 
 /// Whether `host` is up and answers.
 async fn answers(host: &Host) -> bool {
-    let client = NodeClient::new(&host.address, host.port as u16);
     host.status == HostStatus::Up
-        && timeout(ANSWER_TIMEOUT, client.get_node_info())
+        && NodeClient::new(&host.address, host.port as u16)
+            .answers(ANSWER_TIMEOUT)
             .await
-            .is_ok_and(|info| info.is_ok())
 }
 
 /// [`wake`] `vm` on `home`, its host. `false` if that isn't up or has no room
@@ -398,27 +397,13 @@ async fn back_home(env: &App, vm_id: Uuid, home: &Host, copy_id: Uuid) -> Result
 }
 
 /// Have `home`, which another host took the suspended `vm_id` from, remove
-/// what it has of it: now, if it `answers`, or else once it is back
-/// ([`crate::ha_monitor`]).
+/// what it has of it: now, if it `answers`, or else once it is back, which
+/// nobody waits for.
 async fn leave(env: &App, vm_id: Uuid, home: &Host, answers: bool) -> Result<()> {
-    let removed = answers
-        && match NodeClient::new(&home.address, home.port as u16)
-            .delete_vm(vm_id)
-            .await
-        {
-            Ok(()) => true,
-            Err(e) if matches!(e.downcast_ref(), Some(Error::NotFound)) => true,
-            Err(e) => {
-                warn!(vm_id = %vm_id, host_id = %home.id, error = %format!("{e:#}"),
-                    "Failed to remove the suspended VM from the host it left");
-                false
-            }
-        };
-    // Also when it is removed: the VM may be back on a host it left before,
-    // which would remove it.
-    let mut config = vms::get(env.pool(), vm_id).await?.config;
-    vms::set_failed_over_from(&mut config, (!removed).then_some(home.id));
-    vms::update_config(env.pool(), vm_id, &config).await?;
+    stale_vm_copies::add(env.pool(), vm_id, home.id).await?;
+    if answers {
+        crate::stale_vm_copies::remove(env.pool(), vm_id, home).await;
+    }
     Ok(())
 }
 

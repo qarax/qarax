@@ -4,9 +4,9 @@
 //! Hypervisor VM takes on each of its disk images is the NFS server's, which
 //! holds it for the host for as long as the host's NFS client renews its lease
 //! there. A host that stops renewing it, dead or cut off from the server, loses
-//! the lock once the lease runs out: until then, another host's start of the VM
-//! fails on the lock, and after it, the start gets the lock. That is what lets
-//! the control plane fail a VM over from a host it can't reach without an
+//! the lock once the lease runs out: until then, another host that asks for the
+//! lock ([`is_locked`]) finds it taken, and can't start the VM. That is what
+//! lets the control plane fail a VM over from a host it can't reach without an
 //! operator confirming the host is off.
 //!
 //! A host cut off from the server alone still runs the VM. Its disk is safe:
@@ -18,9 +18,11 @@
 //! a server that doesn't answer.
 
 use std::collections::HashSet;
+use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use nix::fcntl::{FcntlArg, fcntl};
 use tracing::{error, warn};
 
 use crate::rpc::node::{VmConfig, VmStatus};
@@ -66,6 +68,24 @@ pub fn expired_pools(mountstats: &str) -> Vec<String> {
         }
     }
     expired
+}
+
+/// Whether anyone, on any host that has it over NFSv4, holds a lock on the
+/// disk image at `path`: Cloud Hypervisor locks those of a VM it runs. It
+/// takes no lock itself. The NFS server may hold up the answer until a host
+/// that doesn't answer it has lost its lease.
+pub fn is_locked(path: &Path) -> std::io::Result<bool> {
+    let image = std::fs::File::open(path)?;
+    // The first lock that would keep out one for writing the whole file.
+    let mut lock = libc::flock {
+        l_type: libc::F_WRLCK as libc::c_short,
+        l_whence: libc::SEEK_SET as libc::c_short,
+        l_start: 0,
+        l_len: 0,
+        l_pid: 0,
+    };
+    fcntl(&image, FcntlArg::F_OFD_GETLK(&mut lock))?;
+    Ok(lock.l_type != libc::F_UNLCK as libc::c_short)
 }
 
 /// Whether `config` has a disk on one of `pools`.
@@ -142,7 +162,7 @@ impl Killing {
 
 #[cfg(test)]
 mod tests {
-    use std::path::{Path, PathBuf};
+    use std::path::PathBuf;
 
     use super::*;
     use crate::rpc::node::{DiskConfig, VmState};
@@ -175,6 +195,32 @@ mod tests {
     fn a_pool_is_expired_once_its_lease_has_run_out() {
         assert!(expired_pools(&mountstats(0)).is_empty());
         assert_eq!(expired_pools(&mountstats(3)), vec![POOL.to_string()]);
+    }
+
+    /// Cloud Hypervisor locks the bytes of an image, for writing or, a
+    /// read-only disk's, for reading. Either keeps out a VM that writes to it.
+    #[test]
+    fn an_image_is_locked_while_a_hypervisor_holds_a_lock_on_it() {
+        let image = tempfile::NamedTempFile::new().unwrap();
+        assert!(!is_locked(image.path()).unwrap());
+        for lock_type in [libc::F_WRLCK, libc::F_RDLCK] {
+            let hypervisor = std::fs::File::options()
+                .read(true)
+                .write(true)
+                .open(image.path())
+                .unwrap();
+            let lock = libc::flock {
+                l_type: lock_type as libc::c_short,
+                l_whence: libc::SEEK_SET as libc::c_short,
+                l_start: 0,
+                l_len: 4096,
+                l_pid: 0,
+            };
+            fcntl(&hypervisor, FcntlArg::F_OFD_SETLK(&lock)).unwrap();
+            assert!(is_locked(image.path()).unwrap());
+            drop(hypervisor);
+            assert!(!is_locked(image.path()).unwrap());
+        }
     }
 
     #[test]

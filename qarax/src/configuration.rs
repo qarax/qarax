@@ -83,8 +83,7 @@ pub struct HaSettings {
     /// the HA VMs its storage lease fences (on Cloud Hypervisor, with a
     /// writable disk on an NFS pool) fail over. Keep it comfortably above a
     /// transient network blip and a reboot: powering the host off stops all
-    /// that it runs, and while it still runs its leased VMs, each attempt to
-    /// fail them over fails on their disk locks.
+    /// that it runs.
     #[serde(default = "default_ha_failover_grace_seconds")]
     pub failover_grace_seconds: u64,
     /// How often the HA monitor re-probes down hosts.

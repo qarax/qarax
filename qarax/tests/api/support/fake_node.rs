@@ -7,11 +7,11 @@
 //! restores them, and refuses every other call. It also answers
 //! ImportErofsImage with [`EROFS_PINNED_REF`], and keeps each CreateVM
 //! request, for what the control plane asks a node to boot, refusing it
-//! unless told to define VMs (it never boots one), each VM it is told to
-//! force-stop, and each VM it is told to delete, which it may have forgotten.
-//! It counts the connections it takes, and restarts, stops answering without
-//! closing them, or fails the probe of whether it is up, when told to. Its guest agents answer each call with the next
-//! answer a test gave it ([`ForkingNode::answer_guest_call`]).
+//! unless told to define VMs, which it boots only if told to, and each
+//! VM it is told to delete, which it may have forgotten. It says that no disk is locked, unless told to. It counts the
+//! connections it takes, and restarts, stops answering without closing them,
+//! or is cut off, when told to. Its guest agents answer each call with the
+//! next answer a test gave it ([`ForkingNode::answer_guest_call`]).
 
 use std::collections::VecDeque;
 use std::io;
@@ -54,7 +54,6 @@ pub struct ForkingNode {
     port: u16,
     created: Arc<Mutex<Vec<node::VmConfig>>>,
     deleted: Arc<Mutex<Vec<String>>>,
-    force_stopped: Arc<Mutex<Vec<String>>>,
     forks: Arc<Mutex<Vec<node::ForkVmRequest>>>,
     seed_forks: Arc<Mutex<Vec<node::ForkVmRequest>>>,
     snapshot_forks: Arc<Mutex<Vec<node::ForkSnapshotRequest>>>,
@@ -75,7 +74,9 @@ pub struct ForkingNode {
     frozen: Arc<AtomicBool>,
     defines_vms: Arc<AtomicBool>,
     forgot_vms: Arc<AtomicBool>,
-    fails_probes: Arc<AtomicBool>,
+    boots_vms: Arc<AtomicBool>,
+    cut_off: Arc<AtomicBool>,
+    disks_locked: Arc<AtomicBool>,
     takes_snapshots: Arc<AtomicBool>,
     fails_wakes: Arc<AtomicBool>,
     server: Arc<Mutex<Option<Running>>>,
@@ -129,9 +130,18 @@ impl ForkingNode {
         self.deleted.lock().unwrap().clone()
     }
 
-    /// The IDs of the VMs it was told to force-stop, oldest first.
-    pub fn force_stopped(&self) -> Vec<String> {
-        self.force_stopped.lock().unwrap().clone()
+    /// Wait until it was told to delete `vm_id`, and no other VM.
+    pub async fn wait_until_deleted(&self, vm_id: Uuid) {
+        // The control plane looks for stale copies of VMs every 5 s.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+        while self.deleted().is_empty() {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the node still has VM {vm_id}"
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert_eq!(self.deleted(), [vm_id.to_string()]);
     }
 
     /// The ForkVM requests it has answered, oldest first.
@@ -257,17 +267,39 @@ impl ForkingNode {
         self.defines_vms.store(true, Ordering::SeqCst);
     }
 
-    /// Answer each delete with NotFound, as a node that restarted and found
-    /// its VMs' hypervisors dead.
+    /// Boot the VMs it defines, and say of every VM that it runs.
+    pub fn boot_vms(&self) {
+        self.boots_vms.store(true, Ordering::SeqCst);
+    }
+
+    /// Have none of the VMs it is asked about or told to delete, as a node
+    /// that restarted and found its VMs' hypervisors dead.
     pub fn forget_vms(&self) {
         self.forgot_vms.store(true, Ordering::SeqCst);
     }
 
-    /// Fail GetNodeInfo, the control plane's probe of whether a node is up,
-    /// and answer the rest: as a node that answers again just after a probe
-    /// of it timed out.
-    pub fn fail_probes(&self) {
-        self.fails_probes.store(true, Ordering::SeqCst);
+    /// Fail the control plane's probe of whether it is up, and what it is told
+    /// to delete, as a host that the control plane can't reach.
+    pub fn cut_off(&self) {
+        self.cut_off.store(true, Ordering::SeqCst);
+    }
+
+    /// Answer again after [`Self::cut_off`].
+    pub fn reconnect(&self) {
+        self.cut_off.store(false, Ordering::SeqCst);
+    }
+
+    fn check_reachable(&self) -> Result<(), Status> {
+        if self.cut_off.load(Ordering::SeqCst) {
+            return Err(Status::unavailable("the node is cut off"));
+        }
+        Ok(())
+    }
+
+    /// Say of every disk whether it is locked, as a VM that runs on some host
+    /// locks its own.
+    pub fn set_disks_locked(&self, locked: bool) {
+        self.disks_locked.store(locked, Ordering::SeqCst);
     }
 
     /// Fail to wake the VMs it is told to.
@@ -393,7 +425,6 @@ pub async fn add_forking_node_at(app: &TestApp, name: &str, address: &str) -> (U
         port,
         created: Default::default(),
         deleted: Default::default(),
-        force_stopped: Default::default(),
         forks: Default::default(),
         seed_forks: Default::default(),
         snapshot_forks: Default::default(),
@@ -414,7 +445,9 @@ pub async fn add_forking_node_at(app: &TestApp, name: &str, address: &str) -> (U
         frozen: Default::default(),
         defines_vms: Default::default(),
         forgot_vms: Default::default(),
-        fails_probes: Default::default(),
+        boots_vms: Default::default(),
+        cut_off: Default::default(),
+        disks_locked: Default::default(),
         takes_snapshots: Default::default(),
         fails_wakes: Default::default(),
         server: Default::default(),
@@ -555,7 +588,41 @@ vm_service! {
             Err(Status::unimplemented("create_vm"))
         }
 
+        async fn start_vm(&self, _: Request<node::VmId>) -> Result<Response<()>, Status> {
+            if self.boots_vms.load(Ordering::SeqCst) {
+                return Ok(Response::new(()));
+            }
+            Err(Status::unimplemented("start_vm"))
+        }
+
+        async fn get_vm_info(
+            &self,
+            request: Request<node::VmId>,
+        ) -> Result<Response<node::VmState>, Status> {
+            if self.forgot_vms.load(Ordering::SeqCst) {
+                let vm_id = request.into_inner().id;
+                return Err(Status::not_found(format!("VM {vm_id} not found")));
+            }
+            if self.boots_vms.load(Ordering::SeqCst) {
+                return Ok(Response::new(node::VmState {
+                    status: node::VmStatus::Running as i32,
+                    ..Default::default()
+                }));
+            }
+            Err(Status::unimplemented("get_vm_info"))
+        }
+
+        async fn is_disk_locked(
+            &self,
+            _: Request<node::IsDiskLockedRequest>,
+        ) -> Result<Response<node::IsDiskLockedResponse>, Status> {
+            Ok(Response::new(node::IsDiskLockedResponse {
+                locked: self.disks_locked.load(Ordering::SeqCst),
+            }))
+        }
+
         async fn delete_vm(&self, request: Request<node::VmId>) -> Result<Response<()>, Status> {
+            self.check_reachable()?;
             let vm_id = request.into_inner().id;
             self.deleted.lock().unwrap().push(vm_id.clone());
             if self.forgot_vms.load(Ordering::SeqCst) {
@@ -564,11 +631,7 @@ vm_service! {
             Ok(Response::new(()))
         }
 
-        async fn force_stop_vm(
-            &self,
-            request: Request<node::VmId>,
-        ) -> Result<Response<()>, Status> {
-            self.force_stopped.lock().unwrap().push(request.into_inner().id);
+        async fn force_stop_vm(&self, _: Request<node::VmId>) -> Result<Response<()>, Status> {
             Ok(Response::new(()))
         }
 
@@ -663,9 +726,7 @@ vm_service! {
             &self,
             _: Request<()>,
         ) -> Result<Response<node::NodeInfo>, Status> {
-            if self.fails_probes.load(Ordering::SeqCst) {
-                return Err(Status::unavailable("the probe timed out"));
-            }
+            self.check_reachable()?;
             Ok(Response::new(node::NodeInfo {
                 hostname: "forking-node".to_string(),
                 cloud_hypervisor_version: "v55.0".to_string(),
@@ -734,10 +795,8 @@ vm_service! {
             Ok(Response::new(()))
         }
     }
-    start_vm(node::VmId) -> ();
     stop_vm(node::VmId) -> ();
     delete_snapshot(node::DeleteSnapshotRequest) -> ();
-    get_vm_info(node::VmId) -> node::VmState;
     get_vm_counters(node::VmId) -> node::VmCounters;
     read_console_log(node::VmId) -> node::ConsoleLogResponse;
     wait_for_guest_agent(node::WaitForGuestAgentRequest) -> ();

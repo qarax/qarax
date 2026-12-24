@@ -579,7 +579,7 @@ pub async fn register_lun(
     })
 }
 
-async fn require_up_host_for_pool(env: &App, pool_id: Uuid) -> Result<hosts::Host> {
+pub(crate) async fn require_up_host_for_pool(env: &App, pool_id: Uuid) -> Result<hosts::Host> {
     let host_id = storage_pools::find_host_for_pool(env.pool(), pool_id)
         .await
         .map_err(|e| {

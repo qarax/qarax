@@ -26,7 +26,7 @@ use common::cpu_list::expand_cpu_list;
 use crate::{
     App,
     grpc_client::{
-        CreateVmRequest, NodeClient, net_configs_from_db,
+        CreateVmRequest, NodeClient, is_not_found, net_configs_from_db,
         node::{
             CpuPinning, DiskConfig, ErofsDiskSource, ErofsTransport as ProtoErofsTransport,
             ImageBoot as ProtoImageBoot, ImageFormat as ProtoImageFormat, NetConfig, NumaPlacement,
@@ -62,6 +62,7 @@ use crate::{
     },
     network_policy,
     pagination::{PageQuery, PageRequest},
+    stale_vm_copies,
 };
 
 use super::{ApiResponse, Result};
@@ -1548,13 +1549,10 @@ pub(crate) async fn begin_vm_start(env: &App, vm_id: Uuid) -> Result<VmStart> {
 /// Whether the VM's node answers that it doesn't have the VM. Any other error
 /// (the node unreachable, say) is left to the start request to report.
 async fn node_lost_vm(client: &NodeClient, vm_id: Uuid) -> bool {
-    match client.get_vm_info(vm_id).await {
-        Ok(_) => false,
-        Err(e) => matches!(
-            e.downcast_ref::<crate::errors::Error>(),
-            Some(crate::errors::Error::NotFound)
-        ),
-    }
+    client
+        .get_vm_info(vm_id)
+        .await
+        .is_err_and(|e| is_not_found(&e))
 }
 
 async fn ensure_vm_start_allowed(
@@ -1605,11 +1603,7 @@ pub async fn stop(
         let node_client = NodeClient::new(&host.address, host.port as u16);
         match node_client.stop_vm(vm_id).await {
             Ok(()) => {}
-            Err(e)
-                if e.downcast_ref::<crate::errors::Error>()
-                    .map(|e| matches!(e, crate::errors::Error::NotFound))
-                    .unwrap_or(false) =>
-            {
+            Err(e) if is_not_found(&e) => {
                 // VM process already gone on the node — treat as already stopped
                 tracing::warn!(vm_id = %vm_id, "VM not found on node during stop, treating as already stopped");
             }
@@ -1664,11 +1658,7 @@ pub async fn force_stop(
         let node_client = NodeClient::new(&host.address, host.port as u16);
         match node_client.force_stop_vm(vm_id).await {
             Ok(()) => {}
-            Err(e)
-                if e.downcast_ref::<crate::errors::Error>()
-                    .map(|e| matches!(e, crate::errors::Error::NotFound))
-                    .unwrap_or(false) =>
-            {
+            Err(e) if is_not_found(&e) => {
                 tracing::warn!(vm_id = %vm_id, "VM not found on node during force stop, treating as already stopped");
             }
             Err(e) => {
@@ -2284,18 +2274,6 @@ pub async fn delete(
         warn!("Failed to deallocate GPUs for VM {}: {}", vm_id, e);
     }
 
-    // A VM that was never started isn't on its node. One that is starting
-    // may be already.
-    if vm.status != VmStatus::Created
-        && let Ok(host) = host_for_vm(&env, vm_id).await
-    {
-        let node_client = NodeClient::new(&host.address, host.port as u16);
-        // Tolerate node errors on delete (VM may already be gone)
-        if let Err(e) = node_client.delete_vm(vm_id).await {
-            tracing::warn!("delete_vm on node failed (ignoring): {}", e);
-        }
-    }
-
     // Fire lifecycle hooks before deleting the row
     let prev_status_str = vm.status.to_string();
     if let Err(e) =
@@ -2305,8 +2283,13 @@ pub async fn delete(
     }
 
     let vm_name = vm.name.clone();
-    let deleted = vms::delete(env.pool(), vm_id).await?;
-    crate::storage_cleanup::process_now(env.pool(), &deleted).await;
+    // A VM that was never started isn't on its node. One that is starting
+    // may be already.
+    let host = match vm.status {
+        VmStatus::Created => None,
+        _ => host_for_vm(&env, vm_id).await.ok(),
+    };
+    stale_vm_copies::delete_vm(env.pool(), vm_id, host.as_ref()).await?;
 
     Ok(ApiResponse {
         data: (),
@@ -3761,6 +3744,17 @@ pub(crate) async fn plan_vm_migration(
         ));
     }
 
+    if crate::model::stale_vm_copies::host_ids(env.pool(), vm_id)
+        .await?
+        .contains(&target_host.id)
+    {
+        return Err(crate::errors::Error::UnprocessableEntity(format!(
+            "destination host '{}' still has an old copy of the VM, which is removed once the \
+             host answers",
+            target_host.name
+        )));
+    }
+
     if vm.image_ref.is_some() {
         if !target_host.erofs_image_boot {
             return Err(crate::errors::Error::UnprocessableEntity(format!(
@@ -3973,7 +3967,7 @@ pub(crate) async fn execute_planned_vm_migration(
 
     // The destination filters the VM from its first packet there.
     if let Err(e) = network_policy::sync_vm_policy_on_host(env, vm_id, target_host.id).await {
-        discard_incoming_vm(&dest_client, vm_id).await;
+        leave_destination(db_pool, vm_id, &target_host).await;
         return Err(format!("sync_vm_policy on the destination failed: {e}"));
     }
 
@@ -3995,7 +3989,7 @@ pub(crate) async fn execute_planned_vm_migration(
             .await
             .is_ok_and(|state| state.status == crate::grpc_client::node::VmStatus::Running as i32);
         if !arrived {
-            discard_incoming_vm(&dest_client, vm_id).await;
+            leave_destination(db_pool, vm_id, &target_host).await;
             return Err(format!("send_migration failed: {e:#}"));
         }
         tracing::warn!(
@@ -4009,33 +4003,38 @@ pub(crate) async fn execute_planned_vm_migration(
         let _ = jobs::update_progress(db_pool, job_id, 75).await;
     }
 
-    if let Err(e) = vms::update_host_id(db_pool, vm_id, target_host.id).await {
-        tracing::error!(
-            vm_id = %vm_id,
-            error = %e,
-            "Failed to update host_id after migration"
-        );
-    }
+    move_migrated_vm(db_pool, vm_id, source_host.id, target_host.id)
+        .await
+        .map_err(|e| format!("the VM migrated, but that could not be recorded: {e}"))?;
+    // Before the VM can migrate again, maybe back.
+    stale_vm_copies::remove(db_pool, vm_id, &source_host).await;
     let _ = vms::transition(db_pool, vm_id, &[VmStatus::Migrating], original_status).await;
-
-    if let Err(e) = source_client.delete_vm(vm_id).await {
-        tracing::warn!(
-            vm_id = %vm_id,
-            error = %e,
-            "Source cleanup (delete_vm) failed after migration — manual cleanup may be needed"
-        );
-    }
 
     Ok(())
 }
 
-/// Remove the VM a failed migration left on its destination.
-async fn discard_incoming_vm(dest_client: &NodeClient, vm_id: Uuid) {
-    if let Err(e) = dest_client.delete_vm(vm_id).await {
-        tracing::warn!(
+/// Record that `vm_id` runs on `target_id`: what it left on `source_id` is
+/// stale.
+async fn move_migrated_vm(
+    pool: &PgPool,
+    vm_id: Uuid,
+    source_id: Uuid,
+    target_id: Uuid,
+) -> std::result::Result<(), sqlx::Error> {
+    let mut tx = pool.begin().await?;
+    vms::update_host_id(tx.as_mut(), vm_id, target_id).await?;
+    crate::model::stale_vm_copies::add(tx.as_mut(), vm_id, source_id).await?;
+    tx.commit().await
+}
+
+/// Remove what a failed migration left of the VM on `host`, its destination.
+async fn leave_destination(pool: &PgPool, vm_id: Uuid, host: &Host) {
+    if let Err(e) = stale_vm_copies::leave(pool, vm_id, host).await {
+        tracing::error!(
             vm_id = %vm_id,
+            host_id = %host.id,
             error = %e,
-            "Failed to remove the VM from the destination after its migration failed; manual cleanup may be needed"
+            "Failed to record what a failed migration left of the VM"
         );
     }
 }

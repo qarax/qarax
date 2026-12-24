@@ -28,14 +28,15 @@ use crate::rpc::node::{
     ConsoleOutput, CopySuspendedVmRequest, DeleteSnapshotRequest, DetachNetworkRequest,
     DetachNetworkResponse, DetachStoragePoolRequest, DeviceCounters, Fork, ForkSnapshotRequest,
     ForkVmRequest, GpuInfo, GuestCallInput, GuestCallOutput, HypervisorType,
-    ImportErofsImageRequest, ImportErofsImageResponse, NodeInfo, NumaNode, PreflightCheck,
-    PreflightImageRequest, PreflightImageResponse, ProbeImageFormatRequest,
-    ProbeImageFormatResponse, ReceiveMigrationRequest, ReceiveMigrationResponse,
-    RemoveDeviceRequest, ResizeDiskRequest, ResizeVmRequest, RestoreVmRequest,
-    ReturnSuspendedVmRequest, ReturnSuspendedVmResponse, SendMigrationRequest, SnapshotVmRequest,
-    StoragePoolKind, SyncNetworkIsolationRequest, SyncVmPolicyRequest, SyncVpcOverlaysRequest,
-    TakeSuspendedVmRequest, VmConfig, VmCounters, VmId, VmMemory, VmNetworkPolicy, VmState,
-    WaitForGuestAgentRequest, WakeVmRequest, guest_call_input, vm_service_server::VmService,
+    ImportErofsImageRequest, ImportErofsImageResponse, IsDiskLockedRequest, IsDiskLockedResponse,
+    NodeInfo, NumaNode, PreflightCheck, PreflightImageRequest, PreflightImageResponse,
+    ProbeImageFormatRequest, ProbeImageFormatResponse, ReceiveMigrationRequest,
+    ReceiveMigrationResponse, RemoveDeviceRequest, ResizeDiskRequest, ResizeVmRequest,
+    RestoreVmRequest, ReturnSuspendedVmRequest, ReturnSuspendedVmResponse, SendMigrationRequest,
+    SnapshotVmRequest, StoragePoolKind, SyncNetworkIsolationRequest, SyncVmPolicyRequest,
+    SyncVpcOverlaysRequest, TakeSuspendedVmRequest, VmConfig, VmCounters, VmId, VmMemory,
+    VmNetworkPolicy, VmState, WaitForGuestAgentRequest, WakeVmRequest, guest_call_input,
+    vm_service_server::VmService,
 };
 use crate::vmm::{VmmError, VmmManager, guest_agent, suspended_copy};
 use common::cpu_list::expand_cpu_list;
@@ -1083,6 +1084,20 @@ impl VmService for VmServiceImpl {
         Ok(Response::new(ProbeImageFormatResponse {
             image_format: image_format as i32,
         }))
+    }
+
+    async fn is_disk_locked(
+        &self,
+        request: Request<IsDiskLockedRequest>,
+    ) -> Result<Response<IsDiskLockedResponse>, Status> {
+        let path = request.into_inner().path;
+        let image = PathBuf::from(&path);
+        // An NFS server may take the length of a lease to answer.
+        let locked = tokio::task::spawn_blocking(move || crate::storage::lease::is_locked(&image))
+            .await
+            .map_err(|e| Status::internal(format!("looking for locks on {path} panicked: {e}")))?
+            .map_err(|e| Status::internal(format!("failed to look for locks on {path}: {e}")))?;
+        Ok(Response::new(IsDiskLockedResponse { locked }))
     }
 
     async fn resize_vm(&self, request: Request<ResizeVmRequest>) -> Result<Response<()>, Status> {

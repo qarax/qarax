@@ -7,7 +7,7 @@ use tracing::{debug, info, warn};
 use uuid::Uuid;
 
 use crate::App;
-use crate::grpc_client::NodeClient;
+use crate::grpc_client::{NodeClient, is_not_found};
 use crate::model::{
     hosts,
     vms::{self, VmStatus},
@@ -75,21 +75,15 @@ pub async fn start_vm_monitor(env: App) {
                                     .await;
                             }
                         }
-                        Err(e) => {
-                            if e.downcast_ref::<crate::errors::Error>()
-                                .map(|e| matches!(e, crate::errors::Error::NotFound))
-                                .unwrap_or(false)
-                            {
-                                if let Some(status) = status_when_missing_on_node(vm.status) {
-                                    record_status(&env, &vm, status, "not found on node").await;
-                                }
-                            } else {
-                                warn!(
-                                    "VM monitor: failed to get VM {} info from host {} (node may be down): {}",
-                                    vm.id, host.name, e
-                                );
+                        Err(e) if is_not_found(&e) => {
+                            if let Some(status) = status_when_missing_on_node(vm.status) {
+                                record_status(&env, &vm, status, "not found on node").await;
                             }
                         }
+                        Err(e) => warn!(
+                            "VM monitor: failed to get VM {} info from host {} (node may be down): {}",
+                            vm.id, host.name, e
+                        ),
                     }
                 }
             });

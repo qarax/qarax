@@ -7,7 +7,7 @@ use std::time::Duration;
 use qarax::{
     grpc_client::node::return_suspended_vm_response::Outcome,
     model::{
-        networks, storage_pools, suspended_copies,
+        networks, stale_vm_copies, storage_pools, suspended_copies,
         vms::{self, Vm, VmStatus},
     },
 };
@@ -254,12 +254,7 @@ async fn a_suspended_vm_whose_host_is_down_wakes_on_another() {
         (VmStatus::Running, Some(hosts.other.0))
     );
     assert!(home.woken().is_empty());
-    assert!(home.deleted().is_empty());
-    assert_eq!(
-        vm.config["failed_over_from"],
-        json!(hosts.home.0),
-        "nothing tells the HA monitor to remove it there"
-    );
+    home.wait_until_deleted(vm_id).await;
 }
 
 /// A suspended VM with a copy wakes on another host when its own has no room
@@ -286,18 +281,21 @@ async fn a_suspended_vm_wakes_on_another_host_only_if_its_own_cant() {
         assert_eq!(code, StatusCode::OK, "{body}");
         let vm = hosts.vm(vm_id).await;
         assert_eq!(vm.status, VmStatus::Running);
-        (vm.host_id.unwrap(), vm.config["failed_over_from"].clone())
+        let left_on = stale_vm_copies::host_ids(&hosts.app.pool, vm_id)
+            .await
+            .unwrap();
+        (vm.host_id.unwrap(), left_on)
     };
-    assert_eq!(wake(stays).await, (*home_id, json!(null)));
+    assert_eq!(wake(stays).await, (*home_id, vec![]));
     assert!(!hosts.has_copy(stays).await, "it is older than the disks");
 
     set_total_memory(&hosts.app, *home_id, 100 * MIB).await;
-    assert_eq!(wake(crowded_out).await, (*other_id, json!(null)));
+    assert_eq!(wake(crowded_out).await, (*other_id, vec![]));
     assert_eq!(home.deleted(), [crowded_out.to_string()]);
 
     set_total_memory(&hosts.app, *home_id, 4096 * MIB).await;
-    home.fail_probes();
-    assert_eq!(wake(cut_off).await, (*other_id, json!(home_id)));
+    home.cut_off();
+    assert_eq!(wake(cut_off).await, (*other_id, vec![*home_id]));
     assert_eq!(home.woken().len(), 1);
     assert_eq!(other.woken().len(), 2);
 }

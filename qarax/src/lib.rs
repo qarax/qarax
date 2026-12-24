@@ -19,6 +19,7 @@ pub mod pagination;
 pub mod redfish;
 pub mod resource_monitor;
 pub mod secret_provider;
+pub mod stale_vm_copies;
 pub mod startup;
 pub mod storage_cleanup;
 pub mod suspended_copies;
