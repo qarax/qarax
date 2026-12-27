@@ -382,7 +382,7 @@ async fn move_to_target(
     .await?
     .ok_or_else(|| {
         Error::Conflict(format!(
-            "VM {} is no longer running, paused or unknown",
+            "VM {} is no longer running, paused, interrupted or unknown",
             vm.id
         ))
     })?;
@@ -435,7 +435,7 @@ async fn pick_target(
 
 /// Start the VM a failover moved, and end the failover as the start ends.
 async fn start_on_target(env: App, failover: VmFailover) {
-    let started = match begin_vm_start(&env, failover.vm_id).await {
+    let started = match begin_vm_start(&env, failover.vm_id, VmOp::Start).await {
         Ok(start) => start.boot.await,
         Err(e) => Err(e.to_string()),
     };
@@ -783,6 +783,7 @@ mod db_tests {
         for (name, status) in [
             ("ha-running", VmStatus::Running),
             ("ha-paused", VmStatus::Paused),
+            ("ha-interrupted", VmStatus::Interrupted),
             ("ha-unknown", VmStatus::Unknown),
         ] {
             expected.push(insert_vm(&db, name, host_id, status, true).await);

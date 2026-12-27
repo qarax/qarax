@@ -213,7 +213,7 @@ async fn handle_vm_status(
 ) -> Option<ReadyOutcome> {
     match status {
         VmStatus::Running => Some(wait_for_guest_agent(env, vm_id, at_fork_point, deadline).await),
-        VmStatus::Shutdown | VmStatus::Unknown => {
+        VmStatus::Interrupted | VmStatus::Shutdown | VmStatus::Unknown => {
             Some(ReadyOutcome::Failed("VM failed to start".to_string()))
         }
         VmStatus::Created => match *wait {

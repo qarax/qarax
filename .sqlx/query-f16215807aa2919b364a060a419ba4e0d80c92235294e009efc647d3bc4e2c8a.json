@@ -1,0 +1,29 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\nSELECT id\nFROM vms\nWHERE host_id = $1\n  AND status = 'INTERRUPTED'\n  AND NOT EXISTS (SELECT 1 FROM template_pool_members m WHERE m.vm_id = vms.id)\n  AND NOT EXISTS (\n      SELECT 1\n      FROM jobs\n      WHERE jobs.resource_id = vms.id\n        AND jobs.job_type = 'VM_START'\n        AND jobs.status = 'FAILED'\n        AND jobs.completed_at > NOW() - make_interval(secs => $2)\n  )\nORDER BY name\n        ",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "vms",
+            "name": "id"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Float8"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "f16215807aa2919b364a060a419ba4e0d80c92235294e009efc647d3bc4e2c8a"
+}

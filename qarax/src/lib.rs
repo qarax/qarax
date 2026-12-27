@@ -14,6 +14,7 @@ pub mod hook_executor;
 pub mod host_deployer;
 pub mod host_recovery;
 pub mod idle_reaper;
+pub mod interrupted_vms;
 pub mod model;
 pub mod network_policy;
 pub mod pagination;

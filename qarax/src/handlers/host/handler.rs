@@ -51,14 +51,20 @@ fn spawn_deploy(
                         "Failed to store last deployed image"
                     );
                 }
-                if let Err(error) =
-                    hosts::transition(&db_pool, host_id, &[HostStatus::Installing], HostStatus::Up)
-                        .await
+                // The resource monitor brings it up, once it has its storage
+                // pools and networks attached again.
+                if let Err(error) = hosts::transition(
+                    &db_pool,
+                    host_id,
+                    &[HostStatus::Installing],
+                    HostStatus::Down,
+                )
+                .await
                 {
                     error!(
                         host_id = %host_id,
                         error = %error,
-                        "Failed to mark host status as up after deployment"
+                        "Failed to mark host status as down after deployment"
                     );
                 }
             }

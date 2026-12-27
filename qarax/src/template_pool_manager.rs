@@ -85,6 +85,21 @@ async fn sync_pool(env: &App, pool: TemplatePool) {
         destroy_member(env.pool(), member).await;
     }
 
+    // Those lost with their host's last run are replaced, not started again:
+    // a fork among them would boot with memory of its own.
+    match template_pool_members::list_interrupted_by_pool(env.pool(), pool.id).await {
+        Ok(members) => {
+            for member in members {
+                destroy_member(env.pool(), member).await;
+            }
+        }
+        Err(e) => warn!(
+            pool_id = %pool.id,
+            error = %e,
+            "Template pool manager: failed to list interrupted members"
+        ),
+    }
+
     sync_seeds(env, &pool).await;
 
     let ready_members = match template_pool_members::list_ready_by_pool(env.pool(), pool.id).await {
@@ -199,7 +214,8 @@ async fn sync_seeds(env: &App, pool: &TemplatePool) {
         let gone = match seed.member.status {
             TemplatePoolMemberStatus::Provisioning => None,
             TemplatePoolMemberStatus::Ready => match seed.vm_status {
-                VmStatus::Shutdown
+                VmStatus::Interrupted
+                | VmStatus::Shutdown
                 | VmStatus::Unknown
                 | VmStatus::Created
                 | VmStatus::Suspended => Some("its VM stopped running"),

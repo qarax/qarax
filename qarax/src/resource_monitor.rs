@@ -1,7 +1,7 @@
 /// Background task that periodically asks the hosts' nodes how they are. It
 /// persists their resource metrics in the database for resource-aware
 /// scheduling, marks an up host whose node doesn't answer down, and brings a
-/// down one whose node does back up.
+/// down one whose node does back up, with the VMs that ran there.
 use std::collections::HashMap;
 
 use anyhow::Result;
@@ -19,7 +19,7 @@ use crate::model::vms;
 use crate::{
     App,
     grpc_client::{NodeClient, node::NodeInfo},
-    host_recovery,
+    host_recovery, interrupted_vms,
 };
 
 /// Record what `host`'s node says of it.
@@ -116,14 +116,17 @@ pub(crate) async fn record_node_info(env: &App, host: &Host, info: &NodeInfo) {
     }
 }
 
-/// Act on the answer of `host`'s node, or its lack of one. Returns the run of
-/// the node that the host's storage pools and networks have yet to be attached
-/// on, if they do.
-async fn handle_probe_result(
-    env: &App,
-    host: &Host,
-    node_info: Result<NodeInfo>,
-) -> Option<String> {
+/// What is next for a host whose node answered.
+enum Next {
+    /// Attach its storage pools and networks on this run of its node.
+    Attach { instance_id: String },
+    /// Start the VMs that it interrupted: it has all that they need.
+    RestartVms,
+}
+
+/// Act on the answer of `host`'s node, or its lack of one. Returns what is next
+/// for the host, if anything.
+async fn handle_probe_result(env: &App, host: &Host, node_info: Result<NodeInfo>) -> Option<Next> {
     let info = match node_info {
         Ok(info) => info,
         Err(e) => {
@@ -144,9 +147,15 @@ async fn handle_probe_result(
             return None;
         }
     };
-    let attached = host.status != HostStatus::Down
-        && attached_on.as_deref() == Some(info.instance_id.as_str());
-    (!attached).then_some(info.instance_id)
+    let attached = attached_on.as_deref() == Some(info.instance_id.as_str());
+    match host.status {
+        HostStatus::Up if attached => Some(Next::RestartVms),
+        // Its VMs wait until it is up.
+        HostStatus::Maintenance if attached => None,
+        _ => Some(Next::Attach {
+            instance_id: info.instance_id,
+        }),
+    }
 }
 
 async fn mark_down(env: &App, host: &Host, reason: &str) {
@@ -182,9 +191,10 @@ async fn recover(env: App, host: Host, instance_id: String) {
 pub async fn start_resource_monitor(env: App) {
     let period = Duration::from_secs(env.scheduling().probe_interval_seconds.max(1));
     let mut ticker = interval_at(Instant::now() + period, period);
-    // By host, so that one whose storage takes long to attach holds up no
-    // other, and isn't recovered twice at once.
+    // By host, so that one whose storage takes long to attach, or whose VMs
+    // take long to start, holds up no other, and has neither done twice at once.
     let mut recoveries: HashMap<Uuid, JoinHandle<()>> = HashMap::new();
+    let mut restarts: HashMap<Uuid, JoinHandle<()>> = HashMap::new();
 
     loop {
         ticker.tick().await;
@@ -197,6 +207,7 @@ pub async fn start_resource_monitor(env: App) {
         let _cycle_start = std::time::Instant::now();
 
         recoveries.retain(|_, recovery| !recovery.is_finished());
+        restarts.retain(|_, restart| !restart.is_finished());
 
         let probed_hosts = match hosts::list_probeable(env.pool()).await {
             Ok(h) => h,
@@ -215,17 +226,21 @@ pub async fn start_resource_monitor(env: App) {
             let env = env.clone();
             join_set.spawn(async move {
                 let client = NodeClient::new(&host.address, host.port as u16);
-                let to_attach =
-                    handle_probe_result(&env, &host, client.get_node_info().await).await;
-                (host, to_attach)
+                let next = handle_probe_result(&env, &host, client.get_node_info().await).await;
+                (host, next)
             });
         }
         while let Some(result) = join_set.join_next().await {
             match result {
-                Ok((host, Some(instance_id))) => {
+                Ok((host, Some(Next::Attach { instance_id }))) => {
                     recoveries
                         .entry(host.id)
                         .or_insert_with(|| tokio::spawn(recover(env.clone(), host, instance_id)));
+                }
+                Ok((host, Some(Next::RestartVms))) => {
+                    restarts.entry(host.id).or_insert_with(|| {
+                        tokio::spawn(interrupted_vms::restart(env.clone(), host))
+                    });
                 }
                 Ok((_, None)) => {}
                 Err(e) => warn!("Resource monitor: host probe task panicked: {}", e),

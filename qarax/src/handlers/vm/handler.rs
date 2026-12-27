@@ -1360,7 +1360,7 @@ pub async fn keepalive(
 /// Kick off an async VM start: validate state, build CreateVmRequest, spawn background task.
 /// Returns the job ID.
 pub(crate) async fn start_vm_internal(env: &App, vm_id: Uuid) -> Result<Uuid> {
-    let start = begin_vm_start(env, vm_id).await?;
+    let start = begin_vm_start(env, vm_id, VmOp::Start).await?;
     tokio::spawn(start.boot);
     Ok(start.job_id)
 }
@@ -1374,11 +1374,12 @@ pub(crate) struct VmStart {
     pub boot: futures::future::BoxFuture<'static, std::result::Result<(), String>>,
 }
 
-/// Start VM `vm_id` up to its boot, which the caller runs: on a task of its
-/// own, or awaited by a caller that acts on how the start ended.
-pub(crate) async fn begin_vm_start(env: &App, vm_id: Uuid) -> Result<VmStart> {
+/// Start VM `vm_id`, as `op` (`Start` or `Restart`), up to its boot, which the
+/// caller runs: on a task of its own, or awaited by a caller that acts on how
+/// the start ended.
+pub(crate) async fn begin_vm_start(env: &App, vm_id: Uuid, op: VmOp) -> Result<VmStart> {
     let vm = vms::get(env.pool(), vm_id).await?;
-    VmOp::Start.check(vm.status)?;
+    op.check(vm.status)?;
 
     let host = host_for_vm(env, vm_id).await?;
     if let Some(architecture) = persisted_vm_architecture(&vm) {
@@ -1388,7 +1389,7 @@ pub(crate) async fn begin_vm_start(env: &App, vm_id: Uuid) -> Result<VmStart> {
 
     // Holding the VM in Pending keeps a second start (or any other
     // operation) out until this job moves it on.
-    let original_status = vms::apply(env.pool(), vm_id, VmOp::Start).await?;
+    let original_status = vms::apply(env.pool(), vm_id, op).await?;
     #[cfg(feature = "otel")]
     let metrics = env.metrics_arc();
     #[cfg(feature = "otel")]
@@ -1531,6 +1532,8 @@ pub(crate) async fn begin_vm_start(env: &App, vm_id: Uuid) -> Result<VmStart> {
             return Err(fail(msg).await);
         }
 
+        // Its idle timeout counts from now: it may have been off for longer.
+        let _ = vms::touch_activity(&db_pool, vm_id).await;
         let _ = vms::transition(&db_pool, vm_id, &[VmStatus::Pending], VmStatus::Running).await;
         let _ = jobs::mark_completed(&db_pool, job_id, None).await;
         #[cfg(feature = "otel")]

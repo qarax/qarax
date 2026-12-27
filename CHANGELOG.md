@@ -92,7 +92,9 @@ The first release.
   root password. A host that stopped answering, or whose node restarted, gets
   its storage pools and networks attached again once the node answers, and only
   then is `up`; one that can't have them is `down`. Only qarax sets `down`: to
-  keep VMs off a host, put it into maintenance.
+  keep VMs off a host, put it into maintenance. The VMs that ran on a host that
+  rebooted are `interrupted`, and start again once it is `up`. A host that
+  shuts down powers their guests off first.
 - Live migration (TLS, postcopy). HA failover of VMs from dead hosts. A down
   host may be cut off from the control plane alone, still running its VMs, so
   an HA VM starts on another host only once it can't run twice: once its host

@@ -6716,8 +6716,9 @@ components:
           type: integer
           format: int64
           description: |-
-            How often each host's node is asked whether it is there and what the
-            host has free. A host whose node doesn't answer is down from then on.
+            How often each host's node is asked whether it is there, what the host
+            has free and how its VMs are. A host whose node doesn't answer is down
+            from then on.
           minimum: 0
         unmeasured_memory_ratio:
           type: number
@@ -7676,6 +7677,7 @@ components:
       - running
       - paused
       - suspended
+      - interrupted
       - shutdown
       - migrating
       - committing
