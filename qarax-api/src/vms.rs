@@ -102,6 +102,10 @@ pub struct Vm {
     /// When its guest was last called, or else when the VM was made.
     pub last_activity_at: DateTime<Utc>,
 
+    /// The ports of its guest that the ingress takes requests to without an
+    /// API token, in order.
+    pub open_ports: Vec<u16>,
+
     /// The OCI image the VM boots: flattened into a read-only EROFS image on
     /// its host and mounted under an overlay.
     pub image_ref: Option<String>,

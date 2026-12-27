@@ -20,7 +20,7 @@ use futures::StreamExt;
 use hyper_util::rt::TokioIo;
 use qarax::configuration::AuthSettings;
 use reqwest::{
-    StatusCode,
+    Method, StatusCode,
     header::{AUTHORIZATION, CONNECTION, HOST, UPGRADE},
 };
 use serde_json::{Value, json};
@@ -295,6 +295,102 @@ async fn the_ingress_takes_an_api_token() {
     // Let in: there is no such VM.
     let res = get(Some(("x-qarax-token", "test-token"))).await.unwrap();
     assert_eq!(res.status(), StatusCode::NOT_FOUND);
+}
+
+/// Without a token, a request goes to the ports the VM has open and no others:
+/// one to another doesn't wake the VM, nor say whether there is one.
+#[tokio::test]
+async fn an_open_port_takes_requests_without_a_token() {
+    let app = spawn_app_with_auth(AuthSettings {
+        enabled: true,
+        tokens: vec!["test-token".to_string()],
+    })
+    .await;
+    let (vm_id, node) = guest_vm(&app).await;
+    serve_in_guests(&node, mirror()).await;
+    set_vm_status(&app.pool, vm_id, "SUSPENDED").await;
+    let client = reqwest::Client::new();
+    let get = async |host: String| {
+        let request = client.get(format!("http://{}/", app.ingress));
+        request.header(HOST, host).send().await.unwrap().status()
+    };
+    let port_8080 = async |method: Method| {
+        let url = format!("{}/vms/{vm_id}/open-ports/8080", app.address);
+        let request = client.request(method, url).bearer_auth("test-token");
+        let res = request.send().await.unwrap();
+        assert_eq!(res.status(), StatusCode::NO_CONTENT);
+    };
+
+    let closed = format!("8081-{vm_id}.{INGRESS_DOMAIN}");
+    assert_eq!(get(hostname(vm_id)).await, StatusCode::UNAUTHORIZED);
+    port_8080(Method::PUT).await;
+    assert_eq!(get(closed).await, StatusCode::UNAUTHORIZED);
+    assert_eq!(
+        get(hostname(Uuid::new_v4())).await,
+        StatusCode::UNAUTHORIZED
+    );
+    assert!(node.woken().is_empty());
+
+    assert_eq!(get(hostname(vm_id)).await, StatusCode::OK);
+    assert_eq!(node.woken().len(), 1);
+
+    port_8080(Method::DELETE).await;
+    assert_eq!(get(hostname(vm_id)).await, StatusCode::UNAUTHORIZED);
+}
+
+/// Opening a port twice, or closing one that isn't open, changes nothing.
+#[tokio::test]
+async fn a_vm_lists_its_open_ports() {
+    let app = spawn_app().await;
+    let client = reqwest::Client::new();
+    let (vm_id, _node) = guest_vm(&app).await;
+    let change = async |method: Method, vm_id: Uuid, port: &str| {
+        let url = format!("{}/vms/{vm_id}/open-ports/{port}", app.address);
+        let res = client.request(method, url).send().await.unwrap();
+        res.status()
+    };
+    let field = async |path: String, field: &str| -> Value {
+        let url = format!("{}/{path}", app.address);
+        let res = client.get(url).send().await.unwrap();
+        res.json::<Value>().await.unwrap()[field].take()
+    };
+
+    let vm = format!("vms/{vm_id}");
+    assert_eq!(field(vm.clone(), "open_ports").await, json!([]));
+    for (method, port, open) in [
+        (Method::PUT, "8080", json!([8080])),
+        (Method::PUT, "80", json!([80, 8080])),
+        (Method::PUT, "8080", json!([80, 8080])),
+        (Method::DELETE, "8080", json!([80])),
+        (Method::DELETE, "8080", json!([80])),
+    ] {
+        let status = change(method.clone(), vm_id, port).await;
+        assert_eq!(status, StatusCode::NO_CONTENT, "{method} {port}");
+        assert_eq!(field(vm.clone(), "open_ports").await, open);
+    }
+    for port in ["0", "65536", "http"] {
+        let status = change(Method::PUT, vm_id, port).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{port}");
+    }
+    for method in [Method::PUT, Method::DELETE] {
+        let status = change(method, Uuid::new_v4(), "80").await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+    }
+
+    let logs = field(
+        format!("audit-logs?resource_id={vm_id}&action=update"),
+        "items",
+    )
+    .await;
+    let changes: Vec<&Value> = logs
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|log| &log["metadata"])
+        .collect();
+    assert_eq!(changes.len(), 5);
+    assert!(changes.contains(&&json!({ "opened_port": 80 })));
+    assert!(changes.contains(&&json!({ "closed_port": 8080 })));
 }
 
 /// What the client gets when no server answers it is a gateway's failure, and

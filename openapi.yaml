@@ -3158,6 +3158,75 @@ paths:
           description: VM not in Created or Running state
         '500':
           description: Internal server error
+  /v1/vms/{vm_id}/open-ports/{port}:
+    put:
+      tags:
+      - vms
+      summary: Open a port of a VM
+      description: |-
+        The ingress then takes requests to the port without an API token, from
+        whoever reaches it, and wakes the VM for them if it is suspended. A new VM
+        has no open ports, and neither has a fork, whatever its source has. With
+        API tokens off, the ingress takes requests to every port as it is.
+      operationId: open_port
+      parameters:
+      - name: vm_id
+        in: path
+        description: VM unique identifier
+        required: true
+        schema:
+          type: string
+          format: uuid
+      - name: port
+        in: path
+        description: The port, on the guest's loopback
+        required: true
+        schema:
+          type: integer
+          format: int32
+          minimum: 1
+      responses:
+        '204':
+          description: The port is open
+        '400':
+          description: Not a port
+        '404':
+          description: VM not found
+        '500':
+          description: Internal server error
+    delete:
+      tags:
+      - vms
+      summary: Close a port of a VM
+      description: |-
+        The ingress takes requests to the port only with an API token again.
+        Connections that are open stay so.
+      operationId: close_port
+      parameters:
+      - name: vm_id
+        in: path
+        description: VM unique identifier
+        required: true
+        schema:
+          type: string
+          format: uuid
+      - name: port
+        in: path
+        description: The port, on the guest's loopback
+        required: true
+        schema:
+          type: integer
+          format: int32
+          minimum: 1
+      responses:
+        '204':
+          description: The port isn't open
+        '400':
+          description: Not a port
+        '404':
+          description: VM not found
+        '500':
+          description: Internal server error
   /v1/vms/{vm_id}/pause:
     post:
       tags:
@@ -7288,6 +7357,7 @@ components:
       - memory_prefault
       - memory_thp
       - last_activity_at
+      - open_ports
       - config
       properties:
         boot_mode:
@@ -7413,6 +7483,15 @@ components:
           type: boolean
         name:
           type: string
+        open_ports:
+          type: array
+          items:
+            type: integer
+            format: int32
+            minimum: 0
+          description: |-
+            The ports of its guest that the ingress takes requests to without an
+            API token, in order.
         placement_policy:
           oneOf:
           - $ref: '#/components/schemas/PlacementPolicy'

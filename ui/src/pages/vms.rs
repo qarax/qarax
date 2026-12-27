@@ -538,6 +538,13 @@ fn detail(
             false,
         ));
     }
+    if !vm.open_ports.is_empty() {
+        let ports: Vec<_> = vm.open_ports.iter().map(u16::to_string).collect();
+        facts.push((
+            widgets::fact("Open without a token", ports.join(", "), &colors),
+            false,
+        ));
+    }
     if let Some(image) = vm.image_resolved_ref.as_ref().or(vm.image_ref.as_ref()) {
         facts.push((
             widgets::fact("Image", widgets::mono(image.clone()).truncate(), &colors),

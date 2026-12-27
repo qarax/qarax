@@ -47,8 +47,10 @@ The first release.
   plane passes requests to `http://<port>-<VM>.<domain>:8001/` on to that port
   on the guest's loopback, WebSockets and event streams included, through the
   guest agent, so the VM needs no NIC. A request to a suspended VM is held while
-  the VM wakes, so an agent that serves HTTP or MCP can sleep until it is called
-  ([docs/INGRESS.md](docs/INGRESS.md)).
+  the VM wakes, so an agent that serves HTTP or MCP can sleep until it is called.
+  With API tokens on it needs one, unless the VM has the port open
+  (`qarax vm open-port`, `PUT /v1/vms/{id}/open-ports/{port}`), as webhooks and
+  browsers need ([docs/INGRESS.md](docs/INGRESS.md)).
 - A journal of what was done in each VM's guest through the API
   (`GET /v1/vms/{id}/journal`, `qarax vm journal`): each command run, file
   written, signal sent and snapshot restored is a numbered step with what came

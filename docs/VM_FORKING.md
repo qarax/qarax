@@ -35,7 +35,8 @@ instead of the VM's current state; see
 - A fork gets the source's VM configuration and idle timeout, after which it
   is suspended when nothing calls its guest (see "Suspended VMs"), and the
   name
-  `<source>-fork-<8 hex digits>`.
+  `<source>-fork-<8 hex digits>`. The ports the source has open to requests
+  without an API token (see [INGRESS.md](INGRESS.md)) are closed in the fork.
 - A fork's `forked_from` is its source's ID; a forking pool's members, and
   the VMs it forks on request, have their seed's. It stays once the source is
   deleted, so the forks of a deleted VM still show as siblings. A booted VM

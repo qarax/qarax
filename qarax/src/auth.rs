@@ -23,8 +23,9 @@ pub const TOKEN_PROTOCOL_PREFIX: &str = "qarax.bearer.";
 pub const INGRESS_TOKEN: HeaderName = HeaderName::from_static("x-qarax-token");
 
 /// Take the API token out of the headers of a request to the ingress, so that
-/// the guest never sees it, and say whether the request may pass.
-pub fn admit_to_ingress(env: &App, headers: &mut HeaderMap) -> bool {
+/// the guest never sees it, and say whether the request may go to any port.
+/// One that may not still may to a port its VM has open.
+pub fn admit_to_any_port(env: &App, headers: &mut HeaderMap) -> bool {
     let token = headers.remove(INGRESS_TOKEN);
     let auth = env.auth();
     !auth.enabled

@@ -31,7 +31,7 @@ use hyper_util::rt::TokioIo;
 use tracing::{debug, instrument};
 use uuid::Uuid;
 
-use crate::{App, auth::admit_to_ingress, errors::Error, model::vms};
+use crate::{App, auth::admit_to_any_port, errors::Error, model::vms};
 
 use super::{Result, guest::vm_guest, reject_maintenance_requests};
 
@@ -67,9 +67,7 @@ async fn serve(
         return (StatusCode::BAD_REQUEST, "the request names no host\n").into_response();
     };
     tracing::Span::current().record("host", host.as_str());
-    if !admit_to_ingress(&env, request.headers_mut()) {
-        return Error::Unauthorized.into_response();
-    }
+    let any_port = admit_to_any_port(&env, request.headers_mut());
     let name = host.host().to_ascii_lowercase();
     let Some((port, vm)) = target(&name, &domain) else {
         return (
@@ -78,9 +76,27 @@ async fn serve(
         )
             .into_response();
     };
-    forward(&env, port, vm, &host, client, request)
+    let response = async {
+        let vm_id = called_vm(&env, port, vm, any_port).await?;
+        forward(&env, port, vm_id, &host, client, request).await
+    };
+    response
         .await
         .unwrap_or_else(|e| as_gateway(e).into_response())
+}
+
+/// The VM named `vm`, by its name or ID, if the request may go to `port` of
+/// it: `any_port`, or it has the port open. One that may not doesn't wake it,
+/// and is told the same of a VM that doesn't exist.
+async fn called_vm(env: &App, port: u16, vm: &str, any_port: bool) -> Result<Uuid> {
+    let called = vms::called(env.pool(), vm).await?;
+    let open = called
+        .as_ref()
+        .is_some_and(|vm| vm.open_ports.contains(&port.into()));
+    if !any_port && !open {
+        return Err(Error::Unauthorized);
+    }
+    Ok(called.ok_or(Error::NotFound)?.id)
 }
 
 /// The host a request is for: in its URI over HTTP/2, in its Host header
@@ -112,20 +128,16 @@ fn as_gateway(error: Error) -> Error {
     }
 }
 
-/// Send `request` to `port` of the guest of `vm`, woken first if it is
+/// Send `request` to `port` of the guest of a VM, woken first if it is
 /// suspended, and return the server's response, which streams.
 async fn forward(
     env: &App,
     port: u16,
-    vm: &str,
+    vm_id: Uuid,
     host: &Authority,
     client: SocketAddr,
     mut request: Request,
 ) -> Result<Response> {
-    let vm_id = match vm.parse::<Uuid>() {
-        Ok(id) => id,
-        Err(_) => vms::id_by_name(env.pool(), vm).await?,
-    };
     let (guest, activity) = vm_guest(env, vm_id).await?;
     let connection = guest.connect(port).await?;
 

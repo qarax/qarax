@@ -1,4 +1,4 @@
-use std::path::PathBuf;
+use std::{num::NonZeroU16, path::PathBuf};
 
 use anyhow::Context;
 use clap::{Args, Subcommand};
@@ -266,6 +266,21 @@ enum VmCommand {
         /// Security group name or ID
         #[arg(long)]
         security_group: String,
+    },
+    /// Open a port of a VM: the ingress takes HTTP requests to it, from
+    /// whoever reaches it, without an API token
+    OpenPort {
+        /// VM name or ID
+        vm: String,
+        /// The port, on the guest's loopback
+        port: NonZeroU16,
+    },
+    /// Close a port of a VM: requests to it need an API token again
+    ClosePort {
+        /// VM name or ID
+        vm: String,
+        /// The port, on the guest's loopback
+        port: NonZeroU16,
     },
     /// Grow a VM's disk: live, seen by the guest at once, when the VM is running
     ResizeDisk {
@@ -825,6 +840,24 @@ pub async fn run(args: VmArgs, client: &Client, output: OutputFormat) -> anyhow:
                 .call()
                 .await?;
             println!("Detached security group {security_group} from VM {vm}");
+            Ok(())
+        }
+        VmCommand::OpenPort { vm, port } => {
+            let id = resolve::<Vm>(client, &vm).await?;
+            client
+                .put(&format!("/vms/{id}/open-ports/{port}"))
+                .call()
+                .await?;
+            println!("Opened port {port} of VM {vm}: requests to it need no API token");
+            Ok(())
+        }
+        VmCommand::ClosePort { vm, port } => {
+            let id = resolve::<Vm>(client, &vm).await?;
+            client
+                .delete(&format!("/vms/{id}/open-ports/{port}"))
+                .call()
+                .await?;
+            println!("Closed port {port} of VM {vm}: requests to it need an API token");
             Ok(())
         }
         VmCommand::ResizeDisk { vm, disk, size } => {

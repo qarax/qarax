@@ -32,14 +32,30 @@ curl -H "X-Qarax-Token: $QARAX_TOKEN" http://8080-agent.vms.localhost:8001/
 
 ## Who may call
 
-The ingress is as open as the API. With API tokens on (`auth.enabled`), each
+The ingress is as open as the API. With API tokens on (`auth.enabled`), a
 request needs one in the `X-Qarax-Token` header, which the guest never sees;
 `Authorization` is the guest's server's, and reaches it. With them off, whoever
-reaches the port reaches every server in every guest, those that listen on
+reaches the ingress reaches every server in every guest, those that listen on
 loopback to keep to themselves included.
 
-A browser can't add the header to a page it opens, so with tokens on it needs a
-proxy in between that does.
+### Ports open without a token
+
+Browsers and webhooks can't add the header. For them, open a port of the VM:
+requests to it need no token, and those to its other ports still do.
+
+```bash
+qarax vm open-port agent 8080     # PUT /v1/vms/{id}/open-ports/8080
+curl http://8080-agent.vms.localhost:8001/
+qarax vm close-port agent 8080    # DELETE /v1/vms/{id}/open-ports/8080
+```
+
+A VM starts with none open, a fork too, whatever its source has. Its
+`open_ports` lists them (`qarax vm get`), and the audit log says when each was
+opened and closed, as updates of the VM.
+
+Whoever reaches the ingress can then call the server, wake the VM by it, and
+keep it from suspending, so have the server check who calls it if that matters:
+a webhook's signature, say, or a login of its own.
 
 An MCP client, for example:
 
@@ -68,7 +84,7 @@ What the client gets when no server answers:
 
 | Status | |
 |---|---|
-| 401 | No valid API token |
+| 401 | No valid API token, and the VM doesn't have the port open or doesn't exist |
 | 404 | No such VM, or the hostname isn't `<port>-<VM>.<domain>` |
 | 502 | Nothing listens on the port, or the VM is stopped or has no guest agent |
 | 503 | The VM can't wake now: no host that can run it is up and has room |
