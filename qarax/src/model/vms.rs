@@ -982,6 +982,13 @@ WHERE id = $1
     Ok(vm.into())
 }
 
+/// The ID of the VM named `name`.
+pub async fn id_by_name(pool: &PgPool, name: &str) -> Result<Uuid, sqlx::Error> {
+    sqlx::query_scalar!("SELECT id FROM vms WHERE name = $1", name)
+        .fetch_one(pool)
+        .await
+}
+
 /// Creates a VM row inside the given transaction. Used by the handler to roll back on node failure.
 pub async fn create_tx(
     tx: &mut Transaction<'_, Postgres>,

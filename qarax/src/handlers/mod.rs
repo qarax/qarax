@@ -36,6 +36,7 @@ mod events;
 mod files;
 mod guest;
 pub(crate) mod host;
+pub(crate) mod ingress;
 mod instance_type;
 mod job;
 mod journal;

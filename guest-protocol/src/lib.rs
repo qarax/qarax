@@ -8,7 +8,10 @@
 //! except [`Op::Output`] and [`Op::ReadFile`]: their reply comes first, then
 //! the bytes in [`FrameKind::Data`] frames, then [`FrameKind::End`]. The
 //! caller of [`Op::WriteFile`] sends the file the same way after its request:
-//! data frames, then an end frame.
+//! data frames, then an end frame. After the reply to [`Op::Connect`] both
+//! sides send bytes so, at the same time, until the caller closes the
+//! connection. A data frame with no payload says that the call is alive while
+//! its bytes are slow to come.
 //!
 //! qarax-node's own requests to the agent (ping, shutdown, fork notices)
 //! aren't calls of this protocol: they name no op, and the agent answers them
@@ -72,6 +75,10 @@ pub enum Op {
     /// caller sends after the request. The file takes their place at once
     /// and only once the end frame arrives. Replies [`FileInfo`].
     WriteFile(WriteFile),
+    /// Connect to a TCP port on the guest's loopback. Replies `()` once the
+    /// server there takes the connection, then passes bytes both ways; an end
+    /// frame closes its sender's direction.
+    Connect(Connect),
 }
 
 impl Op {
@@ -232,6 +239,11 @@ pub struct WriteFile {
     /// unset.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mode: Option<u32>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Connect {
+    pub port: u16,
 }
 
 /// Why the agent would refuse `path` as a file's path.
@@ -496,6 +508,12 @@ pub fn write_data(writer: &mut impl Write, data: &[u8]) -> io::Result<()> {
         writer.write_all(&encode_frame(FrameKind::Data, chunk))?;
     }
     Ok(())
+}
+
+/// Tell the caller that the call is alive: a data frame with no payload, which
+/// [`write_data`] never writes.
+pub fn write_keepalive(writer: &mut impl Write) -> io::Result<()> {
+    writer.write_all(&encode_frame(FrameKind::Data, b""))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -776,6 +794,16 @@ mod tests {
             ]
         );
         assert!(decoder.is_empty());
+    }
+
+    #[test]
+    fn a_keepalive_is_a_data_frame_with_no_payload() {
+        let mut bytes = Vec::new();
+        write_data(&mut bytes, b"").unwrap();
+        assert!(bytes.is_empty(), "no data is no frame");
+        write_keepalive(&mut bytes).unwrap();
+        let frame = read_frame(&mut &bytes[..]).unwrap().unwrap();
+        assert_eq!((frame.kind, frame.payload), (FrameKind::Data, vec![]));
     }
 
     #[test]

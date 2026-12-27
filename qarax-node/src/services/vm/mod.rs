@@ -2149,63 +2149,62 @@ fn preflight_response(
 async fn tunnel(
     vm_id: String,
     mut input: impl Stream<Item = Result<GuestCallInput, Status>> + Unpin,
-    mut agent: impl AsyncRead + AsyncWrite + Unpin,
+    agent: impl AsyncRead + AsyncWrite,
     idle: Duration,
     tx: tokio::sync::mpsc::Sender<Result<GuestCallOutput, Status>>,
 ) {
-    let mut buf = vec![0u8; 64 * 1024];
-    let mut caller_sending = true;
-    loop {
-        tokio::select! {
-            read = tokio::time::timeout(idle, agent.read(&mut buf)) => {
-                let output = match read {
-                    Ok(Ok(0)) => break,
-                    Ok(Ok(n)) => Ok(GuestCallOutput { data: buf[..n].to_vec() }),
-                    Ok(Err(e)) => Err(Status::unavailable(format!(
-                        "reading from the guest agent of VM {vm_id}: {e}"
-                    ))),
-                    Err(_) => Err(Status::deadline_exceeded(format!(
-                        "the guest agent of VM {vm_id} sent nothing for {}s",
-                        idle.as_secs()
-                    ))),
-                };
-                let failed = output.is_err();
-                // A failed send: the caller went away.
-                if tx.send(output).await.is_err() || failed {
-                    break;
-                }
+    let (mut from_agent, mut to_agent) = tokio::io::split(agent);
+    let (passed, mut passing) = tokio::sync::watch::channel(());
+    // Each direction on its own: a server in the guest that waits for its
+    // answer to be read reads no more of what the caller sends.
+    let to_caller = async {
+        let mut buf = vec![0u8; 64 * 1024];
+        loop {
+            let quiet = async {
+                while let Ok(Ok(())) = tokio::time::timeout(idle, passing.changed()).await {}
+            };
+            let read = tokio::select! {
+                read = from_agent.read(&mut buf) => read.map_err(|e| {
+                    Status::unavailable(format!("reading from the guest agent of VM {vm_id}: {e}"))
+                })?,
+                () = quiet => return Err(Status::deadline_exceeded(format!(
+                    "no bytes passed between the guest agent of VM {vm_id} and its caller for {}s",
+                    idle.as_secs()
+                ))),
+            };
+            let output = GuestCallOutput {
+                data: buf[..read].to_vec(),
+            };
+            // A failed send: the caller went away.
+            if read == 0 || tx.send(Ok(output)).await.is_err() {
+                return Ok(());
             }
-            message = input.next(), if caller_sending => match message {
-                Some(Ok(GuestCallInput {
-                    input: Some(guest_call_input::Input::Data(data)),
-                })) => {
-                    let failed = match tokio::time::timeout(idle, agent.write_all(&data)).await {
-                        Ok(Ok(())) => None,
-                        Ok(Err(e)) => Some(Status::unavailable(format!(
-                            "writing to the guest agent of VM {vm_id}: {e}"
-                        ))),
-                        Err(_) => Some(Status::deadline_exceeded(format!(
-                            "the guest agent of VM {vm_id} read nothing for {}s",
-                            idle.as_secs()
-                        ))),
-                    };
-                    if let Some(status) = failed {
-                        let _ = tx.send(Err(status)).await;
-                        break;
-                    }
-                }
-                None => caller_sending = false,
-                Some(Ok(_)) => {
-                    let _ = tx
-                        .send(Err(Status::invalid_argument("a guest call opens once")))
-                        .await;
-                    break;
-                }
-                Some(Err(_)) => break,
-            },
-            // The caller went away while the agent was quiet.
-            () = tx.closed() => break,
         }
+    };
+    let from_caller = async {
+        while let Some(message) = input.next().await {
+            let Ok(message) = message else {
+                return Ok(());
+            };
+            let Some(guest_call_input::Input::Data(data)) = message.input else {
+                return Err(Status::invalid_argument("a guest call opens once"));
+            };
+            to_agent.write_all(&data).await.map_err(|e| {
+                Status::unavailable(format!("writing to the guest agent of VM {vm_id}: {e}"))
+            })?;
+            passed.send_replace(());
+        }
+        // That is all the caller sends; the answer is still to come.
+        std::future::pending().await
+    };
+    let ended = tokio::select! {
+        ended = to_caller => ended,
+        ended = from_caller => ended,
+        // The caller went away while the agent was quiet.
+        () = tx.closed() => Ok(()),
+    };
+    if let Err(status) = ended {
+        let _ = tx.send(Err(status)).await;
     }
 }
 
@@ -2286,6 +2285,43 @@ mod tests {
         }
         assert_eq!(answer, b"stored");
         call.await.unwrap();
+    }
+
+    /// The guest echoes what it is sent, and so reads on only as its answer is
+    /// taken.
+    #[tokio::test]
+    async fn a_guest_call_passes_bytes_both_ways_at_once() {
+        const CHUNKS: usize = 64;
+        let (agent, guest) = UnixStream::pair().unwrap();
+        let (caller, input) = mpsc::channel(4);
+        let (tx, mut rx) = mpsc::channel(8);
+        let call = tokio::spawn(tunnel(
+            "vm".into(),
+            ReceiverStream::new(input),
+            agent,
+            Duration::from_secs(2),
+            tx,
+        ));
+        let echo = tokio::spawn(async move {
+            let (mut from, mut to) = guest.into_split();
+            tokio::io::copy(&mut from, &mut to).await
+        });
+        let sending = tokio::spawn(async move {
+            // More at once than the socket holds.
+            let chunk = vec![7u8; 1024 * 1024];
+            for _ in 0..CHUNKS {
+                caller.send(Ok(data(&chunk))).await.unwrap();
+            }
+        });
+
+        let mut echoed = 0;
+        while echoed < CHUNKS * 1024 * 1024 {
+            echoed += rx.recv().await.unwrap().unwrap().data.len();
+        }
+        sending.await.unwrap();
+        drop(rx);
+        call.await.unwrap();
+        echo.await.unwrap().unwrap();
     }
 
     #[tokio::test]

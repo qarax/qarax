@@ -28,6 +28,13 @@ scheduling:
 #   # to wake one when its own is down or full (docs/VM_FORKING.md). Overridden
 #   # by SUSPEND_COPY_POOL.
 #   copy_pool: "shared"
+# ingress:
+#   # The domain whose hostnames reach servers in VMs' guests, waking those that
+#   # are suspended: http://<port>-<VM>.<domain>:8001/ (docs/INGRESS.md).
+#   # Without it there is no ingress. Overridden by INGRESS_DOMAIN and
+#   # INGRESS_PORT.
+#   domain: "vms.example.com"
+#   port: 8001
 ha:
   enabled: true
   failover_grace_seconds: 60

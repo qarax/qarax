@@ -300,7 +300,8 @@ or vCPUs. Its snapshot takes about as much of the host's disk as its guest
 uses of its memory: the node leaves out the pages that hold only zeros, among
 them those the guest freed and gave back to the host.
 
-A call to its guest (`exec`, the process and file routes), a keepalive or a
+A call to its guest (`exec`, the process and file routes, an HTTP request to a
+server in it through the [ingress](INGRESS.md)), a keepalive or a
 resume (`qarax vm resume`) wakes it on its host, if the host is up and has
 room for it (a 503 otherwise, unless another host can: see "Waking on another
 host"): its node restores the snapshot as it restores a

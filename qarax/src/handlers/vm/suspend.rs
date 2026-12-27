@@ -52,7 +52,8 @@ const ANSWER_TIMEOUT: Duration = Duration::from_secs(2);
 ///
 /// Saves the running VM to its host's disk, its memory included, and stops it
 /// there: it holds none of the host's memory or vCPUs until it is woken. A
-/// call to its guest (its processes and files), a keepalive or a resume wakes
+/// call to its guest (its processes and files, or an HTTP request to a server
+/// in it through the ingress), a keepalive or a resume wakes
 /// it on that host where it left off, with its clock set and its random
 /// generator reseeded. If that host is down or full then, another wakes it,
 /// provided the control plane has a pool for copies of suspended VMs

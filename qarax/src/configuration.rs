@@ -145,6 +145,33 @@ pub struct SuspendSettings {
     pub copy_pool: Option<String>,
 }
 
+/// HTTP from outside to the servers in VMs' guests
+/// ([`crate::handlers::ingress`]).
+#[derive(Debug, Clone, serde::Deserialize)]
+pub struct IngressSettings {
+    /// The domain whose hostnames name VMs' ports: `<port>-<VM>.<domain>`.
+    /// Unset, there is no ingress. Overridden by INGRESS_DOMAIN.
+    #[serde(default)]
+    pub domain: Option<String>,
+    /// The port the ingress listens on, on the API's address. Overridden by
+    /// INGRESS_PORT.
+    #[serde(default = "default_ingress_port")]
+    pub port: u16,
+}
+
+impl Default for IngressSettings {
+    fn default() -> Self {
+        Self {
+            domain: None,
+            port: default_ingress_port(),
+        }
+    }
+}
+
+fn default_ingress_port() -> u16 {
+    8001
+}
+
 #[derive(Debug, Clone, serde::Deserialize, serde::Serialize, utoipa::ToSchema)]
 pub struct VmRunSettings {
     #[serde(default = "default_reaper_interval_secs")]
@@ -250,6 +277,8 @@ pub struct Settings {
     pub images: ImageSettings,
     #[serde(default)]
     pub suspend: SuspendSettings,
+    #[serde(default)]
+    pub ingress: IngressSettings,
     #[serde(default)]
     pub ha: HaSettings,
     #[serde(default)]
@@ -384,6 +413,16 @@ pub fn get_configuration() -> Result<Settings, config::ConfigError> {
             std::env::var("SUSPEND_COPY_POOL")
                 .ok()
                 .filter(|s| !s.is_empty()),
+        )?
+        .set_override_option(
+            "ingress.domain",
+            std::env::var("INGRESS_DOMAIN")
+                .ok()
+                .filter(|s| !s.is_empty()),
+        )?
+        .set_override_option(
+            "ingress.port",
+            std::env::var("INGRESS_PORT").ok().filter(|s| !s.is_empty()),
         )?
         // Override HA settings from environment variables if set and non-empty
         .set_override_option(
