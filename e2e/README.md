@@ -98,7 +98,7 @@ locally: `E2E_SHARD=2/5 ./run_e2e_tests.sh`.
 | `test_lifecycle_hooks.py` | Webhooks fire for a VM's status transitions; tag-scoped hooks sign each one, deletion included |
 | `test_live_migration.py` | Live migration with a shared NFS disk, host evacuation, placement policies |
 | `test_network.py` | Isolated networks, guest connectivity, cross-host VPC routing and security groups |
-| `test_node_upgrade.py` | bootc deploy and upgrade of the appliance as a Cloud Hypervisor microVM node (`ENABLE_BOOTC_UPGRADE_E2E=1`; CI's `bootc` shard) |
+| `test_node_upgrade.py` | bootc deploy and upgrade of the appliance as a Cloud Hypervisor microVM node, which never upgrades itself, has no root password and has the files production boots VMs with (`ENABLE_BOOTC_UPGRADE_E2E=1`; CI's `bootc` shard) |
 | `test_numa.py` | NUMA topology discovery and NUMA-pinned VM boot |
 | `test_resize.py` | vCPU and memory hotplug on a running VM |
 | `test_vm_run.py` | VMs run from a template: exec, files, forks, warm pools and idle reaping |

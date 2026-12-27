@@ -25,10 +25,16 @@ Prerequisites (handled by run_e2e_tests.sh):
   - registry:5000/qarax-node-test:0.2.0-test pushed to local registry
 """
 
+import re
+
 import pytest
 
 from helpers import (
     BOOTC_NODE_BOOT_TIMEOUT_SECONDS,
+    BOOTC_NODE_HOST,
+    E2E_DIR,
+    compose_container,
+    docker,
     get_host,
     init_host,
     wait_for_host_status,
@@ -40,6 +46,9 @@ REGISTRY_INTERNAL = "10.0.2.2:5000"
 NODE_IMAGE_V1 = f"{REGISTRY_INTERNAL}/qarax-node-test:0.1.0"
 NODE_IMAGE_V2 = f"{REGISTRY_INTERNAL}/qarax-node-test:0.2.0-test"
 EXPECTED_V2_VERSION = "0.2.0-test"
+
+# The appliance without the node VM's test layer (build-bootc-node.sh)
+APPLIANCE_IMAGE = "localhost:5001/qarax-vmm-host:e2e"
 
 # Real VM operations (bootc switch + reboot) take significantly longer than
 # the fake simulation — allow up to 10 minutes per status transition.
@@ -77,6 +86,41 @@ async def _reinit(client, host_id):
     """Re-init the host to capture the restarted node's version; return the host."""
     await init_host(client, host_id)
     return await get_host(client, host_id)
+
+
+def _on_node(*command):
+    """What a command on the node VM prints, whatever its exit status."""
+    container = compose_container(BOOTC_NODE_HOST)
+    return docker("exec", container, "node-ssh", *command, check=False).stdout
+
+
+async def test_a_node_does_not_upgrade_itself(bootc_host_id):
+    """The bootc base image upgrades and reboots on a timer, which would take
+    a host's VMs down."""
+    timer = _on_node("systemctl", "is-enabled", "bootc-fetch-apply-updates.timer")
+    assert timer.strip() == "masked"
+
+
+async def test_the_appliance_has_no_root_password(bootc_host_id):
+    """The node VM's test layer sets one, so this asks the image under it."""
+    status = docker(
+        "run", "--rm", "--entrypoint", "passwd", APPLIANCE_IMAGE, "-S", "root"
+    ).stdout
+    assert status.split()[:2] == ["root", "L"], status
+
+
+async def test_the_appliance_has_the_files_production_boots_vms_with(bootc_host_id):
+    """The stack's own boot defaults come from its environment, so nothing else
+    here uses those of configuration/production.yaml."""
+    settings = {}
+    for name in ("base.yaml", "production.yaml"):
+        text = (E2E_DIR.parent / "configuration" / name).read_text()
+        settings.update(
+            re.findall(r'^  (kernel|initramfs|firmware): "(.*)"$', text, re.M)
+        )
+    paths = {path for path in settings.values() if path}
+    assert settings["kernel"] in paths and settings["firmware"] in paths
+    assert set(_on_node("ls", *paths).split()) == paths
 
 
 async def test_deploy_sets_last_deployed_image_and_node_version(client, bootc_host_id):

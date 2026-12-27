@@ -171,6 +171,6 @@ Default boot artifacts are configured per environment in `configuration/` (`base
 ```yaml
 vm_defaults:
   kernel: "/var/lib/qarax/images/vmlinux"
-  initramfs: "/var/lib/qarax/images/initramfs.gz"
-  cmdline: "console=ttyS0 console=hvc0 root=/dev/vda1"
+  firmware: "/usr/share/cloud-hypervisor/CLOUDHV.fd"
+  cmdline: "console=ttyS0 root=/dev/vda rw"
 ```
