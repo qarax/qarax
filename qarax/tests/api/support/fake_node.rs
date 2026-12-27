@@ -310,10 +310,20 @@ impl ForkingNode {
         self.boots_vms.store(true, Ordering::SeqCst);
     }
 
-    /// Have none of the VMs it is asked about or told to delete, as a node
-    /// that restarted and found its VMs' hypervisors dead.
+    /// Have none of the VMs it is asked about or told to stop or delete, but
+    /// for those it defined itself, as a node that restarted and found its
+    /// VMs' hypervisors dead.
     pub fn forget_vms(&self) {
         self.forgot_vms.store(true, Ordering::SeqCst);
+    }
+
+    fn check_has(&self, vm_id: &str) -> Result<(), Status> {
+        let defined = self.defines_vms.load(Ordering::SeqCst)
+            && self.created().iter().any(|vm| vm.vm_id == vm_id);
+        if self.forgot_vms.load(Ordering::SeqCst) && !defined {
+            return Err(Status::not_found(format!("VM {vm_id} not found")));
+        }
+        Ok(())
     }
 
     /// Fail the control plane's probe of whether it is up, and what it is told
@@ -714,10 +724,7 @@ vm_service! {
             &self,
             request: Request<node::VmId>,
         ) -> Result<Response<node::VmState>, Status> {
-            if self.forgot_vms.load(Ordering::SeqCst) {
-                let vm_id = request.into_inner().id;
-                return Err(Status::not_found(format!("VM {vm_id} not found")));
-            }
+            self.check_has(&request.into_inner().id)?;
             if self.boots_vms.load(Ordering::SeqCst) {
                 return Ok(Response::new(node::VmState {
                     status: node::VmStatus::Running as i32,
@@ -740,9 +747,12 @@ vm_service! {
             self.check_reachable()?;
             let vm_id = request.into_inner().id;
             self.deleted.lock().unwrap().push(vm_id.clone());
-            if self.forgot_vms.load(Ordering::SeqCst) {
-                return Err(Status::not_found(format!("VM {vm_id} not found")));
-            }
+            self.check_has(&vm_id)?;
+            Ok(Response::new(()))
+        }
+
+        async fn stop_vm(&self, request: Request<node::VmId>) -> Result<Response<()>, Status> {
+            self.check_has(&request.into_inner().id)?;
             Ok(Response::new(()))
         }
 
@@ -944,7 +954,6 @@ vm_service! {
             Ok(Response::new(()))
         }
     }
-    stop_vm(node::VmId) -> ();
     delete_snapshot(node::DeleteSnapshotRequest) -> ();
     get_vm_counters(node::VmId) -> node::VmCounters;
     read_console_log(node::VmId) -> node::ConsoleLogResponse;

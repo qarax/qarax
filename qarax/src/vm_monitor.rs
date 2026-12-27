@@ -14,7 +14,9 @@ use crate::model::{
 };
 
 pub async fn start_vm_monitor(env: App) {
-    let mut ticker = interval(Duration::from_secs(30));
+    let mut ticker = interval(Duration::from_secs(
+        env.scheduling().probe_interval_seconds.max(1),
+    ));
 
     loop {
         ticker.tick().await;
@@ -104,12 +106,12 @@ pub async fn start_vm_monitor(env: App) {
 /// handler, a job) changed the VM after `list_active` read it. That newer
 /// status wins; the next tick compares it against the node again.
 async fn record_status(env: &App, vm: &vms::ActiveVm, status: VmStatus, reason: &str) {
-    match vms::transition(env.pool(), vm.id, &[vm.status], status).await {
-        Ok(Some(_)) => info!(
+    match vms::record_reported(env.pool(), vm, status).await {
+        Ok(true) => info!(
             "VM monitor: VM {} {}: {:?} -> {:?}",
             vm.id, reason, vm.status, status
         ),
-        Ok(None) => debug!(
+        Ok(false) => debug!(
             "VM monitor: VM {} changed since this tick read it, leaving it to the next tick",
             vm.id
         ),
@@ -138,12 +140,12 @@ pub fn record_monitor_cycle(monitor: &str, start: std::time::Instant) {
 ///
 /// A `Created` VM has a host (OCI image VMs are placed when their image is
 /// imported) but is only defined on the node when it is first started, so
-/// "not found" is its normal state. Any other VM its node doesn't have was
-/// lost with it (a restart, a reboot); starting it defines it there again.
+/// "not found" is its normal state. Any other VM its node doesn't have ran
+/// until its host stopped it (a reboot, a restart of the node's container).
 fn status_when_missing_on_node(current: VmStatus) -> Option<VmStatus> {
     match current {
         VmStatus::Created => None,
-        _ => Some(VmStatus::Unknown),
+        _ => Some(VmStatus::Interrupted),
     }
 }
 
@@ -183,9 +185,12 @@ mod tests {
     }
 
     #[test]
-    fn deployed_vm_missing_on_node_becomes_unknown() {
-        for status in [VmStatus::Running, VmStatus::Paused, VmStatus::Migrating] {
-            assert_eq!(status_when_missing_on_node(status), Some(VmStatus::Unknown));
+    fn deployed_vm_missing_on_node_was_interrupted() {
+        for status in [VmStatus::Running, VmStatus::Paused] {
+            assert_eq!(
+                status_when_missing_on_node(status),
+                Some(VmStatus::Interrupted)
+            );
         }
     }
 

@@ -14,6 +14,7 @@ static ALLOC: dhat::Alloc = dhat::Alloc;
 use qarax_node::cloud_hypervisor::{MigrationTlsDir, VmManager};
 use qarax_node::erofs::{ErofsImages, LazyImages, check_mkfs_erofs};
 use qarax_node::firecracker::FirecrackerManager;
+use qarax_node::host_shutdown;
 use qarax_node::image_boot::{ImageBoot, images_in_use};
 use qarax_node::networking::egress;
 use qarax_node::rpc::node::StoragePoolKind;
@@ -323,7 +324,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         });
     }
 
-    tokio::spawn(qarax_node::storage::lease::fence_vms(managers));
+    tokio::spawn(qarax_node::storage::lease::fence_vms(managers.clone()));
 
     // Create the VM service with all available backends
     let egress = egress::Policies::load(args.runtime_dir.join("hostname-rules"))?;
@@ -340,29 +341,26 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let snapshot_copy_service =
         SnapshotCopyServiceImpl::serve(&args.tls_dir, args.nbd_port).await?;
 
-    // Start the gRPC server (with trace extraction layer when otel is enabled)
+    let server = Server::builder().tls_config(tls)?;
     #[cfg(feature = "otel")]
-    {
-        Server::builder()
-            .tls_config(tls)?
-            .layer(trace_extraction::OtelGrpcLayer)
-            .add_service(VmServiceServer::new(vm_service))
-            .add_service(FileTransferServiceServer::new(file_transfer_service))
-            .add_service(SnapshotCopyServiceServer::new(snapshot_copy_service))
-            .serve_with_shutdown(addr, shutdown_signal())
-            .await?;
-    }
-
-    #[cfg(not(feature = "otel"))]
-    {
-        Server::builder()
-            .tls_config(tls)?
-            .add_service(VmServiceServer::new(vm_service))
-            .add_service(FileTransferServiceServer::new(file_transfer_service))
-            .add_service(SnapshotCopyServiceServer::new(snapshot_copy_service))
-            .serve_with_shutdown(addr, shutdown_signal())
-            .await?;
-    }
+    let server = server.layer(trace_extraction::OtelGrpcLayer);
+    let mut server = server;
+    let serving = server
+        .add_service(VmServiceServer::new(vm_service))
+        .add_service(FileTransferServiceServer::new(file_transfer_service))
+        .add_service(SnapshotCopyServiceServer::new(snapshot_copy_service))
+        .serve_with_shutdown(addr, shutdown_signal());
+    // The server takes no more calls from the signal on, before any guest is
+    // off: to the control plane, a VM that it sees stopped is one that its
+    // user stopped, and that it leaves off once the host is back.
+    let stopping_guests = async {
+        shutdown_signal().await;
+        if host_shutdown::is_host_stopping().await {
+            host_shutdown::power_off_guests(&managers).await;
+        }
+        Ok(())
+    };
+    tokio::try_join!(serving, stopping_guests)?;
 
     Ok(())
 }

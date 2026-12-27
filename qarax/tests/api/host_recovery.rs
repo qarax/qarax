@@ -1,12 +1,14 @@
 //! How a host comes up: by itself once its node answers, or when an operator
 //! initializes it, and in both cases with its storage pools and networks
-//! attached first. The node's side is in e2e/test_node_restart.py.
+//! attached first, and the VMs that ran there started after. The node's side is
+//! in e2e/test_node_restart.py and e2e/test_node_upgrade.py.
 
 use std::time::Duration;
 
 use qarax::model::{
     networks::{self, NewNetwork},
     storage_pools::{self, NewStoragePool, StoragePoolType},
+    vms::{self, VmStatus},
 };
 use reqwest::StatusCode;
 use uuid::Uuid;
@@ -14,7 +16,8 @@ use uuid::Uuid;
 use crate::support::{
     TestApp,
     fake_node::{ForkingNode, add_forking_node, add_forking_node_at},
-    host_status, set_host_status, spawn_app, spawn_app_probing_every_second,
+    host_status, running_vm, set_host_status, set_vm_status, spawn_app,
+    spawn_app_probing_every_second,
 };
 
 const BRIDGE: &str = "br-recovery";
@@ -111,6 +114,51 @@ async fn a_host_is_up_while_its_node_answers_and_has_its_pools_and_networks() {
     // Only an operator brings a fenced host back.
     assert_eq!(host_status(&app, fenced_id).await, "FENCED");
     assert_eq!(fenced_node.attachments(), Vec::<String>::new());
+}
+
+/// A reboot takes a host's VMs with it. Those that ran start again, but not
+/// before the host has the pools and networks they may need, and not one that
+/// its user stopped, before the reboot or since.
+#[tokio::test]
+async fn the_vms_that_ran_on_a_host_start_again_once_it_is_up() {
+    let app = spawn_app_probing_every_second().await;
+    let (host_id, node) = add_forking_node(&app, "rebooting").await;
+    with_pool_and_network(&app, host_id).await;
+    node.define_vms();
+    node.boot_vms();
+    let ran = running_vm(&app, host_id, false).await;
+    let unwanted = running_vm(&app, host_id, false).await;
+    let stopped = running_vm(&app, host_id, false).await;
+    set_vm_status(&app.pool, stopped, "SHUTDOWN").await;
+    let status = async |vm_id| vms::get(&app.pool, vm_id).await.unwrap().status;
+
+    node.refuse_attachments(true);
+    node.forget_vms();
+    node.restart_unnoticed();
+    for vm_id in [ran, unwanted] {
+        until("interrupted", async || {
+            status(vm_id).await == VmStatus::Interrupted
+        })
+        .await;
+    }
+    until_status(&app, host_id, "DOWN").await;
+    until_asked_again(&node).await;
+    until_asked_again(&node).await;
+    assert!(node.created().is_empty());
+    let res = reqwest::Client::new()
+        .post(format!("{}/vms/{unwanted}/stop", app.address))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+
+    node.refuse_attachments(false);
+    until("running", async || status(ran).await == VmStatus::Running).await;
+    let started: Vec<String> = node.created().into_iter().map(|vm| vm.vm_id).collect();
+    assert_eq!(started, [ran.to_string()]);
+    for vm_id in [unwanted, stopped] {
+        assert_eq!(status(vm_id).await, VmStatus::Shutdown);
+    }
 }
 
 #[tokio::test]

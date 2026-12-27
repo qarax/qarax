@@ -3,6 +3,7 @@ pub mod cloud_init;
 pub mod disk_image;
 pub mod erofs;
 pub mod firecracker;
+pub mod host_shutdown;
 pub mod image_boot;
 pub mod image_preflight;
 pub mod networking;

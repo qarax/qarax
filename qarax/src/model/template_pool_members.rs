@@ -178,6 +178,30 @@ ORDER BY created_at
     .await
 }
 
+/// The pool's ready members, never its seeds, whose VM its host interrupted.
+pub async fn list_interrupted_by_pool(
+    pool: &PgPool,
+    template_pool_id: Uuid,
+) -> Result<Vec<TemplatePoolMember>, sqlx::Error> {
+    sqlx::query_as!(
+        TemplatePoolMember,
+        r#"
+SELECT m.id, m.template_pool_id, m.vm_id, m.status AS "status: _", m.error_message, m.created_at, m.updated_at
+FROM template_pool_members m
+JOIN vms v
+  ON v.id = m.vm_id
+WHERE m.template_pool_id = $1
+  AND m.status = 'READY'
+  AND NOT m.seed
+  AND v.status = 'INTERRUPTED'
+ORDER BY m.created_at
+        "#,
+        template_pool_id
+    )
+    .fetch_all(pool)
+    .await
+}
+
 /// Every member of the pool, its seed among them.
 pub async fn list_by_pool(
     pool: &PgPool,
@@ -337,8 +361,8 @@ ORDER BY 2, seed.created_at, seed.id
     .await
 }
 
-/// The oldest ready member of the template's pool, never its seed, locked for
-/// the caller's transaction to hand out.
+/// The oldest ready member of the template's pool, never its seed nor one that
+/// its host interrupted, locked for the caller's transaction to hand out.
 pub async fn claim_ready_for_template_tx(
     tx: &mut Transaction<'_, Postgres>,
     vm_template_id: Uuid,
@@ -356,9 +380,12 @@ SELECT spm.id,
 FROM template_pool_members spm
 JOIN template_pools sp
   ON sp.id = spm.template_pool_id
+JOIN vms v
+  ON v.id = spm.vm_id
 WHERE sp.vm_template_id = $1
   AND spm.status = 'READY'
   AND NOT spm.seed
+  AND v.status <> 'INTERRUPTED'
 ORDER BY spm.created_at
 FOR UPDATE OF spm SKIP LOCKED
 LIMIT 1
@@ -423,6 +450,42 @@ mod db_tests {
         .await
         .unwrap();
         (template_id, pool_id)
+    }
+
+    /// A member whose host rebooted is the oldest, but no longer runs: a run
+    /// gets the next one, and the pool replaces it. Seeds are looked after
+    /// apart.
+    #[tokio::test]
+    async fn an_interrupted_member_is_replaced_and_not_handed_out() {
+        let db = TestDatabase::new().await;
+        let host = db.add_host("host", HostStatus::Up).await;
+        let (template_id, pool_id) = add_pool(&db, "pool", false).await;
+        let lost = running_vm(&db, "lost", host).await;
+        add_member(&db, pool_id, lost, false, "READY").await;
+        let ready = running_vm(&db, "ready", host).await;
+        add_member(&db, pool_id, ready, false, "READY").await;
+        let seed = running_vm(&db, "seed", host).await;
+        add_member(&db, pool_id, seed, true, "READY").await;
+        for vm_id in [lost, seed] {
+            vms::transition(&db.pool, vm_id, &[VmStatus::Running], VmStatus::Interrupted)
+                .await
+                .unwrap();
+        }
+
+        let replaced: Vec<Uuid> = list_interrupted_by_pool(&db.pool, pool_id)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|member| member.vm_id)
+            .collect();
+        assert_eq!(replaced, [lost]);
+
+        let mut tx = db.pool.begin().await.unwrap();
+        let claimed = claim_ready_for_template_tx(&mut tx, template_id)
+            .await
+            .unwrap()
+            .expect("no member handed out");
+        assert_eq!(claimed.vm_id, ready);
     }
 
     #[tokio::test]

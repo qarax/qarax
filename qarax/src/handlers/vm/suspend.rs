@@ -180,6 +180,7 @@ pub(crate) async fn awake(env: &App, mut vm: Vm) -> Result<Vm> {
             VmStatus::Unknown
             | VmStatus::Created
             | VmStatus::Paused
+            | VmStatus::Interrupted
             | VmStatus::Shutdown
             | VmStatus::Migrating
             | VmStatus::Committing => {

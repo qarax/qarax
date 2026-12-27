@@ -34,8 +34,9 @@ pub struct SchedulingSettings {
     /// host while the host's load average is under its CPU count times this.
     #[serde(default = "default_cpu_load_ratio")]
     pub cpu_load_ratio: f64,
-    /// How often each host's node is asked whether it is there and what the
-    /// host has free. A host whose node doesn't answer is down from then on.
+    /// How often each host's node is asked whether it is there, what the host
+    /// has free and how its VMs are. A host whose node doesn't answer is down
+    /// from then on.
     #[serde(default = "default_probe_interval_seconds")]
     pub probe_interval_seconds: u64,
 }

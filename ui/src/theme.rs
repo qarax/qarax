@@ -190,6 +190,7 @@ pub fn vm_status(status: &VmStatus) -> (Tone, &'static str) {
         VmStatus::Running => (Tone::Run, "Running"),
         VmStatus::Paused => (Tone::Hold, "Paused"),
         VmStatus::Suspended => (Tone::Hold, "Suspended"),
+        VmStatus::Interrupted => (Tone::Hold, "Interrupted"),
         VmStatus::Pending => (Tone::Busy, "Pending"),
         VmStatus::Migrating => (Tone::Busy, "Migrating"),
         VmStatus::Committing => (Tone::Busy, "Committing"),
@@ -208,6 +209,9 @@ pub fn vm_status_help(status: &VmStatus) -> &'static str {
         }
         VmStatus::Suspended => {
             "It is saved to its host's disk, memory included, and holds none of the host's memory or CPUs. A call to its guest or a resume wakes it where it left off."
+        }
+        VmStatus::Interrupted => {
+            "It ran until its host stopped it, by rebooting, say. qarax starts it again once the host is up. Stop it to keep it off."
         }
         VmStatus::Created => "It has never been started. Start it to boot it on its host.",
         VmStatus::Shutdown => {

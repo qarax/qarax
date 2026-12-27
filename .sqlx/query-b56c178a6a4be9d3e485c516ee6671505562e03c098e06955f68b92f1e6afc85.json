@@ -1,0 +1,112 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\nSELECT spm.id,\n       spm.template_pool_id,\n       spm.vm_id,\n       spm.status AS \"status: _\",\n       spm.error_message,\n       spm.created_at,\n       spm.updated_at\nFROM template_pool_members spm\nJOIN template_pools sp\n  ON sp.id = spm.template_pool_id\nJOIN vms v\n  ON v.id = spm.vm_id\nWHERE sp.vm_template_id = $1\n  AND spm.status = 'READY'\n  AND NOT spm.seed\n  AND v.status <> 'INTERRUPTED'\nORDER BY spm.created_at\nFOR UPDATE OF spm SKIP LOCKED\nLIMIT 1\n        ",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "template_pool_members",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "template_pool_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "template_pool_members",
+            "name": "template_pool_id"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "vm_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "template_pool_members",
+            "name": "vm_id"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "status: _",
+        "type_info": {
+          "Custom": {
+            "name": "template_pool_member_status",
+            "kind": {
+              "Enum": [
+                "PROVISIONING",
+                "READY",
+                "ERROR",
+                "DESTROYING"
+              ]
+            }
+          }
+        },
+        "origin": {
+          "Table": {
+            "table": "template_pool_members",
+            "name": "status"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "error_message",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "template_pool_members",
+            "name": "error_message"
+          }
+        }
+      },
+      {
+        "ordinal": 5,
+        "name": "created_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "template_pool_members",
+            "name": "created_at"
+          }
+        }
+      },
+      {
+        "ordinal": 6,
+        "name": "updated_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "template_pool_members",
+            "name": "updated_at"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false,
+      true,
+      false,
+      false
+    ]
+  },
+  "hash": "b56c178a6a4be9d3e485c516ee6671505562e03c098e06955f68b92f1e6afc85"
+}
