@@ -123,6 +123,10 @@ qarax host init node-01
 qarax host list    # node-01 is up
 ```
 
+`init` attaches the host's storage pools and networks and marks it `up`. After
+that the host needs no more of it: when its node restarts or the host reboots,
+qarax does the same by itself once the node answers.
+
 The `--address` must be the one the node's certificate was issued for.
 `qarax-node` restarts every few seconds until its certificates are in place.
 For SSH passwords kept outside qarax, see "Host credentials" in the README.

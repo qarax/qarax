@@ -18,7 +18,7 @@ use uuid::Uuid;
 use crate::support::{
     TestApp, add_up_host,
     fake_node::{ForkingNode, add_forking_node, add_forking_node_at},
-    idle_for_four_minutes, running_vm, set_total_memory, set_vm_status, spawn_app,
+    idle_for_four_minutes, running_vm, set_host_status, set_total_memory, set_vm_status, spawn_app,
     spawn_app_copying_suspended_vms,
 };
 
@@ -326,13 +326,4 @@ async fn a_vm_that_ran_elsewhere_never_goes_back_to_its_copy() {
         assert_eq!((vm.status, vm.host_id), (status, host_id), "{outcome:?}");
         assert_eq!(hosts.has_copy(vm_id).await, has_copy, "{outcome:?}");
     }
-}
-
-async fn set_host_status(app: &TestApp, host_id: Uuid, status: &str) {
-    sqlx::query("UPDATE hosts SET status = $1::host_status WHERE id = $2")
-        .bind(status)
-        .bind(host_id)
-        .execute(&app.pool)
-        .await
-        .unwrap();
 }

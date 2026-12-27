@@ -89,7 +89,10 @@ The first release.
   evacuation, placement policies (labels, affinity, spread), GPU passthrough
   and NUMA placement. A host changes version, and reboots for it, only when it
   is deployed to: the appliance turns off bootc's own update timer. It sets no
-  root password.
+  root password. A host that stopped answering, or whose node restarted, gets
+  its storage pools and networks attached again once the node answers, and only
+  then is `up`; one that can't have them is `down`. Only qarax sets `down`: to
+  keep VMs off a host, put it into maintenance.
 - Live migration (TLS, postcopy). HA failover of VMs from dead hosts. A down
   host may be cut off from the control plane alone, still running its VMs, so
   an HA VM starts on another host only once it can't run twice: once its host

@@ -5,24 +5,29 @@ node runs with.
 A node that restarts the way a host reboot leaves it has lost its VM
 processes, and forgets the VMs it doesn't find running. Starting one of them
 again, stopped or killed while running, defines it on the node from its
-record first.
+record first. The host needs nobody to bring it back: its networks are attached
+again once its node answers.
 
 The test restarts qarax-node containers, so it must run against the standard
 e2e compose project.
 """
 
+import asyncio
+import time
 import uuid
 
 from helpers import (
     MIB,
+    bridge_exists,
     compose,
     compose_container,
     create_vm,
     docker,
     get_host,
-    init_host,
+    isolated_network,
     start_vm,
     up_hosts,
+    wait_for_host_status,
     wait_for_job,
     wait_for_status,
 )
@@ -30,6 +35,9 @@ from helpers import (
 VM_OPERATION_TIMEOUT = 60
 # The VM monitor finds a VM gone from its node on its next 30 s tick.
 VM_MONITOR_TIMEOUT = 90
+# The resource monitor finds a node restarted, or its host down and on the tick
+# after that back, every 30 s. The node takes a few seconds to start.
+HOST_RECOVERY_TIMEOUT = 90
 
 
 async def test_a_node_may_open_as_many_files_as_its_hard_limit_allows(client):
@@ -90,17 +98,32 @@ async def test_vms_start_again_after_their_node_restarts(
 
         # The e2e hosts are registered with their compose service as address.
         vm_hosts = {(await client.get(f"/vms/{vm_id}"))["host_id"] for vm_id in vm_ids}
-        for host_id in vm_hosts:
-            compose("restart", (await get_host(client, host_id))["address"])
-        for host_id in vm_hosts:
-            await init_host(client, host_id)
+        hosts = [await get_host(client, host_id) for host_id in vm_hosts]
+        async with isolated_network(client, suffix, hosts, 85):
+            # A container that restarts gets a new network namespace, so the
+            # node loses its bridges as in a reboot.
+            for host in hosts:
+                compose("restart", host["address"])
+            deadline = time.monotonic() + HOST_RECOVERY_TIMEOUT
+            for host in hosts:
+                bridge_name = f"br-10-85-{suffix[:4]}"
+                while not bridge_exists(
+                    compose_container(host["address"]), bridge_name
+                ):
+                    assert time.monotonic() < deadline, (
+                        f"{host['name']} didn't get its network back"
+                    )
+                    await asyncio.sleep(1)
+                await wait_for_host_status(client, host["id"], "up")
 
-        # The VM monitor finds the running VMs gone from their node. It
-        # doesn't ask about stopped ones, so that one stays shutdown.
-        for vm_id in (firecracker_id, image_id):
-            await wait_for_status(client, vm_id, "unknown", timeout=VM_MONITOR_TIMEOUT)
-        for vm_id in vm_ids:
-            await start_vm(client, vm_id, timeout=VM_OPERATION_TIMEOUT)
+            # The VM monitor finds the running VMs gone from their node. It
+            # doesn't ask about stopped ones, so that one stays shutdown.
+            for vm_id in (firecracker_id, image_id):
+                await wait_for_status(
+                    client, vm_id, "unknown", timeout=VM_MONITOR_TIMEOUT
+                )
+            for vm_id in vm_ids:
+                await start_vm(client, vm_id, timeout=VM_OPERATION_TIMEOUT)
     finally:
         for vm_id in vm_ids:
             await client.delete(f"/vms/{vm_id}")

@@ -135,7 +135,8 @@ async def test_a_suspended_vm_wakes_on_another_host_when_its_own_is_down(
                 "qarax-node" if home == two_hosts[0] else "qarax-node-2"
             )
             assert node_has_vm(home_node, vm_id)
-            await client.patch(f"/hosts/{home}", json={"status": "down"})
+            # Which keeps the VM from waking there, as its being down would.
+            await client.patch(f"/hosts/{home}", json={"status": "maintenance"})
 
             async def wakes():
                 response = await client.http.post(f"{path}/resume")
@@ -149,7 +150,7 @@ async def test_a_suspended_vm_wakes_on_another_host_when_its_own_is_down(
             assert vm["host_id"] in set(two_hosts) - {home}, vm
             await assert_continues(client, vm_id, "10.47.0.1")
 
-            # The node of the host marked down answers: it can clean up.
+            # The node of the host in maintenance answers: it can clean up.
             async def left_its_own_host():
                 return not node_has_vm(home_node, vm_id)
 

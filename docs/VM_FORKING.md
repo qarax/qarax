@@ -272,7 +272,8 @@ its anonymous, shared memory and huge pages (`RssAnon`, `RssShmem` and
 are file pages of its source's memory image, which the kernel can drop and
 read back from the node's runtime directory, and aren't counted, and the pages
 a guest frees its hypervisor drops (see the balloon above). The control
-plane's resource monitor records the measurements every 30 seconds.
+plane's resource monitor records the measurements every 30 seconds
+(`scheduling.probe_interval_seconds`).
 
 This is overcommit: a VM charged by use that writes all of its memory holds
 all of it, and nothing stops it from growing between measurements. What

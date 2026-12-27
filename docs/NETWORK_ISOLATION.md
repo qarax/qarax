@@ -227,8 +227,9 @@ The address the guest dialed doesn't matter. Nothing is decrypted.
   hostname rules (422).
 - **Changes.** Removing a rule also closes the connections it allowed. A
   restart of the node's agent closes all of them, and new ones are refused until
-  it is back and the host initialized, which the node's DHCP and DNS need too.
-  Live migration closes them as well.
+  it is back and qarax has attached its networks again, within
+  `scheduling.probe_interval_seconds` (30), which the node's DHCP and DNS need
+  too. Live migration closes them as well.
 - **Domain fronting** isn't detected: the proxy sees the name in the TLS
   handshake, not the `Host` inside, and over HTTP only the first request's. A
   site on the same CDN as an allowed one may be reachable that way, if the CDN

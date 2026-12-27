@@ -663,7 +663,7 @@ paths:
         '409':
           description: Host is being installed
         '422':
-          description: Status is not up, down, maintenance or fenced, or fenced for a host that is not down
+          description: Status is not up, maintenance or fenced, or fenced for a host that is not down
         '500':
           description: Internal server error
   /v1/hosts/{host_id}/deploy:
@@ -765,7 +765,7 @@ paths:
           format: uuid
       responses:
         '200':
-          description: Host initialized successfully
+          description: Host is up, its storage pools and networks attached
           content:
             application/json:
               schema:
@@ -774,6 +774,8 @@ paths:
           description: Host not found
         '409':
           description: Host is being installed
+        '422':
+          description: A storage pool or network of the host can't be attached on its node
         '500':
           description: Internal server error
   /v1/hosts/{host_id}/numa:
@@ -6710,14 +6712,21 @@ components:
         memory_oversubscription_ratio:
           type: number
           format: double
+        probe_interval_seconds:
+          type: integer
+          format: int64
+          description: |-
+            How often each host's node is asked whether it is there and what the
+            host has free. A host whose node doesn't answer is down from then on.
+          minimum: 0
         unmeasured_memory_ratio:
           type: number
           format: double
           description: |-
             A VM charged by use (a fork that shares its source's memory, or a VM
             with an idle timeout) is charged the memory its node measures it to
-            hold, every 30 seconds. Until its node has, it is charged this fraction
-            of its memory size.
+            hold, every `probe_interval_seconds`. Until its node has, it is charged
+            this fraction of its memory size.
     SecurityGroup:
       type: object
       required:

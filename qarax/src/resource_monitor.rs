@@ -1,8 +1,16 @@
-/// Background task that periodically polls resource metrics from UP hosts
-/// and persists them in the database for resource-aware scheduling.
+/// Background task that periodically asks the hosts' nodes how they are. It
+/// persists their resource metrics in the database for resource-aware
+/// scheduling, marks an up host whose node doesn't answer down, and brings a
+/// down one whose node does back up.
+use std::collections::HashMap;
+
 use anyhow::Result;
-use tokio::time::{Duration, Instant, interval_at};
-use tracing::warn;
+use tokio::{
+    task::{JoinHandle, JoinSet},
+    time::{Duration, Instant, interval_at},
+};
+use tracing::{debug, info, warn};
+use uuid::Uuid;
 
 use crate::model::host_gpus::{self, GpuDiscovery};
 use crate::model::host_numa::{self, NumaNodeDiscovery};
@@ -11,126 +19,172 @@ use crate::model::vms;
 use crate::{
     App,
     grpc_client::{NodeClient, node::NodeInfo},
+    host_recovery,
 };
 
-async fn handle_probe_result(env: &App, host: &Host, node_info: Result<NodeInfo>) {
-    match node_info {
-        Ok(info) => {
-            if let Err(e) = hosts::update_software(
-                env.pool(),
-                host.id,
-                &info.cloud_hypervisor_version,
-                info.firecracker_version.as_deref(),
-                &info.kernel_version,
-                &info.node_version,
-                info.erofs_image_boot,
-            )
-            .await
-            {
-                warn!(
-                    "Resource monitor: failed to update versions for host {}: {}",
-                    host.name, e
-                );
-            }
+/// Record what `host`'s node says of it.
+pub(crate) async fn record_node_info(env: &App, host: &Host, info: &NodeInfo) {
+    if let Err(e) = hosts::update_software(
+        env.pool(),
+        host.id,
+        &info.cloud_hypervisor_version,
+        info.firecracker_version.as_deref(),
+        &info.kernel_version,
+        &info.node_version,
+        info.erofs_image_boot,
+    )
+    .await
+    {
+        warn!(
+            "Resource monitor: failed to update versions for host {}: {}",
+            host.name, e
+        );
+    }
 
-            if let Err(e) = hosts::update_resources(
-                env.pool(),
-                host.id,
-                Some(&info.architecture),
-                info.total_cpus,
-                info.total_memory_bytes,
-                info.available_memory_bytes,
-                info.load_average_1m,
-                info.disk_total_bytes,
-                info.disk_available_bytes,
-            )
-            .await
-            {
-                warn!(
-                    "Resource monitor: failed to update resources for host {}: {}",
-                    host.name, e
-                );
-            }
+    if let Err(e) = hosts::update_resources(
+        env.pool(),
+        host.id,
+        Some(&info.architecture),
+        info.total_cpus,
+        info.total_memory_bytes,
+        info.available_memory_bytes,
+        info.load_average_1m,
+        info.disk_total_bytes,
+        info.disk_available_bytes,
+    )
+    .await
+    {
+        warn!(
+            "Resource monitor: failed to update resources for host {}: {}",
+            host.name, e
+        );
+    }
 
-            // A VM id that isn't a UUID matches no VM.
-            let memory: Vec<(uuid::Uuid, i64)> = info
-                .vm_memory
-                .iter()
-                .filter_map(|vm| Some((vm.vm_id.parse().ok()?, vm.private_bytes)))
-                .collect();
-            if let Err(e) = vms::record_private_memory(env.pool(), host.id, &memory).await {
-                warn!(
-                    "Resource monitor: failed to record the memory of the VMs on host {}: {}",
-                    host.name, e
-                );
-            }
+    // A VM id that isn't a UUID matches no VM.
+    let memory: Vec<(uuid::Uuid, i64)> = info
+        .vm_memory
+        .iter()
+        .filter_map(|vm| Some((vm.vm_id.parse().ok()?, vm.private_bytes)))
+        .collect();
+    if let Err(e) = vms::record_private_memory(env.pool(), host.id, &memory).await {
+        warn!(
+            "Resource monitor: failed to record the memory of the VMs on host {}: {}",
+            host.name, e
+        );
+    }
 
-            // Sync GPU inventory
-            let gpu_discoveries: Vec<GpuDiscovery> = info
-                .gpus
-                .iter()
-                .map(|g| GpuDiscovery {
-                    pci_address: g.pci_address.clone(),
-                    model: g.model.clone(),
-                    vendor: g.vendor.clone(),
-                    vram_bytes: g.vram_bytes,
-                    iommu_group: g.iommu_group,
-                    numa_node: g.numa_node,
-                })
-                .collect();
-            if let Err(e) = host_gpus::sync_gpus(env.pool(), host.id, &gpu_discoveries).await {
-                warn!(
-                    "Resource monitor: failed to sync GPUs for host {}: {}",
-                    host.name, e
-                );
-            }
+    // Sync GPU inventory
+    let gpu_discoveries: Vec<GpuDiscovery> = info
+        .gpus
+        .iter()
+        .map(|g| GpuDiscovery {
+            pci_address: g.pci_address.clone(),
+            model: g.model.clone(),
+            vendor: g.vendor.clone(),
+            vram_bytes: g.vram_bytes,
+            iommu_group: g.iommu_group,
+            numa_node: g.numa_node,
+        })
+        .collect();
+    if let Err(e) = host_gpus::sync_gpus(env.pool(), host.id, &gpu_discoveries).await {
+        warn!(
+            "Resource monitor: failed to sync GPUs for host {}: {}",
+            host.name, e
+        );
+    }
 
-            // Sync NUMA topology
-            let numa_discoveries: Vec<NumaNodeDiscovery> = info
-                .numa_nodes
-                .iter()
-                .map(|n| NumaNodeDiscovery {
-                    node_id: n.id,
-                    cpu_list: host_numa::expand_cpu_list_to_string(&n.cpus),
-                    memory_bytes: if n.memory_bytes > 0 {
-                        Some(n.memory_bytes)
-                    } else {
-                        None
-                    },
-                    distances: n.distances.clone(),
-                })
-                .collect();
-            if let Err(e) = host_numa::sync_numa_nodes(env.pool(), host.id, &numa_discoveries).await
-            {
-                warn!(
-                    "Resource monitor: failed to sync NUMA topology for host {}: {}",
-                    host.name, e
-                );
-            }
-        }
+    // Sync NUMA topology
+    let numa_discoveries: Vec<NumaNodeDiscovery> = info
+        .numa_nodes
+        .iter()
+        .map(|n| NumaNodeDiscovery {
+            node_id: n.id,
+            cpu_list: host_numa::expand_cpu_list_to_string(&n.cpus),
+            memory_bytes: if n.memory_bytes > 0 {
+                Some(n.memory_bytes)
+            } else {
+                None
+            },
+            distances: n.distances.clone(),
+        })
+        .collect();
+    if let Err(e) = host_numa::sync_numa_nodes(env.pool(), host.id, &numa_discoveries).await {
+        warn!(
+            "Resource monitor: failed to sync NUMA topology for host {}: {}",
+            host.name, e
+        );
+    }
+}
+
+/// Act on the answer of `host`'s node, or its lack of one. Returns the run of
+/// the node that the host's storage pools and networks have yet to be attached
+/// on, if they do.
+async fn handle_probe_result(
+    env: &App,
+    host: &Host,
+    node_info: Result<NodeInfo>,
+) -> Option<String> {
+    let info = match node_info {
+        Ok(info) => info,
         Err(e) => {
-            warn!(
-                "Resource monitor: failed to get node info from host {}: {}",
-                host.name, e
-            );
-
             // Only an UP host goes DOWN: a host in maintenance stays there,
             // as does one whose status changed since this tick read it.
-            if let Err(update_error) =
-                hosts::transition(env.pool(), host.id, &[HostStatus::Up], HostStatus::Down).await
-            {
-                warn!(
-                    "Resource monitor: failed to mark host {} DOWN after probe failure: {}",
-                    host.name, update_error
-                );
-            }
+            mark_down(env, host, &format!("its node doesn't answer: {e:#}")).await;
+            return None;
+        }
+    };
+    record_node_info(env, host, &info).await;
+    let attached_on = match hosts::attached_instance(env.pool(), host.id).await {
+        Ok(attached_on) => attached_on,
+        Err(e) => {
+            warn!(
+                "Resource monitor: failed to look up what is attached on host {}: {e}",
+                host.name
+            );
+            return None;
+        }
+    };
+    let attached = host.status != HostStatus::Down
+        && attached_on.as_deref() == Some(info.instance_id.as_str());
+    (!attached).then_some(info.instance_id)
+}
+
+async fn mark_down(env: &App, host: &Host, reason: &str) {
+    match hosts::transition(env.pool(), host.id, &[HostStatus::Up], HostStatus::Down).await {
+        Ok(true) => warn!("Resource monitor: host {} is down: {reason}", host.name),
+        Ok(false) => debug!("Resource monitor: host {} isn't up: {reason}", host.name),
+        Err(e) => warn!(
+            "Resource monitor: failed to mark host {} down ({reason}): {e}",
+            host.name
+        ),
+    }
+}
+
+/// Attach the storage pools and networks of `host` on the run `instance_id` of
+/// its node, and bring the host up if it is down. One that can't have them is
+/// down, and tried again on the next tick.
+async fn recover(env: App, host: Host, instance_id: String) {
+    match host_recovery::bring_up(&env, &host, &instance_id, &[HostStatus::Down]).await {
+        Ok(true) => info!("Resource monitor: host {} is back up", host.name),
+        Ok(false) => info!(
+            "Resource monitor: attached the storage pools and networks of host {}, whose node restarted",
+            host.name
+        ),
+        Err(e) => {
+            // Each time, not only as it goes down: it may have been down
+            // already, for not answering, and this is why it still is.
+            warn!("Resource monitor: {e}");
+            mark_down(&env, &host, "it lacks storage pools or networks").await;
         }
     }
 }
 
 pub async fn start_resource_monitor(env: App) {
-    let period = Duration::from_secs(30);
+    let period = Duration::from_secs(env.scheduling().probe_interval_seconds.max(1));
     let mut ticker = interval_at(Instant::now() + period, period);
+    // By host, so that one whose storage takes long to attach holds up no
+    // other, and isn't recovered twice at once.
+    let mut recoveries: HashMap<Uuid, JoinHandle<()>> = HashMap::new();
 
     loop {
         ticker.tick().await;
@@ -142,7 +196,9 @@ pub async fn start_resource_monitor(env: App) {
         #[cfg(feature = "otel")]
         let _cycle_start = std::time::Instant::now();
 
-        let up_hosts = match hosts::list_probeable(env.pool()).await {
+        recoveries.retain(|_, recovery| !recovery.is_finished());
+
+        let probed_hosts = match hosts::list_probeable(env.pool()).await {
             Ok(h) => h,
             Err(e) => {
                 warn!("Resource monitor: failed to list probeable hosts: {}", e);
@@ -150,21 +206,29 @@ pub async fn start_resource_monitor(env: App) {
             }
         };
 
-        if up_hosts.is_empty() {
+        if probed_hosts.is_empty() {
             continue;
         }
 
-        let mut join_set = tokio::task::JoinSet::new();
-        for host in up_hosts {
+        let mut join_set = JoinSet::new();
+        for host in probed_hosts {
             let env = env.clone();
             join_set.spawn(async move {
                 let client = NodeClient::new(&host.address, host.port as u16);
-                handle_probe_result(&env, &host, client.get_node_info().await).await;
+                let to_attach =
+                    handle_probe_result(&env, &host, client.get_node_info().await).await;
+                (host, to_attach)
             });
         }
         while let Some(result) = join_set.join_next().await {
-            if let Err(e) = result {
-                warn!("Resource monitor: host probe task panicked: {}", e);
+            match result {
+                Ok((host, Some(instance_id))) => {
+                    recoveries
+                        .entry(host.id)
+                        .or_insert_with(|| tokio::spawn(recover(env.clone(), host, instance_id)));
+                }
+                Ok((_, None)) => {}
+                Err(e) => warn!("Resource monitor: host probe task panicked: {}", e),
             }
         }
 
@@ -282,6 +346,7 @@ mod db_tests {
                         private_bytes: 7 * 1024 * 1024,
                     })
                     .to_vec(),
+                instance_id: "run-1".to_string(),
             }),
         )
         .await;

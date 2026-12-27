@@ -25,7 +25,6 @@ from helpers import (
     compose_container,
     create_vm,
     docker,
-    init_host,
     node_has_vm,
     start_vm,
     streamed_transitions,
@@ -39,6 +38,8 @@ NFS_URL = (
 # The resource monitor marks an unreachable host DOWN on its next 30s tick, so
 # waiting exactly one period can miss it.
 HOST_DOWN_TIMEOUT = 60
+# And back up on the tick after it answers, its NFS pool still mounted.
+HOST_UP_TIMEOUT = 60
 # The HA grace period and tick (5 s each in docker-compose.yml), the NFS
 # server's lease, and a start.
 FAILOVER_TIMEOUT = 60
@@ -177,7 +178,7 @@ async def test_a_vm_whose_host_is_cut_off_from_the_control_plane_alone_stays(
                 assert running_vcpus(node1, vm_id), "the VM stopped on host1"
                 assert not running_vcpus(node2, vm_id), "the VM runs on host2"
 
-        await init_host(client, host1_id)
+        await wait_for_host_status(client, host1_id, "up", timeout=HOST_UP_TIMEOUT)
         await wait_for_status(client, vm_id, "running", timeout=VM_MONITOR_TIMEOUT)
         assert running_vcpus(node1, vm_id), "the VM stopped on host1"
 
@@ -209,7 +210,7 @@ async def test_a_vm_whose_host_is_cut_off_from_its_storage_too_moves(client, two
             # before the lock was free.
             assert not running_vcpus(node1, vm_id), "the VM still runs on host1"
 
-        # Host1 answers again, though nobody has marked it up yet.
+        # Host1 answers again.
         async def stale_copy_removed():
             return not node_has_vm(node1, vm_id)
 
@@ -218,6 +219,6 @@ async def test_a_vm_whose_host_is_cut_off_from_its_storage_too_moves(client, two
             FAILOVER_TIMEOUT,
             lambda: f"host1 still has its stale copy of VM {vm_id}",
         )
-        await init_host(client, host1_id)
+        await wait_for_host_status(client, host1_id, "up", timeout=HOST_UP_TIMEOUT)
         vm = await client.get(f"/vms/{vm_id}")
         assert (vm["status"], vm["host_id"]) == ("running", host2_id), vm

@@ -29,12 +29,9 @@ pub(super) async fn paths(req: DeleteStorageFilesRequest) -> Result<Vec<PathBuf>
         Ok(StoragePoolKind::Nfs) => {
             let root = PathBuf::from(format!("/var/lib/qarax/pools/{pool_id}"));
             // Missing files on an unmounted NFS pool do not prove deletion.
-            let mounts = tokio::fs::read_to_string("/proc/self/mountinfo")
+            if !crate::storage::nfs::is_mounted(&root)
                 .await
-                .map_err(|e| Status::internal(e.to_string()))?;
-            if !mounts
-                .lines()
-                .any(|line| line.split_whitespace().nth(4) == root.to_str())
+                .map_err(|e| Status::internal(e.to_string()))?
             {
                 return Err(Status::failed_precondition("NFS pool is not mounted"));
             }

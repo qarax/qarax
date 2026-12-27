@@ -186,6 +186,8 @@ pub struct VmServiceImpl {
     fc_manager: Option<Arc<FirecrackerManager>>,
     /// What the gateways of the node's isolated networks hold its VMs to.
     egress: Arc<egress::Policies>,
+    /// Identifies this run of the node ([`NodeInfo::instance_id`]).
+    instance_id: uuid::Uuid,
 }
 
 impl VmServiceImpl {
@@ -199,6 +201,7 @@ impl VmServiceImpl {
             ch_manager,
             fc_manager,
             egress,
+            instance_id: uuid::Uuid::new_v4(),
         }
     }
 
@@ -1324,6 +1327,7 @@ impl VmService for VmServiceImpl {
             migration_tls: self.ch_manager.has_migration_tls(),
             erofs_image_boot: self.ch_manager.image_boot().is_some(),
             vm_memory: self.node_vms().memory().await,
+            instance_id: self.instance_id.to_string(),
         }))
     }
 
