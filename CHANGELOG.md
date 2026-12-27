@@ -43,6 +43,12 @@ The first release.
   standard input or output). A write replaces the file only once all of it
   has arrived, keeping the replaced file's mode and owner unless given a
   `mode`; a symlink at the path is followed.
+- HTTP to the servers in VMs' guests: with `ingress.domain` set, the control
+  plane passes requests to `http://<port>-<VM>.<domain>:8001/` on to that port
+  on the guest's loopback, WebSockets and event streams included, through the
+  guest agent, so the VM needs no NIC. A request to a suspended VM is held while
+  the VM wakes, so an agent that serves HTTP or MCP can sleep until it is called
+  ([docs/INGRESS.md](docs/INGRESS.md)).
 - A journal of what was done in each VM's guest through the API
   (`GET /v1/vms/{id}/journal`, `qarax vm journal`): each command run, file
   written, signal sent and snapshot restored is a numbered step with what came

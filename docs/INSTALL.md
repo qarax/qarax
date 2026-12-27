@@ -60,6 +60,7 @@ these environment variables:
 | `DATABASE_HOST`, `DATABASE_PORT`, `DATABASE_USERNAME`, `DATABASE_PASSWORD`, `DATABASE_NAME` | The database |
 | `AUTH_TOKENS` | Comma-separated API tokens. Production enables token auth with none, so set at least one |
 | `NODE_TLS_DIR` | The control plane's node certificates (default `/etc/qarax/node-tls`) |
+| `INGRESS_DOMAIN`, `INGRESS_PORT` | The domain whose hostnames reach servers in VMs, and the port they do on (default 8001): see [INGRESS.md](INGRESS.md). Without a domain there is no ingress |
 | `VM_KERNEL`, `VM_INITRAMFS`, `VM_CMDLINE`, `VM_FIRMWARE` | Boot defaults for new VMs, as paths on the nodes. The appliance ships the guest kernel as `/var/lib/qarax/images/vmlinux` and the UEFI firmware as `/usr/share/cloud-hypervisor/CLOUDHV.fd` |
 
 ### In a container

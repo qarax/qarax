@@ -12,6 +12,7 @@ mod auth;
 mod files;
 mod host_power;
 mod hosts;
+mod ingress;
 mod journal;
 mod lifecycle_hooks;
 mod pagination;

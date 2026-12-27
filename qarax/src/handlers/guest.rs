@@ -17,9 +17,15 @@ use crate::{
     },
 };
 
-/// How often a VM's activity is touched while a call to it runs, so that it
-/// doesn't count as idle in the middle of one.
-const ACTIVITY_INTERVAL: Duration = Duration::from_secs(15);
+/// How often `vm`'s activity is touched while a call to it runs: often enough,
+/// for its idle timeout, that it doesn't count as idle in the middle of one.
+fn activity_interval(vm: &Vm) -> Duration {
+    const LONGEST: Duration = Duration::from_secs(15);
+    vm.idle_timeout_secs.map_or(LONGEST, |secs| {
+        // At least a second (`run` refuses less).
+        LONGEST.min(Duration::from_secs(secs.unsigned_abs().into()) / 3)
+    })
+}
 
 /// The guest agent of `vm`, which runs.
 async fn guest_of(env: &App, vm: Vm) -> Result<Guest> {
@@ -44,8 +50,9 @@ pub(super) async fn vm_guest(env: &App, vm_id: Uuid) -> Result<(Guest, Activity)
             "VM {vm_id} has no guest agent"
         )));
     }
-    let guest = guest_of(env, awake(env, vm).await?).await?;
-    Ok((guest, Activity::start(env, vm_id)))
+    let vm = awake(env, vm).await?;
+    let activity = Activity::start(env, &vm);
+    Ok((guest_of(env, vm).await?, activity))
 }
 
 /// A call to a VM's guest, as activity: touched when it starts ([`awake`]),
@@ -57,11 +64,12 @@ pub(super) struct Activity {
 }
 
 impl Activity {
-    fn start(env: &App, vm_id: Uuid) -> Self {
+    fn start(env: &App, vm: &Vm) -> Self {
+        let vm_id = vm.id;
+        let mut ticks = tokio::time::interval(activity_interval(vm));
         let ticker = tokio::spawn({
             let env = env.clone();
             async move {
-                let mut ticks = tokio::time::interval(ACTIVITY_INTERVAL);
                 // The first tick is now, and touched already.
                 ticks.tick().await;
                 loop {

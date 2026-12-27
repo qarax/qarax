@@ -89,11 +89,16 @@ pub fn node_server_tls() -> tonic::transport::ServerTlsConfig {
     node_server_tls_for("127.0.0.1")
 }
 
+/// The domain of every test app's ingress.
+pub const INGRESS_DOMAIN: &str = "vms.test";
+
 pub struct TestApp {
     /// The API's base URL (`/v1` on the server).
     pub address: String,
     /// The server's root, for the unversioned routes (`/`, the API docs).
     pub root: String,
+    /// Where the ingress for [`INGRESS_DOMAIN`] listens, as `host:port`.
+    pub ingress: String,
     /// Pool for direct database access from the test.
     pub pool: PgPool,
     db_name: String,
@@ -181,6 +186,9 @@ async fn spawn(auth: AuthSettings, app_pool: PgPoolOptions, tune: fn(&mut Settin
     listener.set_nonblocking(true).unwrap();
     let root = format!("http://{}", listener.local_addr().unwrap());
     let address = format!("{root}/v1");
+    let ingress_listener = StdTcpListener::bind("127.0.0.1:0").expect("Failed to bind random port");
+    ingress_listener.set_nonblocking(true).unwrap();
+    let ingress = ingress_listener.local_addr().unwrap().to_string();
 
     // The app gets its own runtime, pool and listener. If it shared the test's
     // runtime, TestApp::drop (which blocks that runtime) could stall one of its
@@ -199,8 +207,10 @@ async fn spawn(auth: AuthSettings, app_pool: PgPoolOptions, tune: fn(&mut Settin
                 .await
                 .expect("Failed to connect to Postgres");
             let listener = tokio::net::TcpListener::from_std(listener).unwrap();
+            let ingress_listener = tokio::net::TcpListener::from_std(ingress_listener).unwrap();
             let server = run(
                 listener,
+                Some((ingress_listener, INGRESS_DOMAIN.to_string())),
                 app_pool,
                 database,
                 configuration.vm_defaults,
@@ -228,6 +238,7 @@ async fn spawn(auth: AuthSettings, app_pool: PgPoolOptions, tune: fn(&mut Settin
     TestApp {
         address,
         root,
+        ingress,
         pool,
         db_name: configuration.database.name,
         app: Some(AppThread { shutdown, handle }),

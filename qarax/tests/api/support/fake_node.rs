@@ -11,7 +11,8 @@
 //! VM it is told to delete, which it may have forgotten. It says that no disk is locked, unless told to. It counts the
 //! connections it takes, and restarts, stops answering without closing them,
 //! or is cut off, when told to. Its guest agents answer each call with the
-//! next answer a test gave it ([`ForkingNode::answer_guest_call`]).
+//! next answer a test gave it ([`ForkingNode::answer_guest_call`]), and connect
+//! to the server a test runs for them ([`ForkingNode::serve_in_guests`]).
 
 use std::collections::VecDeque;
 use std::io;
@@ -30,7 +31,7 @@ use qarax::grpc_client::node::{
     return_suspended_vm_response::Outcome,
     vm_service_server::{VmService, VmServiceServer},
 };
-use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
@@ -89,6 +90,8 @@ struct GuestAgent {
     /// Each with how long the agent takes to give it.
     answers: VecDeque<(Duration, Vec<u8>)>,
     calls: Vec<GuestCall>,
+    /// What listens on every port of every guest.
+    server: Option<std::net::SocketAddr>,
 }
 
 /// A call a guest agent took: the VM, its request, and the bytes of a file
@@ -226,6 +229,11 @@ impl ForkingNode {
         self.guest.lock().unwrap().answers.push_back((delay, bytes));
     }
 
+    /// Have `server` listen on every port of its guests.
+    pub fn serve_in_guests(&self, server: std::net::SocketAddr) {
+        self.guest.lock().unwrap().server = Some(server);
+    }
+
     /// The guest calls it has passed on, oldest first.
     pub fn guest_calls(&self) -> Vec<GuestCall> {
         self.guest.lock().unwrap().calls.clone()
@@ -350,6 +358,56 @@ impl ForkingNode {
         });
         *self.server.lock().unwrap() = Some(Running { stop, server });
     }
+}
+
+/// The next bytes of a guest call from its caller; None once it has sent all.
+async fn next_data(
+    input: &mut tonic::Streaming<node::GuestCallInput>,
+) -> Result<Option<Vec<u8>>, Status> {
+    match input.message().await?.map(|message| message.input) {
+        Some(Some(guest_call_input::Input::Data(data))) => Ok(Some(data)),
+        Some(_) => Err(Status::invalid_argument("a call opens once")),
+        None => Ok(None),
+    }
+}
+
+/// A guest agent's connection to `server` for a caller that sent `early` after
+/// its request, and goes on in `input`: what the agent sends the caller.
+async fn connect(
+    server: std::net::SocketAddr,
+    early: Vec<u8>,
+    mut input: tonic::Streaming<node::GuestCallInput>,
+) -> Pin<Box<dyn Stream<Item = Result<node::GuestCallOutput, Status>> + Send>> {
+    let (mut from_server, mut to_server) = TcpStream::connect(server).await.unwrap().into_split();
+    let sending = tokio::spawn(async move {
+        let mut frames = FrameDecoder::default();
+        frames.push(&early);
+        loop {
+            while let Some(frame) = frames.next_frame().unwrap() {
+                match frame.kind {
+                    FrameKind::Data => to_server.write_all(&frame.payload).await.unwrap(),
+                    FrameKind::End => to_server.shutdown().await.unwrap(),
+                    kind => panic!("a {kind:?} frame from the caller"),
+                }
+            }
+            match next_data(&mut input).await {
+                Ok(Some(data)) => frames.push(&data),
+                _ => break,
+            }
+        }
+    });
+    Box::pin(async_stream::stream! {
+        let output = |data| Ok(node::GuestCallOutput { data });
+        yield output(encode_frame(FrameKind::Reply, b"null"));
+        let mut buf = vec![0; 4096];
+        while let Ok(read @ 1..) = from_server.read(&mut buf).await {
+            // With a keepalive before each, as when the server is slow.
+            yield output(encode_frame(FrameKind::Data, b""));
+            yield output(encode_frame(FrameKind::Data, &buf[..read]));
+        }
+        yield output(encode_frame(FrameKind::End, b""));
+        sending.abort();
+    })
 }
 
 /// A connection of the node's, which stalls once the node is frozen.
@@ -505,17 +563,41 @@ vm_service! {
             else {
                 return Err(Status::invalid_argument("a call starts with its open"));
             };
-            // All the caller sends, which ends before the agent answers.
             let mut sent = Vec::new();
-            while let Some(message) = input.message().await? {
-                let Some(guest_call_input::Input::Data(data)) = message.input else {
-                    return Err(Status::invalid_argument("a call opens once"));
+            let newline = loop {
+                let Some(data) = next_data(&mut input).await? else {
+                    return Err(Status::invalid_argument("a call's request follows its open"));
                 };
                 sent.extend(data);
-            }
-            let Some(newline) = sent.iter().position(|&byte| byte == b'\n') else {
-                return Err(Status::invalid_argument("a call's request follows its open"));
+                if let Some(newline) = sent.iter().position(|&byte| byte == b'\n') {
+                    break newline;
+                }
             };
+            let request: serde_json::Value = serde_json::from_slice(&sent[..newline]).unwrap();
+            if request["op"] == "connect" {
+                let server = {
+                    let mut guest = self.guest.lock().unwrap();
+                    guest.calls.push(GuestCall {
+                        vm_id: open.vm_id,
+                        request,
+                        upload: vec![],
+                        upload_ended: false,
+                    });
+                    guest.server
+                };
+                let early = sent.split_off(newline + 1);
+                return Ok(Response::new(match server {
+                    Some(server) => connect(server, early, input).await,
+                    None => {
+                        let data = agent_error("refused");
+                        Box::pin(futures::stream::iter([Ok(node::GuestCallOutput { data })]))
+                    }
+                }));
+            }
+            // All else the caller sends, which ends before the agent answers.
+            while let Some(data) = next_data(&mut input).await? {
+                sent.extend(data);
+            }
             let mut frames = FrameDecoder::default();
             frames.push(&sent[newline + 1..]);
             let (mut upload, mut upload_ended) = (Vec::new(), false);
@@ -530,7 +612,7 @@ vm_service! {
                 let mut guest = self.guest.lock().unwrap();
                 guest.calls.push(GuestCall {
                     vm_id: open.vm_id,
-                    request: serde_json::from_slice(&sent[..newline]).unwrap(),
+                    request,
                     upload,
                     upload_ended,
                 });

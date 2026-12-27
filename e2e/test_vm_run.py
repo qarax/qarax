@@ -23,6 +23,7 @@ from helpers import (
     create_sparse_file_on_nodes,
     docker,
     exec_when_ready,
+    get_from_guest,
     isolated_network,
     local_pool,
     program,
@@ -1479,7 +1480,8 @@ async def test_an_idle_vm_is_suspended(client, run_template):
 async def test_a_suspended_vm_wakes_where_it_left_off(client, hypervisor):
     """A suspended VM is saved to its host's disk and stopped there. A call to
     its guest wakes it where it left off, its files and running processes as
-    they were and its clock set to now; deleted while suspended, it goes."""
+    they were and its clock set to now, and so does an HTTP request to a server
+    on its guest's loopback; deleted while suspended, it goes."""
     counter = (
         "/bin/busybox setsid /bin/sh -c "
         "'i=0; while :; do i=$((i+1)); echo $i > /root/counter; sleep 0.1; done' "
@@ -1510,6 +1512,11 @@ async def test_a_suspended_vm_wakes_where_it_left_off(client, hypervisor):
         await asyncio.sleep(1)
         after = int(await sh(client, vm_id, "cat /root/counter"))
         assert after > before, "the VM's counting process didn't continue"
+
+        await sh(client, vm_id, "/bin/busybox httpd -p 127.0.0.1:8080 -h /root")
+        await client.post(f"{path}/suspend", expect=204)
+        assert await get_from_guest(vm_id, 8080, "/state") == "kept\n"
+        assert (await client.get(path))["status"] == "running"
 
         await client.post(f"{path}/suspend", expect=204)
         await client.delete(path)

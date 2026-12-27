@@ -16,7 +16,8 @@ UP hosts (`setup_host.sh`) before pytest runs. `nfs-server`, `qarax-node-2`,
 `make run-local` (same compose project) leaves them out; the runner names them, which enables
 them:
 
-- **qarax**: control plane on `:8000`, with API token auth enabled
+- **qarax**: control plane on `:8000`, with API token auth enabled, and its
+  ingress for `*.vms.localhost` on `:8001`
 - **qarax-node** and **qarax-node-2**: data plane nodes with `/dev/kvm`,
   Cloud Hypervisor and Firecracker (versions from `../versions/`)
 - **postgres**: database (internal to the compose network)

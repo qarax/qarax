@@ -22,6 +22,7 @@ COPY target/ui /usr/share/qarax/ui
 ENV APP_ENVIRONMENT=production \
     QARAX_CONFIG_DIR=/etc/qarax/configuration
 
-EXPOSE 8000
+# The API, and the ingress once INGRESS_DOMAIN is set.
+EXPOSE 8000 8001
 
 CMD ["/usr/local/bin/qarax-server"]

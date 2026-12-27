@@ -63,6 +63,9 @@ microVM (`make run-local VM=1`).
 See [docs/HA.md](docs/HA.md) for when VMs start on another host after their own
 died, and for powering dead hosts off through their management controllers.
 
+See [docs/INGRESS.md](docs/INGRESS.md) for reaching HTTP servers in VMs, which
+wakes the suspended ones.
+
 See [docs/NETWORK_ISOLATION.md](docs/NETWORK_ISOLATION.md) for VPC-style subnet
 grouping, cross-host VXLAN-backed private routing, VM security groups, and the
 intended CLI workflow.

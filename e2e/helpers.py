@@ -13,6 +13,9 @@ from pathlib import Path
 import httpx2
 
 QARAX_URL = os.getenv("QARAX_URL", "http://localhost:8000")
+# The ingress, and the domain docker-compose.yml gives it (INGRESS_DOMAIN).
+INGRESS_URL = os.getenv("QARAX_INGRESS_URL", "http://localhost:8001")
+INGRESS_DOMAIN = "vms.localhost"
 QARAX_TEST_TOKEN = os.getenv("QARAX_TEST_TOKEN", "e2e-test-token")
 AUTH_HEADERS = {"Authorization": f"Bearer {QARAX_TEST_TOKEN}"}
 VM_OPERATION_TIMEOUT = 30
@@ -100,6 +103,19 @@ class Api:
 
     async def delete(self, path, expect=204):
         return await self.call("DELETE", path, expect=expect)
+
+
+async def get_from_guest(vm, port, path):
+    """GET path, through the ingress, from the server on a port of a VM's guest;
+    returns the response's text. vm is the VM's name or id."""
+    headers = {
+        "Host": f"{port}-{vm}.{INGRESS_DOMAIN}",
+        "X-Qarax-Token": QARAX_TEST_TOKEN,
+    }
+    async with httpx2.AsyncClient(timeout=VM_OPERATION_TIMEOUT) as http:
+        response = await http.get(f"{INGRESS_URL}{path}", headers=headers)
+    assert response.status_code == 200, f"{response.status_code}: {response.text}"
+    return response.text
 
 
 def shell(script, timeout=15):

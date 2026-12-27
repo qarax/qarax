@@ -21,18 +21,22 @@ use serde::{Deserialize, Serialize};
 
 use crate::files;
 use crate::fork_point::ForkPoint;
+use crate::forward;
 use crate::identity::{self, ForkIdentity};
 use crate::processes::{LogRead, LogWindow, Processes};
 use crate::{Ending, log, readdress, resume_as_fork, shut_down};
 
-/// The most calls served at once. Control requests don't count: a shutdown
-/// is never turned away.
+/// The most calls served at once, not counting connections to the guest's
+/// servers, which have a limit of their own: a busy server doesn't keep qarax
+/// from running commands. Control requests don't count: a shutdown is never
+/// turned away.
 const MAX_CALLS: usize = 64;
+const MAX_CONNECTIONS: usize = 256;
 /// How long a client has to send its request line.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
-/// How long a followed log may go quiet before an empty frame tells the
-/// node the call is alive.
-const KEEPALIVE: Duration = Duration::from_secs(10);
+/// How long a followed log or a connection may go quiet before an empty frame
+/// tells the node the call is alive.
+pub(crate) const KEEPALIVE: Duration = Duration::from_secs(10);
 
 /// One of qarax-node's own requests: `{"shutdown": {"reboot": false}}`.
 #[derive(Deserialize)]
@@ -119,7 +123,7 @@ pub(crate) fn spawn_server(processes: Arc<Processes>, fork_point: Arc<ForkPoint>
             proto::PORT
         ));
 
-        let calls = Arc::new(AtomicUsize::new(0));
+        let calls = Arc::new(Calls::default());
         loop {
             match accept4(&listener, SockFlag::SOCK_CLOEXEC) {
                 Ok(fd) => {
@@ -134,7 +138,7 @@ pub(crate) fn spawn_server(processes: Arc<Processes>, fork_point: Arc<ForkPoint>
     });
 }
 
-fn serve(fd: OwnedFd, processes: &Processes, fork_point: &ForkPoint, calls: &AtomicUsize) {
+fn serve(fd: OwnedFd, processes: &Processes, fork_point: &ForkPoint, calls: &Calls) {
     let stream = UnixStream::from(fd);
     let _ = stream.set_read_timeout(Some(REQUEST_TIMEOUT));
     // For the whole call: reading the request line may read on into the
@@ -178,38 +182,44 @@ fn serve(fd: OwnedFd, processes: &Processes, fork_point: &ForkPoint, calls: &Ato
         return;
     }
 
-    let _call = match Call::start(calls) {
-        Some(call) => call,
-        None => {
-            let _ = proto::write_error(
-                &mut out,
-                Kind::Busy,
-                &format!("{MAX_CALLS} calls are in progress already"),
-            );
-            return;
-        }
-    };
-    let result = match serde_json::from_value(request) {
-        Ok(op) => call(&mut out, &mut input, processes, op),
-        Err(e) => Err(invalid(e.to_string())),
-    };
+    let result = serde_json::from_value(request)
+        .map_err(|e| invalid(e.to_string()))
+        .and_then(|op| {
+            let _call = calls.start(&op)?;
+            call(&mut out, &mut input, processes, op)
+        });
     if let Err(e) = result {
         let _ = proto::write_error(&mut out, e.kind, &e.message);
     }
 }
 
-/// A call in progress, counted against MAX_CALLS until dropped.
-struct Call<'a>(&'a AtomicUsize);
+/// How many calls are in progress.
+#[derive(Default)]
+struct Calls {
+    connections: AtomicUsize,
+    others: AtomicUsize,
+}
 
-impl<'a> Call<'a> {
-    fn start(calls: &'a AtomicUsize) -> Option<Self> {
-        if calls.fetch_add(1, Ordering::SeqCst) >= MAX_CALLS {
-            calls.fetch_sub(1, Ordering::SeqCst);
-            return None;
+impl Calls {
+    fn start(&self, op: &Op) -> Result<Call<'_>, ErrorReply> {
+        let (count, max, what) = match op {
+            Op::Connect(_) => (&self.connections, MAX_CONNECTIONS, "connections"),
+            _ => (&self.others, MAX_CALLS, "calls"),
+        };
+        // Counts it down again if it is turned away.
+        let call = Call(count);
+        if count.fetch_add(1, Ordering::SeqCst) >= max {
+            return Err(ErrorReply {
+                kind: Kind::Busy,
+                message: format!("{max} {what} are in progress already"),
+            });
         }
-        Some(Call(calls))
+        Ok(call)
     }
 }
+
+/// A call in progress, counted until dropped.
+struct Call<'a>(&'a AtomicUsize);
 
 impl Drop for Call<'_> {
     fn drop(&mut self) {
@@ -226,7 +236,7 @@ fn invalid(message: impl Into<String>) -> ErrorReply {
 
 fn call(
     stream: &mut impl Write,
-    input: &mut impl Read,
+    input: &mut (impl Read + Send),
     processes: &Processes,
     op: Op,
 ) -> Result<(), ErrorReply> {
@@ -278,6 +288,7 @@ fn call(
             files::write(&write, processes.default_user(), input, stream);
             Ok(())
         }
+        Op::Connect(connect) => forward::connect(connect.port, input, stream),
     }
 }
 
@@ -332,8 +343,7 @@ fn stream_output(
                         .as_bytes(),
                 )
             }
-            // An empty frame, which tells the node the call is alive.
-            Ok(LogRead::Quiet) if read.follow => proto::write_data(stream, b""),
+            Ok(LogRead::Quiet) if read.follow => proto::write_keepalive(stream),
             Ok(LogRead::Quiet | LogRead::Finished) => break,
             // Deleted or forgotten mid-read: the stream ends where it got to.
             Err(_) => break,
@@ -415,6 +425,7 @@ fn control(
 #[cfg(test)]
 mod tests {
     use std::io::Read;
+    use std::net::{TcpListener, TcpStream};
 
     use guest_protocol::{Command, Exec, FrameKind};
 
@@ -474,7 +485,7 @@ mod tests {
     /// the agent wrote back.
     fn exchange(processes: &Processes, line: &[u8]) -> Vec<u8> {
         let (client, agent) = UnixStream::pair().unwrap();
-        let calls = AtomicUsize::new(0);
+        let calls = Calls::default();
         let mut client = client;
         client.write_all(line).unwrap();
         serve(
@@ -575,6 +586,116 @@ mod tests {
             .flat_map(|f| f.payload.clone())
             .collect();
         assert!(read == bytes, "the file read back differs");
+    }
+
+    /// A server on the guest's loopback that takes one connection, and its port.
+    fn server<T: Send + 'static>(
+        serve: impl FnOnce(TcpStream) -> T + Send + 'static,
+    ) -> (u16, thread::JoinHandle<T>) {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        (
+            port,
+            thread::spawn(move || serve(listener.accept().unwrap().0)),
+        )
+    }
+
+    #[test]
+    fn a_connection_carries_bytes_both_ways_to_each_sides_end() {
+        let (_guard, processes, _dir) = processes(64 << 20);
+        let (port, served) = server(|mut stream| {
+            // The answer waits for the end of what the caller sends.
+            let mut sent = Vec::new();
+            stream.read_to_end(&mut sent).unwrap();
+            stream.write_all(&sent).unwrap();
+        });
+        let bytes: Vec<u8> = (0..=255u8).cycle().take(150_000).collect();
+
+        let mut request = Op::Connect(proto::Connect { port }).to_line();
+        proto::write_data(&mut request, &bytes).unwrap();
+        request.extend(proto::encode_frame(FrameKind::End, b""));
+        let (mut client, agent) = UnixStream::pair().unwrap();
+        let agent = thread::spawn(move || {
+            serve(
+                OwnedFd::from(agent),
+                &processes,
+                &ForkPoint::default(),
+                &Calls::default(),
+            )
+        });
+        client.write_all(&request).unwrap();
+
+        let mut frames = Vec::new();
+        while frames
+            .last()
+            .is_none_or(|frame: &proto::Frame| frame.kind != FrameKind::End)
+        {
+            frames.push(proto::read_frame(&mut client).unwrap().unwrap());
+        }
+        assert_eq!(frames[0].kind, FrameKind::Reply);
+        assert_eq!(frames[0].payload, b"null");
+        let answered: Vec<u8> = frames[1..]
+            .iter()
+            .flat_map(|frame| frame.payload.clone())
+            .collect();
+        assert!(answered == bytes, "the server's answer differs");
+        served.join().unwrap();
+        // The call lasts until its caller hangs up.
+        drop(client);
+        agent.join().unwrap();
+    }
+
+    #[test]
+    fn a_server_sees_its_caller_hang_up() {
+        let (_guard, processes, _dir) = processes(64 << 20);
+        let (port, served) = server(|mut stream| stream.read(&mut [0; 1]).unwrap());
+        let (mut client, agent) = UnixStream::pair().unwrap();
+        client
+            .write_all(&Op::Connect(proto::Connect { port }).to_line())
+            .unwrap();
+        let agent = thread::spawn(move || {
+            serve(
+                OwnedFd::from(agent),
+                &processes,
+                &ForkPoint::default(),
+                &Calls::default(),
+            )
+        });
+        let reply = proto::read_frame(&mut client).unwrap().unwrap();
+        assert_eq!(reply.kind, FrameKind::Reply);
+        // With no end frame, as when its own caller goes away mid-request.
+        drop(client);
+        assert_eq!(served.join().unwrap(), 0);
+        agent.join().unwrap();
+    }
+
+    #[test]
+    fn a_port_nothing_listens_on_is_refused() {
+        let (_guard, processes, _dir) = processes(64 << 20);
+        let port = {
+            let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+            listener.local_addr().unwrap().port()
+        };
+        let request = Op::Connect(proto::Connect { port }).to_line();
+        let frames = frames(&exchange(&processes, &request));
+        let [refusal] = frames.as_slice() else {
+            panic!("{frames:?}");
+        };
+        let refusal: ErrorReply = serde_json::from_slice(&refusal.payload).unwrap();
+        assert_eq!(refusal.kind, Kind::Refused);
+    }
+
+    #[test]
+    fn a_busy_server_leaves_calls_room() {
+        let calls = Calls::default();
+        let connect = Op::Connect(proto::Connect { port: 80 });
+        let mut connections: Vec<_> = (0..MAX_CONNECTIONS)
+            .map(|_| calls.start(&connect).unwrap())
+            .collect();
+        assert_eq!(calls.start(&connect).err().unwrap().kind, Kind::Busy);
+        assert!(calls.start(&Op::Exec(shell("true", 0))).is_ok());
+        connections.pop();
+        assert!(calls.start(&connect).is_ok());
     }
 
     #[test]
