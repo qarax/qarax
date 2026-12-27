@@ -700,7 +700,8 @@ WHERE status IN ('DOWN', 'FENCED')
     Ok(rows.into_iter().map(Host::from).collect())
 }
 
-/// Return hosts that should continue receiving health/resource probes.
+/// The hosts whose nodes the resource monitor asks how they are. Not a fenced
+/// host, which stays so until an operator brings it back.
 pub async fn list_probeable(pool: &PgPool) -> Result<Vec<Host>, sqlx::Error> {
     let rows = sqlx::query_as!(
         HostRow,
@@ -711,7 +712,7 @@ SELECT id, name, address, port, host_user, credential_ref, status AS "status: _"
        architecture, total_cpus, total_memory_bytes, available_memory_bytes, load_average,
        disk_total_bytes, disk_available_bytes, resources_updated_at, installation_error
 FROM hosts
-WHERE status IN ('UP', 'MAINTENANCE')
+WHERE status IN ('UP', 'MAINTENANCE', 'DOWN')
         "#,
     )
     .fetch_all(pool)
@@ -739,6 +740,31 @@ pub async fn update_software(
         node_version,
         erofs_image_boot,
         id,
+    )
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+/// The run of the host's node that the host's storage pools and networks were
+/// last attached on, if they ever were.
+pub async fn attached_instance(pool: &PgPool, id: Uuid) -> Result<Option<String>, sqlx::Error> {
+    sqlx::query_scalar!("SELECT attached_instance_id FROM hosts WHERE id = $1", id)
+        .fetch_one(pool)
+        .await
+}
+
+/// Record that the host's storage pools and networks are attached on the run
+/// `instance_id` of its node.
+pub async fn set_attached_instance(
+    pool: &PgPool,
+    id: Uuid,
+    instance_id: &str,
+) -> Result<(), sqlx::Error> {
+    sqlx::query!(
+        "UPDATE hosts SET attached_instance_id = $1 WHERE id = $2",
+        instance_id,
+        id
     )
     .execute(pool)
     .await?;
@@ -1007,6 +1033,7 @@ mod db_tests {
             memory_health_floor_ratio: 0.0,
             unmeasured_memory_ratio: 0.25,
             cpu_load_ratio: 1.0,
+            ..Default::default()
         }
     }
 

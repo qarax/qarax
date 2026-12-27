@@ -3,8 +3,8 @@ use std::time::Duration;
 use crate::support::{
     add_host, add_up_host, create_vm,
     fake_node::{EROFS_PINNED_REF, add_forking_node, add_forking_node_at},
-    running_vm, set_erofs_image_boot, set_vm_status, spawn_app, spawn_app_on_one_connection,
-    spawn_app_with_ha_every_second,
+    running_vm, set_erofs_image_boot, set_host_status, set_vm_status, spawn_app,
+    spawn_app_on_one_connection, spawn_app_with_ha_every_second,
 };
 use qarax::grpc_client::node::ConsoleMode;
 use qarax::model::{
@@ -1155,13 +1155,7 @@ async fn test_delete_network_detaches_it_from_up_hosts_first() {
     get_json(&client, format!("{}/networks/{network_id}", app.address)).await;
 
     // A host that isn't up can't be reached, so only its record is dropped.
-    let res = client
-        .patch(format!("{}/hosts/{up_host}", app.address))
-        .json(&json!({"status": "down"}))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(res.status(), StatusCode::OK);
+    set_host_status(&app, up_host, "DOWN").await;
     let res = client
         .delete(format!("{}/networks/{network_id}", app.address))
         .send()
@@ -2079,15 +2073,7 @@ async fn stopping_a_vm_on_a_fenced_host_needs_no_node() {
         running_vm(&app, host_id, false).await,
     ]
     .into();
-    for status in ["down", "fenced"] {
-        let res = client
-            .patch(format!("{}/hosts/{host_id}", app.address))
-            .json(&json!({ "status": status }))
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(res.status(), StatusCode::OK, "{status}");
-    }
+    set_host_status(&app, host_id, "FENCED").await;
 
     for (op, vm_id) in ["stop", "force-stop"].into_iter().zip(vms_on_host) {
         let res = client
@@ -2122,15 +2108,7 @@ async fn a_failover_whose_vm_does_not_boot_puts_it_back_on_its_fenced_host() {
     set_vm_status(&app.pool, vm_id, "RUNNING").await;
     let (_, node) = add_forking_node(&app, "target").await;
     node.define_vms();
-    for status in ["down", "fenced"] {
-        let res = client
-            .patch(format!("{}/hosts/{dead_host}", app.address))
-            .json(&json!({"status": status}))
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(res.status(), StatusCode::OK);
-    }
+    set_host_status(&app, dead_host, "FENCED").await;
 
     let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
     let failover_job: Uuid = loop {
@@ -2258,13 +2236,7 @@ async fn a_down_hosts_vm_that_its_storage_lease_fences_fails_over_unconfirmed() 
             .await
             .unwrap();
     }
-    let res = client
-        .patch(format!("{}/hosts/{dead_host}", app.address))
-        .json(&json!({"status": "down"}))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(res.status(), StatusCode::OK);
+    set_host_status(&app, dead_host, "DOWN").await;
 
     let failover_jobs = async |vm_id: Uuid| -> Vec<Uuid> {
         sqlx::query_scalar(

@@ -158,6 +158,20 @@ pub async fn spawn_app_with_ha_every_second() -> TestApp {
     .await
 }
 
+/// Spawns the control plane, with authentication disabled, which asks the
+/// hosts' nodes how they are every second.
+pub async fn spawn_app_probing_every_second() -> TestApp {
+    spawn(
+        AuthSettings {
+            enabled: false,
+            tokens: vec![],
+        },
+        PgPoolOptions::new(),
+        |configuration| configuration.scheduling.probe_interval_seconds = 1,
+    )
+    .await
+}
+
 /// Spawns the control plane, with authentication disabled, on a pool of one
 /// database connection, for requests that must not hold one and wait for
 /// another: they fail when the pool gives up waiting, after 5 s.
@@ -337,6 +351,25 @@ pub async fn create_vm(client: &reqwest::Client, address: &str, body: serde_json
         .unwrap();
     assert_eq!(res.status(), StatusCode::CREATED, "VM creation failed");
     res.json().await.unwrap()
+}
+
+/// Forces a host's status in the database, for those that only qarax sets.
+pub async fn set_host_status(app: &TestApp, host_id: Uuid, status: &str) {
+    sqlx::query("UPDATE hosts SET status = $1::host_status WHERE id = $2")
+        .bind(status)
+        .bind(host_id)
+        .execute(&app.pool)
+        .await
+        .unwrap();
+}
+
+/// A host's status, as the database has it.
+pub async fn host_status(app: &TestApp, host_id: Uuid) -> String {
+    sqlx::query_scalar("SELECT status::text FROM hosts WHERE id = $1")
+        .bind(host_id)
+        .fetch_one(&app.pool)
+        .await
+        .unwrap()
 }
 
 /// Sets the memory a host has, as its node would report it.

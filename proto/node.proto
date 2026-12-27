@@ -418,6 +418,10 @@ message NodeInfo {
   // Whether the node boots OCI images from EROFS (VmConfig.image): it has
   // mkfs.erofs from erofs-utils 1.9.4 or later, and qarax-init.
   bool erofs_image_boot = 17;
+  // Identifies this run of qarax-node: another each time it starts. A new run
+  // has none of the DHCP and DNS servers of the host's networks, and none of
+  // its networks and storage pools if the host rebooted.
+  string instance_id = 18;
 }
 
 // The memory a VM's hypervisor process holds of its own: its anonymous,

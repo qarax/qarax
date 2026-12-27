@@ -1,6 +1,17 @@
+use std::path::Path;
+
 use super::StorageBackend;
 
 pub struct NfsBackend;
+
+/// Whether something is mounted at `path`. The kernel answers, not the NFS
+/// server: unlike looking at `path`, this can't hang on one that is gone.
+pub async fn is_mounted(path: &Path) -> std::io::Result<bool> {
+    let mounts = tokio::fs::read_to_string("/proc/self/mountinfo").await?;
+    Ok(mounts
+        .lines()
+        .any(|line| line.split_whitespace().nth(4) == path.to_str()))
+}
 
 /// Validate an NFS URL of the form `host:/path`.
 ///
@@ -40,6 +51,11 @@ impl StorageBackend for NfsBackend {
         validate_nfs_url(url)?;
 
         let mount_point = format!("/var/lib/qarax/pools/{}", pool_id);
+        // The control plane attaches a host's pools again before the host comes
+        // up, and mounting one twice fails.
+        if is_mounted(Path::new(&mount_point)).await? {
+            return Ok(format!("NFS {} is mounted at {}", url, mount_point));
+        }
         tokio::fs::create_dir_all(&mount_point).await?;
 
         // NFSv4, whose server holds the locks Cloud Hypervisor takes on disk
@@ -73,5 +89,17 @@ impl StorageBackend for NfsBackend {
             let stderr = String::from_utf8_lossy(&output.stderr);
             Err(anyhow::anyhow!("umount failed: {}", stderr.trim()))
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_directory_is_not_a_mount() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(!is_mounted(dir.path()).await.unwrap());
+        assert!(is_mounted(Path::new("/proc")).await.unwrap());
     }
 }

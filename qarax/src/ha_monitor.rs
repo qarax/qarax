@@ -96,7 +96,7 @@ impl MonitorState {
 
     /// Whether to fail over from host `host_id`, down or fenced as `status`
     /// says, given whether it answered a probe that ended at `now`. Never from
-    /// one that did: it may have recovered before an operator re-enabled it.
+    /// one that did: it may have recovered before it was marked up again.
     fn is_lost(
         &mut self,
         host_id: Uuid,

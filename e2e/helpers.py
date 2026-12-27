@@ -359,6 +359,12 @@ def docker(*args, check=True) -> subprocess.CompletedProcess:
     )
 
 
+def bridge_exists(container, bridge_name):
+    """Whether the node in container has the bridge of a network."""
+    link = docker("exec", container, "ip", "link", "show", bridge_name, check=False)
+    return link.returncode == 0
+
+
 def node_has_vm(container, vm_id):
     """Whether the node in container has vm_id, running or not: it keeps the
     config of each of its VMs until the VM is deleted there."""

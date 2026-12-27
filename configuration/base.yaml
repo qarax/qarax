@@ -19,6 +19,7 @@ scheduling:
   memory_health_floor_ratio: 0.1
   unmeasured_memory_ratio: 0.25
   cpu_load_ratio: 1.0
+  probe_interval_seconds: 30
 # images:
 #   # A registry where hosts share the EROFS images they build, so each image
 #   # is built once (docs/OCI_IMAGES.md). Overridden by IMAGES_REGISTRY_URL.

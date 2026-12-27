@@ -8,10 +8,11 @@
 //! ImportErofsImage with [`EROFS_PINNED_REF`], and keeps each CreateVM
 //! request, for what the control plane asks a node to boot, refusing it
 //! unless told to define VMs, which it boots only if told to, and each
-//! VM it is told to delete, which it may have forgotten. It says that no disk is locked, unless told to. It counts the
-//! connections it takes, and restarts, stops answering without closing them,
-//! or is cut off, when told to. Its guest agents answer each call with the
-//! next answer a test gave it ([`ForkingNode::answer_guest_call`]), and connect
+//! VM it is told to delete, which it may have forgotten. It attaches storage
+//! pools and networks, keeping their names, unless told to refuse them. It says
+//! that no disk is locked, unless told to. It counts the connections it takes,
+//! and restarts, stops answering without closing them, or is cut off, when told
+//! to. Its guest agents answer each call with the next answer a test gave it ([`ForkingNode::answer_guest_call`]), and connect
 //! to the server a test runs for them ([`ForkingNode::serve_in_guests`]).
 
 use std::collections::VecDeque;
@@ -71,6 +72,9 @@ pub struct ForkingNode {
     return_outcome: Arc<Mutex<Option<Outcome>>>,
     checkpoints: Arc<Mutex<Vec<node::SnapshotVmRequest>>>,
     policies: Arc<Mutex<Vec<node::SyncVmPolicyRequest>>>,
+    attachments: Arc<Mutex<Vec<String>>>,
+    refuses_attachments: Arc<AtomicBool>,
+    instance_id: Arc<Mutex<Uuid>>,
     connections: Arc<AtomicUsize>,
     frozen: Arc<AtomicBool>,
     defines_vms: Arc<AtomicBool>,
@@ -247,6 +251,7 @@ impl ForkingNode {
     /// Stop, closing its connections, as a node does when it restarts, and
     /// serve again on the same port a moment later.
     pub async fn restart(&self) {
+        self.restart_unnoticed();
         let Running { stop, server } = self.server.lock().unwrap().take().unwrap();
         stop.send(()).unwrap();
         server.await.unwrap();
@@ -256,6 +261,31 @@ impl ForkingNode {
                 .await
                 .unwrap(),
         );
+    }
+
+    /// Be another run of the node, as after a restart so quick that it answers
+    /// every probe.
+    pub fn restart_unnoticed(&self) {
+        *self.instance_id.lock().unwrap() = Uuid::new_v4();
+    }
+
+    /// The storage pools, by ID, and networks, by bridge, that it was asked to
+    /// attach, oldest first.
+    pub fn attachments(&self) -> Vec<String> {
+        self.attachments.lock().unwrap().clone()
+    }
+
+    /// Fail to attach storage pools and networks, or no longer.
+    pub fn refuse_attachments(&self, refuse: bool) {
+        self.refuses_attachments.store(refuse, Ordering::SeqCst);
+    }
+
+    fn attach(&self, name: String) -> Result<(), Status> {
+        self.attachments.lock().unwrap().push(name);
+        if self.refuses_attachments.load(Ordering::SeqCst) {
+            return Err(Status::internal("the node refuses it"));
+        }
+        Ok(())
     }
 
     /// Override the EROFS image byte SHA-256 returned by ImportErofsImage.
@@ -499,6 +529,9 @@ pub async fn add_forking_node_at(app: &TestApp, name: &str, address: &str) -> (U
         return_outcome: Default::default(),
         checkpoints: Default::default(),
         policies: Default::default(),
+        attachments: Default::default(),
+        refuses_attachments: Default::default(),
+        instance_id: Arc::new(Mutex::new(Uuid::new_v4())),
         connections: Default::default(),
         frozen: Default::default(),
         defines_vms: Default::default(),
@@ -816,6 +849,7 @@ vm_service! {
                 architecture: "x86_64".to_string(),
                 erofs_image_boot: true,
                 migration_tls: false,
+                instance_id: self.instance_id.lock().unwrap().to_string(),
                 ..Default::default()
             }))
         }
@@ -849,6 +883,39 @@ vm_service! {
             request: Request<node::SyncVmPolicyRequest>,
         ) -> Result<Response<()>, Status> {
             self.policies.lock().unwrap().push(request.into_inner());
+            Ok(Response::new(()))
+        }
+
+        async fn attach_storage_pool(
+            &self,
+            request: Request<node::AttachStoragePoolRequest>,
+        ) -> Result<Response<node::AttachStoragePoolResponse>, Status> {
+            self.attach(request.into_inner().pool_id)?;
+            Ok(Response::new(node::AttachStoragePoolResponse {
+                success: true,
+                message: String::new(),
+            }))
+        }
+
+        async fn attach_network(
+            &self,
+            request: Request<node::AttachNetworkRequest>,
+        ) -> Result<Response<node::AttachNetworkResponse>, Status> {
+            self.attach(request.into_inner().bridge_name)?;
+            Ok(Response::new(node::AttachNetworkResponse::default()))
+        }
+
+        async fn sync_network_isolation(
+            &self,
+            _: Request<node::SyncNetworkIsolationRequest>,
+        ) -> Result<Response<()>, Status> {
+            Ok(Response::new(()))
+        }
+
+        async fn sync_vpc_overlays(
+            &self,
+            _: Request<node::SyncVpcOverlaysRequest>,
+        ) -> Result<Response<()>, Status> {
             Ok(Response::new(()))
         }
 
@@ -890,12 +957,8 @@ vm_service! {
     resize_vm(node::ResizeVmRequest) -> ();
     resize_disk(node::ResizeDiskRequest) -> ();
     probe_image_format(node::ProbeImageFormatRequest) -> node::ProbeImageFormatResponse;
-    attach_storage_pool(node::AttachStoragePoolRequest) -> node::AttachStoragePoolResponse;
     detach_storage_pool(node::DetachStoragePoolRequest) -> ();
-    attach_network(node::AttachNetworkRequest) -> node::AttachNetworkResponse;
     detach_network(node::DetachNetworkRequest) -> node::DetachNetworkResponse;
-    sync_network_isolation(node::SyncNetworkIsolationRequest) -> ();
-    sync_vpc_overlays(node::SyncVpcOverlaysRequest) -> ();
 }
 
 #[tonic::async_trait]
