@@ -2,11 +2,10 @@ application:
   host: 0.0.0.0
 database:
   max_connections: 50
-# Override vm_defaults for production with actual bootable images
-# Replace these paths with your production kernel/initramfs
+# With base.yaml's kernel, what the node appliance ships. Overridden by VM_KERNEL,
+# VM_INITRAMFS, VM_CMDLINE and VM_FIRMWARE.
 vm_defaults:
-  kernel: "/var/lib/qarax/images/vmlinux-production"
-  initramfs: "/var/lib/qarax/images/initramfs-production.gz"
+  firmware: "/usr/share/cloud-hypervisor/CLOUDHV.fd"
   cmdline: "console=ttyS0 root=/dev/vda rw"
 # API token auth must be enabled in production. Provide tokens via the
 # AUTH_TOKENS environment variable (comma-separated).

@@ -87,7 +87,9 @@ The first release.
   VM.
 - Hosts: deployment and upgrades as bootc appliances over SSH, maintenance and
   evacuation, placement policies (labels, affinity, spread), GPU passthrough
-  and NUMA placement.
+  and NUMA placement. A host changes version, and reboots for it, only when it
+  is deployed to: the appliance turns off bootc's own update timer. It sets no
+  root password.
 - Live migration (TLS, postcopy). HA failover of VMs from dead hosts. A down
   host may be cut off from the control plane alone, still running its VMs, so
   an HA VM starts on another host only once it can't run twice: once its host
