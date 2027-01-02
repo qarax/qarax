@@ -58,7 +58,7 @@ rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", 
 rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "pem"] }
 prost = "0.14.0"
 tonic-prost = "0.14.0"
-russh = "0.66.0"
+russh = "0.67.0"
 async-stream = "0.3"
 futures = "0.3"
 tokio-stream = { version = "0.1", features = ["sync"] }
