@@ -734,6 +734,26 @@ vm_service! {
             Err(Status::unimplemented("get_vm_info"))
         }
 
+        async fn list_vm_statuses(
+            &self,
+            _: Request<()>,
+        ) -> Result<Response<node::VmStatuses>, Status> {
+            // Until it forgets the VMs it was never asked to define, it has
+            // them but can't name them.
+            if !self.forgot_vms.load(Ordering::SeqCst) {
+                return Err(Status::unimplemented("list_vm_statuses"));
+            }
+            let status = if self.boots_vms.load(Ordering::SeqCst) {
+                node::VmStatus::Running
+            } else {
+                node::VmStatus::Created
+            };
+            let defined = self.created().into_iter();
+            Ok(Response::new(node::VmStatuses {
+                statuses: defined.map(|vm| (vm.vm_id, status as i32)).collect(),
+            }))
+        }
+
         async fn is_disk_locked(
             &self,
             _: Request<node::IsDiskLockedRequest>,

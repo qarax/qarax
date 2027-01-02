@@ -16,6 +16,7 @@ pub struct HostNumaNode {
 }
 
 /// NUMA node info from node discovery (mirrors proto NumaNode)
+#[derive(Clone, PartialEq)]
 pub struct NumaNodeDiscovery {
     pub node_id: i32,
     pub cpu_list: String,
@@ -39,12 +40,27 @@ ORDER BY node_id
     .await
 }
 
-/// Upsert discovered NUMA nodes, removing stale entries for this host.
+/// Upsert discovered NUMA nodes, in the order of their ids, removing stale
+/// entries for this host. Every probe of the host reports them and they rarely
+/// change, so they are written only when they have.
 pub async fn sync_numa_nodes(
     pool: &PgPool,
     host_id: Uuid,
     nodes: &[NumaNodeDiscovery],
 ) -> Result<(), sqlx::Error> {
+    let known = list_by_host(pool, host_id)
+        .await?
+        .into_iter()
+        .map(|node| NumaNodeDiscovery {
+            node_id: node.node_id,
+            cpu_list: node.cpu_list,
+            memory_bytes: node.memory_bytes,
+            distances: node.distances,
+        });
+    if known.eq(nodes.iter().cloned()) {
+        return Ok(());
+    }
+
     let mut tx = pool.begin().await?;
 
     if !nodes.is_empty() {
