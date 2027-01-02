@@ -29,8 +29,7 @@ pub(crate) mod vms;
 /// snapshot, an incoming migration) can take longer still, and the callers
 /// carry on without the answer: a status query keeps the VM's last known
 /// status. A status query also waits this long, and no longer, for an
-/// operation that holds its VM. The control plane's VM monitor asks for a
-/// host's VMs in turn, so each of these adds this much to its tick.
+/// operation that holds its VM.
 pub const VMM_ANSWER_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Stop a VMM: `process`, if this node started it, or else the process that
@@ -166,6 +165,10 @@ pub trait VmmManager: Send + Sync + 'static {
 
     async fn get_vm_info(&self, vm_id: &str) -> Result<VmState, VmmError>;
     async fn list_vms(&self) -> Vec<VmState>;
+    /// The ids of the VMs in [`Self::list_vms`].
+    fn vm_ids(&self) -> Vec<String>;
+    /// Whether the VM is one of [`Self::list_vms`].
+    fn has_vm(&self, vm_id: &str) -> bool;
 
     // ── Snapshots ───────────────────────────────────────────────────────────
 

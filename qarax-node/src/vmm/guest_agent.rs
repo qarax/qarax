@@ -85,6 +85,34 @@ pub(crate) async fn connect(
     .map_err(|_| VmmError::GuestAgentTimeout(timeout.as_secs()))?
 }
 
+/// A connection to the guest agent of `vm_id`, which `manager` owns. The VM's
+/// hypervisor is asked how it is only when there is none to be had: the guest
+/// may run though the node last knew that it didn't (one that migrated here),
+/// or have powered itself off though the node last knew that it ran.
+pub(crate) async fn connect_to(
+    manager: &dyn VmmManager,
+    vm_id: &str,
+) -> Result<tokio::net::UnixStream, VmmError> {
+    /// How long the agent has to take the connection.
+    const TIMEOUT: Duration = Duration::from_secs(5);
+
+    let socket_now = async || {
+        manager.get_vm_info(vm_id).await?;
+        manager.guest_agent_socket(vm_id).await
+    };
+    let socket = match manager.guest_agent_socket(vm_id).await {
+        Ok(socket) => socket,
+        Err(_) => socket_now().await?,
+    };
+    match connect(&socket, TIMEOUT).await {
+        Ok(agent) => Ok(agent),
+        Err(e) => {
+            socket_now().await?;
+            Err(e)
+        }
+    }
+}
+
 /// Send one of the node's own request lines to the guest agent behind
 /// `vsock_socket_path` and read its whole answer, within `timeout`.
 pub(crate) async fn request(

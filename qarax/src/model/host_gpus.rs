@@ -12,6 +12,17 @@ pub struct GpuDiscovery {
     pub numa_node: i32,
 }
 
+impl GpuDiscovery {
+    fn is_recorded_as(&self, gpu: &HostGpu) -> bool {
+        self.pci_address == gpu.pci_address
+            && Some(&self.model) == gpu.model.as_ref()
+            && Some(&self.vendor) == gpu.vendor.as_ref()
+            && Some(self.vram_bytes) == gpu.vram_bytes
+            && self.iommu_group == gpu.iommu_group
+            && self.numa_node == gpu.numa_node
+    }
+}
+
 /// List all GPUs on a host.
 pub async fn list_by_host(pool: &PgPool, host_id: Uuid) -> Result<Vec<HostGpu>, sqlx::Error> {
     sqlx::query_as!(
@@ -35,11 +46,19 @@ pub async fn list_by_vm(pool: &PgPool, vm_id: Uuid) -> Result<Vec<HostGpu>, sqlx
 }
 
 /// Sync GPU inventory from node discovery. Upserts discovered GPUs and removes stale entries.
+/// Every probe of the host reports them and they rarely change, so they are
+/// written only when they have.
 pub async fn sync_gpus(
     pool: &PgPool,
     host_id: Uuid,
     gpus: &[GpuDiscovery],
 ) -> Result<(), sqlx::Error> {
+    let known = list_by_host(pool, host_id).await?;
+    let is_recorded = |gpu: &GpuDiscovery| known.iter().any(|known| gpu.is_recorded_as(known));
+    if known.len() == gpus.len() && gpus.iter().all(is_recorded) {
+        return Ok(());
+    }
+
     let mut tx = pool.begin().await?;
 
     if !gpus.is_empty() {

@@ -1,7 +1,9 @@
 use super::*;
+use futures::FutureExt;
 use std::assert_matches;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
+use crate::vmm::guest_agent;
 use crate::vmm::testing::{
     Asked, PAST_VMM_ANSWER_TIMEOUT, PausableVm, serve_pausable_vmm, serve_vmm,
 };
@@ -362,6 +364,41 @@ async fn a_vm_whose_vmm_exits_is_reported_stopped() {
 
     let info = manager.get_vm_info(&vm_id).await.unwrap();
     assert_eq!(info.status(), VmStatus::Shutdown);
+}
+
+/// A guest call goes to the guest without asking its VMM, which takes longer
+/// to answer than the guest. Only when the guest can't be reached is the VMM
+/// looked at, which finds the VM of one that exited stopped.
+#[tokio::test]
+async fn a_guest_call_looks_at_the_vmm_only_when_it_cannot_reach_the_guest() {
+    let directory = TempDir::new().unwrap();
+    let manager = test_manager(&directory);
+    let vm_id = Uuid::new_v4().to_string();
+    let asked = serve_vmm(
+        tokio::net::UnixListener::bind(manager.socket_path(&vm_id)).unwrap(),
+        watch::channel(None).1,
+    );
+    add_running_vm(&manager, &vm_id).await;
+    let vsock = manager.vsock_socket_path(&vm_id);
+    manager.lock_vm(&vm_id).await.unwrap().vsock_socket_path = Some(vsock.clone());
+
+    let guest = tokio::net::UnixListener::bind(&vsock).unwrap();
+    let connected = tokio::spawn(async move {
+        let (mut stream, _) = guest.accept().await.unwrap();
+        stream.write_all(b"OK 7000\n").await.unwrap();
+        stream
+    });
+    guest_agent::connect_to(&manager, &vm_id).await.unwrap();
+    assert!(asked.notified().now_or_never().is_none());
+
+    drop(connected.await.unwrap());
+    let mut vmm = tokio::process::Command::new("true").spawn().unwrap();
+    vmm.wait().await.unwrap();
+    manager.lock_vm(&vm_id).await.unwrap().vmm = Vmm::Started(vmm);
+    assert_matches!(
+        guest_agent::connect_to(&manager, &vm_id).await,
+        Err(crate::vmm::VmmError::GuestAgentUnavailable(_))
+    );
 }
 
 /// Make `vm_id` one of `manager`'s VMs, running, on a VMM that has stopped

@@ -722,7 +722,8 @@ WHERE status IN ('UP', 'MAINTENANCE', 'DOWN')
 }
 
 /// Record what a host's node runs, as GetNodeInfo reports it: its versions,
-/// and whether it boots OCI images from EROFS.
+/// and whether it boots OCI images from EROFS. Every probe reports it and it
+/// rarely changes, so it is written only when it has.
 pub async fn update_software(
     pool: &PgPool,
     id: Uuid,
@@ -733,7 +734,17 @@ pub async fn update_software(
     erofs_image_boot: bool,
 ) -> Result<(), sqlx::Error> {
     sqlx::query!(
-        "UPDATE hosts SET cloud_hypervisor_version = $1, firecracker_version = $2, kernel_version = $3, node_version = $4, erofs_image_boot = $5 WHERE id = $6",
+        r#"
+UPDATE hosts SET
+    cloud_hypervisor_version = $1,
+    firecracker_version = $2,
+    kernel_version = $3,
+    node_version = $4,
+    erofs_image_boot = $5
+WHERE id = $6
+  AND (cloud_hypervisor_version, firecracker_version, kernel_version, node_version, erofs_image_boot)
+      IS DISTINCT FROM ($1, $2, $3, $4, $5)
+        "#,
         ch_version,
         fc_version,
         kernel_version,

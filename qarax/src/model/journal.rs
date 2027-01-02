@@ -30,6 +30,12 @@ RETURNING step
 }
 
 /// Record what came of a step.
+///
+/// Whoever reads the journal from now on sees it, but it isn't waited for to
+/// reach the disk (`synchronous_commit`, for this statement's transaction): a
+/// database that crashes within a second of it has the step pending, as if it
+/// had crashed before the call returned. Anything committed after it that is
+/// on disk, such as a snapshot of the VM, has it on disk too.
 pub async fn finish(
     pool: &PgPool,
     vm_id: Uuid,
@@ -37,7 +43,10 @@ pub async fn finish(
     outcome: &JournalOutcome,
 ) -> Result<(), sqlx::Error> {
     sqlx::query!(
-        "UPDATE vm_journal SET outcome = $3 WHERE vm_id = $1 AND step = $2",
+        r#"
+UPDATE vm_journal SET outcome = $3
+WHERE vm_id = $1 AND step = $2 AND set_config('synchronous_commit', 'off', TRUE) = 'off'
+        "#,
         vm_id,
         step,
         Json(outcome) as Json<&JournalOutcome>,
