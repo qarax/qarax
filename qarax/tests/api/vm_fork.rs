@@ -196,12 +196,12 @@ async fn a_vm_with_another_size_or_devices_than_at_a_snapshot_is_not_forked_from
 }
 
 #[tokio::test]
-async fn a_fork_is_a_running_vm_with_its_source_s_idle_timeout() {
+async fn a_fork_is_a_running_vm_with_its_source_s_idle_timeout_but_not_its_open_ports() {
     let app = spawn_app().await;
     let client = reqwest::Client::new();
     add_forking_node(&app, "fork-node").await;
     let vm_id = forkable_vm(&app, &client, "source", "firecracker", json!({})).await;
-    sqlx::query("UPDATE vms SET idle_timeout_secs = 300 WHERE id = $1")
+    sqlx::query("UPDATE vms SET idle_timeout_secs = 300, open_ports = '{8080}' WHERE id = $1")
         .bind(vm_id)
         .execute(&app.pool)
         .await
@@ -223,6 +223,7 @@ async fn a_fork_is_a_running_vm_with_its_source_s_idle_timeout() {
         .unwrap();
     assert_eq!(fork["status"], "running");
     assert_eq!(fork["idle_timeout_secs"], 300);
+    assert_eq!(fork["open_ports"], json!([]));
     assert!(fork["name"].as_str().unwrap().starts_with("source-fork-"));
 }
 

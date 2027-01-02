@@ -168,6 +168,8 @@ pub struct BackupListQuery {
         vm::handler::list_security_groups,
         vm::handler::attach_security_group,
         vm::handler::detach_security_group,
+        vm::open_ports::open_port,
+        vm::open_ports::close_port,
         vm::handler::resize_vm,
         vm::handler::resize_disk,
         vm::handler::commit,
@@ -615,6 +617,10 @@ fn vms() -> Router {
         .route(
             "/vms/{vm_id}/security-groups/{security_group_id}",
             axum::routing::delete(vm::handler::detach_security_group),
+        )
+        .route(
+            "/vms/{vm_id}/open-ports/{port}",
+            axum::routing::put(vm::open_ports::open_port).delete(vm::open_ports::close_port),
         )
         .route(
             "/vms/{vm_id}/snapshots",

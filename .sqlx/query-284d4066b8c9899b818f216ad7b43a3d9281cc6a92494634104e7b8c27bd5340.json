@@ -1,0 +1,41 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT id, open_ports FROM vms WHERE id = $1 OR ($1 IS NULL AND name = $2)",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "vms",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "open_ports",
+        "type_info": "Int4Array",
+        "origin": {
+          "Table": {
+            "table": "vms",
+            "name": "open_ports"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Text"
+      ]
+    },
+    "nullable": [
+      false,
+      false
+    ]
+  },
+  "hash": "284d4066b8c9899b818f216ad7b43a3d9281cc6a92494634104e7b8c27bd5340"
+}

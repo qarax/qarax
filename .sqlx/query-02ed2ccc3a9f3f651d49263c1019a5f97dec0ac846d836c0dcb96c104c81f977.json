@@ -1,28 +1,29 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT id FROM vms WHERE name = $1",
+  "query": "UPDATE vms SET open_ports = array_remove(open_ports, $2) WHERE id = $1 RETURNING name",
   "describe": {
     "columns": [
       {
         "ordinal": 0,
-        "name": "id",
-        "type_info": "Uuid",
+        "name": "name",
+        "type_info": "Varchar",
         "origin": {
           "Table": {
             "table": "vms",
-            "name": "id"
+            "name": "name"
           }
         }
       }
     ],
     "parameters": {
       "Left": [
-        "Text"
+        "Uuid",
+        "Int4"
       ]
     },
     "nullable": [
       false
     ]
   },
-  "hash": "794efc2c0b72b1a94bdd3b59ea9fa600b31db2d88e7812eaef0c23584f175790"
+  "hash": "02ed2ccc3a9f3f651d49263c1019a5f97dec0ac846d836c0dcb96c104c81f977"
 }

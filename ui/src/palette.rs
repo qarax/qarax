@@ -842,6 +842,7 @@ mod tests {
             "memory_size": 1 << 29, "memory_mergeable": false, "memory_shared": false,
             "memory_hugepages": false, "memory_prefault": false, "memory_thp": true,
             "idle_timeout_secs": 600, "last_activity_at": "2026-12-23T00:00:00Z",
+            "open_ports": [],
             "config": {},
         })
     }

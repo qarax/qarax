@@ -624,6 +624,7 @@ fn vm(
         memory_thp: true,
         idle_timeout_secs: image.map(|_| 600),
         last_activity_at: Utc::now() - Ago::minutes((n as i64 * 7) % 95),
+        open_ports: if n == 10 { vec![80, 8080] } else { vec![] },
         image_ref: image.map(Into::into),
         image_resolved_ref: None,
         cloud_init_user_data: None,

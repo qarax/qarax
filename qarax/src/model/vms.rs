@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, num::NonZeroU16};
 
 use chrono::{DateTime, Utc};
 use serde::Deserialize;
@@ -239,6 +239,8 @@ pub struct VmRow {
     pub idle_timeout_secs: Option<i32>,
     pub last_activity_at: DateTime<Utc>,
 
+    pub open_ports: Vec<i32>,
+
     pub image_ref: Option<String>,
     pub image_resolved_ref: Option<String>,
 
@@ -284,6 +286,12 @@ impl From<VmRow> for Vm {
 
             idle_timeout_secs: row.idle_timeout_secs,
             last_activity_at: row.last_activity_at,
+
+            open_ports: row
+                .open_ports
+                .into_iter()
+                .map(|port| u16::try_from(port).expect("the table checks its ports"))
+                .collect(),
 
             image_ref: row.image_ref,
             image_resolved_ref: row.image_resolved_ref,
@@ -876,6 +884,7 @@ SELECT id,
         memory_thp as "memory_thp!",
         idle_timeout_secs as "idle_timeout_secs?",
         last_activity_at,
+        open_ports,
         image_ref as "image_ref?",
         image_resolved_ref as "image_resolved_ref?",
         cloud_init_user_data as "cloud_init_user_data?",
@@ -931,6 +940,7 @@ SELECT id,
         memory_thp as "memory_thp!",
         idle_timeout_secs as "idle_timeout_secs?",
         last_activity_at,
+        open_ports,
         image_ref as "image_ref?",
         image_resolved_ref as "image_resolved_ref?",
         cloud_init_user_data as "cloud_init_user_data?",
@@ -978,6 +988,7 @@ SELECT id,
         memory_thp as "memory_thp!",
         idle_timeout_secs as "idle_timeout_secs?",
         last_activity_at,
+        open_ports,
         image_ref as "image_ref?",
         image_resolved_ref as "image_resolved_ref?",
         cloud_init_user_data as "cloud_init_user_data?",
@@ -995,11 +1006,58 @@ WHERE id = $1
     Ok(vm.into())
 }
 
-/// The ID of the VM named `name`.
-pub async fn id_by_name(pool: &PgPool, name: &str) -> Result<Uuid, sqlx::Error> {
-    sqlx::query_scalar!("SELECT id FROM vms WHERE name = $1", name)
-        .fetch_one(pool)
-        .await
+/// A VM that a request to the ingress is for.
+pub struct CalledVm {
+    pub id: Uuid,
+    pub open_ports: Vec<i32>,
+}
+
+/// The VM that `vm` is the ID of or, if it isn't an ID, the name of.
+pub async fn called(pool: &PgPool, vm: &str) -> Result<Option<CalledVm>, sqlx::Error> {
+    sqlx::query_as!(
+        CalledVm,
+        "SELECT id, open_ports FROM vms WHERE id = $1 OR ($1 IS NULL AND name = $2)",
+        vm.parse::<Uuid>().ok(),
+        vm
+    )
+    .fetch_optional(pool)
+    .await
+}
+
+/// Have the ingress take requests to `port` of a VM without an API token.
+/// Returns the VM's name.
+pub async fn open_port(
+    pool: &PgPool,
+    vm_id: Uuid,
+    port: NonZeroU16,
+) -> Result<String, sqlx::Error> {
+    sqlx::query_scalar!(
+        r#"
+UPDATE vms
+SET open_ports = ARRAY(SELECT DISTINCT unnest(open_ports || $2::INT) ORDER BY 1)
+WHERE id = $1
+RETURNING name
+        "#,
+        vm_id,
+        i32::from(port.get())
+    )
+    .fetch_one(pool)
+    .await
+}
+
+/// Undo [`open_port`]. Returns the VM's name.
+pub async fn close_port(
+    pool: &PgPool,
+    vm_id: Uuid,
+    port: NonZeroU16,
+) -> Result<String, sqlx::Error> {
+    sqlx::query_scalar!(
+        "UPDATE vms SET open_ports = array_remove(open_ports, $2) WHERE id = $1 RETURNING name",
+        vm_id,
+        i32::from(port.get())
+    )
+    .fetch_one(pool)
+    .await
 }
 
 /// Creates a VM row inside the given transaction. Used by the handler to roll back on node failure.
