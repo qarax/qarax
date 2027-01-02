@@ -413,6 +413,12 @@ pub fn get_configuration() -> Result<Settings, config::ConfigError> {
                 .filter(|s| !s.is_empty()),
         )?
         .set_override_option(
+            "scheduling.cpu_load_ratio",
+            std::env::var("SCHEDULING_CPU_LOAD_RATIO")
+                .ok()
+                .filter(|s| !s.is_empty()),
+        )?
+        .set_override_option(
             "images.registry_url",
             std::env::var("IMAGES_REGISTRY_URL")
                 .ok()

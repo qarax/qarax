@@ -37,6 +37,10 @@ services:
 
   qarax:
     image: qarax/e2e-qarax:ci
+    environment:
+      # Place VMs whatever the load: both nodes share the runner, so what is
+      # left of its load from building the images could rule out every host.
+      SCHEDULING_CPU_LOAD_RATIO: "100"
     build:
       cache_from:
         - type=gha,scope=e2e-qarax
