@@ -6,7 +6,7 @@ use crate::{
     handlers::vm::handler::{
         PlannedVmMigration, claim_for_migration, execute_planned_vm_migration, plan_vm_migration,
     },
-    host_deployer,
+    host_deployer, host_recovery,
     model::{
         audit_log::{AuditAction, AuditResourceType},
         host_gpus::{self, HostGpu},
@@ -16,10 +16,11 @@ use crate::{
             UpdateHostRequest,
         },
         jobs::{self, JobType, NewJob},
-        network_interfaces, stale_vm_copies, storage_pools,
+        network_interfaces, stale_vm_copies,
         vms::{self, MigrationOptions, Vm, VmStatus},
     },
     pagination::{PageQuery, PageRequest},
+    resource_monitor,
 };
 use axum::{Extension, Json, extract::Path};
 use http::StatusCode;
@@ -50,14 +51,20 @@ fn spawn_deploy(
                         "Failed to store last deployed image"
                     );
                 }
-                if let Err(error) =
-                    hosts::transition(&db_pool, host_id, &[HostStatus::Installing], HostStatus::Up)
-                        .await
+                // The resource monitor brings it up, once it has its storage
+                // pools and networks attached again.
+                if let Err(error) = hosts::transition(
+                    &db_pool,
+                    host_id,
+                    &[HostStatus::Installing],
+                    HostStatus::Down,
+                )
+                .await
                 {
                     error!(
                         host_id = %host_id,
                         error = %error,
-                        "Failed to mark host status as up after deployment"
+                        "Failed to mark host status as down after deployment"
                     );
                 }
             }
@@ -330,7 +337,7 @@ pub async fn add(
         (status = 200, description = "Host updated successfully"),
         (status = 404, description = "Host not found"),
         (status = 409, description = "Host is being installed"),
-        (status = 422, description = "Status is not up, down, maintenance or fenced, or fenced for a host that is not down"),
+        (status = 422, description = "Status is not up, maintenance or fenced, or fenced for a host that is not down"),
         (status = 500, description = "Internal server error")
     ),
     tag = "hosts"
@@ -343,7 +350,7 @@ pub async fn update(
 ) -> Result<axum::response::Response> {
     let Some(from) = body.status.operator_sets_from() else {
         return Err(crate::errors::Error::UnprocessableEntity(format!(
-            "host status {} is set by qarax itself; set up, down, maintenance or fenced",
+            "host status {} is set by qarax itself; set up, maintenance or fenced",
             body.status
         )));
     };
@@ -677,9 +684,10 @@ pub async fn deploy(
         ("host_id" = uuid::Uuid, Path, description = "Host unique identifier")
     ),
     responses(
-        (status = 200, description = "Host initialized successfully", body = Host),
+        (status = 200, description = "Host is up, its storage pools and networks attached", body = Host),
         (status = 404, description = "Host not found"),
         (status = 409, description = "Host is being installed"),
+        (status = 422, description = "A storage pool or network of the host can't be attached on its node"),
         (status = 500, description = "Internal server error")
     ),
     tag = "hosts"
@@ -690,13 +698,17 @@ pub async fn init(
     Path(host_id): Path<Uuid>,
 ) -> Result<ApiResponse<Host>> {
     let host = hosts::require_by_id(env.pool(), host_id).await?;
+    if host.status == HostStatus::Installing {
+        return Err(host_installing(host_id));
+    }
 
-    let node_client = crate::grpc_client::NodeClient::new(&host.address, host.port as u16);
-
-    let node_info = node_client.get_node_info().await.map_err(|e| {
-        tracing::error!("Failed to get node info for host {}: {}", host_id, e);
-        crate::errors::Error::InternalServerError
-    })?;
+    let node_info = NodeClient::new(&host.address, host.port as u16)
+        .get_node_info()
+        .await
+        .map_err(|e| {
+            tracing::error!("Failed to get node info for host {}: {}", host_id, e);
+            crate::errors::Error::InternalServerError
+        })?;
 
     info!(
         host_id = %host_id,
@@ -709,143 +721,21 @@ pub async fn init(
         load_average = node_info.load_average_1m,
         "Node info retrieved"
     );
+    resource_monitor::record_node_info(&env, &host, &node_info).await;
 
-    hosts::update_software(
-        env.pool(),
-        host_id,
-        &node_info.cloud_hypervisor_version,
-        node_info.firecracker_version.as_deref(),
-        &node_info.kernel_version,
-        &node_info.node_version,
-        node_info.erofs_image_boot,
-    )
-    .await?;
-
-    hosts::update_resources(
-        env.pool(),
-        host_id,
-        Some(&node_info.architecture),
-        node_info.total_cpus,
-        node_info.total_memory_bytes,
-        node_info.available_memory_bytes,
-        node_info.load_average_1m,
-        node_info.disk_total_bytes,
-        node_info.disk_available_bytes,
-    )
-    .await?;
-
-    if !hosts::transition(
-        env.pool(),
-        host_id,
+    let is_up = host_recovery::bring_up(
+        &env,
+        &host,
+        &node_info.instance_id,
         HostStatus::NOT_INSTALLING,
-        HostStatus::Up,
     )
-    .await?
-    {
+    .await?;
+    if !is_up {
         return Err(host_installing(host_id));
     }
-    let numa_discoveries: Vec<host_numa::NumaNodeDiscovery> = node_info
-        .numa_nodes
-        .iter()
-        .map(|n| host_numa::NumaNodeDiscovery {
-            node_id: n.id,
-            cpu_list: n
-                .cpus
-                .iter()
-                .map(|c| c.to_string())
-                .collect::<Vec<_>>()
-                .join(","),
-            memory_bytes: if n.memory_bytes > 0 {
-                Some(n.memory_bytes)
-            } else {
-                None
-            },
-            distances: n.distances.clone(),
-        })
-        .collect();
-
-    if let Err(e) = host_numa::sync_numa_nodes(env.pool(), host_id, &numa_discoveries).await {
-        warn!(host_id = %host_id, error = %e, "Failed to sync NUMA nodes");
-    }
-
-    let updated_host = hosts::require_by_id(env.pool(), host_id).await?;
-
-    // Background: re-attach pools this host already belongs to (including local pools),
-    // attach any shared pools (NFS, iSCSI) that it hasn't joined yet, and
-    // re-create its network attachments.
-    let db_pool = env.pool_arc();
-    let task_env = env.clone();
-    let host_address = host.address.clone();
-    let host_port = host.port;
-    tokio::spawn(async move {
-        let existing_pools = match storage_pools::list_for_host(&db_pool, host_id).await {
-            Ok(p) => p,
-            Err(e) => {
-                warn!(host_id = %host_id, error = %e, "Failed to list existing pools for host");
-                return;
-            }
-        };
-
-        let all_pools = match storage_pools::list(&db_pool, None, &PageRequest::all()).await {
-            Ok(p) => p,
-            Err(e) => {
-                warn!(host_id = %host_id, error = %e, "Failed to list storage pools for host init");
-                return;
-            }
-        };
-
-        let existing_ids: std::collections::HashSet<Uuid> =
-            existing_pools.iter().map(|p| p.id).collect();
-
-        // Shared pools this host hasn't joined yet
-        let new_shared: Vec<_> = all_pools
-            .into_iter()
-            .filter(|p| p.pool_type.is_shared() && !existing_ids.contains(&p.id))
-            .collect();
-
-        let client = NodeClient::new(&host_address, host_port as u16);
-
-        // Re-attach existing pools via gRPC (e.g. recreate local dirs after reboot)
-        for pool in &existing_pools {
-            if let Err(e) = client.attach_storage_pool(pool).await {
-                warn!(
-                    host_id = %host_id,
-                    pool_id = %pool.id,
-                    error = %e,
-                    "Failed to re-attach storage pool to host via gRPC"
-                );
-            }
-        }
-
-        // Attach new shared pools
-        for pool in &new_shared {
-            match client.attach_storage_pool(pool).await {
-                Ok(()) => {
-                    if let Err(e) = storage_pools::attach_host(&db_pool, pool.id, host_id).await {
-                        warn!(
-                            host_id = %host_id,
-                            pool_id = %pool.id,
-                            error = %e,
-                            "Failed to record pool attachment in DB"
-                        );
-                    }
-                }
-                Err(e) => {
-                    warn!(
-                        host_id = %host_id,
-                        pool_id = %pool.id,
-                        error = %e,
-                        "Failed to attach shared storage pool to host via gRPC"
-                    );
-                }
-            }
-        }
-
-        crate::handlers::network::handler::reattach_host_networks(&task_env, host_id).await;
-    });
 
     Ok(ApiResponse {
-        data: updated_host,
+        data: hosts::require_by_id(env.pool(), host_id).await?,
         code: StatusCode::OK,
     })
 }

@@ -1,7 +1,7 @@
 use std::{future::IntoFuture, net::SocketAddr, path::PathBuf};
 
 use axum::serve::ListenerExt;
-use tokio::net::TcpListener;
+use tokio::net::{TcpListener, TcpStream};
 
 use sqlx::PgPool;
 
@@ -80,19 +80,20 @@ pub async fn run(
     ));
 
     if let Some((listener, domain)) = ingress_at {
-        // What a server streams, events or a WebSocket's frames, goes out as
-        // it comes.
-        let listener = listener.tap_io(|connection| {
-            if let Err(e) = connection.set_nodelay(true) {
-                tracing::warn!(error = %e, "Failed to set TCP_NODELAY on an ingress connection");
-            }
-        });
         let ingress =
             ingress::router(a.clone(), &domain).into_make_service_with_connect_info::<SocketAddr>();
-        tokio::spawn(axum::serve(listener, ingress).into_future());
+        tokio::spawn(axum::serve(listener.tap_io(send_at_once), ingress).into_future());
     }
 
     let app = app(a, &ui_dir);
-    let server = axum::serve(listener, app);
+    let server = axum::serve(listener.tap_io(send_at_once), app);
     Ok(server)
+}
+
+/// Have what is streamed over a connection, a command's output or a WebSocket's
+/// frames, go out as it comes.
+fn send_at_once(connection: &mut TcpStream) {
+    if let Err(e) = connection.set_nodelay(true) {
+        tracing::warn!(error = %e, "Failed to set TCP_NODELAY on a connection");
+    }
 }

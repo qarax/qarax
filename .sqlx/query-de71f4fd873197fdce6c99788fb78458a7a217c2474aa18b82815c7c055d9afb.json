@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "\nSELECT id, status AS \"status: _\", host_id AS \"host_id!\"\nFROM vms\nWHERE status NOT IN ('SHUTDOWN', 'UNKNOWN', 'PENDING', 'MIGRATING', 'COMMITTING', 'SUSPENDED')\n  AND host_id IS NOT NULL\n        ",
+  "query": "\nSELECT id, status AS \"status: _\", host_id AS \"host_id!\"\nFROM vms\nWHERE status IN ('CREATED', 'RUNNING', 'PAUSED')\n  AND host_id IS NOT NULL\n        ",
   "describe": {
     "columns": [
       {
@@ -30,7 +30,8 @@
                 "PENDING",
                 "MIGRATING",
                 "COMMITTING",
-                "SUSPENDED"
+                "SUSPENDED",
+                "INTERRUPTED"
               ]
             }
           }
@@ -63,5 +64,5 @@
       true
     ]
   },
-  "hash": "5cc1aa3fa3d74cac4fd090df57de91536aafdd778f520296f2771312227d56b8"
+  "hash": "de71f4fd873197fdce6c99788fb78458a7a217c2474aa18b82815c7c055d9afb"
 }

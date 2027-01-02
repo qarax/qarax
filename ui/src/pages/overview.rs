@@ -50,8 +50,10 @@ fn needs_attention(fleet: &Fleet) -> Vec<Attention> {
                 Tone::Fault,
                 format!("{} is down", host.name),
                 format!(
-                    "It isn't answering at {}:{}. {affected} Check that qarax-node runs on it.",
-                    host.address, host.port
+                    "It isn't answering at {}:{}, or can't attach its storage pools and networks. \
+                     {affected} Check that qarax-node runs on it; qarax host init {} says what \
+                     can't be attached.",
+                    host.address, host.port, host.name
                 ),
             )),
             HostStatus::InstallationFailed => Some((

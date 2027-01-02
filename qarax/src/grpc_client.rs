@@ -1159,6 +1159,20 @@ impl NodeClient {
         Ok(response.into_inner())
     }
 
+    /// The live status of each VM that the node has, by its ID.
+    #[instrument(skip(self))]
+    pub async fn list_vm_statuses(&self) -> Result<HashMap<String, i32>> {
+        let mut client = self.connect_vm_service().await?;
+
+        let response = client
+            .list_vm_statuses(())
+            .await
+            .map_err(NodeError)
+            .context("Failed to list the statuses of the VMs on qarax-node")?;
+
+        Ok(response.into_inner().statuses)
+    }
+
     /// Get live VM counters from the qarax-node
     #[instrument(skip(self))]
     pub async fn get_vm_counters(&self, vm_id: Uuid) -> Result<VmCounters> {

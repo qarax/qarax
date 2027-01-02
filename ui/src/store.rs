@@ -165,6 +165,7 @@ impl VmAction {
             VmStatus::Running => &[Stop, Pause, Suspend, ForceStop],
             VmStatus::Paused => &[Resume, Stop, ForceStop],
             VmStatus::Suspended => &[Resume],
+            VmStatus::Interrupted => &[Start, Stop],
             VmStatus::Unknown => &[Start, Stop, ForceStop],
             VmStatus::Pending | VmStatus::Migrating | VmStatus::Committing => &[ForceStop],
         }

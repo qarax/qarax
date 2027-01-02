@@ -213,7 +213,7 @@ async fn a_response_streams_as_it_comes() {
 }
 
 /// As a WebSocket's: the connection changes protocol, and is the VM's activity
-/// until it closes.
+/// until it closes, if it lasted over a second.
 #[tokio::test]
 async fn an_upgraded_connection_reaches_the_server() {
     let app = spawn_app().await;
@@ -252,6 +252,7 @@ async fn an_upgraded_connection_reaches_the_server() {
     }
 
     idle_for_four_minutes(&app, vm_id).await;
+    tokio::time::sleep(Duration::from_millis(1100)).await;
     connection.shutdown().await.unwrap();
     assert_eq!(connection.read(&mut [0; 1]).await.unwrap(), 0);
     let deadline = Instant::now() + Duration::from_secs(5);

@@ -1,7 +1,7 @@
 //! Calls to a VM's guest agent from the handlers of what runs in a guest:
 //! processes and files.
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use uuid::Uuid;
 
@@ -11,15 +11,16 @@ use crate::{
     grpc_client::NodeClient,
     guest::Guest,
     handlers::{Result, vm::suspend::awake},
-    model::{
-        hosts,
-        vms::{self, Vm},
-    },
+    model::vms::{self, RunningVm},
 };
+
+/// A call no longer than this isn't touched again as it ends: idle timeouts are
+/// whole seconds.
+const BRIEF: Duration = Duration::from_secs(1);
 
 /// How often `vm`'s activity is touched while a call to it runs: often enough,
 /// for its idle timeout, that it doesn't count as idle in the middle of one.
-fn activity_interval(vm: &Vm) -> Duration {
+fn activity_interval(vm: &RunningVm) -> Duration {
     const LONGEST: Duration = Duration::from_secs(15);
     vm.idle_timeout_secs.map_or(LONGEST, |secs| {
         // At least a second (`run` refuses less).
@@ -27,44 +28,47 @@ fn activity_interval(vm: &Vm) -> Duration {
     })
 }
 
-/// The guest agent of `vm`, which runs.
-async fn guest_of(env: &App, vm: Vm) -> Result<Guest> {
-    let host_id = vm
-        .host_id
-        .ok_or_else(|| Error::Conflict(format!("VM {} has no host", vm.id)))?;
-    let host = hosts::get_by_id(env.pool(), host_id)
-        .await?
-        .ok_or_else(|| Error::Conflict(format!("the host of VM {} is gone", vm.id)))?;
-    Ok(Guest {
-        vm_id: vm.id,
-        node: NodeClient::new(&host.address, host.port as u16),
-    })
-}
-
 /// The guest agent of a running VM, woken first if it is suspended
 /// ([`awake`]), and the VM's activity for as long as the call lasts.
 pub(super) async fn vm_guest(env: &App, vm_id: Uuid) -> Result<(Guest, Activity)> {
-    let vm = vms::get(env.pool(), vm_id).await?;
-    if !vm.guest_agent {
-        return Err(Error::UnprocessableEntity(format!(
-            "VM {vm_id} has no guest agent"
-        )));
-    }
-    let vm = awake(env, vm).await?;
-    let activity = Activity::start(env, &vm);
-    Ok((guest_of(env, vm).await?, activity))
+    let require_agent = |guest_agent| {
+        if guest_agent {
+            Ok(())
+        } else {
+            Err(Error::UnprocessableEntity(format!(
+                "VM {vm_id} has no guest agent"
+            )))
+        }
+    };
+    // Most calls are to a VM that runs, for which the touch is all they need of
+    // the database.
+    let vm = match vms::touch_running(env.pool(), vm_id).await? {
+        Some(vm) => vm,
+        None => {
+            let vm = vms::get(env.pool(), vm_id).await?;
+            require_agent(vm.guest_agent)?;
+            awake(env, vm).await?
+        }
+    };
+    require_agent(vm.guest_agent)?;
+    let guest = Guest {
+        vm_id,
+        node: NodeClient::new(&vm.node_address, vm.node_port as u16),
+    };
+    Ok((guest, Activity::start(env, &vm)))
 }
 
-/// A call to a VM's guest, as activity: touched when it starts ([`awake`]),
-/// while it runs and when it ends.
+/// A call to a VM's guest, as activity: touched when it starts ([`vm_guest`]),
+/// while it runs, and when it ends unless it was [`BRIEF`].
 pub(super) struct Activity {
     env: App,
     vm_id: Uuid,
+    started: Instant,
     ticker: tokio::task::JoinHandle<()>,
 }
 
 impl Activity {
-    fn start(env: &App, vm: &Vm) -> Self {
+    fn start(env: &App, vm: &RunningVm) -> Self {
         let vm_id = vm.id;
         let mut ticks = tokio::time::interval(activity_interval(vm));
         let ticker = tokio::spawn({
@@ -81,6 +85,7 @@ impl Activity {
         Activity {
             env: env.clone(),
             vm_id,
+            started: Instant::now(),
             ticker,
         }
     }
@@ -89,6 +94,9 @@ impl Activity {
 impl Drop for Activity {
     fn drop(&mut self) {
         self.ticker.abort();
+        if self.started.elapsed() <= BRIEF {
+            return;
+        }
         let env = self.env.clone();
         let vm_id = self.vm_id;
         tokio::spawn(async move { touch(&env, vm_id).await });

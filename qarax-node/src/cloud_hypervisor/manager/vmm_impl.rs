@@ -48,6 +48,14 @@ impl crate::vmm::VmmManager for VmManager {
         VmManager::list_vms(self).await
     }
 
+    fn vm_ids(&self) -> Vec<String> {
+        self.vms.ids()
+    }
+
+    fn has_vm(&self, vm_id: &str) -> bool {
+        self.vms.contains(vm_id)
+    }
+
     async fn snapshot_vm(
         &self,
         vm_id: &str,

@@ -359,6 +359,12 @@ def docker(*args, check=True) -> subprocess.CompletedProcess:
     )
 
 
+def bridge_exists(container, bridge_name):
+    """Whether the node in container has the bridge of a network."""
+    link = docker("exec", container, "ip", "link", "show", bridge_name, check=False)
+    return link.returncode == 0
+
+
 def node_has_vm(container, vm_id):
     """Whether the node in container has vm_id, running or not: it keeps the
     config of each of its VMs until the VM is deleted there."""
@@ -391,6 +397,21 @@ async def streamed_transitions(client, vm_name, query=""):
             reader.cancel()
             with contextlib.suppress(asyncio.CancelledError):
                 await reader
+
+
+# What streamed_transitions lists of a VM that its host interrupted, once it
+# runs again.
+RESTARTED = ["running→interrupted", "interrupted→pending", "pending→running"]
+
+
+async def wait_for_restart(transitions, timeout):
+    """Wait until a VM's `streamed_transitions` say that its host interrupted it
+    and that it runs again, and that nothing else happened to it."""
+    deadline = time.monotonic() + timeout
+    while len(transitions) < len(RESTARTED):
+        assert time.monotonic() < deadline, f"didn't restart: {transitions}"
+        await asyncio.sleep(1)
+    assert transitions == RESTARTED
 
 
 def compose(*args):

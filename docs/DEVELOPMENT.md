@@ -73,7 +73,7 @@ appliance ships the guest kernel and `CLOUDHV.fd`; the test layer adds the
 initramfs.
 
 In VM mode `run-local` stops the `qarax-node` container if it's running and
-marks `local-node` down, so new VMs land on `local-node-vm`.
+puts `local-node` into maintenance, so new VMs land on `local-node-vm`.
 
 `guest-ssh root@IP`, on either kind of node, reaches a test-initramfs VM.
 

@@ -36,13 +36,6 @@ die() {
 	exit 1
 }
 
-# ── Stack ────────────────────────────────────────────────────────────────────
-
-# curl wrapper for qarax API calls: adds the bearer token header.
-api_curl() {
-	curl -H "Authorization: Bearer ${QARAX_TOKEN}" "$@"
-}
-
 # ── CLI ──────────────────────────────────────────────────────────────────────
 
 # Print the path to the qarax CLI binary: the newest of the cargo debug/release

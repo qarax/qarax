@@ -41,7 +41,7 @@ mod instance_type;
 mod job;
 mod journal;
 mod lifecycle_hook;
-mod network;
+pub(crate) mod network;
 mod processes;
 mod scheduling;
 mod security_group;

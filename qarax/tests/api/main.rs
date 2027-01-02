@@ -11,6 +11,7 @@ mod audit_logs;
 mod auth;
 mod files;
 mod host_power;
+mod host_recovery;
 mod hosts;
 mod ingress;
 mod journal;

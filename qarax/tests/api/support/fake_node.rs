@@ -8,10 +8,11 @@
 //! ImportErofsImage with [`EROFS_PINNED_REF`], and keeps each CreateVM
 //! request, for what the control plane asks a node to boot, refusing it
 //! unless told to define VMs, which it boots only if told to, and each
-//! VM it is told to delete, which it may have forgotten. It says that no disk is locked, unless told to. It counts the
-//! connections it takes, and restarts, stops answering without closing them,
-//! or is cut off, when told to. Its guest agents answer each call with the
-//! next answer a test gave it ([`ForkingNode::answer_guest_call`]), and connect
+//! VM it is told to delete, which it may have forgotten. It attaches storage
+//! pools and networks, keeping their names, unless told to refuse them. It says
+//! that no disk is locked, unless told to. It counts the connections it takes,
+//! and restarts, stops answering without closing them, or is cut off, when told
+//! to. Its guest agents answer each call with the next answer a test gave it ([`ForkingNode::answer_guest_call`]), and connect
 //! to the server a test runs for them ([`ForkingNode::serve_in_guests`]).
 
 use std::collections::VecDeque;
@@ -71,6 +72,9 @@ pub struct ForkingNode {
     return_outcome: Arc<Mutex<Option<Outcome>>>,
     checkpoints: Arc<Mutex<Vec<node::SnapshotVmRequest>>>,
     policies: Arc<Mutex<Vec<node::SyncVmPolicyRequest>>>,
+    attachments: Arc<Mutex<Vec<String>>>,
+    refuses_attachments: Arc<AtomicBool>,
+    instance_id: Arc<Mutex<Uuid>>,
     connections: Arc<AtomicUsize>,
     frozen: Arc<AtomicBool>,
     defines_vms: Arc<AtomicBool>,
@@ -247,6 +251,7 @@ impl ForkingNode {
     /// Stop, closing its connections, as a node does when it restarts, and
     /// serve again on the same port a moment later.
     pub async fn restart(&self) {
+        self.restart_unnoticed();
         let Running { stop, server } = self.server.lock().unwrap().take().unwrap();
         stop.send(()).unwrap();
         server.await.unwrap();
@@ -256,6 +261,31 @@ impl ForkingNode {
                 .await
                 .unwrap(),
         );
+    }
+
+    /// Be another run of the node, as after a restart so quick that it answers
+    /// every probe.
+    pub fn restart_unnoticed(&self) {
+        *self.instance_id.lock().unwrap() = Uuid::new_v4();
+    }
+
+    /// The storage pools, by ID, and networks, by bridge, that it was asked to
+    /// attach, oldest first.
+    pub fn attachments(&self) -> Vec<String> {
+        self.attachments.lock().unwrap().clone()
+    }
+
+    /// Fail to attach storage pools and networks, or no longer.
+    pub fn refuse_attachments(&self, refuse: bool) {
+        self.refuses_attachments.store(refuse, Ordering::SeqCst);
+    }
+
+    fn attach(&self, name: String) -> Result<(), Status> {
+        self.attachments.lock().unwrap().push(name);
+        if self.refuses_attachments.load(Ordering::SeqCst) {
+            return Err(Status::internal("the node refuses it"));
+        }
+        Ok(())
     }
 
     /// Override the EROFS image byte SHA-256 returned by ImportErofsImage.
@@ -280,10 +310,20 @@ impl ForkingNode {
         self.boots_vms.store(true, Ordering::SeqCst);
     }
 
-    /// Have none of the VMs it is asked about or told to delete, as a node
-    /// that restarted and found its VMs' hypervisors dead.
+    /// Have none of the VMs it is asked about or told to stop or delete, but
+    /// for those it defined itself, as a node that restarted and found its
+    /// VMs' hypervisors dead.
     pub fn forget_vms(&self) {
         self.forgot_vms.store(true, Ordering::SeqCst);
+    }
+
+    fn check_has(&self, vm_id: &str) -> Result<(), Status> {
+        let defined = self.defines_vms.load(Ordering::SeqCst)
+            && self.created().iter().any(|vm| vm.vm_id == vm_id);
+        if self.forgot_vms.load(Ordering::SeqCst) && !defined {
+            return Err(Status::not_found(format!("VM {vm_id} not found")));
+        }
+        Ok(())
     }
 
     /// Fail the control plane's probe of whether it is up, and what it is told
@@ -499,6 +539,9 @@ pub async fn add_forking_node_at(app: &TestApp, name: &str, address: &str) -> (U
         return_outcome: Default::default(),
         checkpoints: Default::default(),
         policies: Default::default(),
+        attachments: Default::default(),
+        refuses_attachments: Default::default(),
+        instance_id: Arc::new(Mutex::new(Uuid::new_v4())),
         connections: Default::default(),
         frozen: Default::default(),
         defines_vms: Default::default(),
@@ -681,10 +724,7 @@ vm_service! {
             &self,
             request: Request<node::VmId>,
         ) -> Result<Response<node::VmState>, Status> {
-            if self.forgot_vms.load(Ordering::SeqCst) {
-                let vm_id = request.into_inner().id;
-                return Err(Status::not_found(format!("VM {vm_id} not found")));
-            }
+            self.check_has(&request.into_inner().id)?;
             if self.boots_vms.load(Ordering::SeqCst) {
                 return Ok(Response::new(node::VmState {
                     status: node::VmStatus::Running as i32,
@@ -692,6 +732,26 @@ vm_service! {
                 }));
             }
             Err(Status::unimplemented("get_vm_info"))
+        }
+
+        async fn list_vm_statuses(
+            &self,
+            _: Request<()>,
+        ) -> Result<Response<node::VmStatuses>, Status> {
+            // Until it forgets the VMs it was never asked to define, it has
+            // them but can't name them.
+            if !self.forgot_vms.load(Ordering::SeqCst) {
+                return Err(Status::unimplemented("list_vm_statuses"));
+            }
+            let status = if self.boots_vms.load(Ordering::SeqCst) {
+                node::VmStatus::Running
+            } else {
+                node::VmStatus::Created
+            };
+            let defined = self.created().into_iter();
+            Ok(Response::new(node::VmStatuses {
+                statuses: defined.map(|vm| (vm.vm_id, status as i32)).collect(),
+            }))
         }
 
         async fn is_disk_locked(
@@ -707,9 +767,12 @@ vm_service! {
             self.check_reachable()?;
             let vm_id = request.into_inner().id;
             self.deleted.lock().unwrap().push(vm_id.clone());
-            if self.forgot_vms.load(Ordering::SeqCst) {
-                return Err(Status::not_found(format!("VM {vm_id} not found")));
-            }
+            self.check_has(&vm_id)?;
+            Ok(Response::new(()))
+        }
+
+        async fn stop_vm(&self, request: Request<node::VmId>) -> Result<Response<()>, Status> {
+            self.check_has(&request.into_inner().id)?;
             Ok(Response::new(()))
         }
 
@@ -816,6 +879,7 @@ vm_service! {
                 architecture: "x86_64".to_string(),
                 erofs_image_boot: true,
                 migration_tls: false,
+                instance_id: self.instance_id.lock().unwrap().to_string(),
                 ..Default::default()
             }))
         }
@@ -852,6 +916,39 @@ vm_service! {
             Ok(Response::new(()))
         }
 
+        async fn attach_storage_pool(
+            &self,
+            request: Request<node::AttachStoragePoolRequest>,
+        ) -> Result<Response<node::AttachStoragePoolResponse>, Status> {
+            self.attach(request.into_inner().pool_id)?;
+            Ok(Response::new(node::AttachStoragePoolResponse {
+                success: true,
+                message: String::new(),
+            }))
+        }
+
+        async fn attach_network(
+            &self,
+            request: Request<node::AttachNetworkRequest>,
+        ) -> Result<Response<node::AttachNetworkResponse>, Status> {
+            self.attach(request.into_inner().bridge_name)?;
+            Ok(Response::new(node::AttachNetworkResponse::default()))
+        }
+
+        async fn sync_network_isolation(
+            &self,
+            _: Request<node::SyncNetworkIsolationRequest>,
+        ) -> Result<Response<()>, Status> {
+            Ok(Response::new(()))
+        }
+
+        async fn sync_vpc_overlays(
+            &self,
+            _: Request<node::SyncVpcOverlaysRequest>,
+        ) -> Result<Response<()>, Status> {
+            Ok(Response::new(()))
+        }
+
         async fn pause_vm(&self, _: Request<node::VmId>) -> Result<Response<()>, Status> {
             Ok(Response::new(()))
         }
@@ -877,7 +974,6 @@ vm_service! {
             Ok(Response::new(()))
         }
     }
-    stop_vm(node::VmId) -> ();
     delete_snapshot(node::DeleteSnapshotRequest) -> ();
     get_vm_counters(node::VmId) -> node::VmCounters;
     read_console_log(node::VmId) -> node::ConsoleLogResponse;
@@ -890,12 +986,8 @@ vm_service! {
     resize_vm(node::ResizeVmRequest) -> ();
     resize_disk(node::ResizeDiskRequest) -> ();
     probe_image_format(node::ProbeImageFormatRequest) -> node::ProbeImageFormatResponse;
-    attach_storage_pool(node::AttachStoragePoolRequest) -> node::AttachStoragePoolResponse;
     detach_storage_pool(node::DetachStoragePoolRequest) -> ();
-    attach_network(node::AttachNetworkRequest) -> node::AttachNetworkResponse;
     detach_network(node::DetachNetworkRequest) -> node::DetachNetworkResponse;
-    sync_network_isolation(node::SyncNetworkIsolationRequest) -> ();
-    sync_vpc_overlays(node::SyncVpcOverlaysRequest) -> ();
 }
 
 #[tonic::async_trait]
