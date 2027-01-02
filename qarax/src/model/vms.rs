@@ -308,6 +308,9 @@ impl From<VmRow> for Vm {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum VmOp {
     Start,
+    /// qarax's own start of a VM that its host interrupted. Not from any other
+    /// status: a user who stops the VM meanwhile wants it off.
+    Restart,
     Stop,
     ForceStop,
     Pause,
@@ -324,17 +327,25 @@ impl VmOp {
     pub fn allowed_from(self) -> &'static [VmStatus] {
         use VmStatus::*;
         match self {
-            VmOp::Start | VmOp::Restore => &[Created, Shutdown, Unknown],
-            VmOp::Stop | VmOp::Pause | VmOp::Resume => {
-                &[Unknown, Created, Running, Paused, Shutdown]
-            }
+            VmOp::Start | VmOp::Restore => &[Created, Interrupted, Shutdown, Unknown],
+            VmOp::Restart => &[Interrupted],
+            VmOp::Stop => &[Unknown, Created, Running, Paused, Interrupted, Shutdown],
+            VmOp::Pause | VmOp::Resume => &[Unknown, Created, Running, Paused, Shutdown],
             VmOp::ForceStop => &[
-                Unknown, Pending, Created, Running, Paused, Shutdown, Migrating, Committing,
+                Unknown,
+                Pending,
+                Created,
+                Running,
+                Paused,
+                Interrupted,
+                Shutdown,
+                Migrating,
+                Committing,
             ],
             VmOp::Suspend | VmOp::Checkpoint => &[Running],
             VmOp::Migrate => &[Running, Paused],
             VmOp::Commit => &[Created, Shutdown],
-            VmOp::Failover => &[Running, Paused, Unknown],
+            VmOp::Failover => &[Running, Paused, Interrupted, Unknown],
         }
     }
 
@@ -343,7 +354,9 @@ impl VmOp {
     /// the final one.
     pub fn target(self) -> VmStatus {
         match self {
-            VmOp::Start | VmOp::Restore | VmOp::Suspend | VmOp::Checkpoint => VmStatus::Pending,
+            VmOp::Start | VmOp::Restart | VmOp::Restore | VmOp::Suspend | VmOp::Checkpoint => {
+                VmStatus::Pending
+            }
             VmOp::Stop | VmOp::ForceStop => VmStatus::Shutdown,
             VmOp::Pause => VmStatus::Paused,
             VmOp::Resume => VmStatus::Running,
@@ -982,6 +995,13 @@ WHERE id = $1
     Ok(vm.into())
 }
 
+/// The ID of the VM named `name`.
+pub async fn id_by_name(pool: &PgPool, name: &str) -> Result<Uuid, sqlx::Error> {
+    sqlx::query_scalar!("SELECT id FROM vms WHERE name = $1", name)
+        .fetch_one(pool)
+        .await
+}
+
 /// Creates a VM row inside the given transaction. Used by the handler to roll back on node failure.
 pub async fn create_tx(
     tx: &mut Transaction<'_, Postgres>,
@@ -1023,9 +1043,17 @@ WHERE status = 'RUNNING'
 }
 
 /// Count now as the VM's last activity.
+///
+/// Doesn't wait for the touch to reach the disk, nor hold the VM's row until it
+/// does (`synchronous_commit`, for this statement's transaction): others see it
+/// at once, and a database that crashes within a second of it loses a second of
+/// idle time.
 pub async fn touch_activity(pool: &PgPool, vm_id: Uuid) -> Result<(), sqlx::Error> {
     sqlx::query!(
-        "UPDATE vms SET last_activity_at = NOW() WHERE id = $1",
+        r#"
+UPDATE vms SET last_activity_at = NOW()
+WHERE id = $1 AND set_config('synchronous_commit', 'off', TRUE) = 'off'
+        "#,
         vm_id
     )
     .execute(pool)
@@ -1033,23 +1061,40 @@ pub async fn touch_activity(pool: &PgPool, vm_id: Uuid) -> Result<(), sqlx::Erro
     Ok(())
 }
 
-/// Count now as the VM's last activity if it is running, and say whether it
-/// is. This and the idle reaper's [`claim_idle`] take turns on the VM's row:
-/// a touch after the claim finds the VM no longer running, and a claim after
-/// the touch finds it no longer idle.
-pub async fn touch_if_running(pool: &PgPool, vm_id: Uuid) -> Result<bool, sqlx::Error> {
-    let touched = sqlx::query!(
-        "UPDATE vms SET last_activity_at = NOW() WHERE id = $1 AND status = 'RUNNING'",
+/// A running VM, as a call to its guest needs it.
+pub struct RunningVm {
+    pub id: Uuid,
+    pub guest_agent: bool,
+    pub idle_timeout_secs: Option<i32>,
+    /// Where its host's node answers.
+    pub node_address: String,
+    pub node_port: i32,
+}
+
+/// Count now as the VM's last activity, as [`touch_activity`] does, if it is
+/// running on a host, and return it. This and the idle reaper's [`claim_idle`]
+/// take turns on the VM's row: a touch after the claim finds the VM no longer
+/// running, and a claim after the touch finds it no longer idle.
+pub async fn touch_running(pool: &PgPool, vm_id: Uuid) -> Result<Option<RunningVm>, sqlx::Error> {
+    sqlx::query_as!(
+        RunningVm,
+        r#"
+UPDATE vms SET last_activity_at = NOW()
+FROM hosts
+WHERE vms.id = $1 AND vms.status = 'RUNNING' AND hosts.id = vms.host_id
+  AND set_config('synchronous_commit', 'off', TRUE) = 'off'
+RETURNING vms.id, vms.config @> '{"guest_agent": true}' AS "guest_agent!", vms.idle_timeout_secs,
+          hosts.address AS node_address, hosts.port AS node_port
+        "#,
         vm_id
     )
-    .execute(pool)
-    .await?;
-    Ok(touched.rows_affected() == 1)
+    .fetch_optional(pool)
+    .await
 }
 
 /// Move VM `vm_id` from `RUNNING` to `PENDING`, for the idle reaper to
 /// suspend it, if it is still idle past its timeout, and say whether it did:
-/// a call to its guest may have touched it ([`touch_if_running`]) since the
+/// a call to its guest may have touched it ([`touch_running`]) since the
 /// reaper listed it.
 pub async fn claim_idle(pool: &PgPool, vm_id: Uuid) -> Result<bool, sqlx::Error> {
     let mut tx = pool.begin().await?;
@@ -1206,18 +1251,77 @@ pub struct ActiveVm {
     pub host_id: Uuid,
 }
 
-/// VMs the VM monitor reconciles against their node. VMs held by a job
-/// (`Pending`, `Migrating`, `Committing`) are left to that job, and a
-/// suspended VM's node has nothing of it running.
+/// VMs the VM monitor reconciles against their node: not those held by a job
+/// (`Pending`, `Migrating`, `Committing`), which are left to that job, nor
+/// those of which their node has nothing running.
 pub async fn list_active(pool: &PgPool) -> Result<Vec<ActiveVm>, sqlx::Error> {
     sqlx::query_as!(
         ActiveVm,
         r#"
 SELECT id, status AS "status: _", host_id AS "host_id!"
 FROM vms
-WHERE status NOT IN ('SHUTDOWN', 'UNKNOWN', 'PENDING', 'MIGRATING', 'COMMITTING', 'SUSPENDED')
+WHERE status IN ('CREATED', 'RUNNING', 'PAUSED')
   AND host_id IS NOT NULL
         "#
+    )
+    .fetch_all(pool)
+    .await
+}
+
+/// Move `vm` to `to`, which its host's node said of it, and return whether it
+/// did. Not if the VM's status changed since `vm` was read, which is newer, or
+/// its host, whose node then knows better.
+pub async fn record_reported(
+    pool: &PgPool,
+    vm: &ActiveVm,
+    to: VmStatus,
+) -> Result<bool, sqlx::Error> {
+    let mut tx = pool.begin().await?;
+    let still_there = sqlx::query_scalar!(
+        "SELECT id FROM vms WHERE id = $1 AND host_id = $2 FOR UPDATE",
+        vm.id,
+        vm.host_id
+    )
+    .fetch_optional(tx.as_mut())
+    .await?;
+    if still_there.is_none() {
+        return Ok(false);
+    }
+    let previous = transition_tx(&mut tx, vm.id, &[vm.status], to).await?;
+    tx.commit().await?;
+    if let Some(previous) = previous {
+        announce_transition(pool, vm.id, previous, to).await;
+    }
+    Ok(previous.is_some())
+}
+
+/// The VMs that `host_id` interrupted and that are to start again there, but
+/// for those that failed to within the last `retry_after_secs`. A template
+/// pool's VMs aren't: the pool replaces them.
+pub async fn list_to_restart(
+    pool: &PgPool,
+    host_id: Uuid,
+    retry_after_secs: f64,
+) -> Result<Vec<Uuid>, sqlx::Error> {
+    sqlx::query_scalar!(
+        r#"
+SELECT id
+FROM vms
+WHERE host_id = $1
+  AND status = 'INTERRUPTED'
+  AND NOT EXISTS (SELECT 1 FROM template_pool_members m WHERE m.vm_id = vms.id)
+  AND NOT EXISTS (
+      SELECT 1
+      FROM jobs
+      WHERE jobs.resource_id = vms.id
+        AND jobs.job_type = 'VM_START'
+        AND jobs.status = 'FAILED'
+        AND jobs.completed_at > NOW() - make_interval(secs => $2)
+  )
+ORDER BY name
+        "#,
+        host_id,
+        retry_after_secs
     )
     .fetch_all(pool)
     .await
@@ -1532,10 +1636,13 @@ mod db_tests {
     use serde_json::json;
 
     use super::{
-        VmStatus, claim_idle, create_tx, delete, get, set_idle_timeout, touch_if_running,
-        transition,
+        ActiveVm, VmStatus, claim_idle, create_tx, create_tx_with_status, delete, get,
+        list_to_restart, record_reported, set_idle_timeout, touch_running, transition,
+        update_host_id,
     };
     use crate::model::{
+        hosts::HostStatus,
+        jobs::{self, JobType, NewJob},
         storage_objects::{self, NewStorageObject, StorageObjectType},
         storage_pools::{self, NewStoragePool, StoragePoolType},
     };
@@ -1604,17 +1711,111 @@ mod db_tests {
         );
     }
 
+    /// A node that no longer has a VM says nothing about it once the VM is on
+    /// another host: started there again, it would run twice.
+    #[tokio::test]
+    async fn what_a_node_says_of_a_vm_that_moved_on_is_not_recorded() {
+        let db = TestDatabase::new().await;
+        let old = db.add_host("old", HostStatus::Up).await;
+        let new = db.add_host("new", HostStatus::Up).await;
+        let mut tx = db.pool.begin().await.unwrap();
+        let id = create_tx_with_status(&mut tx, &resolved_vm("vm"), Some(old), VmStatus::Running)
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+        let seen_on = |host_id| ActiveVm {
+            id,
+            status: VmStatus::Running,
+            host_id,
+        };
+
+        update_host_id(&db.pool, id, new).await.unwrap();
+        let recorded = async |host_id| {
+            record_reported(&db.pool, &seen_on(host_id), VmStatus::Interrupted)
+                .await
+                .unwrap()
+        };
+        assert!(!recorded(old).await);
+        assert_eq!(get(&db.pool, id).await.unwrap().status, VmStatus::Running);
+
+        assert!(recorded(new).await);
+        let status = get(&db.pool, id).await.unwrap().status;
+        assert_eq!(status, VmStatus::Interrupted);
+    }
+
+    /// The VMs a host interrupted start again there, but for one that just
+    /// failed to, which waits, and a template pool's, which the pool replaces.
+    #[tokio::test]
+    async fn a_host_restarts_the_vms_it_interrupted() {
+        let db = TestDatabase::new().await;
+        let host = db.add_host("host", HostStatus::Up).await;
+        let other = db.add_host("other", HostStatus::Up).await;
+        let add = async |name: &str, host_id, status| {
+            let mut tx = db.pool.begin().await.unwrap();
+            let id = create_tx_with_status(&mut tx, &resolved_vm(name), Some(host_id), status)
+                .await
+                .unwrap();
+            tx.commit().await.unwrap();
+            id
+        };
+        let fail_start = async |vm_id, ago: &str| {
+            let job = jobs::create(
+                &db.pool,
+                NewJob {
+                    job_type: JobType::VmStart,
+                    description: None,
+                    resource_id: Some(vm_id),
+                    resource_type: Some(jobs::resource_types::VM.to_string()),
+                },
+            )
+            .await
+            .unwrap();
+            jobs::mark_failed(&db.pool, job.id, "no").await.unwrap();
+            sqlx::query("UPDATE jobs SET completed_at = NOW() - $1::interval WHERE id = $2")
+                .bind(ago)
+                .bind(job.id)
+                .execute(&db.pool)
+                .await
+                .unwrap();
+        };
+        let interrupted = add("a-interrupted", host, VmStatus::Interrupted).await;
+        let failed_before = add("b-failed-before", host, VmStatus::Interrupted).await;
+        fail_start(failed_before, "3 minutes").await;
+        let just_failed = add("just-failed", host, VmStatus::Interrupted).await;
+        fail_start(just_failed, "1 minute").await;
+        let pooled = add("pooled", host, VmStatus::Interrupted).await;
+        sqlx::query(
+            "WITH template AS (INSERT INTO vm_templates (name) VALUES ('t') RETURNING id),
+                  pool AS (INSERT INTO template_pools (vm_template_id, min_ready)
+                           SELECT id, 1 FROM template RETURNING id)
+             INSERT INTO template_pool_members (template_pool_id, vm_id, status)
+             SELECT id, $1, 'READY' FROM pool",
+        )
+        .bind(pooled)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+        add("stopped", host, VmStatus::Shutdown).await;
+        add("elsewhere", other, VmStatus::Interrupted).await;
+
+        assert_eq!(
+            list_to_restart(&db.pool, host, 120.0).await.unwrap(),
+            [interrupted, failed_before]
+        );
+    }
+
     /// The idle reaper claims a VM idle past its timeout once, and not one a
     /// call to its guest touched after the reaper listed it; a touch after
     /// the claim finds the VM no longer running.
     #[tokio::test]
     async fn an_idle_vm_is_claimed_once_and_one_touched_since_is_not() {
         let db = TestDatabase::new().await;
+        let host = Some(db.add_host("host", HostStatus::Up).await);
         let mut tx = db.pool.begin().await.unwrap();
-        let idle = create_tx(&mut tx, &resolved_vm("idle"), None)
+        let idle = create_tx(&mut tx, &resolved_vm("idle"), host)
             .await
             .unwrap();
-        let used = create_tx(&mut tx, &resolved_vm("used"), None)
+        let used = create_tx(&mut tx, &resolved_vm("used"), host)
             .await
             .unwrap();
         tx.commit().await.unwrap();
@@ -1629,11 +1830,11 @@ mod db_tests {
             .await
             .unwrap();
 
-        assert!(touch_if_running(&db.pool, used).await.unwrap());
+        assert!(touch_running(&db.pool, used).await.unwrap().is_some());
         assert!(!claim_idle(&db.pool, used).await.unwrap());
         assert!(claim_idle(&db.pool, idle).await.unwrap());
         assert!(!claim_idle(&db.pool, idle).await.unwrap());
-        assert!(!touch_if_running(&db.pool, idle).await.unwrap());
+        assert!(touch_running(&db.pool, idle).await.unwrap().is_none());
 
         assert_eq!(get(&db.pool, idle).await.unwrap().status, VmStatus::Pending);
         assert_eq!(get(&db.pool, used).await.unwrap().status, VmStatus::Running);

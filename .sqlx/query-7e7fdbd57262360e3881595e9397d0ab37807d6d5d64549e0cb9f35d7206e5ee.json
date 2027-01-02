@@ -21,7 +21,8 @@
                 "PENDING",
                 "MIGRATING",
                 "COMMITTING",
-                "SUSPENDED"
+                "SUSPENDED",
+                "INTERRUPTED"
               ]
             }
           }

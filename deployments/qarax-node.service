@@ -1,7 +1,8 @@
 [Unit]
 Description=Qarax Node - Virtual Machine Manager
 Documentation=https://github.com/qarax/qarax
-After=network-online.target
+# Units stop in the reverse order: guests need their iSCSI disks to shut down.
+After=network-online.target iscsi-shutdown.service
 Wants=network-online.target
 
 [Service]
@@ -10,7 +11,9 @@ ExecStart=/usr/local/bin/qarax-node --port 50051 --mkfs-erofs-binary /usr/local/
 Restart=always
 RestartSec=5
 TimeoutStartSec=0
-TimeoutStopSec=30
+# VMs outlive a restart of the node. When the host shuts down, the node powers
+# their guests off before it exits: each has --graceful-stop-timeout-secs (30).
+TimeoutStopSec=90
 KillMode=process
 Delegate=yes
 TasksMax=infinity

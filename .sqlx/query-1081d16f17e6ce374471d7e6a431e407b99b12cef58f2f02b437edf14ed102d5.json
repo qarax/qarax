@@ -1,0 +1,28 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT attached_instance_id FROM hosts WHERE id = $1",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "attached_instance_id",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "hosts",
+            "name": "attached_instance_id"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      true
+    ]
+  },
+  "hash": "1081d16f17e6ce374471d7e6a431e407b99b12cef58f2f02b437edf14ed102d5"
+}

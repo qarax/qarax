@@ -10,6 +10,8 @@ use guest_protocol::{
     self as proto, ErrorKind, ErrorReply, FileInfo, Frame, FrameDecoder, FrameKind, Op,
 };
 use serde::de::DeserializeOwned;
+use tokio::io::{AsyncRead, AsyncWrite};
+use tokio_util::io::{ReaderStream, StreamReader};
 use uuid::Uuid;
 
 use crate::errors::Error;
@@ -18,7 +20,8 @@ use crate::grpc_client::{NodeClient, node::GuestCallOutput};
 /// How long a call may go with no bytes passing, past the wait it asks the
 /// agent for.
 const IDLE_MARGIN: Duration = Duration::from_secs(30);
-/// The agent sends a followed log's caller an empty frame at least this often.
+/// The agent sends the caller of a followed log or a connection an empty frame
+/// at least this often.
 const KEEPALIVE: Duration = Duration::from_secs(10);
 
 /// A VM whose guest agent qarax calls, and the node that runs it.
@@ -47,7 +50,8 @@ impl Guest {
         ),
         Error,
     > {
-        self.streamed(Op::Output(read), KEEPALIVE).await
+        self.streamed(Op::Output(read), futures::stream::empty(), KEEPALIVE)
+            .await
     }
 
     /// Read a regular file: what it is, then its bytes as they come.
@@ -61,8 +65,34 @@ impl Guest {
         ),
         Error,
     > {
-        self.streamed(Op::ReadFile(proto::FilePath { path }), Duration::ZERO)
-            .await
+        self.streamed(
+            Op::ReadFile(proto::FilePath { path }),
+            futures::stream::empty(),
+            Duration::ZERO,
+        )
+        .await
+    }
+
+    /// Connect to TCP port `port` on the guest's loopback. A connection the
+    /// guest breaks off fails a read, rather than end as one the server there
+    /// closed.
+    pub async fn connect(
+        &self,
+        port: u16,
+    ) -> Result<impl AsyncRead + AsyncWrite + Send + Unpin + use<>, Error> {
+        let (writer, written) = tokio::io::duplex(proto::MAX_DATA_FRAME);
+        let frames = ReaderStream::with_capacity(written, proto::MAX_DATA_FRAME)
+            .map(|bytes| {
+                let bytes = bytes.expect("reading from memory");
+                proto::encode_frame(FrameKind::Data, &bytes)
+            })
+            .chain(futures::stream::once(async {
+                proto::encode_frame(FrameKind::End, b"")
+            }));
+        let ((), bytes) = self
+            .streamed(Op::Connect(proto::Connect { port }), frames, KEEPALIVE)
+            .await?;
+        Ok(tokio::io::join(StreamReader::new(Box::pin(bytes)), writer))
     }
 
     /// Write `bytes` to a file as `write` asks. The file takes its place once
@@ -105,20 +135,22 @@ impl Guest {
         }
     }
 
-    /// Ask the agent for `op`, whose reply comes before bytes: the reply,
-    /// then the bytes as they come, to the agent's end frame.
-    async fn streamed<T: DeserializeOwned>(
+    /// Ask the agent for `op`, sending `more` after its request, whose reply
+    /// comes before bytes: the reply, then the bytes as they come, to the
+    /// agent's end frame.
+    async fn streamed<T: DeserializeOwned, M: Stream<Item = Vec<u8>> + Send + 'static>(
         &self,
         op: Op,
+        more: M,
         wait: Duration,
     ) -> Result<
         (
             T,
-            impl Stream<Item = Result<Bytes, std::io::Error>> + use<T>,
+            impl Stream<Item = Result<Bytes, std::io::Error>> + use<T, M>,
         ),
         Error,
     > {
-        let mut answer = self.open(op, futures::stream::empty(), wait).await?;
+        let mut answer = self.open(op, more, wait).await?;
         let reply = answer.reply().await?;
         let bytes = futures::stream::unfold(Some(answer), |answer| async move {
             let mut answer = answer?;

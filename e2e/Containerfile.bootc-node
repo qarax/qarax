@@ -57,7 +57,7 @@ RUN mkdir -p /etc/systemd/system/qarax-node.service.d && \
 # The container node's test initramfs, the default boot of VMs on the local and
 # e2e stacks (VM_INITRAMFS), and guest-ssh with the key its dropbear trusts. In
 # /usr so bootc switch carries them; the link puts the initramfs where the
-# control plane's default points, next to the appliance's vmlinux links.
+# control plane's default points, next to the appliance's vmlinux link.
 COPY --from=test-initramfs /test-initramfs.gz /usr/lib/qarax/images/test-initramfs.gz
 COPY --from=test-initramfs /root/.ssh/id_rsa.openssh /usr/lib/qarax/test-ssh/id_rsa
 RUN chmod 600 /usr/lib/qarax/test-ssh/id_rsa && \

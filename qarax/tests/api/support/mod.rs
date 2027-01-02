@@ -89,11 +89,16 @@ pub fn node_server_tls() -> tonic::transport::ServerTlsConfig {
     node_server_tls_for("127.0.0.1")
 }
 
+/// The domain of every test app's ingress.
+pub const INGRESS_DOMAIN: &str = "vms.test";
+
 pub struct TestApp {
     /// The API's base URL (`/v1` on the server).
     pub address: String,
     /// The server's root, for the unversioned routes (`/`, the API docs).
     pub root: String,
+    /// Where the ingress for [`INGRESS_DOMAIN`] listens, as `host:port`.
+    pub ingress: String,
     /// Pool for direct database access from the test.
     pub pool: PgPool,
     db_name: String,
@@ -153,6 +158,20 @@ pub async fn spawn_app_with_ha_every_second() -> TestApp {
     .await
 }
 
+/// Spawns the control plane, with authentication disabled, which asks the
+/// hosts' nodes how they are every second.
+pub async fn spawn_app_probing_every_second() -> TestApp {
+    spawn(
+        AuthSettings {
+            enabled: false,
+            tokens: vec![],
+        },
+        PgPoolOptions::new(),
+        |configuration| configuration.scheduling.probe_interval_seconds = 1,
+    )
+    .await
+}
+
 /// Spawns the control plane, with authentication disabled, on a pool of one
 /// database connection, for requests that must not hold one and wait for
 /// another: they fail when the pool gives up waiting, after 5 s.
@@ -181,6 +200,9 @@ async fn spawn(auth: AuthSettings, app_pool: PgPoolOptions, tune: fn(&mut Settin
     listener.set_nonblocking(true).unwrap();
     let root = format!("http://{}", listener.local_addr().unwrap());
     let address = format!("{root}/v1");
+    let ingress_listener = StdTcpListener::bind("127.0.0.1:0").expect("Failed to bind random port");
+    ingress_listener.set_nonblocking(true).unwrap();
+    let ingress = ingress_listener.local_addr().unwrap().to_string();
 
     // The app gets its own runtime, pool and listener. If it shared the test's
     // runtime, TestApp::drop (which blocks that runtime) could stall one of its
@@ -199,8 +221,10 @@ async fn spawn(auth: AuthSettings, app_pool: PgPoolOptions, tune: fn(&mut Settin
                 .await
                 .expect("Failed to connect to Postgres");
             let listener = tokio::net::TcpListener::from_std(listener).unwrap();
+            let ingress_listener = tokio::net::TcpListener::from_std(ingress_listener).unwrap();
             let server = run(
                 listener,
+                Some((ingress_listener, INGRESS_DOMAIN.to_string())),
                 app_pool,
                 database,
                 configuration.vm_defaults,
@@ -228,6 +252,7 @@ async fn spawn(auth: AuthSettings, app_pool: PgPoolOptions, tune: fn(&mut Settin
     TestApp {
         address,
         root,
+        ingress,
         pool,
         db_name: configuration.database.name,
         app: Some(AppThread { shutdown, handle }),
@@ -326,6 +351,25 @@ pub async fn create_vm(client: &reqwest::Client, address: &str, body: serde_json
         .unwrap();
     assert_eq!(res.status(), StatusCode::CREATED, "VM creation failed");
     res.json().await.unwrap()
+}
+
+/// Forces a host's status in the database, for those that only qarax sets.
+pub async fn set_host_status(app: &TestApp, host_id: Uuid, status: &str) {
+    sqlx::query("UPDATE hosts SET status = $1::host_status WHERE id = $2")
+        .bind(status)
+        .bind(host_id)
+        .execute(&app.pool)
+        .await
+        .unwrap();
+}
+
+/// A host's status, as the database has it.
+pub async fn host_status(app: &TestApp, host_id: Uuid) -> String {
+    sqlx::query_scalar("SELECT status::text FROM hosts WHERE id = $1")
+        .bind(host_id)
+        .fetch_one(&app.pool)
+        .await
+        .unwrap()
 }
 
 /// Sets the memory a host has, as its node would report it.

@@ -1,5 +1,7 @@
-use std::{future::IntoFuture, path::PathBuf};
-use tokio::net::TcpListener;
+use std::{future::IntoFuture, net::SocketAddr, path::PathBuf};
+
+use axum::serve::ListenerExt;
+use tokio::net::{TcpListener, TcpStream};
 
 use sqlx::PgPool;
 
@@ -9,12 +11,15 @@ use crate::{
         AuthSettings, DatabaseSettings, HaSettings, ImageSettings, SchedulingSettings,
         SuspendSettings, VmDefaultsSettings, VmRunSettings,
     },
-    handlers::app,
+    handlers::{app, ingress},
 };
 
+/// Serve the API on `listener` and, with `ingress_at`, the ingress on another
+/// listener for a domain's hostnames.
 #[allow(clippy::too_many_arguments)]
 pub async fn run(
     listener: TcpListener,
+    ingress_at: Option<(TcpListener, String)>,
     db_pool: PgPool,
     database: DatabaseSettings,
     vm_defaults: VmDefaultsSettings,
@@ -74,7 +79,21 @@ pub async fn run(
         a.clone(),
     ));
 
+    if let Some((listener, domain)) = ingress_at {
+        let ingress =
+            ingress::router(a.clone(), &domain).into_make_service_with_connect_info::<SocketAddr>();
+        tokio::spawn(axum::serve(listener.tap_io(send_at_once), ingress).into_future());
+    }
+
     let app = app(a, &ui_dir);
-    let server = axum::serve(listener, app);
+    let server = axum::serve(listener.tap_io(send_at_once), app);
     Ok(server)
+}
+
+/// Have what is streamed over a connection, a command's output or a WebSocket's
+/// frames, go out as it comes.
+fn send_at_once(connection: &mut TcpStream) {
+    if let Err(e) = connection.set_nodelay(true) {
+        tracing::warn!(error = %e, "Failed to set TCP_NODELAY on a connection");
+    }
 }

@@ -2,7 +2,7 @@ use axum::{
     body::Body,
     extract::State,
     http::{
-        HeaderMap, Request,
+        HeaderMap, HeaderName, Request,
         header::{AUTHORIZATION, SEC_WEBSOCKET_PROTOCOL},
     },
     middleware::Next,
@@ -16,6 +16,23 @@ use crate::{App, errors::Error};
 /// upgrade request, as browsers can't: `qarax.bearer.<hex of the token>`.
 /// Hex because a subprotocol name allows only some ASCII characters.
 pub const TOKEN_PROTOCOL_PREFIX: &str = "qarax.bearer.";
+
+/// The header with the API token of a request to the ingress
+/// ([`crate::handlers::ingress`]), whose Authorization header is for the
+/// server in the guest.
+pub const INGRESS_TOKEN: HeaderName = HeaderName::from_static("x-qarax-token");
+
+/// Take the API token out of the headers of a request to the ingress, so that
+/// the guest never sees it, and say whether the request may pass.
+pub fn admit_to_ingress(env: &App, headers: &mut HeaderMap) -> bool {
+    let token = headers.remove(INGRESS_TOKEN);
+    let auth = env.auth();
+    !auth.enabled
+        || token
+            .as_ref()
+            .and_then(|token| token.to_str().ok())
+            .is_some_and(|token| auth.tokens.iter().any(|valid| valid == token))
+}
 
 /// Paths that remain reachable without an API token: the health check, the
 /// API docs and the UI's files (the UI asks for a token itself).

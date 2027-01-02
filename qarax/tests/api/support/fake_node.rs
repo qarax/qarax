@@ -8,10 +8,12 @@
 //! ImportErofsImage with [`EROFS_PINNED_REF`], and keeps each CreateVM
 //! request, for what the control plane asks a node to boot, refusing it
 //! unless told to define VMs, which it boots only if told to, and each
-//! VM it is told to delete, which it may have forgotten. It says that no disk is locked, unless told to. It counts the
-//! connections it takes, and restarts, stops answering without closing them,
-//! or is cut off, when told to. Its guest agents answer each call with the
-//! next answer a test gave it ([`ForkingNode::answer_guest_call`]).
+//! VM it is told to delete, which it may have forgotten. It attaches storage
+//! pools and networks, keeping their names, unless told to refuse them. It says
+//! that no disk is locked, unless told to. It counts the connections it takes,
+//! and restarts, stops answering without closing them, or is cut off, when told
+//! to. Its guest agents answer each call with the next answer a test gave it ([`ForkingNode::answer_guest_call`]), and connect
+//! to the server a test runs for them ([`ForkingNode::serve_in_guests`]).
 
 use std::collections::VecDeque;
 use std::io;
@@ -30,7 +32,7 @@ use qarax::grpc_client::node::{
     return_suspended_vm_response::Outcome,
     vm_service_server::{VmService, VmServiceServer},
 };
-use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
@@ -70,6 +72,9 @@ pub struct ForkingNode {
     return_outcome: Arc<Mutex<Option<Outcome>>>,
     checkpoints: Arc<Mutex<Vec<node::SnapshotVmRequest>>>,
     policies: Arc<Mutex<Vec<node::SyncVmPolicyRequest>>>,
+    attachments: Arc<Mutex<Vec<String>>>,
+    refuses_attachments: Arc<AtomicBool>,
+    instance_id: Arc<Mutex<Uuid>>,
     connections: Arc<AtomicUsize>,
     frozen: Arc<AtomicBool>,
     defines_vms: Arc<AtomicBool>,
@@ -89,6 +94,8 @@ struct GuestAgent {
     /// Each with how long the agent takes to give it.
     answers: VecDeque<(Duration, Vec<u8>)>,
     calls: Vec<GuestCall>,
+    /// What listens on every port of every guest.
+    server: Option<std::net::SocketAddr>,
 }
 
 /// A call a guest agent took: the VM, its request, and the bytes of a file
@@ -226,6 +233,11 @@ impl ForkingNode {
         self.guest.lock().unwrap().answers.push_back((delay, bytes));
     }
 
+    /// Have `server` listen on every port of its guests.
+    pub fn serve_in_guests(&self, server: std::net::SocketAddr) {
+        self.guest.lock().unwrap().server = Some(server);
+    }
+
     /// The guest calls it has passed on, oldest first.
     pub fn guest_calls(&self) -> Vec<GuestCall> {
         self.guest.lock().unwrap().calls.clone()
@@ -239,6 +251,7 @@ impl ForkingNode {
     /// Stop, closing its connections, as a node does when it restarts, and
     /// serve again on the same port a moment later.
     pub async fn restart(&self) {
+        self.restart_unnoticed();
         let Running { stop, server } = self.server.lock().unwrap().take().unwrap();
         stop.send(()).unwrap();
         server.await.unwrap();
@@ -248,6 +261,31 @@ impl ForkingNode {
                 .await
                 .unwrap(),
         );
+    }
+
+    /// Be another run of the node, as after a restart so quick that it answers
+    /// every probe.
+    pub fn restart_unnoticed(&self) {
+        *self.instance_id.lock().unwrap() = Uuid::new_v4();
+    }
+
+    /// The storage pools, by ID, and networks, by bridge, that it was asked to
+    /// attach, oldest first.
+    pub fn attachments(&self) -> Vec<String> {
+        self.attachments.lock().unwrap().clone()
+    }
+
+    /// Fail to attach storage pools and networks, or no longer.
+    pub fn refuse_attachments(&self, refuse: bool) {
+        self.refuses_attachments.store(refuse, Ordering::SeqCst);
+    }
+
+    fn attach(&self, name: String) -> Result<(), Status> {
+        self.attachments.lock().unwrap().push(name);
+        if self.refuses_attachments.load(Ordering::SeqCst) {
+            return Err(Status::internal("the node refuses it"));
+        }
+        Ok(())
     }
 
     /// Override the EROFS image byte SHA-256 returned by ImportErofsImage.
@@ -272,10 +310,20 @@ impl ForkingNode {
         self.boots_vms.store(true, Ordering::SeqCst);
     }
 
-    /// Have none of the VMs it is asked about or told to delete, as a node
-    /// that restarted and found its VMs' hypervisors dead.
+    /// Have none of the VMs it is asked about or told to stop or delete, but
+    /// for those it defined itself, as a node that restarted and found its
+    /// VMs' hypervisors dead.
     pub fn forget_vms(&self) {
         self.forgot_vms.store(true, Ordering::SeqCst);
+    }
+
+    fn check_has(&self, vm_id: &str) -> Result<(), Status> {
+        let defined = self.defines_vms.load(Ordering::SeqCst)
+            && self.created().iter().any(|vm| vm.vm_id == vm_id);
+        if self.forgot_vms.load(Ordering::SeqCst) && !defined {
+            return Err(Status::not_found(format!("VM {vm_id} not found")));
+        }
+        Ok(())
     }
 
     /// Fail the control plane's probe of whether it is up, and what it is told
@@ -350,6 +398,56 @@ impl ForkingNode {
         });
         *self.server.lock().unwrap() = Some(Running { stop, server });
     }
+}
+
+/// The next bytes of a guest call from its caller; None once it has sent all.
+async fn next_data(
+    input: &mut tonic::Streaming<node::GuestCallInput>,
+) -> Result<Option<Vec<u8>>, Status> {
+    match input.message().await?.map(|message| message.input) {
+        Some(Some(guest_call_input::Input::Data(data))) => Ok(Some(data)),
+        Some(_) => Err(Status::invalid_argument("a call opens once")),
+        None => Ok(None),
+    }
+}
+
+/// A guest agent's connection to `server` for a caller that sent `early` after
+/// its request, and goes on in `input`: what the agent sends the caller.
+async fn connect(
+    server: std::net::SocketAddr,
+    early: Vec<u8>,
+    mut input: tonic::Streaming<node::GuestCallInput>,
+) -> Pin<Box<dyn Stream<Item = Result<node::GuestCallOutput, Status>> + Send>> {
+    let (mut from_server, mut to_server) = TcpStream::connect(server).await.unwrap().into_split();
+    let sending = tokio::spawn(async move {
+        let mut frames = FrameDecoder::default();
+        frames.push(&early);
+        loop {
+            while let Some(frame) = frames.next_frame().unwrap() {
+                match frame.kind {
+                    FrameKind::Data => to_server.write_all(&frame.payload).await.unwrap(),
+                    FrameKind::End => to_server.shutdown().await.unwrap(),
+                    kind => panic!("a {kind:?} frame from the caller"),
+                }
+            }
+            match next_data(&mut input).await {
+                Ok(Some(data)) => frames.push(&data),
+                _ => break,
+            }
+        }
+    });
+    Box::pin(async_stream::stream! {
+        let output = |data| Ok(node::GuestCallOutput { data });
+        yield output(encode_frame(FrameKind::Reply, b"null"));
+        let mut buf = vec![0; 4096];
+        while let Ok(read @ 1..) = from_server.read(&mut buf).await {
+            // With a keepalive before each, as when the server is slow.
+            yield output(encode_frame(FrameKind::Data, b""));
+            yield output(encode_frame(FrameKind::Data, &buf[..read]));
+        }
+        yield output(encode_frame(FrameKind::End, b""));
+        sending.abort();
+    })
 }
 
 /// A connection of the node's, which stalls once the node is frozen.
@@ -441,6 +539,9 @@ pub async fn add_forking_node_at(app: &TestApp, name: &str, address: &str) -> (U
         return_outcome: Default::default(),
         checkpoints: Default::default(),
         policies: Default::default(),
+        attachments: Default::default(),
+        refuses_attachments: Default::default(),
+        instance_id: Arc::new(Mutex::new(Uuid::new_v4())),
         connections: Default::default(),
         frozen: Default::default(),
         defines_vms: Default::default(),
@@ -505,17 +606,41 @@ vm_service! {
             else {
                 return Err(Status::invalid_argument("a call starts with its open"));
             };
-            // All the caller sends, which ends before the agent answers.
             let mut sent = Vec::new();
-            while let Some(message) = input.message().await? {
-                let Some(guest_call_input::Input::Data(data)) = message.input else {
-                    return Err(Status::invalid_argument("a call opens once"));
+            let newline = loop {
+                let Some(data) = next_data(&mut input).await? else {
+                    return Err(Status::invalid_argument("a call's request follows its open"));
                 };
                 sent.extend(data);
-            }
-            let Some(newline) = sent.iter().position(|&byte| byte == b'\n') else {
-                return Err(Status::invalid_argument("a call's request follows its open"));
+                if let Some(newline) = sent.iter().position(|&byte| byte == b'\n') {
+                    break newline;
+                }
             };
+            let request: serde_json::Value = serde_json::from_slice(&sent[..newline]).unwrap();
+            if request["op"] == "connect" {
+                let server = {
+                    let mut guest = self.guest.lock().unwrap();
+                    guest.calls.push(GuestCall {
+                        vm_id: open.vm_id,
+                        request,
+                        upload: vec![],
+                        upload_ended: false,
+                    });
+                    guest.server
+                };
+                let early = sent.split_off(newline + 1);
+                return Ok(Response::new(match server {
+                    Some(server) => connect(server, early, input).await,
+                    None => {
+                        let data = agent_error("refused");
+                        Box::pin(futures::stream::iter([Ok(node::GuestCallOutput { data })]))
+                    }
+                }));
+            }
+            // All else the caller sends, which ends before the agent answers.
+            while let Some(data) = next_data(&mut input).await? {
+                sent.extend(data);
+            }
             let mut frames = FrameDecoder::default();
             frames.push(&sent[newline + 1..]);
             let (mut upload, mut upload_ended) = (Vec::new(), false);
@@ -530,7 +655,7 @@ vm_service! {
                 let mut guest = self.guest.lock().unwrap();
                 guest.calls.push(GuestCall {
                     vm_id: open.vm_id,
-                    request: serde_json::from_slice(&sent[..newline]).unwrap(),
+                    request,
                     upload,
                     upload_ended,
                 });
@@ -599,10 +724,7 @@ vm_service! {
             &self,
             request: Request<node::VmId>,
         ) -> Result<Response<node::VmState>, Status> {
-            if self.forgot_vms.load(Ordering::SeqCst) {
-                let vm_id = request.into_inner().id;
-                return Err(Status::not_found(format!("VM {vm_id} not found")));
-            }
+            self.check_has(&request.into_inner().id)?;
             if self.boots_vms.load(Ordering::SeqCst) {
                 return Ok(Response::new(node::VmState {
                     status: node::VmStatus::Running as i32,
@@ -610,6 +732,26 @@ vm_service! {
                 }));
             }
             Err(Status::unimplemented("get_vm_info"))
+        }
+
+        async fn list_vm_statuses(
+            &self,
+            _: Request<()>,
+        ) -> Result<Response<node::VmStatuses>, Status> {
+            // Until it forgets the VMs it was never asked to define, it has
+            // them but can't name them.
+            if !self.forgot_vms.load(Ordering::SeqCst) {
+                return Err(Status::unimplemented("list_vm_statuses"));
+            }
+            let status = if self.boots_vms.load(Ordering::SeqCst) {
+                node::VmStatus::Running
+            } else {
+                node::VmStatus::Created
+            };
+            let defined = self.created().into_iter();
+            Ok(Response::new(node::VmStatuses {
+                statuses: defined.map(|vm| (vm.vm_id, status as i32)).collect(),
+            }))
         }
 
         async fn is_disk_locked(
@@ -625,9 +767,12 @@ vm_service! {
             self.check_reachable()?;
             let vm_id = request.into_inner().id;
             self.deleted.lock().unwrap().push(vm_id.clone());
-            if self.forgot_vms.load(Ordering::SeqCst) {
-                return Err(Status::not_found(format!("VM {vm_id} not found")));
-            }
+            self.check_has(&vm_id)?;
+            Ok(Response::new(()))
+        }
+
+        async fn stop_vm(&self, request: Request<node::VmId>) -> Result<Response<()>, Status> {
+            self.check_has(&request.into_inner().id)?;
             Ok(Response::new(()))
         }
 
@@ -734,6 +879,7 @@ vm_service! {
                 architecture: "x86_64".to_string(),
                 erofs_image_boot: true,
                 migration_tls: false,
+                instance_id: self.instance_id.lock().unwrap().to_string(),
                 ..Default::default()
             }))
         }
@@ -770,6 +916,39 @@ vm_service! {
             Ok(Response::new(()))
         }
 
+        async fn attach_storage_pool(
+            &self,
+            request: Request<node::AttachStoragePoolRequest>,
+        ) -> Result<Response<node::AttachStoragePoolResponse>, Status> {
+            self.attach(request.into_inner().pool_id)?;
+            Ok(Response::new(node::AttachStoragePoolResponse {
+                success: true,
+                message: String::new(),
+            }))
+        }
+
+        async fn attach_network(
+            &self,
+            request: Request<node::AttachNetworkRequest>,
+        ) -> Result<Response<node::AttachNetworkResponse>, Status> {
+            self.attach(request.into_inner().bridge_name)?;
+            Ok(Response::new(node::AttachNetworkResponse::default()))
+        }
+
+        async fn sync_network_isolation(
+            &self,
+            _: Request<node::SyncNetworkIsolationRequest>,
+        ) -> Result<Response<()>, Status> {
+            Ok(Response::new(()))
+        }
+
+        async fn sync_vpc_overlays(
+            &self,
+            _: Request<node::SyncVpcOverlaysRequest>,
+        ) -> Result<Response<()>, Status> {
+            Ok(Response::new(()))
+        }
+
         async fn pause_vm(&self, _: Request<node::VmId>) -> Result<Response<()>, Status> {
             Ok(Response::new(()))
         }
@@ -795,7 +974,6 @@ vm_service! {
             Ok(Response::new(()))
         }
     }
-    stop_vm(node::VmId) -> ();
     delete_snapshot(node::DeleteSnapshotRequest) -> ();
     get_vm_counters(node::VmId) -> node::VmCounters;
     read_console_log(node::VmId) -> node::ConsoleLogResponse;
@@ -808,12 +986,8 @@ vm_service! {
     resize_vm(node::ResizeVmRequest) -> ();
     resize_disk(node::ResizeDiskRequest) -> ();
     probe_image_format(node::ProbeImageFormatRequest) -> node::ProbeImageFormatResponse;
-    attach_storage_pool(node::AttachStoragePoolRequest) -> node::AttachStoragePoolResponse;
     detach_storage_pool(node::DetachStoragePoolRequest) -> ();
-    attach_network(node::AttachNetworkRequest) -> node::AttachNetworkResponse;
     detach_network(node::DetachNetworkRequest) -> node::DetachNetworkResponse;
-    sync_network_isolation(node::SyncNetworkIsolationRequest) -> ();
-    sync_vpc_overlays(node::SyncVpcOverlaysRequest) -> ();
 }
 
 #[tonic::async_trait]

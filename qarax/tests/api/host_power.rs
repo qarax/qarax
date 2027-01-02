@@ -16,8 +16,8 @@ use tempfile::NamedTempFile;
 use uuid::Uuid;
 
 use crate::support::{
-    TestApp, add_up_host, fake_node::add_forking_node, running_vm, spawn_app,
-    spawn_app_with_ha_every_second,
+    TestApp, add_up_host, fake_node::add_forking_node, host_status, running_vm, set_host_status,
+    spawn_app, spawn_app_with_ha_every_second,
 };
 
 const SYSTEM: &str = "/redfish/v1/Systems/1";
@@ -168,24 +168,6 @@ async fn ha_vm(app: &TestApp, host_id: Uuid) -> Uuid {
     vm_id
 }
 
-async fn mark_down(app: &TestApp, host_id: Uuid) {
-    let res = reqwest::Client::new()
-        .patch(format!("{}/hosts/{host_id}", app.address))
-        .json(&json!({"status": "down"}))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(res.status(), StatusCode::OK);
-}
-
-async fn status(app: &TestApp, host_id: Uuid) -> String {
-    sqlx::query_scalar("SELECT status::text FROM hosts WHERE id = $1")
-        .bind(host_id)
-        .fetch_one(&app.pool)
-        .await
-        .unwrap()
-}
-
 async fn failovers(app: &TestApp, vm_id: Uuid) -> i64 {
     sqlx::query_scalar(
         "SELECT COUNT(*) FROM jobs WHERE resource_id = $1 AND job_type = 'VM_FAILOVER'",
@@ -207,7 +189,7 @@ async fn a_down_host_is_powered_off_before_its_ha_vms_fail_over() {
     let vm_id = ha_vm(&app, host_id).await;
     let (_, node) = add_forking_node(&app, "target").await;
     node.define_vms();
-    mark_down(&app, host_id).await;
+    set_host_status(&app, host_id, "DOWN").await;
 
     let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
     while failovers(&app, vm_id).await == 0 {
@@ -222,7 +204,7 @@ async fn a_down_host_is_powered_off_before_its_ha_vms_fail_over() {
         "failed over from a host still going off"
     );
     assert_eq!(controller.resets(), [json!({"ResetType": "ForceOff"})]);
-    assert_eq!(status(&app, host_id).await, "FENCED");
+    assert_eq!(host_status(&app, host_id).await, "FENCED");
 }
 
 /// A host whose controller doesn't power it off stays down, its HA VMs on it.
@@ -239,8 +221,8 @@ async fn a_host_that_stays_on_is_not_fenced() {
     let refused = powered_host(&app, "refused", &refusing).await;
     let vm_id = ha_vm(&app, refused).await;
     add_forking_node(&app, "target").await;
-    mark_down(&app, without_ha).await;
-    mark_down(&app, refused).await;
+    set_host_status(&app, without_ha, "DOWN").await;
+    set_host_status(&app, refused, "DOWN").await;
 
     // It is tried again, so a whole round has gone by.
     let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
@@ -251,9 +233,9 @@ async fn a_host_that_stays_on_is_not_fenced() {
         );
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
-    assert_eq!(status(&app, refused).await, "DOWN");
+    assert_eq!(host_status(&app, refused).await, "DOWN");
     assert_eq!(failovers(&app, vm_id).await, 0);
-    assert_eq!(status(&app, without_ha).await, "DOWN");
+    assert_eq!(host_status(&app, without_ha).await, "DOWN");
     assert_eq!(unwanted.resets(), Vec::<Value>::new());
 }
 

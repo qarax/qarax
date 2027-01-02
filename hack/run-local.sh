@@ -190,16 +190,16 @@ start_services() {
 }
 
 # Each mode has one node: stop the other mode's node (SERVICE) if an earlier
-# run left it up, and mark its host down so nothing gets scheduled there.
+# run left it up, and put its host into maintenance so nothing gets scheduled
+# there. This mode's setup_host.sh takes its own host out of it again.
 stop_other_node() {
 	local service="$1" id
 	[[ -n "$("${COMPOSE[@]}" --profile '*' ps -q "$service" 2>/dev/null)" ]] || return 0
 	"${COMPOSE[@]}" --profile '*' stop "$service"
 	id=$(qarax host list -o json | jq -r --arg a "$service" '.[] | select(.address == $a and .status == "up") | .id')
 	[[ -n "$id" ]] || return 0
-	api_curl -fsS -X PATCH "${SERVER}/v1/hosts/${id}" -H "Content-Type: application/json" \
-		-d '{"status":"down"}' >/dev/null
-	warn "Stopped ${service} and marked its host DOWN; this mode's node is ${NODE_SERVICE}."
+	qarax host maintenance enter "$id" >/dev/null
+	warn "Stopped ${service} and put its host into maintenance; this mode's node is ${NODE_SERVICE}."
 }
 
 print_summary() {

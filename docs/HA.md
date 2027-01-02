@@ -23,6 +23,18 @@ A host that was only cut off may have kept a copy of a VM that moved on, or
 that was deleted meanwhile. qarax removes it as soon as the host answers again,
 whatever the host's status, and places the VM there again only after that.
 
+A `down` host comes back by itself: once its node answers, qarax attaches its
+storage pools and networks, and then marks it `up`. If one can't be attached,
+such as an NFS export that is still gone, the host stays `down` and qarax tries
+again every `scheduling.probe_interval_seconds` (30). `qarax host init HOST`
+tries at once and says what is wrong. A `fenced` host waits for that command.
+
+Then the VMs that ran on it start again, whether they are HA VMs or not. Once
+the node answers that it no longer has a VM that ran, the VM is `interrupted`,
+until its host is `up` and it runs again. One that doesn't start is tried again
+every two minutes. Stop an `interrupted` VM to keep it off. VMs of a template
+pool are replaced instead, and suspended ones stay suspended.
+
 ## Power a host off
 
 qarax powers a dead host off through the Redfish API of its management

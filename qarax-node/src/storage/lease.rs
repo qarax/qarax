@@ -281,6 +281,12 @@ mod tests {
         async fn list_vms(&self) -> Vec<VmState> {
             self.vms.clone()
         }
+        fn vm_ids(&self) -> Vec<String> {
+            unreachable!()
+        }
+        fn has_vm(&self, _: &str) -> bool {
+            unreachable!()
+        }
 
         async fn force_stop_vm(&self, vm_id: &str) -> Result<(), VmmError> {
             self.killed.lock().unwrap().push(vm_id.to_string());

@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "\nSELECT spm.id,\n       spm.template_pool_id,\n       spm.vm_id,\n       spm.status AS \"status: _\",\n       spm.error_message,\n       spm.created_at,\n       spm.updated_at\nFROM template_pool_members spm\nJOIN template_pools sp\n  ON sp.id = spm.template_pool_id\nWHERE sp.vm_template_id = $1\n  AND spm.status = 'READY'\n  AND NOT spm.seed\nORDER BY spm.created_at\nFOR UPDATE OF spm SKIP LOCKED\nLIMIT 1\n        ",
+  "query": "\nSELECT m.id, m.template_pool_id, m.vm_id, m.status AS \"status: _\", m.error_message, m.created_at, m.updated_at\nFROM template_pool_members m\nJOIN vms v\n  ON v.id = m.vm_id\nWHERE m.template_pool_id = $1\n  AND m.status = 'READY'\n  AND NOT m.seed\n  AND v.status = 'INTERRUPTED'\nORDER BY m.created_at\n        ",
   "describe": {
     "columns": [
       {
@@ -108,5 +108,5 @@
       false
     ]
   },
-  "hash": "cbc58059ae56bf75148865cf6246e3d9b1e25c0ca80e978ba88646411237aac5"
+  "hash": "39e19e99876ac326850828455ffdb0e17209038a40099651f08d2c7124001fc1"
 }

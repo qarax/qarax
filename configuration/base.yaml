@@ -19,6 +19,7 @@ scheduling:
   memory_health_floor_ratio: 0.1
   unmeasured_memory_ratio: 0.25
   cpu_load_ratio: 1.0
+  probe_interval_seconds: 30
 # images:
 #   # A registry where hosts share the EROFS images they build, so each image
 #   # is built once (docs/OCI_IMAGES.md). Overridden by IMAGES_REGISTRY_URL.
@@ -28,6 +29,13 @@ scheduling:
 #   # to wake one when its own is down or full (docs/VM_FORKING.md). Overridden
 #   # by SUSPEND_COPY_POOL.
 #   copy_pool: "shared"
+# ingress:
+#   # The domain whose hostnames reach servers in VMs' guests, waking those that
+#   # are suspended: http://<port>-<VM>.<domain>:8001/ (docs/INGRESS.md).
+#   # Without it there is no ingress. Overridden by INGRESS_DOMAIN and
+#   # INGRESS_PORT.
+#   domain: "vms.example.com"
+#   port: 8001
 ha:
   enabled: true
   failover_grace_seconds: 60

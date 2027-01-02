@@ -1,0 +1,71 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\nUPDATE vms SET last_activity_at = NOW()\nFROM hosts\nWHERE vms.id = $1 AND vms.status = 'RUNNING' AND hosts.id = vms.host_id\n  AND set_config('synchronous_commit', 'off', TRUE) = 'off'\nRETURNING vms.id, vms.config @> '{\"guest_agent\": true}' AS \"guest_agent!\", vms.idle_timeout_secs,\n          hosts.address AS node_address, hosts.port AS node_port\n        ",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "vms",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "guest_agent!",
+        "type_info": "Bool",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 2,
+        "name": "idle_timeout_secs",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "vms",
+            "name": "idle_timeout_secs"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "node_address",
+        "type_info": "Varchar",
+        "origin": {
+          "Table": {
+            "table": "hosts",
+            "name": "address"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "node_port",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "hosts",
+            "name": "port"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false,
+      null,
+      true,
+      false,
+      false
+    ]
+  },
+  "hash": "baa73cc43b0ed7cd626f4801a5c7013f7d98b977f8c1f8bcaf5415afd0c5d967"
+}

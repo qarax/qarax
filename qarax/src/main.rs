@@ -63,6 +63,15 @@ async fn main() -> std::io::Result<()> {
     let connection_pool = database::connect_lazy(&configuration.database);
     tracing::info!("Starting server on {}", address);
     let listener = TcpListener::bind(address).await?;
+    let ingress_at = match configuration.ingress.domain.clone() {
+        Some(domain) => {
+            let host = configuration.application.host.as_str();
+            let port = configuration.ingress.port;
+            tracing::info!("Starting the ingress for *.{domain} on {host}:{port}");
+            Some((TcpListener::bind((host, port)).await?, domain))
+        }
+        None => None,
+    };
     let vm_defaults = configuration.vm_defaults.clone();
     let scheduling = configuration.scheduling.clone();
     let vm_run = configuration.vm_run.clone();
@@ -74,6 +83,7 @@ async fn main() -> std::io::Result<()> {
     );
     match run(
         listener,
+        ingress_at,
         connection_pool,
         configuration.database.clone(),
         vm_defaults,

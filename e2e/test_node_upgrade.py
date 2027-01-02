@@ -1,5 +1,6 @@
 """
-E2E tests for real bootc node deploy and upgrade on a Cloud Hypervisor VM.
+E2E tests for the reboot, deploy and upgrade of a real bootc node, on a Cloud
+Hypervisor VM.
 
 These tests exercise the full deploy/upgrade lifecycle against a real
 bootc-managed system, the appliance image, booted as a microVM by the
@@ -25,13 +26,26 @@ Prerequisites (handled by run_e2e_tests.sh):
   - registry:5000/qarax-node-test:0.2.0-test pushed to local registry
 """
 
+import re
+import uuid
+
 import pytest
 
 from helpers import (
     BOOTC_NODE_BOOT_TIMEOUT_SECONDS,
+    BOOTC_NODE_HOST,
+    BOOTC_NODE_LABEL,
+    E2E_DIR,
+    compose_container,
+    create_vm,
+    docker,
     get_host,
     init_host,
+    start_vm,
+    streamed_transitions,
+    vm_status,
     wait_for_host_status,
+    wait_for_restart,
 )
 
 # Registry address as seen from inside the VM (its gateway, where socat
@@ -41,9 +55,15 @@ NODE_IMAGE_V1 = f"{REGISTRY_INTERNAL}/qarax-node-test:0.1.0"
 NODE_IMAGE_V2 = f"{REGISTRY_INTERNAL}/qarax-node-test:0.2.0-test"
 EXPECTED_V2_VERSION = "0.2.0-test"
 
+# The appliance without the node VM's test layer (build-bootc-node.sh)
+APPLIANCE_IMAGE = "localhost:5001/qarax-vmm-host:e2e"
+
 # Real VM operations (bootc switch + reboot) take significantly longer than
 # the fake simulation — allow up to 10 minutes per status transition.
 DEPLOY_TIMEOUT_SECONDS = 600
+
+# A VM on the bootc node is nested twice on CI runners.
+VM_START_TIMEOUT_SECONDS = 300
 
 # A test may wait for the VM to boot and then for up to two deploy/upgrade
 # cycles, well past the suite-wide pytest-timeout.
@@ -79,6 +99,74 @@ async def _reinit(client, host_id):
     return await get_host(client, host_id)
 
 
+def _on_node(*command):
+    """What a command on the node VM prints, whatever its exit status."""
+    container = compose_container(BOOTC_NODE_HOST)
+    return docker("exec", container, "node-ssh", *command, check=False).stdout
+
+
+async def test_a_node_does_not_upgrade_itself(bootc_host_id):
+    """The bootc base image upgrades and reboots on a timer, which would take
+    a host's VMs down."""
+    timer = _on_node("systemctl", "is-enabled", "bootc-fetch-apply-updates.timer")
+    assert timer.strip() == "masked"
+
+
+async def test_the_appliance_has_no_root_password(bootc_host_id):
+    """The node VM's test layer sets one, so this asks the image under it."""
+    status = docker(
+        "run", "--rm", "--entrypoint", "passwd", APPLIANCE_IMAGE, "-S", "root"
+    ).stdout
+    assert status.split()[:2] == ["root", "L"], status
+
+
+async def test_the_appliance_has_the_files_production_boots_vms_with(bootc_host_id):
+    """The stack's own boot defaults come from its environment, so nothing else
+    here uses those of configuration/production.yaml."""
+    settings = {}
+    for name in ("base.yaml", "production.yaml"):
+        text = (E2E_DIR.parent / "configuration" / name).read_text()
+        settings.update(
+            re.findall(r'^  (kernel|initramfs|firmware): "(.*)"$', text, re.M)
+        )
+    paths = {path for path in settings.values() if path}
+    assert settings["kernel"] in paths and settings["firmware"] in paths
+    assert set(_on_node("ls", *paths).split()) == paths
+
+
+async def test_vms_run_again_after_their_host_reboots(client, bootc_host_id):
+    """A VM that ran when its host rebooted runs again once the host is back,
+    and its guest shut down before the host did rather than being cut off. One
+    that its user stopped stays off."""
+    name = f"e2e-reboot-{uuid.uuid4().hex[:6]}"
+    vm_ids = []
+    try:
+        for vm_name in (name, f"{name}-stopped"):
+            vm_id = await create_vm(
+                client,
+                vm_name,
+                placement_policy={"required_host_labels": BOOTC_NODE_LABEL},
+            )
+            vm_ids.append(vm_id)
+            await start_vm(client, vm_id, timeout=VM_START_TIMEOUT_SECONDS)
+        running_id, stopped_id = vm_ids
+        await client.post(f"/vms/{stopped_id}/stop")
+
+        async with streamed_transitions(client, name) as changes:
+            _on_node("systemctl", "reboot")
+            await wait_for_restart(
+                changes, DEPLOY_TIMEOUT_SECONDS + VM_START_TIMEOUT_SECONDS
+            )
+        assert await vm_status(client, stopped_id) == "shutdown"
+        before_reboot = _on_node("journalctl", "-b", "-1", "-u", "qarax-node")
+        assert f"VM {running_id} guest powered off" in before_reboot, before_reboot[
+            -4000:
+        ]
+    finally:
+        for vm_id in vm_ids:
+            await client.delete(f"/vms/{vm_id}")
+
+
 async def test_deploy_sets_last_deployed_image_and_node_version(client, bootc_host_id):
     """
     Full deploy flow with v1 image using real bootc switch + systemctl reboot:
@@ -86,7 +174,7 @@ async def test_deploy_sets_last_deployed_image_and_node_version(client, bootc_ho
       - bootc switch stages registry:5000/qarax-node-test:0.1.0 on the VM
       - systemctl reboot reboots the VM; Cloud Hypervisor resets the guest
       - VM boots the new ostree deployment; qarax-node starts with QARAX_NODE_VERSION=0.1.0
-      - Host: installing → up
+      - Host: installing → down → up, once its networks are attached again
       - last_deployed_image is recorded
       - After re-init, node_version == "0.1.0"
     """
@@ -112,7 +200,7 @@ async def test_upgrade_uses_stored_credentials_and_updates_version(
       - Deploy v2 image to set last_deployed_image
       - Re-init: node_version = "0.2.0-test", update_available = True
       - POST /hosts/{id}/upgrade — no credentials in body (uses stored password)
-      - Host: installing → up (real VM reboot occurs)
+      - Host: installing → down → up (real VM reboot occurs)
       - Re-init: node_version still "0.2.0-test" (same image re-deployed)
     """
     await _deploy(client, bootc_host_id, NODE_IMAGE_V2)

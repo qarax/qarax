@@ -44,6 +44,7 @@ serde_with = "3.4.0"
 secrecy = { version = "0.10.0", features = ["serde"] }
 hyper = { version = "1.0.1", features = ["full"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
+http-body-util = "0.1"
 config = "0.15.0"
 reqwest = { version = "0.13", default-features = false, features = ["blocking", "json", "rustls"] }
 hmac = "0.13"
@@ -61,6 +62,7 @@ russh = "0.66.0"
 async-stream = "0.3"
 futures = "0.3"
 tokio-stream = { version = "0.1", features = ["sync"] }
+tokio-util = { version = "0.7", features = ["io"] }
 
 # OpenTelemetry (behind "otel" feature)
 opentelemetry = { version = "0.33", optional = true }

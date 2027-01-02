@@ -332,6 +332,10 @@ enum VmStatus {
   VM_STATUS_SHUTDOWN = 4;    // VM has shut down
 }
 
+message VmStatuses {
+  map<string, VmStatus> statuses = 1;  // By VM id
+}
+
 // ============================================================================
 // VM Counters
 // ============================================================================
@@ -418,6 +422,10 @@ message NodeInfo {
   // Whether the node boots OCI images from EROFS (VmConfig.image): it has
   // mkfs.erofs from erofs-utils 1.9.4 or later, and qarax-init.
   bool erofs_image_boot = 17;
+  // Identifies this run of qarax-node: another each time it starts. A new run
+  // has none of the DHCP and DNS servers of the host's networks, and none of
+  // its networks and storage pools if the host rebooted.
+  string instance_id = 18;
 }
 
 // The memory a VM's hypervisor process holds of its own: its anonymous,
@@ -708,6 +716,9 @@ service VmService {
 
   // VM information
   rpc GetVmInfo(VmID) returns (VmState) {}
+  // The status GetVmInfo has for each of the node's VMs. One that isn't among
+  // them is one GetVmInfo doesn't find.
+  rpc ListVmStatuses(google.protobuf.Empty) returns (VmStatuses) {}
   rpc GetVmCounters(VmID) returns (VmCounters) {}
   rpc ReadConsoleLog(VmID) returns (ConsoleLogResponse) {}
   // Returns once the VM's guest agent answers. Fails if it hasn't within

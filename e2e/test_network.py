@@ -5,6 +5,7 @@ import uuid
 import pytest
 
 from helpers import (
+    bridge_exists,
     compose_container,
     create_vm,
     docker,
@@ -62,15 +63,6 @@ async def _ping_until(done, container, vm_ip, target, attempts, interval=2, time
             break
         await asyncio.sleep(interval)
     return result
-
-
-def _bridge_exists(container, bridge_name):
-    return (
-        docker(
-            "exec", container, "ip", "link", "show", bridge_name, check=False
-        ).returncode
-        == 0
-    )
 
 
 async def _vm_ip(client, net_id, vm_id):
@@ -135,10 +127,10 @@ async def test_deleting_an_attached_network_removes_its_bridge(
         assert [(a["host_id"], a["bridge_name"]) for a in attached] == [
             (host["id"], bridge_name)
         ]
-        assert _bridge_exists(container, bridge_name)
+        assert bridge_exists(container, bridge_name)
 
         await client.delete(f"/networks/{net_id}")
-        assert not _bridge_exists(container, bridge_name), (
+        assert not bridge_exists(container, bridge_name), (
             f"bridge {bridge_name} is still on {host['name']} after the network was deleted"
         )
     finally:
@@ -174,15 +166,9 @@ async def test_host_init_recreates_lost_network_bridges(client, ensure_host_regi
 
         await client.post(f"/hosts/{host['id']}/init")
 
-        # Init re-attaches networks in the background.
-        for _ in range(60):
-            if _bridge_exists(container, bridge_name):
-                break
-            await asyncio.sleep(0.5)
-        else:
-            pytest.fail(
-                f"bridge {bridge_name} was not re-created on {host['name']} by host init"
-            )
+        assert bridge_exists(container, bridge_name), (
+            f"bridge {bridge_name} was not re-created on {host['name']} by host init"
+        )
         addrs = docker(
             "exec", container, "ip", "-4", "addr", "show", bridge_name
         ).stdout

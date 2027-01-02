@@ -259,6 +259,9 @@ pub enum VmStatus {
     /// Saved to its host's disk and stopped there: a call to its guest, a
     /// keepalive or a resume wakes it.
     Suspended,
+    /// It ran until its host stopped it, by rebooting, say. qarax starts it
+    /// again once that host is up.
+    Interrupted,
     Shutdown,
     Migrating,
     Committing,

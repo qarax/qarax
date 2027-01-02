@@ -16,7 +16,8 @@ UP hosts (`setup_host.sh`) before pytest runs. `nfs-server`, `qarax-node-2`,
 `make run-local` (same compose project) leaves them out; the runner names them, which enables
 them:
 
-- **qarax**: control plane on `:8000`, with API token auth enabled
+- **qarax**: control plane on `:8000`, with API token auth enabled, and its
+  ingress for `*.vms.localhost` on `:8001`
 - **qarax-node** and **qarax-node-2**: data plane nodes with `/dev/kvm`,
   Cloud Hypervisor and Firecracker (versions from `../versions/`)
 - **postgres**: database (internal to the compose network)
@@ -97,7 +98,7 @@ locally: `E2E_SHARD=2/5 ./run_e2e_tests.sh`.
 | `test_lifecycle_hooks.py` | Webhooks fire for a VM's status transitions; tag-scoped hooks sign each one, deletion included |
 | `test_live_migration.py` | Live migration with a shared NFS disk, host evacuation, placement policies |
 | `test_network.py` | Isolated networks, guest connectivity, cross-host VPC routing and security groups |
-| `test_node_upgrade.py` | bootc deploy and upgrade of the appliance as a Cloud Hypervisor microVM node (`ENABLE_BOOTC_UPGRADE_E2E=1`; CI's `bootc` shard) |
+| `test_node_upgrade.py` | bootc deploy and upgrade of the appliance as a Cloud Hypervisor microVM node, which never upgrades itself, has no root password and has the files production boots VMs with (`ENABLE_BOOTC_UPGRADE_E2E=1`; CI's `bootc` shard) |
 | `test_numa.py` | NUMA topology discovery and NUMA-pinned VM boot |
 | `test_resize.py` | vCPU and memory hotplug on a running VM |
 | `test_vm_run.py` | VMs run from a template: exec, files, forks, warm pools and idle reaping |

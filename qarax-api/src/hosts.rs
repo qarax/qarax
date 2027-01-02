@@ -70,12 +70,14 @@ impl std::fmt::Debug for Host {
 #[serde(rename_all = "snake_case")]
 #[strum(serialize_all = "snake_case")]
 pub enum HostStatus {
-    /// Registered but not probed yet, or a probe of an `Up` host failed.
+    /// Its node doesn't answer, or can't attach the host's storage pools and
+    /// networks. Once it does both, qarax moves the host to `Up`.
     Down,
     /// qarax powered the host off (see `NewHostPower`), or an operator
     /// confirmed that it is off or cut off from its shared storage, so none of
     /// its VMs runs: its HA VMs fail over without waiting, and stopping one of
-    /// its VMs asks no node. Set from `Down` only.
+    /// its VMs asks no node. Set from `Down` only, and stays until an operator
+    /// initializes the host.
     Fenced,
     /// A deploy or upgrade is running. Only that deploy moves the host on,
     /// to `Up` or `InstallationFailed`.
@@ -99,15 +101,13 @@ impl HostStatus {
 
     /// The statuses from which an operator may set this one with
     /// `PATCH /hosts/{id}`, or `None` for those that record what qarax itself
-    /// did to the host.
+    /// did to the host, or found it to be.
     pub fn operator_sets_from(&self) -> Option<&'static [HostStatus]> {
         match self {
-            HostStatus::Up | HostStatus::Down | HostStatus::Maintenance => {
-                Some(Self::NOT_INSTALLING)
-            }
+            HostStatus::Up | HostStatus::Maintenance => Some(Self::NOT_INSTALLING),
             // A host that still answers can't be off.
             HostStatus::Fenced => Some(&[HostStatus::Down]),
-            HostStatus::Installing | HostStatus::InstallationFailed => None,
+            HostStatus::Down | HostStatus::Installing | HostStatus::InstallationFailed => None,
         }
     }
 }

@@ -26,14 +26,19 @@ pub struct SchedulingSettings {
     pub memory_health_floor_ratio: f64,
     /// A VM charged by use (a fork that shares its source's memory, or a VM
     /// with an idle timeout) is charged the memory its node measures it to
-    /// hold, every 30 seconds. Until its node has, it is charged this fraction
-    /// of its memory size.
+    /// hold, every `probe_interval_seconds`. Until its node has, it is charged
+    /// this fraction of its memory size.
     #[serde(default = "default_unmeasured_memory_ratio")]
     pub unmeasured_memory_ratio: f64,
     /// A VM charged by use counts none of its host's vCPUs: it is placed on a
     /// host while the host's load average is under its CPU count times this.
     #[serde(default = "default_cpu_load_ratio")]
     pub cpu_load_ratio: f64,
+    /// How often each host's node is asked whether it is there, what the host
+    /// has free and how its VMs are. A host whose node doesn't answer is down
+    /// from then on.
+    #[serde(default = "default_probe_interval_seconds")]
+    pub probe_interval_seconds: u64,
 }
 
 impl Default for SchedulingSettings {
@@ -45,6 +50,7 @@ impl Default for SchedulingSettings {
             memory_health_floor_ratio: default_memory_health_floor_ratio(),
             unmeasured_memory_ratio: default_unmeasured_memory_ratio(),
             cpu_load_ratio: default_cpu_load_ratio(),
+            probe_interval_seconds: default_probe_interval_seconds(),
         }
     }
 }
@@ -67,6 +73,10 @@ fn default_memory_health_floor_ratio() -> f64 {
 
 fn default_unmeasured_memory_ratio() -> f64 {
     0.25
+}
+
+fn default_probe_interval_seconds() -> u64 {
+    30
 }
 
 fn default_cpu_load_ratio() -> f64 {
@@ -143,6 +153,33 @@ pub struct SuspendSettings {
     /// wakes only where it was suspended. Overridden by SUSPEND_COPY_POOL.
     #[serde(default)]
     pub copy_pool: Option<String>,
+}
+
+/// HTTP from outside to the servers in VMs' guests
+/// ([`crate::handlers::ingress`]).
+#[derive(Debug, Clone, serde::Deserialize)]
+pub struct IngressSettings {
+    /// The domain whose hostnames name VMs' ports: `<port>-<VM>.<domain>`.
+    /// Unset, there is no ingress. Overridden by INGRESS_DOMAIN.
+    #[serde(default)]
+    pub domain: Option<String>,
+    /// The port the ingress listens on, on the API's address. Overridden by
+    /// INGRESS_PORT.
+    #[serde(default = "default_ingress_port")]
+    pub port: u16,
+}
+
+impl Default for IngressSettings {
+    fn default() -> Self {
+        Self {
+            domain: None,
+            port: default_ingress_port(),
+        }
+    }
+}
+
+fn default_ingress_port() -> u16 {
+    8001
 }
 
 #[derive(Debug, Clone, serde::Deserialize, serde::Serialize, utoipa::ToSchema)]
@@ -250,6 +287,8 @@ pub struct Settings {
     pub images: ImageSettings,
     #[serde(default)]
     pub suspend: SuspendSettings,
+    #[serde(default)]
+    pub ingress: IngressSettings,
     #[serde(default)]
     pub ha: HaSettings,
     #[serde(default)]
@@ -384,6 +423,16 @@ pub fn get_configuration() -> Result<Settings, config::ConfigError> {
             std::env::var("SUSPEND_COPY_POOL")
                 .ok()
                 .filter(|s| !s.is_empty()),
+        )?
+        .set_override_option(
+            "ingress.domain",
+            std::env::var("INGRESS_DOMAIN")
+                .ok()
+                .filter(|s| !s.is_empty()),
+        )?
+        .set_override_option(
+            "ingress.port",
+            std::env::var("INGRESS_PORT").ok().filter(|s| !s.is_empty()),
         )?
         // Override HA settings from environment variables if set and non-empty
         .set_override_option(

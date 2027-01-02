@@ -1,11 +1,13 @@
-use futures::{Stream, StreamExt};
+use futures::{Stream, StreamExt, TryStreamExt};
 use prost::Message;
+use std::collections::HashMap;
 use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::sync::OnceCell;
 use tonic::{Request, Response, Status};
 use tracing::{debug, error, info, instrument, warn};
 
@@ -35,8 +37,8 @@ use crate::rpc::node::{
     RestoreVmRequest, ReturnSuspendedVmRequest, ReturnSuspendedVmResponse, SendMigrationRequest,
     SnapshotVmRequest, StoragePoolKind, SyncNetworkIsolationRequest, SyncVmPolicyRequest,
     SyncVpcOverlaysRequest, TakeSuspendedVmRequest, VmConfig, VmCounters, VmId, VmMemory,
-    VmNetworkPolicy, VmState, WaitForGuestAgentRequest, WakeVmRequest, guest_call_input,
-    vm_service_server::VmService,
+    VmNetworkPolicy, VmState, VmStatuses, WaitForGuestAgentRequest, WakeVmRequest,
+    guest_call_input, vm_service_server::VmService,
 };
 use crate::vmm::{VmmError, VmmManager, guest_agent, suspended_copy};
 use common::cpu_list::expand_cpu_list;
@@ -74,25 +76,54 @@ impl NodeVms {
         vms
     }
 
+    fn managers(&self) -> Vec<Arc<dyn VmmManager>> {
+        let ch = self.ch.clone() as Arc<dyn VmmManager>;
+        let fc = self.fc.clone().map(|fc| fc as Arc<dyn VmmManager>);
+        std::iter::once(ch).chain(fc).collect()
+    }
+
     /// The memory each VM holds of its own. A VM no hypervisor process
     /// serves (one that never started, say) isn't in it.
     async fn memory(&self) -> Vec<VmMemory> {
-        let ch: &dyn VmmManager = self.ch.as_ref();
-        let fc = self.fc.as_deref().map(|fc| fc as &dyn VmmManager);
         let mut memory = Vec::new();
-        for manager in std::iter::once(ch).chain(fc) {
-            for vm in manager.list_vms().await {
-                let Some(config) = vm.config else { continue };
-                match crate::vmm::memory::private_memory(&manager.api_socket(&config.vm_id)).await {
+        for manager in self.managers() {
+            for vm_id in manager.vm_ids() {
+                match crate::vmm::memory::private_memory(&manager.api_socket(&vm_id)).await {
                     Ok(bytes) => memory.push(VmMemory {
-                        vm_id: config.vm_id,
+                        vm_id,
                         private_bytes: bytes as i64,
                     }),
-                    Err(e) => debug!(vm_id = %config.vm_id, "no memory measured: {e}"),
+                    Err(e) => debug!(%vm_id, "no memory measured: {e}"),
                 }
             }
         }
         memory
+    }
+
+    /// The status of each VM, by its id, asked of the hypervisors. Several are
+    /// asked at a time, so that one that doesn't answer
+    /// ([`crate::vmm::VMM_ANSWER_TIMEOUT`]) holds up few others.
+    async fn statuses(&self) -> Result<HashMap<String, i32>, VmmError> {
+        const AT_ONCE: usize = 16;
+        let mut asked = Vec::new();
+        for manager in self.managers() {
+            for vm_id in manager.vm_ids() {
+                let manager = manager.clone();
+                asked.push(async move {
+                    match manager.get_vm_info(&vm_id).await {
+                        Ok(state) => Ok(Some((vm_id, state.status))),
+                        // Gone since its id was read.
+                        Err(VmmError::VmNotFound(_)) => Ok(None),
+                        Err(e) => Err(e),
+                    }
+                });
+            }
+        }
+        futures::stream::iter(asked)
+            .buffer_unordered(AT_ONCE)
+            .try_filter_map(async |status| Ok(status))
+            .try_collect()
+            .await
     }
 
     /// Bring the per-NIC firewall in line with the node's VMs: chains for
@@ -186,6 +217,17 @@ pub struct VmServiceImpl {
     fc_manager: Option<Arc<FirecrackerManager>>,
     /// What the gateways of the node's isolated networks hold its VMs to.
     egress: Arc<egress::Policies>,
+    /// Identifies this run of the node ([`NodeInfo::instance_id`]).
+    instance_id: uuid::Uuid,
+    versions: Arc<Versions>,
+}
+
+/// The versions of the node's hypervisors, each asked of its binary once: a new
+/// one comes with a new image of the host, which takes a reboot.
+#[derive(Default)]
+struct Versions {
+    cloud_hypervisor: OnceCell<String>,
+    firecracker: OnceCell<String>,
 }
 
 impl VmServiceImpl {
@@ -199,6 +241,8 @@ impl VmServiceImpl {
             ch_manager,
             fc_manager,
             egress,
+            instance_id: uuid::Uuid::new_v4(),
+            versions: Arc::default(),
         }
     }
 
@@ -292,20 +336,23 @@ impl VmServiceImpl {
         Ok(Response::new(()))
     }
 
-    /// Find which manager currently owns the given VM, a suspended one too,
-    /// trying CH first then FC.
+    /// The manager that owns the given VM, a suspended one too, from the
+    /// node's own state: the VM's hypervisor isn't asked.
+    fn owner(&self, vm_id: &str) -> Option<Arc<dyn VmmManager>> {
+        self.node_vms()
+            .managers()
+            .into_iter()
+            .find(|manager| manager.has_vm(vm_id) || manager.is_suspended(vm_id))
+    }
+
+    /// The manager that owns the given VM, a suspended one too, which has asked
+    /// the VM's hypervisor how it is: an operation on a VM whose hypervisor
+    /// exited on its own, such as a start, has to find it stopped.
     async fn find_manager(&self, vm_id: &str) -> Option<Arc<dyn VmmManager>> {
-        if self.ch_manager.get_vm_info(vm_id).await.is_ok()
-            || VmmManager::is_suspended(self.ch_manager.as_ref(), vm_id)
-        {
-            return Some(self.ch_manager.clone() as Arc<dyn VmmManager>);
-        }
-        if let Some(fc) = &self.fc_manager
-            && (fc.get_vm_info(vm_id).await.is_ok() || VmmManager::is_suspended(fc.as_ref(), vm_id))
-        {
-            return Some(fc.clone() as Arc<dyn VmmManager>);
-        }
-        None
+        let manager = self.owner(vm_id)?;
+        // A suspended VM has no hypervisor to ask.
+        let _ = manager.get_vm_info(vm_id).await;
+        Some(manager)
     }
 
     /// Run `suspend`, which suspends `vm_id`, and take the VM's NICs, gone
@@ -367,8 +414,22 @@ impl VmServiceImpl {
         }
     }
 
-    async fn binary_version(path: &Path, arg: &str) -> Option<String> {
-        match tokio::process::Command::new(path).arg(arg).output().await {
+    /// The version that the binary at `path` prints, kept in `known`. One that
+    /// couldn't be had is asked for again the next time.
+    async fn binary_version(known: &OnceCell<String>, path: &Path) -> Option<String> {
+        known
+            .get_or_try_init(async || Self::ask_version(path).await.ok_or(()))
+            .await
+            .ok()
+            .cloned()
+    }
+
+    async fn ask_version(path: &Path) -> Option<String> {
+        match tokio::process::Command::new(path)
+            .arg("--version")
+            .output()
+            .await
+        {
             Ok(output) if output.status.success() => {
                 parse_version_output(&String::from_utf8_lossy(&output.stdout))
             }
@@ -797,14 +858,21 @@ impl VmService for VmServiceImpl {
         let vm_id = request.into_inner().id;
         debug!("Getting VM info: {}", vm_id);
 
-        // The VM monitor asks this for every VM on every tick, so ask the
-        // hypervisor once: a manager's answer also tells whether the VM is
-        // its own, where find_manager would ask once more to find that out.
+        // A manager's answer also tells whether the VM is its own, where
+        // find_manager would ask the hypervisor once more.
         let mut info = VmmManager::get_vm_info(self.ch_manager.as_ref(), &vm_id).await;
         if let (Err(VmmError::VmNotFound(_)), Some(fc)) = (&info, &self.fc_manager) {
             info = fc.get_vm_info(&vm_id).await;
         }
         info.map(Response::new).map_err(map_vmm_error)
+    }
+
+    async fn list_vm_statuses(
+        &self,
+        _request: Request<()>,
+    ) -> Result<Response<VmStatuses>, Status> {
+        let statuses = self.node_vms().statuses().await.map_err(map_vmm_error)?;
+        Ok(Response::new(VmStatuses { statuses }))
     }
 
     async fn get_vm_counters(
@@ -839,9 +907,6 @@ impl VmService for VmServiceImpl {
         &self,
         request: Request<tonic::Streaming<GuestCallInput>>,
     ) -> Result<Response<Self::GuestCallStream>, Status> {
-        /// How long the agent has to take the connection.
-        const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
-
         let mut input = request.into_inner();
         let open = match input.message().await? {
             Some(GuestCallInput {
@@ -856,19 +921,17 @@ impl VmService for VmServiceImpl {
         let vm_id = open.vm_id;
         debug!("Guest call to VM {vm_id}");
         let manager = self
-            .find_manager(&vm_id)
-            .await
+            .owner(&vm_id)
             .ok_or_else(|| Status::not_found(format!("VM {} not found", vm_id)))?;
-        let socket = manager
-            .guest_agent_socket(&vm_id)
+        let agent = guest_agent::connect_to(manager.as_ref(), &vm_id)
             .await
-            .map_err(map_vmm_error)?;
-        let agent = guest_agent::connect(&socket, CONNECT_TIMEOUT)
-            .await
-            .map_err(|e| {
-                Status::unavailable(format!(
-                    "the guest agent of VM {vm_id} does not answer: {e}"
-                ))
+            .map_err(|e| match e {
+                VmmError::GuestAgentError(_) | VmmError::GuestAgentTimeout(_) => {
+                    Status::unavailable(format!(
+                        "the guest agent of VM {vm_id} does not answer: {e}"
+                    ))
+                }
+                e => map_vmm_error(e),
             })?;
         let idle = Duration::from_secs(open.idle_timeout_secs.max(1).into());
 
@@ -1137,7 +1200,7 @@ impl VmService for VmServiceImpl {
             req.boot_mode.trim()
         };
         let architecture = if req.architecture.trim().is_empty() {
-            detect_architecture().await
+            common::architecture::current_architecture()
         } else {
             common::architecture::normalize_architecture(req.architecture.trim())
                 .ok_or_else(|| {
@@ -1272,13 +1335,14 @@ impl VmService for VmServiceImpl {
     #[instrument(skip(self, _request))]
     async fn get_node_info(&self, _request: Request<()>) -> Result<Response<NodeInfo>, Status> {
         let hostname = gethostname::gethostname().to_string_lossy().into_owned();
-        let architecture = detect_architecture().await;
+        let architecture = common::architecture::current_architecture();
 
-        let ch_version = Self::binary_version(self.ch_manager.ch_binary(), "--version")
-            .await
-            .unwrap_or_else(|| "unknown".to_string());
+        let ch_version =
+            Self::binary_version(&self.versions.cloud_hypervisor, self.ch_manager.ch_binary())
+                .await
+                .unwrap_or_else(|| "unknown".to_string());
         let firecracker_version = if let Some(fc_manager) = &self.fc_manager {
-            Self::binary_version(fc_manager.fc_binary(), "--version").await
+            Self::binary_version(&self.versions.firecracker, fc_manager.fc_binary()).await
         } else {
             None
         };
@@ -1324,6 +1388,7 @@ impl VmService for VmServiceImpl {
             migration_tls: self.ch_manager.has_migration_tls(),
             erofs_image_boot: self.ch_manager.image_boot().is_some(),
             vm_memory: self.node_vms().memory().await,
+            instance_id: self.instance_id.to_string(),
         }))
     }
 
@@ -2005,26 +2070,6 @@ async fn estimate_vram(dev_path: &std::path::Path) -> i64 {
     max_bar
 }
 
-async fn detect_architecture() -> String {
-    let uname_arch = tokio::process::Command::new("uname")
-        .arg("-m")
-        .output()
-        .await
-        .ok()
-        .and_then(|output| {
-            if output.status.success() {
-                Some(String::from_utf8_lossy(&output.stdout).trim().to_string())
-            } else {
-                None
-            }
-        });
-
-    uname_arch
-        .as_deref()
-        .and_then(common::architecture::normalize_architecture)
-        .unwrap_or_else(common::architecture::current_architecture)
-}
-
 /// Parse /proc/meminfo to get total and available memory in bytes.
 async fn parse_meminfo() -> (i64, i64) {
     let content = match tokio::fs::read_to_string("/proc/meminfo").await {
@@ -2149,63 +2194,62 @@ fn preflight_response(
 async fn tunnel(
     vm_id: String,
     mut input: impl Stream<Item = Result<GuestCallInput, Status>> + Unpin,
-    mut agent: impl AsyncRead + AsyncWrite + Unpin,
+    agent: impl AsyncRead + AsyncWrite,
     idle: Duration,
     tx: tokio::sync::mpsc::Sender<Result<GuestCallOutput, Status>>,
 ) {
-    let mut buf = vec![0u8; 64 * 1024];
-    let mut caller_sending = true;
-    loop {
-        tokio::select! {
-            read = tokio::time::timeout(idle, agent.read(&mut buf)) => {
-                let output = match read {
-                    Ok(Ok(0)) => break,
-                    Ok(Ok(n)) => Ok(GuestCallOutput { data: buf[..n].to_vec() }),
-                    Ok(Err(e)) => Err(Status::unavailable(format!(
-                        "reading from the guest agent of VM {vm_id}: {e}"
-                    ))),
-                    Err(_) => Err(Status::deadline_exceeded(format!(
-                        "the guest agent of VM {vm_id} sent nothing for {}s",
-                        idle.as_secs()
-                    ))),
-                };
-                let failed = output.is_err();
-                // A failed send: the caller went away.
-                if tx.send(output).await.is_err() || failed {
-                    break;
-                }
+    let (mut from_agent, mut to_agent) = tokio::io::split(agent);
+    let (passed, mut passing) = tokio::sync::watch::channel(());
+    // Each direction on its own: a server in the guest that waits for its
+    // answer to be read reads no more of what the caller sends.
+    let to_caller = async {
+        let mut buf = vec![0u8; 64 * 1024];
+        loop {
+            let quiet = async {
+                while let Ok(Ok(())) = tokio::time::timeout(idle, passing.changed()).await {}
+            };
+            let read = tokio::select! {
+                read = from_agent.read(&mut buf) => read.map_err(|e| {
+                    Status::unavailable(format!("reading from the guest agent of VM {vm_id}: {e}"))
+                })?,
+                () = quiet => return Err(Status::deadline_exceeded(format!(
+                    "no bytes passed between the guest agent of VM {vm_id} and its caller for {}s",
+                    idle.as_secs()
+                ))),
+            };
+            let output = GuestCallOutput {
+                data: buf[..read].to_vec(),
+            };
+            // A failed send: the caller went away.
+            if read == 0 || tx.send(Ok(output)).await.is_err() {
+                return Ok(());
             }
-            message = input.next(), if caller_sending => match message {
-                Some(Ok(GuestCallInput {
-                    input: Some(guest_call_input::Input::Data(data)),
-                })) => {
-                    let failed = match tokio::time::timeout(idle, agent.write_all(&data)).await {
-                        Ok(Ok(())) => None,
-                        Ok(Err(e)) => Some(Status::unavailable(format!(
-                            "writing to the guest agent of VM {vm_id}: {e}"
-                        ))),
-                        Err(_) => Some(Status::deadline_exceeded(format!(
-                            "the guest agent of VM {vm_id} read nothing for {}s",
-                            idle.as_secs()
-                        ))),
-                    };
-                    if let Some(status) = failed {
-                        let _ = tx.send(Err(status)).await;
-                        break;
-                    }
-                }
-                None => caller_sending = false,
-                Some(Ok(_)) => {
-                    let _ = tx
-                        .send(Err(Status::invalid_argument("a guest call opens once")))
-                        .await;
-                    break;
-                }
-                Some(Err(_)) => break,
-            },
-            // The caller went away while the agent was quiet.
-            () = tx.closed() => break,
         }
+    };
+    let from_caller = async {
+        while let Some(message) = input.next().await {
+            let Ok(message) = message else {
+                return Ok(());
+            };
+            let Some(guest_call_input::Input::Data(data)) = message.input else {
+                return Err(Status::invalid_argument("a guest call opens once"));
+            };
+            to_agent.write_all(&data).await.map_err(|e| {
+                Status::unavailable(format!("writing to the guest agent of VM {vm_id}: {e}"))
+            })?;
+            passed.send_replace(());
+        }
+        // That is all the caller sends; the answer is still to come.
+        std::future::pending().await
+    };
+    let ended = tokio::select! {
+        ended = to_caller => ended,
+        ended = from_caller => ended,
+        // The caller went away while the agent was quiet.
+        () = tx.closed() => Ok(()),
+    };
+    if let Err(status) = ended {
+        let _ = tx.send(Err(status)).await;
     }
 }
 
@@ -2286,6 +2330,43 @@ mod tests {
         }
         assert_eq!(answer, b"stored");
         call.await.unwrap();
+    }
+
+    /// The guest echoes what it is sent, and so reads on only as its answer is
+    /// taken.
+    #[tokio::test]
+    async fn a_guest_call_passes_bytes_both_ways_at_once() {
+        const CHUNKS: usize = 64;
+        let (agent, guest) = UnixStream::pair().unwrap();
+        let (caller, input) = mpsc::channel(4);
+        let (tx, mut rx) = mpsc::channel(8);
+        let call = tokio::spawn(tunnel(
+            "vm".into(),
+            ReceiverStream::new(input),
+            agent,
+            Duration::from_secs(2),
+            tx,
+        ));
+        let echo = tokio::spawn(async move {
+            let (mut from, mut to) = guest.into_split();
+            tokio::io::copy(&mut from, &mut to).await
+        });
+        let sending = tokio::spawn(async move {
+            // More at once than the socket holds.
+            let chunk = vec![7u8; 1024 * 1024];
+            for _ in 0..CHUNKS {
+                caller.send(Ok(data(&chunk))).await.unwrap();
+            }
+        });
+
+        let mut echoed = 0;
+        while echoed < CHUNKS * 1024 * 1024 {
+            echoed += rx.recv().await.unwrap().unwrap().data.len();
+        }
+        sending.await.unwrap();
+        drop(rx);
+        call.await.unwrap();
+        echo.await.unwrap().unwrap();
     }
 
     #[tokio::test]

@@ -34,7 +34,7 @@ use crate::{
         network_interfaces, stale_vm_copies,
         storage_objects::{self, PgTransaction, StorageObject},
         suspended_copies,
-        vms::{self, Vm, VmOp, VmStatus},
+        vms::{self, RunningVm, Vm, VmOp, VmStatus},
     },
     network_policy,
 };
@@ -52,7 +52,8 @@ const ANSWER_TIMEOUT: Duration = Duration::from_secs(2);
 ///
 /// Saves the running VM to its host's disk, its memory included, and stops it
 /// there: it holds none of the host's memory or vCPUs until it is woken. A
-/// call to its guest (its processes and files), a keepalive or a resume wakes
+/// call to its guest (its processes and files, or an HTTP request to a server
+/// in it through the ingress), a keepalive or a resume wakes
 /// it on that host where it left off, with its clock set and its random
 /// generator reseeded. If that host is down or full then, another wakes it,
 /// provided the control plane has a pool for copies of suspended VMs
@@ -149,13 +150,16 @@ pub(super) async fn runs_on(env: &App, vm_id: Uuid) -> Result<()> {
 /// `vm`, running, its activity touched: woken first if it is suspended, and
 /// waited for while it is `PENDING` (being suspended, woken or started), for
 /// up to [`SETTLE_TIMEOUT`].
-pub(crate) async fn awake(env: &App, mut vm: Vm) -> Result<Vm> {
+pub(crate) async fn awake(env: &App, mut vm: Vm) -> Result<RunningVm> {
     let deadline = Instant::now() + SETTLE_TIMEOUT;
     loop {
         match vm.status {
+            VmStatus::Running if vm.host_id.is_none() => {
+                return Err(Error::Conflict(format!("VM {} has no host", vm.id)));
+            }
             VmStatus::Running => {
-                if vms::touch_if_running(env.pool(), vm.id).await? {
-                    return Ok(vm);
+                if let Some(running) = vms::touch_running(env.pool(), vm.id).await? {
+                    return Ok(running);
                 }
             }
             VmStatus::Suspended => {
@@ -179,6 +183,7 @@ pub(crate) async fn awake(env: &App, mut vm: Vm) -> Result<Vm> {
             VmStatus::Unknown
             | VmStatus::Created
             | VmStatus::Paused
+            | VmStatus::Interrupted
             | VmStatus::Shutdown
             | VmStatus::Migrating
             | VmStatus::Committing => {

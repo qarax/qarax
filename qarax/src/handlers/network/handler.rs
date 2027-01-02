@@ -270,65 +270,47 @@ async fn attach_on_node(
 }
 
 /// Re-create every network attached to a host on its node, then its
-/// isolation and VPC overlay state. Host init calls this: a node restart loses
-/// its in-process DHCP servers, and a reboot its bridges and rules too.
+/// isolation and VPC overlay state: a node restart loses its in-process DHCP
+/// servers, and a reboot its bridges and rules too. Returns what is wrong with
+/// those that can't be, once all have been tried.
 /// The VMs' secrets come before the networks: the node doesn't keep them, and
-/// must not answer the VMs' lookups without knowing them. Failures are logged;
-/// one network that can't be restored shouldn't keep the others down.
-pub async fn reattach_host_networks(env: &App, host_id: Uuid) {
-    let host = match hosts::require_by_id(env.pool(), host_id).await {
-        Ok(host) => host,
-        Err(e) => {
-            warn!(host_id = %host_id, error = %e, "Failed to load host to re-attach networks");
-            return;
-        }
-    };
-    let attachments = match networks::list_for_host(env.pool(), host_id).await {
-        Ok(attachments) => attachments,
-        Err(e) => {
-            warn!(host_id = %host_id, error = %e, "Failed to list networks to re-attach");
-            return;
-        }
-    };
+/// must not answer the VMs' lookups without knowing them.
+pub(crate) async fn reattach_host_networks(env: &App, host: &hosts::Host) -> Result<Vec<String>> {
+    let mut failures = Vec::new();
+    let attachments = networks::list_for_host(env.pool(), host.id).await?;
     if attachments.is_empty() {
-        return;
+        return Ok(failures);
     }
-    match vm_secrets::list_vms_up_on_host(env.pool(), host_id).await {
-        Ok(vm_ids) => {
-            for vm_id in vm_ids {
-                if let Err(e) = network_policy::sync_vm_policy_on_host(env, vm_id, host_id).await {
-                    warn!(host_id = %host_id, vm_id = %vm_id, error = %e, "Failed to resend a VM's secrets");
-                }
-            }
+    for vm_id in vm_secrets::list_vms_up_on_host(env.pool(), host.id).await? {
+        // Only this VM goes without: a secret whose value can't be read, say.
+        if let Err(e) = network_policy::sync_vm_policy_on_host(env, vm_id, host.id).await {
+            warn!(host_id = %host.id, vm_id = %vm_id, error = %e, "Failed to resend a VM's secrets");
         }
-        Err(e) => warn!(host_id = %host_id, error = %e, "Failed to list VMs with secrets"),
     }
     for attachment in &attachments {
         if attachment.network.network_type.as_deref() == Some("passt") {
             continue;
         }
         if let Err(e) = attach_on_node(
-            &host,
+            host,
             &attachment.network,
             &attachment.bridge_name,
             attachment.parent_interface.as_deref(),
         )
         .await
         {
-            warn!(
-                host_id = %host_id,
-                network_id = %attachment.network.id,
-                error = %e,
-                "Failed to re-attach network on node"
-            );
+            failures.push(format!("network {}: {e:#}", attachment.network.name));
         }
     }
-    if let Err(e) = network_policy::sync_host_network_isolation(env, host_id).await {
-        warn!(host_id = %host_id, error = %e, "Failed to resync network isolation");
+    if let Err(e) = network_policy::sync_host_network_isolation(env, host.id).await {
+        failures.push(format!("network isolation: {e}"));
     }
-    if let Err(e) = network_policy::sync_host_vpc_overlays(env, host_id).await {
-        warn!(host_id = %host_id, error = %e, "Failed to resync VPC overlays");
+    // Not a failure of this host's: it takes the addresses of the VPCs' other
+    // hosts, and one whose name doesn't resolve mustn't keep this one down.
+    if let Err(e) = network_policy::sync_host_vpc_overlays(env, host.id).await {
+        warn!(host_id = %host.id, error = %e, "Failed to resync VPC overlays");
     }
+    Ok(failures)
 }
 
 #[utoipa::path(
