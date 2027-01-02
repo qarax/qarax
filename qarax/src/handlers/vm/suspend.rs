@@ -34,7 +34,7 @@ use crate::{
         network_interfaces, stale_vm_copies,
         storage_objects::{self, PgTransaction, StorageObject},
         suspended_copies,
-        vms::{self, Vm, VmOp, VmStatus},
+        vms::{self, RunningVm, Vm, VmOp, VmStatus},
     },
     network_policy,
 };
@@ -150,13 +150,16 @@ pub(super) async fn runs_on(env: &App, vm_id: Uuid) -> Result<()> {
 /// `vm`, running, its activity touched: woken first if it is suspended, and
 /// waited for while it is `PENDING` (being suspended, woken or started), for
 /// up to [`SETTLE_TIMEOUT`].
-pub(crate) async fn awake(env: &App, mut vm: Vm) -> Result<Vm> {
+pub(crate) async fn awake(env: &App, mut vm: Vm) -> Result<RunningVm> {
     let deadline = Instant::now() + SETTLE_TIMEOUT;
     loop {
         match vm.status {
+            VmStatus::Running if vm.host_id.is_none() => {
+                return Err(Error::Conflict(format!("VM {} has no host", vm.id)));
+            }
             VmStatus::Running => {
-                if vms::touch_if_running(env.pool(), vm.id).await? {
-                    return Ok(vm);
+                if let Some(running) = vms::touch_running(env.pool(), vm.id).await? {
+                    return Ok(running);
                 }
             }
             VmStatus::Suspended => {

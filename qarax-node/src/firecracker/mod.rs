@@ -918,6 +918,14 @@ impl VmmManager for FirecrackerManager {
         self.vms.list(ManagedVm::to_vm_state)
     }
 
+    fn vm_ids(&self) -> Vec<String> {
+        self.vms.ids()
+    }
+
+    fn has_vm(&self, vm_id: &str) -> bool {
+        self.vms.contains(vm_id)
+    }
+
     async fn snapshot_vm(&self, vm_id: &str, destination_url: &str) -> Result<(), VmmError> {
         info!("FC: Snapshotting VM {} to {}", vm_id, destination_url);
         let config = self.lock_vm(vm_id).await?.proto_config.clone();

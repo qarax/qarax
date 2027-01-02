@@ -1043,9 +1043,17 @@ WHERE status = 'RUNNING'
 }
 
 /// Count now as the VM's last activity.
+///
+/// Doesn't wait for the touch to reach the disk, nor hold the VM's row until it
+/// does (`synchronous_commit`, for this statement's transaction): others see it
+/// at once, and a database that crashes within a second of it loses a second of
+/// idle time.
 pub async fn touch_activity(pool: &PgPool, vm_id: Uuid) -> Result<(), sqlx::Error> {
     sqlx::query!(
-        "UPDATE vms SET last_activity_at = NOW() WHERE id = $1",
+        r#"
+UPDATE vms SET last_activity_at = NOW()
+WHERE id = $1 AND set_config('synchronous_commit', 'off', TRUE) = 'off'
+        "#,
         vm_id
     )
     .execute(pool)
@@ -1053,23 +1061,40 @@ pub async fn touch_activity(pool: &PgPool, vm_id: Uuid) -> Result<(), sqlx::Erro
     Ok(())
 }
 
-/// Count now as the VM's last activity if it is running, and say whether it
-/// is. This and the idle reaper's [`claim_idle`] take turns on the VM's row:
-/// a touch after the claim finds the VM no longer running, and a claim after
-/// the touch finds it no longer idle.
-pub async fn touch_if_running(pool: &PgPool, vm_id: Uuid) -> Result<bool, sqlx::Error> {
-    let touched = sqlx::query!(
-        "UPDATE vms SET last_activity_at = NOW() WHERE id = $1 AND status = 'RUNNING'",
+/// A running VM, as a call to its guest needs it.
+pub struct RunningVm {
+    pub id: Uuid,
+    pub guest_agent: bool,
+    pub idle_timeout_secs: Option<i32>,
+    /// Where its host's node answers.
+    pub node_address: String,
+    pub node_port: i32,
+}
+
+/// Count now as the VM's last activity, as [`touch_activity`] does, if it is
+/// running on a host, and return it. This and the idle reaper's [`claim_idle`]
+/// take turns on the VM's row: a touch after the claim finds the VM no longer
+/// running, and a claim after the touch finds it no longer idle.
+pub async fn touch_running(pool: &PgPool, vm_id: Uuid) -> Result<Option<RunningVm>, sqlx::Error> {
+    sqlx::query_as!(
+        RunningVm,
+        r#"
+UPDATE vms SET last_activity_at = NOW()
+FROM hosts
+WHERE vms.id = $1 AND vms.status = 'RUNNING' AND hosts.id = vms.host_id
+  AND set_config('synchronous_commit', 'off', TRUE) = 'off'
+RETURNING vms.id, vms.config @> '{"guest_agent": true}' AS "guest_agent!", vms.idle_timeout_secs,
+          hosts.address AS node_address, hosts.port AS node_port
+        "#,
         vm_id
     )
-    .execute(pool)
-    .await?;
-    Ok(touched.rows_affected() == 1)
+    .fetch_optional(pool)
+    .await
 }
 
 /// Move VM `vm_id` from `RUNNING` to `PENDING`, for the idle reaper to
 /// suspend it, if it is still idle past its timeout, and say whether it did:
-/// a call to its guest may have touched it ([`touch_if_running`]) since the
+/// a call to its guest may have touched it ([`touch_running`]) since the
 /// reaper listed it.
 pub async fn claim_idle(pool: &PgPool, vm_id: Uuid) -> Result<bool, sqlx::Error> {
     let mut tx = pool.begin().await?;
@@ -1612,7 +1637,7 @@ mod db_tests {
 
     use super::{
         ActiveVm, VmStatus, claim_idle, create_tx, create_tx_with_status, delete, get,
-        list_to_restart, record_reported, set_idle_timeout, touch_if_running, transition,
+        list_to_restart, record_reported, set_idle_timeout, touch_running, transition,
         update_host_id,
     };
     use crate::model::{
@@ -1785,11 +1810,12 @@ mod db_tests {
     #[tokio::test]
     async fn an_idle_vm_is_claimed_once_and_one_touched_since_is_not() {
         let db = TestDatabase::new().await;
+        let host = Some(db.add_host("host", HostStatus::Up).await);
         let mut tx = db.pool.begin().await.unwrap();
-        let idle = create_tx(&mut tx, &resolved_vm("idle"), None)
+        let idle = create_tx(&mut tx, &resolved_vm("idle"), host)
             .await
             .unwrap();
-        let used = create_tx(&mut tx, &resolved_vm("used"), None)
+        let used = create_tx(&mut tx, &resolved_vm("used"), host)
             .await
             .unwrap();
         tx.commit().await.unwrap();
@@ -1804,11 +1830,11 @@ mod db_tests {
             .await
             .unwrap();
 
-        assert!(touch_if_running(&db.pool, used).await.unwrap());
+        assert!(touch_running(&db.pool, used).await.unwrap().is_some());
         assert!(!claim_idle(&db.pool, used).await.unwrap());
         assert!(claim_idle(&db.pool, idle).await.unwrap());
         assert!(!claim_idle(&db.pool, idle).await.unwrap());
-        assert!(!touch_if_running(&db.pool, idle).await.unwrap());
+        assert!(touch_running(&db.pool, idle).await.unwrap().is_none());
 
         assert_eq!(get(&db.pool, idle).await.unwrap().status, VmStatus::Pending);
         assert_eq!(get(&db.pool, used).await.unwrap().status, VmStatus::Running);

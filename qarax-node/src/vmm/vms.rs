@@ -36,6 +36,20 @@ impl<T> Vms<T> {
         }
     }
 
+    pub(crate) fn contains(&self, id: &str) -> bool {
+        self.get(id, |_| ()).is_some()
+    }
+
+    pub(crate) fn ids(&self) -> Vec<String> {
+        self.0
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(_, entry)| matches!(entry, Entry::Added(_)))
+            .map(|(id, _)| id.clone())
+            .collect()
+    }
+
     /// `read` of each VM.
     pub(crate) fn list<R>(&self, mut read: impl FnMut(&T) -> R) -> Vec<R> {
         self.0

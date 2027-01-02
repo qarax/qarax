@@ -20,6 +20,7 @@ use std::thread;
 use std::time::Duration;
 
 use nix::mount::{MsFlags, mount};
+use nix::sys::resource::{Resource, getrlimit, setrlimit};
 use nix::sys::signal::{Signal, kill};
 use nix::sys::socket::{AddressFamily, SockFlag, SockType, socket};
 use nix::sys::wait::{Id, WaitPidFlag, waitid, waitpid};
@@ -911,6 +912,15 @@ fn run_workload(argv: &[String], working_dir: &Path, user: &str) -> String {
     command.exec().to_string()
 }
 
+/// Raise the agent's soft limit on open files, 1024 as the kernel starts it, to
+/// its hard limit, 4096: it keeps a log open for each of the 1024 processes it
+/// remembers, on top of its calls and connections. The processes it starts
+/// inherit it; the workload, forked before, doesn't.
+fn raise_open_files_limit() -> nix::Result<()> {
+    let (_, hard) = getrlimit(Resource::RLIMIT_NOFILE)?;
+    setrlimit(Resource::RLIMIT_NOFILE, hard, hard)
+}
+
 fn main() {
     if fork_point::run_as_helper() {
         fork_point::helper(std::env::args_os().skip(1).collect());
@@ -983,6 +993,9 @@ fn main() {
             std::process::exit(1);
         }
         Ok(ForkResult::Parent { child }) => {
+            if let Err(e) = raise_open_files_limit() {
+                log(format!("raising the limit on open files failed: {e}"));
+            }
             let output_space = mount_output_space();
             // epoll and eventfd, which can't fail at boot but for a kernel
             // built without them.

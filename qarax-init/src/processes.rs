@@ -924,6 +924,7 @@ pub(crate) mod tests {
     use std::sync::{Mutex, Once};
 
     use guest_protocol::{Command, Exec, State};
+    use nix::sys::resource::{Resource, setrlimit};
     use nix::sys::wait::{Id, waitid};
 
     use super::*;
@@ -1195,6 +1196,23 @@ pub(crate) mod tests {
             processes.log_window(ids[0]).err().unwrap().kind,
             Kind::Evicted
         );
+    }
+
+    /// With the limits on open files that the kernel starts a guest's PID 1
+    /// with, and a log open for each process remembered.
+    #[test]
+    fn commands_still_run_once_the_most_processes_are_remembered() {
+        setrlimit(Resource::RLIMIT_NOFILE, 1024, 4096).unwrap();
+        crate::raise_open_files_limit().unwrap();
+        let (_guard, processes, _dir) = processes(64 << 20);
+        let exec = Exec {
+            command: Command::Argv(vec!["true".into()]),
+            ..shell("", 10)
+        };
+        for _ in 0..=MAX_RECORDS {
+            let process = run(&processes, &exec);
+            assert_eq!(exit_code(&process), 0, "{}", text(&process));
+        }
     }
 
     #[test]

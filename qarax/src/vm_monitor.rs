@@ -7,7 +7,7 @@ use tracing::{debug, info, warn};
 use uuid::Uuid;
 
 use crate::App;
-use crate::grpc_client::{NodeClient, is_not_found};
+use crate::grpc_client::NodeClient;
 use crate::model::{
     hosts,
     vms::{self, VmStatus},
@@ -42,7 +42,7 @@ pub async fn start_vm_monitor(env: App) {
             continue;
         }
 
-        // Group VMs by host so we open one gRPC connection per host per tick
+        // Each host's node is asked once for all its VMs.
         let mut by_host: HashMap<Uuid, Vec<_>> = HashMap::new();
         for vm in active_vms {
             by_host.entry(vm.host_id).or_default().push(vm);
@@ -65,27 +65,32 @@ pub async fn start_vm_monitor(env: App) {
                     }
                 };
 
-                // One channel per host per tick; reused for all VMs on this host.
                 let client = NodeClient::new(&host.address, host.port as u16);
+                let statuses = match client.list_vm_statuses().await {
+                    Ok(statuses) => statuses,
+                    Err(e) => {
+                        warn!(
+                            "VM monitor: failed to get the VMs' statuses from host {} (node may be down): {e:#}",
+                            host.name
+                        );
+                        return;
+                    }
+                };
 
                 for vm in vms {
-                    match client.get_vm_info(vm.id).await {
-                        Ok(state) => {
-                            let live_status = proto_status_to_db(state.status, vm.status);
+                    match statuses.get(&vm.id.to_string()) {
+                        Some(&status) => {
+                            let live_status = proto_status_to_db(status, vm.status);
                             if live_status != vm.status {
                                 record_status(&env, &vm, live_status, "status changed on node")
                                     .await;
                             }
                         }
-                        Err(e) if is_not_found(&e) => {
+                        None => {
                             if let Some(status) = status_when_missing_on_node(vm.status) {
                                 record_status(&env, &vm, status, "not found on node").await;
                             }
                         }
-                        Err(e) => warn!(
-                            "VM monitor: failed to get VM {} info from host {} (node may be down): {}",
-                            vm.id, host.name, e
-                        ),
                     }
                 }
             });
