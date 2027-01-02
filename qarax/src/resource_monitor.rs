@@ -258,8 +258,9 @@ mod db_tests {
 
     use super::handle_probe_result;
     use crate::{
-        grpc_client::node::{NodeInfo, VmMemory},
+        grpc_client::node::{GpuInfo, NodeInfo, NumaNode, VmMemory},
         model::{
+            host_gpus, host_numa,
             hosts::{self, Host, HostStatus},
             vms,
         },
@@ -312,6 +313,61 @@ mod db_tests {
             .expect("Failed to fetch updated host")
             .expect("Updated host not found");
         assert_eq!(updated.status, HostStatus::Maintenance);
+    }
+
+    /// A node reports all its GPUs and NUMA nodes on every probe.
+    #[tokio::test]
+    async fn a_hosts_inventory_is_written_only_when_it_changed() {
+        let db = TestDatabase::new().await;
+        let host = insert_up_host(&db).await;
+        let gpu = |pci_address: &str, model: &str| GpuInfo {
+            pci_address: pci_address.to_string(),
+            model: model.to_string(),
+            vendor: "nvidia".to_string(),
+            ..Default::default()
+        };
+        let numa_node = |id, memory_bytes| NumaNode {
+            id,
+            cpus: vec![0, 1],
+            memory_bytes,
+            distances: vec![10, 20],
+        };
+        let probe = async |gpus: Vec<GpuInfo>, numa_nodes: Vec<NumaNode>| {
+            let info = NodeInfo {
+                gpus,
+                numa_nodes,
+                ..Default::default()
+            };
+            handle_probe_result(&db.app(), &host, Ok(info)).await;
+            let gpus = host_gpus::list_by_host(&db.pool, host.id).await.unwrap();
+            let numa = host_numa::list_by_host(&db.pool, host.id).await.unwrap();
+            (
+                gpus.into_iter()
+                    .map(|gpu| (gpu.model.unwrap(), gpu.updated_at))
+                    .collect::<Vec<_>>(),
+                numa.into_iter()
+                    .map(|node| (node.memory_bytes.unwrap(), node.updated_at))
+                    .collect::<Vec<_>>(),
+            )
+        };
+
+        // A node lists its GPUs in no order.
+        let gpus = vec![gpu("0000:02:00.0", "b"), gpu("0000:01:00.0", "a")];
+        let numa_nodes = vec![numa_node(0, 100), numa_node(1, 100)];
+        let first = probe(gpus.clone(), numa_nodes.clone()).await;
+        assert_eq!((first.0.len(), first.1.len()), (2, 2));
+        assert_eq!(probe(gpus, numa_nodes).await, first);
+
+        let (gpus, numa) = probe(
+            vec![gpu("0000:01:00.0", "c")],
+            vec![numa_node(0, 200), numa_node(1, 100)],
+        )
+        .await;
+        assert_eq!(gpus.len(), 1);
+        assert_eq!(gpus[0].0, "c");
+        assert_eq!([numa[0].0, numa[1].0], [200, 100]);
+
+        assert_eq!(probe(vec![], vec![]).await, (vec![], vec![]));
     }
 
     #[tokio::test]

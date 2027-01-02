@@ -332,6 +332,10 @@ enum VmStatus {
   VM_STATUS_SHUTDOWN = 4;    // VM has shut down
 }
 
+message VmStatuses {
+  map<string, VmStatus> statuses = 1;  // By VM id
+}
+
 // ============================================================================
 // VM Counters
 // ============================================================================
@@ -712,6 +716,9 @@ service VmService {
 
   // VM information
   rpc GetVmInfo(VmID) returns (VmState) {}
+  // The status GetVmInfo has for each of the node's VMs. One that isn't among
+  // them is one GetVmInfo doesn't find.
+  rpc ListVmStatuses(google.protobuf.Empty) returns (VmStatuses) {}
   rpc GetVmCounters(VmID) returns (VmCounters) {}
   rpc ReadConsoleLog(VmID) returns (ConsoleLogResponse) {}
   // Returns once the VM's guest agent answers. Fails if it hasn't within
